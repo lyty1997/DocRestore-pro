@@ -329,6 +329,7 @@ class ColumnFilterThresholds(BaseModel):
 
 - `ocr_acceleration_profile: "auto" | "manual" | "gpu_server" | "gpu_balanced" | "gpu_low" | "cpu" = "auto"` — 服务端硬件自适应 profile；`manual` 保留显式配置
 - `resolved_ocr_acceleration_profile: str` / `ocr_acceleration_reason: str` — 启动后记录实际命中的 profile 与选择依据
+- `ocr_cpu_threads: int = 0` — CPU profile 下 PaddleOCR basic 线程数；`0` 表示自动，profile 解析后落成实际值
 
 **侧栏过滤**
 - `enable_column_filter: bool = False` — 默认关闭，PaddleOCR 精度不足

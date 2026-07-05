@@ -63,6 +63,7 @@ def _make_engine_manager_mock(
         resolved_ocr_acceleration_profile="gpu_balanced",
         ocr_acceleration_reason="测试硬件 profile",
         ocr_batch_size=2,
+        ocr_cpu_threads=12,
         gpu_memory_utilization=0.6,
         max_model_len=4096,
         max_tokens=4096,
@@ -147,6 +148,7 @@ class TestOcrStatus:
         assert body["ocr_acceleration_reason"] == "测试硬件 profile"
         assert body["paddle_pipeline"] == "vl"
         assert body["ocr_batch_size"] == 2
+        assert body["ocr_cpu_threads"] == 12
         assert body["gpu_memory_utilization"] == 0.6
         assert body["max_model_len"] == 4096
         assert body["max_tokens"] == 4096

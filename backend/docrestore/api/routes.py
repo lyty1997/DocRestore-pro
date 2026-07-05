@@ -2350,6 +2350,7 @@ async def get_ocr_status(request: Request) -> OCRStatusResponse:
         ocr_acceleration_reason=ocr_config.ocr_acceleration_reason,
         paddle_pipeline=ocr_config.paddle_pipeline,
         ocr_batch_size=ocr_config.ocr_batch_size,
+        ocr_cpu_threads=ocr_config.ocr_cpu_threads,
         gpu_memory_utilization=ocr_config.gpu_memory_utilization,
         max_model_len=ocr_config.max_model_len,
         max_tokens=ocr_config.max_tokens,

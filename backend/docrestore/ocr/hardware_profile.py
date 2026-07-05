@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -41,6 +42,7 @@ _PROFILE_VALUES = {
     "auto", "manual", "gpu_server", "gpu_balanced", "gpu_low", "cpu",
 }
 _RESOLVED_PROFILES = {"manual", "gpu_server", "gpu_balanced", "gpu_low", "cpu"}
+_DEFAULT_CPU_THREAD_CAP = 16
 _LOW_MEM_PPOCR_BACKEND_CONFIG = str(
     Path(__file__).resolve().parent.parent
     / "resources"
@@ -63,6 +65,20 @@ class OCRAccelerationDecision(BaseModel):
 class OCRAccelerationProfileError(ValueError):
     """OCR 加速 profile 配置非法。"""
 
+
+
+def resolve_ocr_cpu_threads(
+    requested_threads: int,
+    *,
+    cpu_count: int | None = None,
+) -> int:
+    """解析 CPU OCR 线程数；0 表示按本机逻辑核数自动。"""
+    if requested_threads > 0:
+        return requested_threads
+    detected = cpu_count if cpu_count is not None else os.cpu_count()
+    if detected is None or detected < 1:
+        return 4
+    return min(detected, _DEFAULT_CPU_THREAD_CAP)
 
 
 def _compute_capability_value(value: str | None) -> tuple[int, int]:
@@ -249,6 +265,9 @@ def apply_ocr_acceleration_profile(
             "paddle_server_backend_config": "",
             "max_model_len": 2048,
             "max_tokens": 2048,
+            "ocr_cpu_threads": resolve_ocr_cpu_threads(
+                config.ocr_cpu_threads,
+            ),
         })
 
     tuned = config.model_copy(update=update)

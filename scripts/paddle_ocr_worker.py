@@ -37,6 +37,16 @@ from pathlib import Path
 os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
 
 
+def _resolve_cpu_threads(requested_threads: int) -> int:
+    """解析 worker CPU 线程数；主进程未传时兜底按逻辑核数自动。"""
+    if requested_threads > 0:
+        return requested_threads
+    detected = os.cpu_count()
+    if detected is None or detected < 1:
+        return 4
+    return min(detected, 16)
+
+
 def _send(data: dict[str, object], *, seq: object = None) -> None:
     """向 stdout 写一行 JSON；seq 非空时注入 `seq` 字段以便主进程对齐响应。"""
     if seq is not None and "seq" not in data:
@@ -70,6 +80,7 @@ class Worker:
         pipeline: str = "vl",
         pipeline_version: str = "v1.6",
         device: str = "",
+        cpu_threads: int = 0,
     ) -> dict[str, object]:
         """初始化 PaddleOCR pipeline。
 
@@ -82,6 +93,8 @@ class Worker:
                 仅 vl pipeline 生效）；VL-1.5 已废弃，默认 ``v1.6``
             device: PaddleOCR 设备选择；CPU profile 传入 ``cpu``，避免 Paddle
                 自动探测并占用 GPU。
+            cpu_threads: CPU profile 下 PaddleOCR 使用的线程数；0 时 worker 兜底
+                按逻辑核数自动。
         """
         try:
             self._pipeline_kind = pipeline
@@ -92,9 +105,10 @@ class Worker:
                 # Paddle 版本在 oneDNN executor 中会触发 PIR attribute 转换错误。
                 os.environ["FLAGS_use_mkldnn"] = "0"
                 os.environ["FLAGS_enable_mkldnn"] = "0"
+                thread_count = _resolve_cpu_threads(cpu_threads)
                 os.environ["FLAGS_use_onednn"] = "0"
-                os.environ.setdefault("OMP_NUM_THREADS", "4")
-                os.environ.setdefault("MKL_NUM_THREADS", "4")
+                os.environ["OMP_NUM_THREADS"] = str(thread_count)
+                os.environ["MKL_NUM_THREADS"] = str(thread_count)
             if pipeline == "basic":
                 # PP-OCRv5 基础 pipeline：DBNet text_det + CRNN text_rec
                 # 输出行级 rec_boxes + texts + scores（填充 PageOCR.text_lines）
@@ -637,6 +651,11 @@ def main() -> None:
                     request.get("pipeline_version", "v1.6")
                 ),
                 device=str(request.get("device", "")),
+                cpu_threads=(
+                    int(request.get("cpu_threads", 0))
+                    if isinstance(request.get("cpu_threads", 0), (int, float))
+                    else 0
+                ),
             ), seq=seq)
         elif cmd == "ocr":
             min_img_raw = request.get("min_image_size", 0)

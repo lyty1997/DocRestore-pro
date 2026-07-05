@@ -252,6 +252,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         # vl 模式透传 pipeline_version（v1.6 等）；server_url 仅 server 模式需要
         if self._config.resolved_ocr_acceleration_profile == "cpu":
             init_cmd["device"] = "cpu"
+            init_cmd["cpu_threads"] = self._config.ocr_cpu_threads
         if self._config.paddle_pipeline == "vl":
             init_cmd["pipeline_version"] = self._config.paddle_pipeline_version
             if self._config.paddle_server_url:

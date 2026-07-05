@@ -99,6 +99,7 @@ def test_cpu_profile_hides_cuda_and_requests_cpu_device() -> None:
         model="paddle-ocr/ppocr-v4",
         paddle_pipeline="basic",
         resolved_ocr_acceleration_profile="cpu",
+        ocr_cpu_threads=8,
     )
 
     engine = PaddleOCREngine(config)
@@ -109,6 +110,7 @@ def test_cpu_profile_hides_cuda_and_requests_cpu_device() -> None:
     assert env["CUDA_VISIBLE_DEVICES"] == ""
     assert init_cmd["pipeline"] == "basic"
     assert init_cmd["device"] == "cpu"
+    assert init_cmd["cpu_threads"] == 8
 
 
 @pytest.mark.asyncio

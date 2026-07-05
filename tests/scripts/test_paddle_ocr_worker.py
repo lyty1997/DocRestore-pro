@@ -62,13 +62,15 @@ def test_basic_initialize_passes_cpu_device(
     module = _load_worker_module()
     worker = module.Worker()
 
-    response = worker.handle_initialize(pipeline="basic", device="cpu")
+    response = worker.handle_initialize(
+        pipeline="basic", device="cpu", cpu_threads=10,
+    )
 
     assert response == {"ok": True}
     assert captured["device"] == "cpu"
     assert captured["enable_mkldnn"] is False
     assert captured["mkldnn_cache_capacity"] == 0
-    assert captured["cpu_threads"] == 4
+    assert captured["cpu_threads"] == 10
     assert captured["use_doc_orientation_classify"] is False
     assert captured["use_doc_unwarping"] is False
     assert captured["use_textline_orientation"] is False
@@ -77,6 +79,8 @@ def test_basic_initialize_passes_cpu_device(
     assert os_environ["FLAGS_use_mkldnn"] == "0"
     assert os_environ["FLAGS_enable_mkldnn"] == "0"
     assert os_environ["FLAGS_use_onednn"] == "0"
+    assert os_environ["OMP_NUM_THREADS"] == "10"
+    assert os_environ["MKL_NUM_THREADS"] == "10"
 
 
 def test_cpu_ocr_skips_cuda_cache_cleanup(

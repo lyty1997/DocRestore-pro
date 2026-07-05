@@ -81,6 +81,7 @@ bash scripts/start.sh --help
 | `PPOCR_PORT` | `8119` | PaddleOCR `genai_server` 端口 |
 | `PPOCR_MODEL` | `PaddleOCR-VL-1.6-0.9B` | PaddleOCR 模型名 |
 | `DOCRESTORE_OCR_ACCELERATION_PROFILE` | `auto` | OCR 硬件自适应档位：`auto`/`manual`/`gpu_server`/`gpu_balanced`/`gpu_low`/`cpu` |
+| `DOCRESTORE_OCR_CPU_THREADS` | `0` | CPU profile 下 PaddleOCR basic 线程数；`0` 表示按逻辑核数自动（默认最多 16），可显式设更高 |
 
 鉴权相关环境变量见下方 [访问鉴权](#访问鉴权token)。
 
@@ -89,7 +90,7 @@ bash scripts/start.sh --help
 ```bash
 BACKEND_PORT=8080 bash scripts/start.sh backend       # 后端改 8080
 PPOCR_GPU_ID=1 bash scripts/start.sh ppocr-server     # 绑 GPU 1 启 OCR server
-DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu bash scripts/start.sh backend  # 强制 CPU/basic OCR
+DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu DOCRESTORE_OCR_CPU_THREADS=8 bash scripts/start.sh backend  # 强制 CPU/basic OCR，使用 8 线程
 FRONTEND_PORT=3000 bash scripts/start.sh frontend     # 前端改 3000
 ```
 
@@ -108,7 +109,7 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   http://127.0.0.1:8000/api/v1/ocr/status | jq
 ```
 
-重点看 `resolved_ocr_acceleration_profile`、`ocr_acceleration_reason`、`paddle_pipeline`、`ocr_batch_size`、`gpu_memory_utilization`、`max_model_len`。详细说明见 [docs/zh/deployment.md](docs/zh/deployment.md#4-ocr-引擎配置)。
+重点看 `resolved_ocr_acceleration_profile`、`ocr_acceleration_reason`、`paddle_pipeline`、`ocr_batch_size`、`ocr_cpu_threads`、`gpu_memory_utilization`、`max_model_len`。详细说明见 [docs/zh/deployment.md](docs/zh/deployment.md#4-ocr-引擎配置)。
 
 > 若系统设置了 `http_proxy`，访问 localhost 需先 `export no_proxy="localhost,127.0.0.1"`。
 

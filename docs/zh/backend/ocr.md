@@ -160,7 +160,8 @@ class EngineManager:
 - `ocr_acceleration_profile: "auto" | "manual" | "gpu_server" | "gpu_balanced" | "gpu_low" | "cpu" = "auto"`
 - `resolved_ocr_acceleration_profile: str` — 启动后记录实际命中的 profile
 - `ocr_acceleration_reason: str` — 记录选择依据，供日志 / 调试查看
-- `GET /api/v1/ocr/status` 会返回当前生效的 profile、选择原因、pipeline、batch size、显存比例和上下文长度，便于确认实际跑在哪个硬件档位。
+- `ocr_cpu_threads: int` — CPU profile 下 PaddleOCR basic 使用的线程数；0 表示自动，profile 解析后会落成实际值
+- `GET /api/v1/ocr/status` 会返回当前生效的 profile、选择原因、pipeline、batch size、CPU 线程数、显存比例和上下文长度，便于确认实际跑在哪个硬件档位。
 - 环境变量 `DOCRESTORE_OCR_ACCELERATION_PROFILE` 可强制指定 profile；`manual` 表示完全保留显式配置，不自动调参。
 
 `auto` 规则（保守阈值）：

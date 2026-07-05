@@ -565,6 +565,7 @@ class OCRStatusResponse(BaseModel):
     ocr_acceleration_reason: str = ""
     paddle_pipeline: str = ""
     ocr_batch_size: int = 1
+    ocr_cpu_threads: int = 0
     gpu_memory_utilization: float = 0.0
     max_model_len: int = 0
     max_tokens: int = 0

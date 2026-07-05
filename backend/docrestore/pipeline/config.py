@@ -134,6 +134,8 @@ class OCRConfig(BaseModel):
     ] = "auto"
     resolved_ocr_acceleration_profile: str = ""
     ocr_acceleration_reason: str = ""
+    # CPU profile 下 PaddleOCR basic 的 CPU 线程数；0 表示按逻辑核数自动。
+    ocr_cpu_threads: int = 0
 
     # === 两引擎共有的 vLLM 优化参数 ===
     # DeepSeek 进程内直接透传到 AsyncEngineArgs；

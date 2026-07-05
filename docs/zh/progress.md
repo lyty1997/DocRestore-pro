@@ -1,5 +1,12 @@
 # 开发进度
 
+## 2026-07-05 14:42 CST - #2 CPU OCR 线程数自动扩展
+
+- **主题**：CPU profile 不再固定 4 线程，按逻辑 CPU 自动扩展并支持环境变量覆盖。
+- **完成**：新增 `OCRConfig.ocr_cpu_threads`，`DOCRESTORE_OCR_CPU_THREADS` 可配置线程数；`cpu` profile 默认按逻辑核数自动，封顶 16，显式配置可超过封顶；`PaddleOCREngine` 向 worker 传 `cpu_threads`，worker 用该值设置 `OMP_NUM_THREADS` / `MKL_NUM_THREADS` 和 PaddleOCR `cpu_threads`；`/api/v1/ocr/status` 返回实际 `ocr_cpu_threads`。
+- **文档**：更新 README、部署文档、OCR 文档、数据模型文档和 `scripts/start.sh --help`。
+- **验证**：`tests/test_config.py`、`tests/ocr/test_hardware_profile.py`、`tests/ocr/test_paddle_ocr.py`、`tests/scripts/test_paddle_ocr_worker.py`、`tests/api/test_ocr_endpoints.py` 共 72 passed；相关 `ruff check`、`mypy`、`bash -n scripts/start.sh`、`git diff --check` 通过。
+
 ## 2026-07-05 14:22 CST - 提交 OCR 硬件自适应改动并创建 CPU 插图/图表调研 Issue
 
 - **主题**：按用户要求先提交当前 OCR 硬件自适应、CPU profile 加固、状态接口与文档测试改动，再创建后续 CPU 保留插图/图表路线调研 issue，暂不写生产代码。

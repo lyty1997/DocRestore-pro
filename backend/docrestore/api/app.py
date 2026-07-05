@@ -151,10 +151,30 @@ def _auto_configure_deepseek(config: PipelineConfig) -> None:
 def _auto_configure_ocr_acceleration(config: PipelineConfig) -> None:
     """按部署机器硬件选择 OCR 加速 profile。"""
     env_profile = os.environ.get("DOCRESTORE_OCR_ACCELERATION_PROFILE", "").strip()
+    update: dict[str, object] = {}
     if env_profile:
-        config.ocr = config.ocr.model_copy(
-            update={"ocr_acceleration_profile": env_profile},
-        )
+        update["ocr_acceleration_profile"] = env_profile
+
+    env_cpu_threads = os.environ.get("DOCRESTORE_OCR_CPU_THREADS", "").strip()
+    if env_cpu_threads:
+        try:
+            cpu_threads = int(env_cpu_threads)
+        except ValueError:
+            logger.warning(
+                "DOCRESTORE_OCR_CPU_THREADS 非法，忽略: %s",
+                env_cpu_threads,
+            )
+        else:
+            if cpu_threads < 0:
+                logger.warning(
+                    "DOCRESTORE_OCR_CPU_THREADS 必须 >= 0，忽略: %s",
+                    env_cpu_threads,
+                )
+            else:
+                update["ocr_cpu_threads"] = cpu_threads
+
+    if update:
+        config.ocr = config.ocr.model_copy(update=update)
     try:
         tuned, _decision = apply_ocr_acceleration_profile(config.ocr)
     except OCRAccelerationProfileError as exc:

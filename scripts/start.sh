@@ -28,6 +28,8 @@ DocRestore 启动脚本
   OCR:
     DOCRESTORE_OCR_ACCELERATION_PROFILE
                    OCR 硬件自适应档位：auto/manual/gpu_server/gpu_balanced/gpu_low/cpu (默认 auto)
+    DOCRESTORE_OCR_CPU_THREADS
+                   CPU profile 下 PaddleOCR basic 线程数；0=自动，默认最多 16 (默认 0)
   PaddleOCR server:
     PPOCR_GPU_ID   绑定 GPU 编号；留空则不导出 CUDA_VISIBLE_DEVICES，
                    由 vLLM 自动枚举 + docrestore 内部按显存挑卡 (默认 留空)
@@ -37,7 +39,7 @@ DocRestore 启动脚本
 示例:
   ./scripts/start.sh                                 # 后端 + 前端
   BACKEND_PORT=8080 ./scripts/start.sh backend       # 后端改 8080
-  DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu ./scripts/start.sh backend  # 强制 CPU/basic OCR
+  DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu DOCRESTORE_OCR_CPU_THREADS=8 ./scripts/start.sh backend  # 强制 CPU/basic OCR，使用 8 线程
   PPOCR_GPU_ID=1 ./scripts/start.sh ppocr-server     # 绑 GPU 1 启 OCR server
   FRONTEND_PORT=3000 ./scripts/start.sh frontend     # 前端改 3000
 

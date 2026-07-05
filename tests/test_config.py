@@ -41,6 +41,7 @@ class TestOCRConfig:
         assert cfg.ocr_acceleration_profile == "auto"
         assert cfg.resolved_ocr_acceleration_profile == ""
         assert cfg.ocr_acceleration_reason == ""
+        assert cfg.ocr_cpu_threads == 0
         assert cfg.base_size == 1024
         assert cfg.crop_size == 768
         assert cfg.max_crops == 6

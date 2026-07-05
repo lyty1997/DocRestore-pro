@@ -22,6 +22,7 @@ from docrestore.ocr.gpu_detect import GPUInfo
 from docrestore.ocr.hardware_profile import (
     OCRAccelerationProfileError,
     apply_ocr_acceleration_profile,
+    resolve_ocr_cpu_threads,
 )
 from docrestore.pipeline.config import OCRConfig
 
@@ -94,8 +95,14 @@ def test_auto_profile_downgrades_low_memory_gpu_to_basic() -> None:
     assert cfg.max_model_len == 2048
 
 
-def test_auto_profile_uses_cpu_when_no_gpu() -> None:
+def test_auto_profile_uses_cpu_when_no_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """无 NVIDIA GPU 时走 CPU/basic fallback，不启动 VL server。"""
+    monkeypatch.setattr(
+        "docrestore.ocr.hardware_profile.os.cpu_count",
+        lambda: 12,
+    )
     cfg, decision = apply_ocr_acceleration_profile(OCRConfig(), gpus=[])
 
     assert decision.resolved_profile == "cpu"
@@ -104,6 +111,15 @@ def test_auto_profile_uses_cpu_when_no_gpu() -> None:
     assert cfg.paddle_pipeline == "basic"
     assert cfg.gpu_monitor_enable is False
     assert cfg.paddle_server_backend_config == ""
+    assert cfg.ocr_cpu_threads == 12
+
+
+def test_resolve_cpu_threads_uses_cpu_count_with_cap() -> None:
+    """CPU 线程默认按逻辑核数自动，上限封顶避免无界抢占。"""
+    assert resolve_ocr_cpu_threads(0, cpu_count=12) == 12
+    assert resolve_ocr_cpu_threads(0, cpu_count=64) == 16
+    assert resolve_ocr_cpu_threads(0, cpu_count=1) == 1
+    assert resolve_ocr_cpu_threads(24, cpu_count=8) == 24
 
 
 def test_manual_profile_preserves_explicit_config() -> None:
