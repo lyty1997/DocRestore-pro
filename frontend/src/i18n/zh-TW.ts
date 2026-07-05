@@ -120,6 +120,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskForm.piiTitle": "脫敏功能",
   "taskForm.piiDesc":
     "開啟後自動檢測並脫敏手機號碼、電子郵件、身分證號等隱私資訊。也可新增自定義敏感詞，無需開啟即生效。",
+  "taskForm.piiRiskNote": "可能誤識別並破壞文件內容。",
   "taskForm.piiWordPlaceholder": "輸入自定義敏感詞，按 Enter 新增",
   "taskForm.piiCodePlaceholder": "代號（可選，留空使用預設佔位符）",
   "taskForm.piiWordAdd": "新增",

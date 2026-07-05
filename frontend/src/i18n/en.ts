@@ -125,6 +125,8 @@ export const en: Record<TranslationKey, string> = {
   "taskForm.piiTitle": "Privacy Redaction",
   "taskForm.piiDesc":
     "When enabled, automatically detects and masks phone numbers, emails, ID numbers, and other PII. Custom sensitive words can also be added and work even when this is off.",
+  "taskForm.piiRiskNote":
+    "May misidentify text and damage document content.",
   "taskForm.piiWordPlaceholder": "Enter a sensitive word, press Enter to add",
   "taskForm.piiCodePlaceholder": "Code (optional, falls back to default placeholder)",
   "taskForm.piiWordAdd": "Add",

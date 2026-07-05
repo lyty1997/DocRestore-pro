@@ -1,5 +1,12 @@
 # 开发进度
 
+## 2026-07-05 20:52 CST - #3 脱敏功能增加误识别风险提示
+
+- **主题**：在脱敏功能说明下方提示用户“可能误识别破坏文档内容”。
+- **完成**：`TaskForm` 脱敏区域新增 `taskForm.piiRiskNote` 文案；三语 i18n 同步；新增轻量 warning 样式，提示位于脱敏描述和自定义敏感词输入区之间。
+- **验证**：前端 `npm run typecheck` 通过；`npm run lint` 通过但保留既有 `MarkdownWysiwygEditor.tsx` Fast Refresh warning；沿用正在运行的 Vite dev server，用 Playwright 滚动到脱敏区域并截图验证提示未重叠、未溢出。
+- **遗留**：无。
+
 ## 2026-07-05 20:47 CST - #4 API Token 服务端管理与前端 UI
 
 - **主题**：API Token 设置从“仅本地保存/清除”扩展为可管理默认 device token；环境变量 Token 仍由部署环境管理。

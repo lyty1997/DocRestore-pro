@@ -1029,6 +1029,9 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
         <p className="pii-desc">
           {t("taskForm.piiDesc")}
         </p>
+        <p className="pii-risk-note">
+          {t("taskForm.piiRiskNote")}
+        </p>
 
         {/* 本地 NER：开 PII 后人名/机构名走本地模型；未就绪则一键配置并禁止提交 */}
         {piiEnabled && nerStatus !== undefined && nerStatus.available && (

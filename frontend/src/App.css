@@ -3054,6 +3054,17 @@ body {
   line-height: 1.4;
 }
 
+.pii-risk-note {
+  background: var(--color-warning-bg);
+  border: 1px solid var(--color-warning);
+  border-radius: 6px;
+  color: var(--color-text-secondary);
+  font-size: 0.78rem;
+  line-height: 1.4;
+  margin: 0 0 0.65rem;
+  padding: 0.45rem 0.6rem;
+}
+
 /* 处理模式三选一 radio */
 .mode-radio-group {
   display: flex;

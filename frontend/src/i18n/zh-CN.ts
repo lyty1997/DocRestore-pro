@@ -128,6 +128,7 @@ export const zhCN = {
   "taskForm.piiTitle": "脱敏功能",
   "taskForm.piiDesc":
     "开启后自动检测并脱敏手机号、邮箱、身份证号等隐私信息。也可添加自定义敏感词，无需开启即生效。",
+  "taskForm.piiRiskNote": "可能误识别破坏文档内容。",
   "taskForm.piiWordPlaceholder": "输入自定义敏感词，按回车添加",
   "taskForm.piiCodePlaceholder": "代号（可选，留空用默认占位符）",
   "taskForm.piiWordAdd": "添加",
