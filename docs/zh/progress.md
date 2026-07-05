@@ -1,5 +1,57 @@
 # 开发进度
 
+## 2026-07-05 11:49 CST - 修复 PaddleOCR CPU oneDNN/PIR 兼容失败
+
+- **主题**：用户实测 CPU profile 任务失败，PaddleOCR basic 抛 `(Unimplemented) ConvertPirAttribute2RuntimeAttribute not support [pir::ArrayAttribute<pir::DoubleAttribute>]`，栈位于 Paddle oneDNN executor。
+- **判断**：该错误来自 Paddle CPU / oneDNN 路径，不是旧 vLLM/GPU 链路；当前 `nvidia-smi` 仅远程桌面占 185MiB，无 ppocr-server / vLLM / OCR worker 残留。
+- **修复**：`scripts/paddle_ocr_worker.py` 在 CPU profile 下除 `device="cpu"` 外，显式设置 `enable_mkldnn=False`、`mkldnn_cache_capacity=0`、`cpu_threads`，并设置 `FLAGS_use_mkldnn=0` / `FLAGS_enable_mkldnn=0` / `FLAGS_use_onednn=0`，绕开 oneDNN/MKLDNN；CPU OCR 完成后跳过 `_clear_gpu_cache()`，避免 CPU 路径再触碰 torch/cuda。
+- **验证**：确认本机 `ppocr_client` 环境 `PaddleOCR.__init__` 支持 `**kwargs`；扩展目标回归 86 passed；相关 `ruff check` 与 `mypy` 通过。
+- **遗留**：需用户重新启动后端并重跑 CPU 任务做真实样张验证；若 PaddleOCR 版本仍在 CPU native 路径失败，需要进一步评估锁定 Paddle/PaddleOCR 版本或新增 OCR CPU 专用轻量引擎。
+
+## 2026-07-05 00:23 CST - 修正 CPU Profile 仍占 GPU 与旧包导入问题
+
+- **主题**：用户实测 `DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu` 后仍看到 vLLM / GPU 显存 9GB+，且 `/ocr/status` 返回 `UNAUTHORIZED` 未见新增字段。
+- **定位**：`UNAUTHORIZED` 是鉴权层提前拦截，需带有效 token 后才会返回 OCR status 字段；当前运行中的 uvicorn 工作目录在 `DocRestore-pro`，但同一 Python 解释器 `import docrestore` 实际落到 `/home/lyty/work/personal_projects/test/DocRestore/backend/docrestore/__init__.py`，导致 8000 端口跑的是旧 checkout。进程列表也显示 ppocr-server / worker 路径来自旧 checkout。
+- **修复**：`scripts/start.sh` 在启动后端前强制 `PYTHONPATH=$PROJECT_ROOT/backend:$PYTHONPATH`，确保 uvicorn 优先加载当前 checkout 源码；help 示例补 `DOCRESTORE_OCR_ACCELERATION_PROFILE`。
+- **CPU 加固**：`PaddleOCREngine` 在 CPU profile 下向 worker 初始化命令传 `device=cpu`；`scripts/paddle_ocr_worker.py` 初始化 basic pipeline 时显式 `PaddleOCR(device="cpu")`，不再只依赖 `CUDA_VISIBLE_DEVICES=""`。
+- **验证**：`bash -n scripts/start.sh` 通过；用当前运行后端的同一 Python 解释器验证前置 `PYTHONPATH` 后 import 到 `DocRestore-pro/backend/docrestore`；扩展目标回归 `tests/test_config.py`、`tests/ocr/test_hardware_profile.py`、`tests/ocr/test_paddle_ocr.py`、`tests/scripts/test_paddle_ocr_worker.py`、`tests/api/test_ocr_endpoints.py` 与相关 pipeline 测试共 85 passed；相关 `ruff check` 与 `mypy` 通过。
+- **遗留**：未自动杀掉当前仍在运行的旧 uvicorn / ppocr-server / worker 进程；需要用户停止旧服务后从当前仓库重新启动，或明确授权后由 Codex 清理这些进程。
+
+## 2026-07-04 23:02 CST - README 补充 OCR Profile 配置入口
+
+- **主题**：把 `DOCRESTORE_OCR_ACCELERATION_PROFILE` 的设置方式和 `/api/v1/ocr/status` 查询方式同步到根目录 `README.md`，方便部署时直接查阅。
+- **完成**：README 环境变量表新增 OCR 硬件自适应 profile；启动示例新增强制 CPU/basic OCR；OCR 引擎说明段补充 `auto/manual/gpu_server/gpu_balanced/gpu_low/cpu` 含义、重启要求和状态查询字段。
+- **验证**：人工核对 README 表格、命令块和指向 `docs/zh/deployment.md#4-ocr-引擎配置` 的锚点。
+
+## 2026-07-04 22:40 CST - 暴露当前 OCR 硬件 Profile 状态
+
+- **主题**：补齐 OCR 硬件自适应配置的可观测性，避免只能从启动日志判断当前到底命中了哪个 profile。
+- **完成**：`GET /api/v1/ocr/status` 新增返回 `ocr_acceleration_profile`、`resolved_ocr_acceleration_profile`、`ocr_acceleration_reason`、`paddle_pipeline`、`ocr_batch_size`、`gpu_memory_utilization`、`max_model_len`、`max_tokens` 和 `paddle_server_backend_config`。`EngineManager` 保存当前生效 `OCRConfig`，引擎切换后 status 反映当前配置；未初始化时返回启动默认配置。
+- **文档**：`docs/zh/backend/ocr.md` 与 `docs/zh/deployment.md` 增加通过 `/api/v1/ocr/status` 查看实际硬件 profile 的说明。
+- **验证**：`tests/api/test_ocr_endpoints.py` 与 `tests/ocr/test_hardware_profile.py` 通过；相关 `ruff check` 与 `mypy` 通过。
+
+## 2026-07-04 19:20 CST - 落地硬件感知 OCR 加速 Profile
+
+- **主题**：把 OCR 显存/CPU 调研推进为可运行配置：服务启动时按部署机器 GPU/显存自动选择 OCR 加速 profile，强 GPU 服务器放大 batch/吞吐，普通 PC 自动降级到低显存或 CPU 可跑路径。
+- **完成**：新增 `backend/docrestore/ocr/hardware_profile.py`，提供 `auto/manual/gpu_server/gpu_balanced/gpu_low/cpu` 六档 profile；`auto` 按 NVIDIA GPU 总显存、可用显存、compute capability 决策。`DOCRESTORE_OCR_ACCELERATION_PROFILE` 可强制覆盖，`manual` 保留用户显式配置。
+- **配置效果**：`gpu_server` 面向 24GB+ 服务器，batch 8、较大上下文并启用 vLLM CUDA graph；`gpu_balanced` 面向 12GB 桌面卡，batch 2、`max_model_len/max_tokens=4096`、较低 `gpu_memory_utilization` 并使用低显存 PaddleOCR-VL backend YAML；`gpu_low`/`cpu` 强制退到 `paddle-ocr/ppocr-v4` basic pipeline、batch 1，避免 VL/server 形态硬吃显存。
+- **Pipeline 行为修复**：正式 `_ocr_producer` 已消费 `OCRConfig.ocr_batch_size`，对支持 `ocr_batch()` 的引擎按 batch 预处理、推理、发布结果；之前 batch 主要只在 bench/直接调用中生效。
+- **CPU 路线**：`cpu` profile 会隐藏 CUDA、关闭 GPU monitor，并让 `EngineManager` 使用 CPU 目标，不再默认挑 GPU `0`。这是“能跑”的 fallback，不保证完整 VL 版面/公式/Markdown 结构质量。
+- **文档**：更新 `docs/zh/backend/ocr.md`、`docs/zh/deployment.md`、`docs/zh/backend/data-models.md`，记录 profile 决策、环境变量、各硬件档位、工程取舍和低硬件能力边界。
+- **验证**：硬件 profile 单测、配置默认值测试、正式 Pipeline batch 测试、相关 pipeline 回归均通过；`ruff check` 与 `mypy` 针对改动文件通过。
+- **遗留**：尚未在真实 4GB GPU 上跑峰值显存实测；Paddle worker 的 HTTP server 并发队列仍未做，当前主要通过 Pipeline batch 提升吞吐；PPT 模式仍依赖 VL 能力，低硬件强退 basic 后会牺牲版面还原质量。`tests/pipeline/test_pdf_ingest.py` 在当前环境因缺 `pypdfium2` 未能纳入回归。
+
+## 2026-07-04 18:30 CST - OCR 显存/CPU 路线调研
+
+- **主题**：摸排 OCR 模块显存占用与低硬件门槛可行性，目标评估 PaddleOCR-VL / DeepSeek-OCR-2 是否能从 9GB+ 降到 4GB 内，以及纯 CPU / llama.cpp / ktransformers 路线是否可作为生产方案。
+- **本地代码结论**：当前 OCR 通过独立 worker/conda 环境运行，`EngineManager` 保证同一时刻只有一个 OCR 引擎占 GPU；正式 Pipeline 的 `_ocr_producer` 仍逐张 `engine.ocr()`，没有走 `engine.ocr_batch()`，所以 `OCRConfig.ocr_batch_size=4` 主要影响 bench / 直接调用，不是当前正式任务显存高的根因。
+- **显存来源判断**：PaddleOCR-VL 的 ppocr-server 走 vLLM，仓库默认 `ppocr_vl_backend.yaml` 为 12GB 卡能启动而设 `enforce_eager: true` + `gpu_memory_utilization: 0.92`，会主动预留大块 KV cache；DeepSeek worker 走 BF16 vLLM，默认 `max_model_len=8192` / `max_tokens=8192` / `gpu_memory_utilization=0.75`。显存高主要来自框架预留、KV cache、视觉 token / activation、BF16 权重和完整文档解析 pipeline，而非仅参数量。
+- **事实纠正**：PaddleOCR-VL-1.6 约 1.0B params；DeepSeek-OCR-2 Hugging Face 卡片显示 3B params / BF16，不是 0.9B。两者不能只按 0.9B 文本模型估算显存。
+- **本机状态**：RTX 4070 SUPER 12GB 当前仅远程桌面占约 185MiB，无 ppocr-server / vLLM / OCR worker 残留；历史 9GB+ 不是脏进程导致。
+- **可落地优化方向**：新增服务端低显存预设（非前端任意覆盖）更合适：DeepSeek 方向先试 `max_model_len=4096/2048`、`max_tokens=2048/1024`、`gpu_memory_utilization=0.35~0.5`、`vllm_disable_mm_preprocessor_cache=True`、`vllm_swap_space_gb=0`、`ocr_batch_size=1`、必要时降 `max_crops/base_size/crop_size`；PaddleOCR-VL 方向新增 backend YAML（低 `gpu_memory_utilization`，可评估 `kv_cache_memory_bytes`）并接受吞吐下降。4GB 内运行完整 VL pipeline 预计风险很高，需以实测为准。
+- **CPU/替代引擎判断**：PaddleOCR 官方文档列出 x64 CPU 可走 PaddlePaddle 手动安装，适合作为慢速 fallback；DeepSeek 官方示例仍以 CUDA + BF16/flash-attn/vLLM 为主。llama.cpp 已支持多模态和若干预量化视觉模型，PaddleOCR-VL / DeepSeek-OCR 相关 OCR 模型仍需按特定 prompt/input 结构验证，适合作为新引擎 spike；ktransformers 当前更偏 CPU-GPU 异构 LLM/MoE 推理，未见对本项目这两类 OCR VLM 的直接生产路径，暂不应作为首选。
+- **遗留**：未改默认运行配置；若要落地低显存/CPU 模式，建议先更新 `docs/zh/backend/ocr.md`/`deployment.md` 设计，再实现服务端 profile 字段或环境变量，最后用 `scripts/bench_ocr.py` 加低显存 preset 跑 PaddleOCR-VL / DeepSeek 各 1-3 张图的 init、峰值显存、单页耗时、输出质量对比。
+
 ## 2026-07-03 - README 中英双语对齐代码现状
 
 - **主题**：README 正文最后一次内容更新停在 2026-05-26，其后 Epic A（PDF 输入）/ PPT 模式 / Epic D（多格式导出）/ Epic E（bbox 高亮·版面全览·放大镜）/ 默认鉴权 / v1.0.0 均未反映。按代码现状同步 `README.md` + `README.en.md`（双语 1:1）。

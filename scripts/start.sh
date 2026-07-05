@@ -25,6 +25,9 @@ DocRestore 启动脚本
     BACKEND_PORT   后端监听端口 (默认 8000)
   前端:
     FRONTEND_PORT  Vite dev server 端口 (默认 5173)
+  OCR:
+    DOCRESTORE_OCR_ACCELERATION_PROFILE
+                   OCR 硬件自适应档位：auto/manual/gpu_server/gpu_balanced/gpu_low/cpu (默认 auto)
   PaddleOCR server:
     PPOCR_GPU_ID   绑定 GPU 编号；留空则不导出 CUDA_VISIBLE_DEVICES，
                    由 vLLM 自动枚举 + docrestore 内部按显存挑卡 (默认 留空)
@@ -34,6 +37,7 @@ DocRestore 启动脚本
 示例:
   ./scripts/start.sh                                 # 后端 + 前端
   BACKEND_PORT=8080 ./scripts/start.sh backend       # 后端改 8080
+  DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu ./scripts/start.sh backend  # 强制 CPU/basic OCR
   PPOCR_GPU_ID=1 ./scripts/start.sh ppocr-server     # 绑 GPU 1 启 OCR server
   FRONTEND_PORT=3000 ./scripts/start.sh frontend     # 前端改 3000
 
@@ -136,6 +140,11 @@ start_backend() {
     log "启动后端 → http://${BACKEND_HOST}:${BACKEND_PORT}"
 
     cd "$PROJECT_ROOT"
+
+    # 始终优先加载当前 checkout 的 backend 源码。conda 环境里可能残留
+    # 其他目录的 editable install；不显式前置 PYTHONPATH 会导致 uvicorn
+    # 在当前仓库启动，却 import 到旧 checkout 的 docrestore。
+    export PYTHONPATH="$PROJECT_ROOT/backend${PYTHONPATH:+:$PYTHONPATH}"
 
     # 激活 conda 环境（后端是轻量协调器，不依赖 torch/vllm/paddle）
     # 优先使用专用 docrestore 环境，回退到 OCR 环境（兼容旧部署）

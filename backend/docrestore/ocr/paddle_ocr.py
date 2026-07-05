@@ -232,13 +232,16 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         env["no_proxy"] = no_proxy
         env["NO_PROXY"] = no_proxy
 
-        # 与 ppocr-server 使用同一块 GPU
+        # 与 ppocr-server 使用同一块 GPU；CPU profile 则显式隐藏 CUDA。
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        # gpu_id=None 兜底：pipeline 直接调 create_engine 时没走 engine_manager
-        from docrestore.ocr.gpu_detect import pick_best_gpu
-        env["CUDA_VISIBLE_DEVICES"] = (
-            self._config.gpu_id or pick_best_gpu() or "0"
-        )
+        if self._config.resolved_ocr_acceleration_profile == "cpu":
+            env["CUDA_VISIBLE_DEVICES"] = ""
+        else:
+            # gpu_id=None 兜底：pipeline 直接调 create_engine 时没走 engine_manager
+            from docrestore.ocr.gpu_detect import pick_best_gpu
+            env["CUDA_VISIBLE_DEVICES"] = (
+                self._config.gpu_id or pick_best_gpu() or "0"
+            )
         return env
 
     def _build_init_cmd(self) -> dict[str, object]:
@@ -247,6 +250,8 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             "pipeline": self._config.paddle_pipeline,
         }
         # vl 模式透传 pipeline_version（v1.6 等）；server_url 仅 server 模式需要
+        if self._config.resolved_ocr_acceleration_profile == "cpu":
+            init_cmd["device"] = "cpu"
         if self._config.paddle_pipeline == "vl":
             init_cmd["pipeline_version"] = self._config.paddle_pipeline_version
             if self._config.paddle_server_url:

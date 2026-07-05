@@ -38,6 +38,9 @@ class TestOCRConfig:
         assert cfg.gpu_memory_utilization == 0.75
         assert cfg.max_model_len == 8192
         assert cfg.max_tokens == 8192
+        assert cfg.ocr_acceleration_profile == "auto"
+        assert cfg.resolved_ocr_acceleration_profile == ""
+        assert cfg.ocr_acceleration_reason == ""
         assert cfg.base_size == 1024
         assert cfg.crop_size == 768
         assert cfg.max_crops == 6

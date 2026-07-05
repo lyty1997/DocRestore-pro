@@ -93,6 +93,24 @@ def mock_process() -> MockProcess:
     return proc
 
 
+def test_cpu_profile_hides_cuda_and_requests_cpu_device() -> None:
+    """CPU profile 不只隐藏 CUDA，还必须显式请求 PaddleOCR CPU 设备。"""
+    config = OCRConfig(
+        model="paddle-ocr/ppocr-v4",
+        paddle_pipeline="basic",
+        resolved_ocr_acceleration_profile="cpu",
+    )
+
+    engine = PaddleOCREngine(config)
+
+    env = engine._build_subprocess_env()
+    init_cmd = engine._build_init_cmd()
+
+    assert env["CUDA_VISIBLE_DEVICES"] == ""
+    assert init_cmd["pipeline"] == "basic"
+    assert init_cmd["device"] == "cpu"
+
+
 @pytest.mark.asyncio
 async def test_initialize_success(
     paddle_config: OCRConfig,

@@ -32,7 +32,7 @@ from httpx import ASGITransport, AsyncClient
 
 from docrestore.api.routes import router, set_task_manager
 from docrestore.ocr.gpu_detect import GPUInfo
-from docrestore.pipeline.config import PipelineConfig
+from docrestore.pipeline.config import OCRConfig, PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
 from docrestore.pipeline.task_manager import TaskManager
 
@@ -49,6 +49,7 @@ def _make_engine_manager_mock(
     is_ready: bool = True,
     is_switching: bool = False,
     degraded_reason: str = "",
+    ocr_config: OCRConfig | None = None,
 ) -> MagicMock:
     """构造一个 EngineManager 的鸭子类型替身。"""
     em = MagicMock(name="EngineManager")
@@ -58,6 +59,15 @@ def _make_engine_manager_mock(
     em.is_ready = is_ready
     em.is_switching = is_switching
     em.degraded_reason = degraded_reason
+    em.current_config = ocr_config or OCRConfig(
+        resolved_ocr_acceleration_profile="gpu_balanced",
+        ocr_acceleration_reason="测试硬件 profile",
+        ocr_batch_size=2,
+        gpu_memory_utilization=0.6,
+        max_model_len=4096,
+        max_tokens=4096,
+        paddle_server_backend_config="backend/docrestore/resources/ppocr_vl_backend_lowmem.yaml",
+    )
     em.ensure = AsyncMock()
     return em
 
@@ -132,6 +142,17 @@ class TestOcrStatus:
         assert body["is_ready"] is False
         assert body["is_switching"] is True
         assert body["degraded_reason"] == ""  # 默认未降级
+        assert body["ocr_acceleration_profile"] == "auto"
+        assert body["resolved_ocr_acceleration_profile"] == "gpu_balanced"
+        assert body["ocr_acceleration_reason"] == "测试硬件 profile"
+        assert body["paddle_pipeline"] == "vl"
+        assert body["ocr_batch_size"] == 2
+        assert body["gpu_memory_utilization"] == 0.6
+        assert body["max_model_len"] == 4096
+        assert body["max_tokens"] == 4096
+        assert body["paddle_server_backend_config"].endswith(
+            "ppocr_vl_backend_lowmem.yaml",
+        )
 
     @pytest.mark.asyncio
     async def test_exposes_vl_degraded_reason(

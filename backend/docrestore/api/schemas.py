@@ -558,6 +558,17 @@ class OCRStatusResponse(BaseModel):
     #: 降级原因码（#96，空=未降级）：请求 VL 但退回本地推理时为
     #: vl_no_server_python / vl_server_python_missing，前端徽章据此提示。
     degraded_reason: str = ""
+    #: OCR 硬件自适应 profile：requested/resolved/reason 用于排查
+    #: 当前到底跑在 gpu_server / gpu_balanced / gpu_low / cpu 哪档。
+    ocr_acceleration_profile: str = ""
+    resolved_ocr_acceleration_profile: str = ""
+    ocr_acceleration_reason: str = ""
+    paddle_pipeline: str = ""
+    ocr_batch_size: int = 1
+    gpu_memory_utilization: float = 0.0
+    max_model_len: int = 0
+    max_tokens: int = 0
+    paddle_server_backend_config: str = ""
 
 
 # ── 本地 NER 可用性 ───────────────────────────────────────

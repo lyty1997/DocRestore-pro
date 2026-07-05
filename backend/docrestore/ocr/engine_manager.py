@@ -280,6 +280,7 @@ class EngineManager:
         self._current_model: str = ""
         self._current_gpu: str = ""
         self._current_gpu_name: str = ""
+        self._current_config: OCRConfig | None = None
         # paddle_pipeline 也是匹配维度：vl ↔ basic 切换需重启 worker
         # （vl 需要 ppocr-server / basic 直接本地推理，行为完全不同；且
         # basic 输出 text_lines 给 AGE-8 代码模式，vl 不输出）
@@ -306,6 +307,11 @@ class EngineManager:
     def current_gpu_name(self) -> str:
         """当前 GPU 的型号字符串（如 "NVIDIA RTX 4070 SUPER"），未就绪时返回空串。"""
         return self._current_gpu_name
+
+    @property
+    def current_config(self) -> OCRConfig:
+        """当前生效 OCR 配置；引擎未初始化时返回启动默认配置。"""
+        return self._current_config or self._default_config
 
     @property
     def is_ready(self) -> bool:
@@ -349,15 +355,16 @@ class EngineManager:
         # gpu_id=None 表示 "自动"：此处落地为具体物理索引，后续 _is_matched /
         # _start_ppocr_server / env 组装全部基于字符串，避免再判 None。
         # 用 model_copy 而非原地修改，防止污染调用方传入的 config。
-        if config.gpu_id is None:
+        if config.resolved_ocr_acceleration_profile == "cpu":
+            target_gpu = "cpu"
+        elif config.gpu_id is None:
             resolved_gpu = pick_best_gpu() or "0"
             config = config.model_copy(update={"gpu_id": resolved_gpu})
+            target_gpu = resolved_gpu
             logger.info("gpu_id 未指定，自动选择 GPU %s", resolved_gpu)
+        else:
+            target_gpu = config.gpu_id
         target_model = config.model
-        target_gpu = config.gpu_id
-        if target_gpu is None:
-            # 逻辑上已被上面的 model_copy 落地过，这里留个防御分支便于日后重构。
-            target_gpu = "0"
         logger.debug(
             "ensure() model=%s, gpu=%s (override=%s)",
             target_model, target_gpu, ocr is not None,
@@ -411,6 +418,7 @@ class EngineManager:
                     self._current_gpu = target_gpu
                     self._current_gpu_name = _lookup_gpu_name(target_gpu)
                     self._current_pipeline = target_pipeline
+                    self._current_config = config
                 except BaseException:
                     # 任何异常（含 CancelledError）都清理半成品状态
                     logger.info("引擎切换失败，清理资源...")
@@ -484,6 +492,7 @@ class EngineManager:
                 self._current_model = ""
                 self._current_gpu = ""
                 self._current_gpu_name = ""
+                self._current_config = None
                 self._current_pipeline = ""
                 self._degraded_reason = ""  # 切换/关停清降级（#96）
 

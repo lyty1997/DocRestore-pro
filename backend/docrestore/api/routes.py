@@ -2335,6 +2335,7 @@ def _get_engine_manager(request: Request) -> EngineManager:
 async def get_ocr_status(request: Request) -> OCRStatusResponse:
     """查询当前 OCR 引擎状态。"""
     em = _get_engine_manager(request)
+    ocr_config = em.current_config
     return OCRStatusResponse(
         current_model=em.current_model,
         current_gpu=em.current_gpu,
@@ -2342,6 +2343,17 @@ async def get_ocr_status(request: Request) -> OCRStatusResponse:
         is_ready=em.is_ready,
         is_switching=em.is_switching,
         degraded_reason=em.degraded_reason,
+        ocr_acceleration_profile=ocr_config.ocr_acceleration_profile,
+        resolved_ocr_acceleration_profile=(
+            ocr_config.resolved_ocr_acceleration_profile
+        ),
+        ocr_acceleration_reason=ocr_config.ocr_acceleration_reason,
+        paddle_pipeline=ocr_config.paddle_pipeline,
+        ocr_batch_size=ocr_config.ocr_batch_size,
+        gpu_memory_utilization=ocr_config.gpu_memory_utilization,
+        max_model_len=ocr_config.max_model_len,
+        max_tokens=ocr_config.max_tokens,
+        paddle_server_backend_config=ocr_config.paddle_server_backend_config,
     )
 
 

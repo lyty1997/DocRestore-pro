@@ -21,10 +21,12 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from docrestore.models import PageOCR
 from docrestore.ocr.base import OCR_RESULT_FILENAME
 from docrestore.pipeline.config import LLMConfig, PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
@@ -41,6 +43,57 @@ _GLM_API_KEY = os.environ.get("GLM_API_KEY", "")
 _GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 _LLM_API_KEY = _GEMINI_API_KEY or _GLM_API_KEY
 _LLM_MODEL = "gemini/gemini-2.0-flash-exp" if _GEMINI_API_KEY else "openai/glm-5"
+
+
+class BatchRecordingOCREngine:
+    """记录 Pipeline 是否按 batch 调用 OCR 的测试引擎。"""
+
+    def __init__(self) -> None:
+        self.batches: list[list[str]] = []
+        self.single_calls: list[str] = []
+
+    async def initialize(
+        self, on_progress: Callable[[str], None] | None = None,
+    ) -> None:
+        del on_progress
+
+    async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR:
+        self.single_calls.append(image_path.name)
+        return await self._make_page(image_path, output_dir)
+
+    async def ocr_batch(
+        self,
+        image_paths: list[Path],
+        output_dir: Path,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> list[PageOCR]:
+        del on_progress
+        self.batches.append([p.name for p in image_paths])
+        return [await self._make_page(p, output_dir) for p in image_paths]
+
+    async def shutdown(self) -> None:
+        return
+
+    @property
+    def is_ready(self) -> bool:
+        return True
+
+    @staticmethod
+    async def _make_page(image_path: Path, output_dir: Path) -> PageOCR:
+        ocr_dir = output_dir / f"{image_path.stem}_OCR"
+        ocr_dir.mkdir(parents=True, exist_ok=True)
+        (ocr_dir / OCR_RESULT_FILENAME).write_text(
+            f"# {image_path.stem}\n正文 {image_path.name}\n",
+            encoding="utf-8",
+        )
+        return PageOCR(
+            image_path=image_path,
+            image_size=(100, 100),
+            raw_text=f"# {image_path.stem}",
+            regions=[],
+            output_dir=ocr_dir,
+            has_eos=True,
+        )
 
 
 @pytest.mark.usefixtures("require_ocr_data")
@@ -294,3 +347,39 @@ class TestPipelineWithLLM:
         if len(content) > 500:
             print("...")
         print(f"\n=== GAP 数量: {len(result.gaps)} ===")
+
+
+class TestPipelineOCRBatch:
+    """OCR producer batch 调用测试。"""
+
+    @pytest.mark.asyncio
+    async def test_ocr_producer_uses_batch_size_from_config(
+        self, tmp_path: Path,
+    ) -> None:
+        """正式 Pipeline 按 OCRConfig.ocr_batch_size 分块调用 ocr_batch。"""
+        input_dir = tmp_path / "input"
+        output_dir = tmp_path / "output"
+        input_dir.mkdir()
+        for i in range(5):
+            (input_dir / f"page{i + 1}.jpg").write_bytes(b"fake")
+
+        config = PipelineConfig()
+        config.ocr = config.ocr.model_copy(update={"ocr_batch_size": 2})
+        config.content_crop = config.content_crop.model_copy(update={"enable": False})
+        pipeline = Pipeline(config)
+        engine = BatchRecordingOCREngine()
+        pipeline.set_ocr_engine(engine)
+        await pipeline.initialize()
+
+        try:
+            result = await pipeline.process_many(input_dir, output_dir)
+        finally:
+            await pipeline.shutdown()
+
+        assert result.output_path.exists()
+        assert engine.single_calls == []
+        assert engine.batches == [
+            ["page1.jpg", "page2.jpg"],
+            ["page3.jpg", "page4.jpg"],
+            ["page5.jpg"],
+        ]

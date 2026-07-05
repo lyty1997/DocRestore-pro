@@ -2116,6 +2116,151 @@ class Pipeline:
         msg = "OCR 引擎未初始化"
         raise RuntimeError(msg)
 
+    async def _prepare_ocr_input(
+        self,
+        img: Path,
+        output_dir: Path,
+        *,
+        ppt: PowerPointRestoreConfig | None,
+        content_crop: ContentCropConfig | None,
+        overrides: ImageOverrides | None,
+    ) -> Path:
+        """OCR 前逐页预处理，返回实际喂给 OCR 的图片路径。"""
+        ocr_input = img
+        user_box = (
+            None if overrides is None
+            else overrides.crop_boxes.get(img)
+        )
+        if user_box is not None:
+            # 手动框：独占（用户显式选定，不再叠自动处理）。
+            from docrestore.processing.content_crop import crop_page_manual
+
+            cc = content_crop or ContentCropConfig()
+            return await crop_page_manual(
+                img, output_dir, user_box,
+                save_debug=cc.save_debug,
+                debug_dir=cc.debug_dir,
+            )
+
+        # 自动预处理串联（§14.2）：PPT 透视矫正（先）→ content_crop 正文
+        # 裁剪（后，可裁矫正图）。各步 fail-safe 失败/无效回退上一步图。
+        if ppt is not None and ppt.enable and ppt.rectify:
+            from docrestore.processing.slide_rectify import rectify_page
+
+            ocr_input = await rectify_page(
+                ocr_input, output_dir,
+                save_debug=ppt.rectify_save_debug,
+                debug_dir=ppt.rectify_debug_dir,
+                top_extend_ratio=ppt.rectify_top_extend_ratio,
+            )
+        if content_crop is not None and content_crop.enable:
+            from docrestore.processing.content_crop import crop_page
+
+            ocr_input = await crop_page(
+                ocr_input, output_dir,
+                save_debug=content_crop.save_debug,
+                debug_dir=content_crop.debug_dir,
+            )
+        return ocr_input
+
+    @staticmethod
+    def _engine_supports_ocr_batch(engine: OCREngine) -> bool:
+        """判断引擎类是否显式实现 ocr_batch，避开 MagicMock 动态属性误判。"""
+        return getattr(type(engine), "ocr_batch", None) is not None
+
+    async def _run_ocr_pages(
+        self,
+        engine: OCREngine,
+        image_paths: list[Path],
+        output_dir: Path,
+        gpu_lock: asyncio.Lock | None,
+        *,
+        use_batch: bool = False,
+    ) -> list[PageOCR]:
+        """按 profile 选择单张或 batch OCR，并统一套 gpu_lock。"""
+        profiler = current_profiler()
+        if use_batch:
+            with profiler.stage("ocr.batch", batch_size=len(image_paths)):
+                if gpu_lock is not None:
+                    async with gpu_lock:
+                        pages = await engine.ocr_batch(image_paths, output_dir)
+                else:
+                    pages = await engine.ocr_batch(image_paths, output_dir)
+            if len(pages) != len(image_paths):
+                msg = (
+                    f"OCR batch 返回 {len(pages)}/{len(image_paths)} 页，"
+                    "与请求页数不一致"
+                )
+                raise RuntimeError(msg)
+            return pages
+
+        img = image_paths[0]
+        with profiler.stage("ocr.single", stem=img.stem):
+            if gpu_lock is not None:
+                async with gpu_lock:
+                    return [await engine.ocr(img, output_dir)]
+            return [await engine.ocr(img, output_dir)]
+
+    async def _publish_ocr_page(
+        self,
+        *,
+        page: PageOCR,
+        original_image: Path,
+        ocr_input: Path,
+        output_dir: Path,
+        cleaner: OCRCleaner,
+        guard: PIIGuard | None,
+        quality: QualityReport | None,
+        controller: RateController,
+        pages_ref: list[PageOCR],
+        queue: asyncio.Queue[PageOCR | None],
+        report_fn: ReportFn,
+        started_at: float,
+        current: int,
+        total: int,
+    ) -> None:
+        """清洗单页 OCR 结果，入队并上报进度。"""
+        if ocr_input != original_image:
+            page.image_path = original_image
+        raw_before_clean = page.raw_text
+        profiler = current_profiler()
+        with profiler.stage("cleaner.page", stem=page.image_path.stem):
+            await cleaner.clean(page)
+
+        if quality is not None:
+            await detect_cleaner_quality(
+                quality,
+                page_name=page.image_path.name,
+                raw_text=raw_before_clean,
+                cleaned_text=page.cleaned_text,
+            )
+
+        if guard is not None:
+            page.cleaned_text = guard.redact_structured(page.cleaned_text)
+
+        await self._save_debug(
+            output_dir,
+            f"{page.image_path.stem}_cleaned.md",
+            page.cleaned_text,
+        )
+
+        controller.record_ocr(
+            time.perf_counter() - started_at,
+            chars=len(page.cleaned_text),
+        )
+        pages_ref.append(page)
+        await queue.put(page)
+        controller.set_queue_depth(queue.qsize())
+        report_fn(
+            "ocr", current, total,
+            f"OCR {current}/{total}...",
+            message_key="progress.ocrPage",
+            message_params={
+                "current": str(current),
+                "total": str(total),
+            },
+        )
+
     async def _ocr_producer(
         self,
         images: list[Path],
@@ -2133,7 +2278,7 @@ class Pipeline:
         content_crop: ContentCropConfig | None = None,
         overrides: ImageOverrides | None = None,
     ) -> None:
-        """OCR 生产者：逐张 OCR → 清洗 → 可选 regex-only PII → 入队。
+        """OCR 生产者：OCR → 清洗 → 可选 regex-only PII → 入队。
 
         异常路径也必须发哨兵（finally），避免 _stream_process 永远阻塞在
         `await queue.get()`。
@@ -2142,7 +2287,6 @@ class Pipeline:
         （#96）：ensure 已由 ``_switch_lock`` 序列化、读写间无 await，不被并发任务的
         ensure 抢改——避免读共享 live 标志的误报/漏报。
         """
-        profiler = current_profiler()
         total = len(images)
         try:
             engine = await self._resolve_ocr_engine(ocr, report_fn)
@@ -2150,102 +2294,53 @@ class Pipeline:
             if degraded_sink is not None and self._engine_manager is not None:
                 degraded_sink.append(self._engine_manager.degraded_reason)
             cleaner = OCRCleaner()
-            guard = (
-                PIIGuard(pii_cfg) if pii_cfg.enable else None
-            )
+            guard = PIIGuard(pii_cfg) if pii_cfg.enable else None
+            ocr_cfg = ocr or self._config.ocr
+            batch_size = max(1, ocr_cfg.ocr_batch_size)
+            if not self._engine_supports_ocr_batch(engine):
+                batch_size = 1
+
+            batch: list[tuple[int, Path, Path, float]] = []
             for i, img in enumerate(images):
                 t0 = time.perf_counter()
-                # OCR 前逐页前处理（CPU）：用户手动框（任务级，最优先）/
-                # PPT 透视矫正 / 文档自动裁剪。处理后图喂 OCR；page.image_path
-                # 改回原图，marker / 前端源图按原文件名匹配。任何失败都回退
-                # 原图，不中断 OCR。手动框裁到任务输出目录，绝不写用户目录。
-                ocr_input = img
-                user_box = (
-                    None if overrides is None
-                    else overrides.crop_boxes.get(img)
+                ocr_input = await self._prepare_ocr_input(
+                    img, output_dir,
+                    ppt=ppt,
+                    content_crop=content_crop,
+                    overrides=overrides,
                 )
-                if user_box is not None:
-                    # 手动框：独占（用户显式选定，不再叠自动处理）。
-                    from docrestore.processing.content_crop import (
-                        crop_page_manual,
-                    )
-                    cc = content_crop or ContentCropConfig()
-                    ocr_input = await crop_page_manual(
-                        img, output_dir, user_box,
-                        save_debug=cc.save_debug,
-                        debug_dir=cc.debug_dir,
-                    )
-                else:
-                    # 自动预处理串联（§14.2）：PPT 透视矫正（先）→ content_crop 正文
-                    # 裁剪（后，可裁矫正图）。各步 fail-safe 失败/无效回退上一步图。
-                    if ppt is not None and ppt.enable and ppt.rectify:
-                        from docrestore.processing.slide_rectify import (
-                            rectify_page,
-                        )
-                        ocr_input = await rectify_page(
-                            ocr_input, output_dir,
-                            save_debug=ppt.rectify_save_debug,
-                            debug_dir=ppt.rectify_debug_dir,
-                            top_extend_ratio=ppt.rectify_top_extend_ratio,
-                        )
-                    if content_crop is not None and content_crop.enable:
-                        from docrestore.processing.content_crop import (
-                            crop_page,
-                        )
-                        ocr_input = await crop_page(
-                            ocr_input, output_dir,
-                            save_debug=content_crop.save_debug,
-                            debug_dir=content_crop.debug_dir,
-                        )
-                with profiler.stage("ocr.single", stem=img.stem):
-                    if gpu_lock is not None:
-                        async with gpu_lock:
-                            page = await engine.ocr(ocr_input, output_dir)
-                    else:
-                        page = await engine.ocr(ocr_input, output_dir)
-                if ocr_input is not img:
-                    page.image_path = img
-                raw_before_clean = page.raw_text
-                with profiler.stage(
-                    "cleaner.page", stem=page.image_path.stem,
-                ):
-                    await cleaner.clean(page)
+                batch.append((i, img, ocr_input, t0))
+                is_last = i == total - 1
+                if len(batch) < batch_size and not is_last:
+                    continue
 
-                if quality is not None:
-                    await detect_cleaner_quality(
-                        quality,
-                        page_name=page.image_path.name,
-                        raw_text=raw_before_clean,
-                        cleaned_text=page.cleaned_text,
-                    )
-
-                if guard is not None:
-                    page.cleaned_text = guard.redact_structured(
-                        page.cleaned_text,
-                    )
-
-                await self._save_debug(
+                pages = await self._run_ocr_pages(
+                    engine,
+                    [item[2] for item in batch],
                     output_dir,
-                    f"{page.image_path.stem}_cleaned.md",
-                    page.cleaned_text,
+                    gpu_lock,
+                    use_batch=batch_size > 1,
                 )
-
-                controller.record_ocr(
-                    time.perf_counter() - t0,
-                    chars=len(page.cleaned_text),
-                )
-                pages_ref.append(page)
-                await queue.put(page)
-                controller.set_queue_depth(queue.qsize())
-                report_fn(
-                    "ocr", i + 1, total,
-                    f"OCR {i + 1}/{total}...",
-                    message_key="progress.ocrPage",
-                    message_params={
-                        "current": str(i + 1),
-                        "total": str(total),
-                    },
-                )
+                for (idx, original, input_path, started_at), page in zip(
+                    batch, pages, strict=True,
+                ):
+                    await self._publish_ocr_page(
+                        page=page,
+                        original_image=original,
+                        ocr_input=input_path,
+                        output_dir=output_dir,
+                        cleaner=cleaner,
+                        guard=guard,
+                        quality=quality,
+                        controller=controller,
+                        pages_ref=pages_ref,
+                        queue=queue,
+                        report_fn=report_fn,
+                        started_at=started_at,
+                        current=idx + 1,
+                        total=total,
+                    )
+                batch = []
         finally:
             await queue.put(None)
 
