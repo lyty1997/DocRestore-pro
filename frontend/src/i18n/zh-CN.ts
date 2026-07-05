@@ -327,6 +327,24 @@ export const zhCN = {
     "向部署该服务的人索取该 token，或查看启动配置，复制后粘贴到下方保存",
   "tokenSettings.insecureNote":
     "当前服务运行在本机无鉴权模式，无需设置 Token。",
+  "tokenSettings.generate": "生成新 Token",
+  "tokenSettings.generating": "生成中...",
+  "tokenSettings.revoke": "撤销服务端 Token",
+  "tokenSettings.revoking": "撤销中...",
+  "tokenSettings.deviceManageHint":
+    "可轮换或撤销服务端自动生成的 device token；操作需要当前已保存的有效 Token。",
+  "tokenSettings.manageNeedsSavedToken":
+    "先保存当前有效 Token，才能在 UI 中生成或撤销服务端 device token。",
+  "tokenSettings.envManagedNote":
+    "当前 Token 由部署环境变量管理，不能在 UI 中生成或删除。",
+  "tokenSettings.unmanagedNote":
+    "当前 Token 来源不支持在 UI 中生成或删除。",
+  "tokenSettings.createSuccess": "已生成并保存新 Token，旧 Token 已失效。",
+  "tokenSettings.deleteSuccess":
+    "当前 Token 已撤销。请在部署机器重新读取 device token 后再保存。",
+  "tokenSettings.deleteConfirm":
+    "撤销后当前浏览器保存的 Token 会立即失效，需要重新读取并保存新 Token。继续吗？",
+  "tokenSettings.operationFailed": "Token 操作失败",
   // ── 缺少 Token 顶部横幅 ──
   "tokenBanner.message": "未设置 API Token，无法访问后端服务",
   "tokenBanner.action": "去设置",

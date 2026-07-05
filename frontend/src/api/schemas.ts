@@ -456,3 +456,18 @@ export const AuthInfoResponseSchema = z.object({
 });
 export type AuthInfoResponse = z.infer<typeof AuthInfoResponseSchema>;
 export type TokenSource = AuthInfoResponse["token_source"];
+
+/** POST /auth/token：轮换 device token，并只在本次响应返回新 token。 */
+export const ApiTokenCreateResponseSchema = z.object({
+  token: z.string(),
+  token_source: z.enum(["env", "device_file", "insecure", "unknown"]),
+  token_file: z.string().nullish(),
+});
+export type ApiTokenCreateResponse = z.infer<typeof ApiTokenCreateResponseSchema>;
+
+/** DELETE /auth/token：撤销当前 token，不返回新 token 明文。 */
+export const ApiTokenDeleteResponseSchema = z.object({
+  token_source: z.enum(["env", "device_file", "insecure", "unknown"]),
+  token_file: z.string().nullish(),
+});
+export type ApiTokenDeleteResponse = z.infer<typeof ApiTokenDeleteResponseSchema>;

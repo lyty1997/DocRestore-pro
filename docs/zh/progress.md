@@ -1,5 +1,13 @@
 # 开发进度
 
+## 2026-07-05 20:47 CST - #4 API Token 服务端管理与前端 UI
+
+- **主题**：API Token 设置从“仅本地保存/清除”扩展为可管理默认 device token；环境变量 Token 仍由部署环境管理。
+- **完成**：新增受保护的 `POST /api/v1/auth/token` 与 `DELETE /api/v1/auth/token`。生成操作会轮换 device token、写入配置文件并仅本次返回新 token；删除操作会撤销当前 token、轮换服务端 token 但不返回明文，前端清除本地保存值并提示重新读取。`env` / `unknown` / `insecure` 来源不允许 UI 管理。
+- **前端**：Token 设置弹窗新增“生成新 Token / 撤销服务端 Token”操作区；未保存有效 token 时禁用服务端操作；环境变量来源展示部署管理提示；弹窗在矮视口下增加内部滚动，避免按钮和标题被裁切。
+- **验证**：`tests/api/test_auth.py` 27 passed；相关 `ruff check` 通过；前端 `npm run typecheck` 通过；`npm run lint` 通过但保留既有 `MarkdownWysiwygEditor.tsx` Fast Refresh warning；按 UI 规范启动 `npm run dev -- --host 127.0.0.1 --port 3000`，用 Playwright 打开 Token 弹窗并截图验证布局，仓库无 `scripts/screenshot.js` 可用。
+- **遗留**：未做后端真实运行实例的手工 curl 联调；下一项继续处理脱敏误识别风险提示。
+
 ## 2026-07-05 14:42 CST - #2 CPU OCR 线程数自动扩展
 
 - **主题**：CPU profile 不再固定 4 线程，按逻辑 CPU 自动扩展并支持环境变量覆盖。

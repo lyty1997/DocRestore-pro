@@ -32,7 +32,11 @@ import {
   CodeLayoutPayloadSchema,
   type CodeLayoutPayload,
   AuthInfoResponseSchema,
+  ApiTokenCreateResponseSchema,
+  ApiTokenDeleteResponseSchema,
   type AuthInfoResponse,
+  type ApiTokenCreateResponse,
+  type ApiTokenDeleteResponse,
   type ActionResponse,
   type BrowseDirsResponse,
   type CreateTaskResponse,
@@ -269,6 +273,24 @@ export async function createTask(
 export async function getAuthInfo(): Promise<AuthInfoResponse> {
   const response = await fetch(`${API_BASE}/auth/info`);
   return handleResponse(response, AuthInfoResponseSchema);
+}
+
+/** 轮换默认 device token，并返回新 token（只在本次响应可见）。 */
+export async function createApiToken(): Promise<ApiTokenCreateResponse> {
+  const response = await fetch(`${API_BASE}/auth/token`, {
+    method: "POST",
+    headers: apiHeaders(),
+  });
+  return handleResponse(response, ApiTokenCreateResponseSchema);
+}
+
+/** 撤销当前默认 device token：服务端会轮换 token，但不会返回新 token 明文。 */
+export async function deleteApiToken(): Promise<ApiTokenDeleteResponse> {
+  const response = await fetch(`${API_BASE}/auth/token`, {
+    method: "DELETE",
+    headers: apiHeaders(),
+  });
+  return handleResponse(response, ApiTokenDeleteResponseSchema);
 }
 
 /** 裁剪预览取图 URL（带认证 token）：从 image_dir 按相对名取一张图 */

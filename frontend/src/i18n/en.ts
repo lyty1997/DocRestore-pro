@@ -323,6 +323,25 @@ export const en: Record<TranslationKey, string> = {
     "config, then paste it below and save",
   "tokenSettings.insecureNote":
     "This service runs in local insecure mode; no token is required.",
+  "tokenSettings.generate": "Generate New Token",
+  "tokenSettings.generating": "Generating...",
+  "tokenSettings.revoke": "Revoke Server Token",
+  "tokenSettings.revoking": "Revoking...",
+  "tokenSettings.deviceManageHint":
+    "Rotate or revoke the backend-generated device token. A currently saved valid token is required.",
+  "tokenSettings.manageNeedsSavedToken":
+    "Save the current valid token before generating or revoking the backend device token from the UI.",
+  "tokenSettings.envManagedNote":
+    "This token is managed by the deployment environment and cannot be generated or deleted in the UI.",
+  "tokenSettings.unmanagedNote":
+    "This token source cannot be generated or deleted in the UI.",
+  "tokenSettings.createSuccess":
+    "A new token was generated and saved. The old token is no longer valid.",
+  "tokenSettings.deleteSuccess":
+    "The current token was revoked. Read the device token again on the deployment machine before saving it here.",
+  "tokenSettings.deleteConfirm":
+    "Revoking this token will immediately invalidate the token saved in this browser. You will need to read and save the new token again. Continue?",
+  "tokenSettings.operationFailed": "Token operation failed",
   // ── Missing-token top banner ──
   "tokenBanner.message": "No API token set — set one to access the backend",
   "tokenBanner.action": "Set token",

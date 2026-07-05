@@ -38,7 +38,7 @@ from docrestore.api.auth import (
     require_auth,
 )
 from docrestore.api.errors import ApiBusinessError, api_business_error_handler
-from docrestore.api.routes import health_router
+from docrestore.api.routes import health_router, router
 
 # 测试用 token
 _TEST_TOKEN = "test-secret-token-abc123"  # noqa: S105
@@ -318,6 +318,126 @@ class TestErrorSanitization:
 
         # "RuntimeError: " + 200 个 x
         assert len(error_summary) == len("RuntimeError: ") + 200
+
+
+class TestApiTokenManagement:
+    """POST/DELETE /auth/token：仅管理默认 device token。"""
+
+    @staticmethod
+    def _make_token_app() -> FastAPI:
+        """构建挂载业务 router 且启用 HTTP 鉴权的最小应用。"""
+        app = FastAPI()
+        app.add_exception_handler(
+            ApiBusinessError, api_business_error_handler,  # type: ignore[arg-type]
+        )
+        app.include_router(
+            router, prefix="/api/v1", dependencies=[Depends(require_auth)],
+        )
+        return app
+
+    @staticmethod
+    def _isolate_device_token_env(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """隔离 device token 文件与认证环境变量。"""
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        monkeypatch.delenv("DOCRESTORE_API_TOKEN", raising=False)
+        monkeypatch.delenv("DOCRESTORE_ALLOW_INSECURE", raising=False)
+        monkeypatch.delenv("DOCRESTORE_BIND_HOST", raising=False)
+
+    @pytest.mark.asyncio
+    async def test_create_rotates_device_token_and_invalidates_old(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """生成新 Token：返回新值、写入 device 文件，并让旧 token 立即失效。"""
+        self._isolate_device_token_env(tmp_path, monkeypatch)
+        configure_auth_from_env()
+        old_token = auth_module._API_TOKEN
+
+        transport = ASGITransport(
+            app=self._make_token_app(), client=("127.0.0.1", 12345),
+        )
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            resp = await ac.post(
+                "/api/v1/auth/token",
+                headers={"Authorization": f"Bearer {old_token}"},
+            )
+            body = resp.json()
+            retry_with_old = await ac.post(
+                "/api/v1/auth/token",
+                headers={"Authorization": f"Bearer {old_token}"},
+            )
+
+        assert resp.status_code == 200
+        new_token = body["token"]
+        assert isinstance(new_token, str)
+        assert new_token
+        assert new_token != old_token
+        expected_source = "device_file"  # noqa: S105 — 来源枚举非密钥
+        assert body["token_source"] == expected_source
+        assert body["token_file"].endswith("device_token")
+        assert auth_module._API_TOKEN == new_token
+        token_file = tmp_path / "docrestore" / "device_token"
+        assert token_file.read_text(encoding="utf-8").strip() == new_token
+        assert retry_with_old.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_delete_revokes_without_returning_new_token(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """删除 Token：轮换服务端 token 但不返回新明文，浏览器需重新配对。"""
+        self._isolate_device_token_env(tmp_path, monkeypatch)
+        configure_auth_from_env()
+        old_token = auth_module._API_TOKEN
+
+        transport = ASGITransport(
+            app=self._make_token_app(), client=("127.0.0.1", 12345),
+        )
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            resp = await ac.delete(
+                "/api/v1/auth/token",
+                headers={"Authorization": f"Bearer {old_token}"},
+            )
+            body = resp.json()
+            retry_with_old = await ac.delete(
+                "/api/v1/auth/token",
+                headers={"Authorization": f"Bearer {old_token}"},
+            )
+
+        assert resp.status_code == 200
+        assert "token" not in body
+        new_token = auth_module._API_TOKEN
+        assert new_token
+        assert new_token != old_token
+        expected_source = "device_file"  # noqa: S105 — 来源枚举非密钥
+        assert body["token_source"] == expected_source
+        token_file = tmp_path / "docrestore" / "device_token"
+        assert token_file.read_text(encoding="utf-8").strip() == new_token
+        assert retry_with_old.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_env_token_is_not_manageable(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """环境变量 Token 由部署配置管理，UI 不能轮换或撤销。"""
+        env_token = "env-token-for-management-test"  # noqa: S105 — 测试用假 token
+        monkeypatch.setenv("DOCRESTORE_API_TOKEN", env_token)
+        configure_auth_from_env()
+
+        transport = ASGITransport(
+            app=self._make_token_app(), client=("127.0.0.1", 12345),
+        )
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            resp = await ac.post(
+                "/api/v1/auth/token",
+                headers={"Authorization": f"Bearer {env_token}"},
+            )
+
+        assert resp.status_code == 409
+        body = resp.json()
+        assert body["code"] == "TASK_ACTION_CONFLICT"
+        assert body["params"] == {"reason": "env"}
+        assert auth_module._API_TOKEN == env_token
 
 
 class TestTokenResolution:

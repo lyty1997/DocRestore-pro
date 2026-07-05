@@ -635,3 +635,18 @@ class AuthInfoResponse(BaseModel):
     #: device token 文件真实路径（仅 device_file / unknown 来源提供，遵循 XDG /
     #: 平台约定）；供前端显示精确 ``cat <path>``。env/insecure → None。只路径无值。
     token_file: str | None = None
+
+
+class ApiTokenCreateResponse(BaseModel):
+    """POST /auth/token 响应：新生成的 device token 只在本次响应返回。"""
+
+    token: str
+    token_source: TokenSource
+    token_file: str | None = None
+
+
+class ApiTokenDeleteResponse(BaseModel):
+    """DELETE /auth/token 响应：当前 token 已撤销，响应不返回新 token。"""
+
+    token_source: TokenSource
+    token_file: str | None = None

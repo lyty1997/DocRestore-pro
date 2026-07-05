@@ -310,6 +310,24 @@ export const zhTW: Record<TranslationKey, string> = {
     "向部署該服務的人索取該 token，或查看啟動設定，複製後貼到下方儲存",
   "tokenSettings.insecureNote":
     "目前服務執行在本機無鑑權模式，無需設定 Token。",
+  "tokenSettings.generate": "產生新 Token",
+  "tokenSettings.generating": "產生中...",
+  "tokenSettings.revoke": "撤銷伺服端 Token",
+  "tokenSettings.revoking": "撤銷中...",
+  "tokenSettings.deviceManageHint":
+    "可輪換或撤銷伺服端自動產生的 device token；操作需要目前已儲存的有效 Token。",
+  "tokenSettings.manageNeedsSavedToken":
+    "先儲存目前有效 Token，才能在 UI 中產生或撤銷伺服端 device token。",
+  "tokenSettings.envManagedNote":
+    "目前 Token 由部署環境變數管理，不能在 UI 中產生或刪除。",
+  "tokenSettings.unmanagedNote":
+    "目前 Token 來源不支援在 UI 中產生或刪除。",
+  "tokenSettings.createSuccess": "已產生並儲存新 Token，舊 Token 已失效。",
+  "tokenSettings.deleteSuccess":
+    "目前 Token 已撤銷。請在部署機器重新讀取 device token 後再儲存。",
+  "tokenSettings.deleteConfirm":
+    "撤銷後目前瀏覽器儲存的 Token 會立即失效，需要重新讀取並儲存新 Token。繼續嗎？",
+  "tokenSettings.operationFailed": "Token 操作失敗",
   // ── 缺少 Token 頂部橫幅 ──
   "tokenBanner.message": "未設定 API Token，無法存取後端服務",
   "tokenBanner.action": "前往設定",

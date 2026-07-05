@@ -8,8 +8,14 @@
 import { useState } from "react";
 
 import { clearApiToken, loadApiToken, saveApiToken } from "../api/auth";
+import { createApiToken, deleteApiToken } from "../api/client";
 import type { TokenSource } from "../api/schemas";
-import { useTranslation } from "../i18n";
+import {
+  fromUnknown,
+  renderLocalized,
+  useTranslation,
+  type LocalizedError,
+} from "../i18n";
 
 interface TokenSettingsProps {
   readonly onClose: () => void;
@@ -36,6 +42,9 @@ export function TokenSettings(
   const { t } = useTranslation();
   const [current, setCurrent] = useState(loadApiToken);
   const [draft, setDraft] = useState("");
+  const [operation, setOperation] = useState<"idle" | "create" | "delete">("idle");
+  const [noticeKey, setNoticeKey] = useState<string | undefined>();
+  const [error, setError] = useState<LocalizedError | undefined>();
   const hasSaved = current !== "";
 
   // 默认按 device_file（后端默认就是自动生成的 device token）给指引。
@@ -45,6 +54,9 @@ export function TokenSettings(
   // 整条一个字符串不断行，避免复制出错。
   const deviceTokenCmd = `cat ${tokenFile ?? "~/.config/docrestore/device_token"}`;
   const showInsecureNote = authRequired === false;
+  const canManageDeviceToken = !showInsecureNote && effectiveSource === "device_file";
+  const canCallManageApi = canManageDeviceToken && hasSaved;
+  const isBusy = operation !== "idle";
   // 未保存且需要鉴权时才展示"如何获取"，引导用户先拿到 token 再粘贴。
   const showHowTo = !showInsecureNote && !hasSaved;
 
@@ -54,11 +66,50 @@ export function TokenSettings(
     saveApiToken(trimmed);
     setCurrent(trimmed);
     setDraft("");
+    setNoticeKey(undefined);
+    setError(undefined);
   };
 
   const handleClear = (): void => {
     clearApiToken();
     setCurrent("");
+    setNoticeKey(undefined);
+    setError(undefined);
+  };
+
+  const handleCreateServerToken = async (): Promise<void> => {
+    setOperation("create");
+    setNoticeKey(undefined);
+    setError(undefined);
+    try {
+      const result = await createApiToken();
+      saveApiToken(result.token);
+      setCurrent(result.token);
+      setDraft("");
+      setNoticeKey("tokenSettings.createSuccess");
+    } catch (error_: unknown) {
+      setError(fromUnknown(error_, "tokenSettings.operationFailed"));
+    } finally {
+      setOperation("idle");
+    }
+  };
+
+  const handleDeleteServerToken = async (): Promise<void> => {
+    if (!globalThis.confirm(t("tokenSettings.deleteConfirm"))) return;
+    setOperation("delete");
+    setNoticeKey(undefined);
+    setError(undefined);
+    try {
+      await deleteApiToken();
+      clearApiToken();
+      setCurrent("");
+      setDraft("");
+      setNoticeKey("tokenSettings.deleteSuccess");
+    } catch (error_: unknown) {
+      setError(fromUnknown(error_, "tokenSettings.operationFailed"));
+    } finally {
+      setOperation("idle");
+    }
   };
 
   return (
@@ -150,6 +201,55 @@ export function TokenSettings(
               {t("common.save")}
             </button>
           </div>
+        )}
+
+        {!showInsecureNote && (
+          <div className="token-server-actions">
+            {canManageDeviceToken ? (
+              <>
+                <p className="token-server-hint">
+                  {hasSaved
+                    ? t("tokenSettings.deviceManageHint")
+                    : t("tokenSettings.manageNeedsSavedToken")}
+                </p>
+                <div className="token-server-buttons">
+                  <button
+                    type="button"
+                    className="token-generate-btn"
+                    onClick={() => { void handleCreateServerToken(); }}
+                    disabled={isBusy || !canCallManageApi}
+                  >
+                    {operation === "create"
+                      ? t("tokenSettings.generating")
+                      : t("tokenSettings.generate")}
+                  </button>
+                  <button
+                    type="button"
+                    className="token-revoke-btn"
+                    onClick={() => { void handleDeleteServerToken(); }}
+                    disabled={isBusy || !canCallManageApi}
+                  >
+                    {operation === "delete"
+                      ? t("tokenSettings.revoking")
+                      : t("tokenSettings.revoke")}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <p className="token-managed-note">
+                {effectiveSource === "env"
+                  ? t("tokenSettings.envManagedNote")
+                  : t("tokenSettings.unmanagedNote")}
+              </p>
+            )}
+          </div>
+        )}
+
+        {noticeKey !== undefined && (
+          <p className="token-operation-ok">{t(noticeKey)}</p>
+        )}
+        {error !== undefined && (
+          <p className="token-operation-error">{renderLocalized(error, t)}</p>
         )}
 
         <button type="button" className="modal-close-btn" onClick={onClose}>

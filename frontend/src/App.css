@@ -3703,6 +3703,8 @@ body {
   border: 1px solid var(--color-border);
   padding: 1.5rem 2rem;
   width: min(420px, 90vw);
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
 }
 
 .modal-content h2 {
@@ -3888,6 +3890,75 @@ body {
 .token-save-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.token-server-actions {
+  border-top: 1px solid var(--color-border);
+  padding-top: 0.85rem;
+  margin-bottom: 1rem;
+}
+
+.token-server-hint,
+.token-managed-note {
+  margin: 0 0 0.65rem;
+  color: var(--color-text-secondary);
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.token-server-buttons {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.token-generate-btn,
+.token-revoke-btn {
+  flex: 1;
+  border-radius: 4px;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.15s, border-color 0.15s;
+}
+
+.token-generate-btn {
+  background: var(--color-primary);
+  border: 1px solid var(--color-primary);
+  color: var(--color-on-primary);
+}
+
+.token-revoke-btn {
+  background: var(--color-surface);
+  border: 1px solid var(--color-error);
+  color: var(--color-error);
+}
+
+.token-generate-btn:disabled,
+.token-revoke-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.token-operation-ok,
+.token-operation-error {
+  border-radius: 6px;
+  padding: 0.55rem 0.75rem;
+  margin: 0 0 1rem;
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.token-operation-ok {
+  background: var(--color-success-bg);
+  border: 1px solid var(--color-success);
+  color: var(--color-text);
+}
+
+.token-operation-error {
+  background: var(--color-error-bg);
+  border: 1px solid var(--color-error);
+  color: var(--color-text);
 }
 
 .modal-close-btn {

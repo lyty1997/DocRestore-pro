@@ -39,10 +39,13 @@ from docrestore.api.auth import (
     device_token_path,
     is_auth_required,
     require_auth_ws,
+    rotate_device_token,
 )
 
 from docrestore.api.schemas import (
     ActionResponse,
+    ApiTokenCreateResponse,
+    ApiTokenDeleteResponse,
     AuthInfoResponse,
     BrowseDirsResponse,
     CodeDiagnosticResponse,
@@ -157,6 +160,14 @@ def _is_loopback_client(request: Request) -> bool:
     return host.is_loopback
 
 
+def _visible_device_token_file(request: Request) -> str | None:
+    """按回环门控返回 device token 文件路径；绝不读取 token 值。"""
+    source = current_token_source()
+    if source == "device_file" and _is_loopback_client(request):
+        return str(device_token_path())
+    return None
+
+
 @health_router.get("/auth/info", include_in_schema=False)
 async def auth_info(request: Request) -> AuthInfoResponse:
     """无鉴权：返回是否需要 API Token 及 token 来源（**绝不返回 token 值**）。
@@ -174,11 +185,31 @@ async def auth_info(request: Request) -> AuthInfoResponse:
     token 非取自该文件）一律不回传。**只暴露路径、绝不含 token 值**。
     """
     source = current_token_source()
-    expose_path = source == "device_file" and _is_loopback_client(request)
     return AuthInfoResponse(
         auth_required=is_auth_required(),
         token_source=source,
-        token_file=str(device_token_path()) if expose_path else None,
+        token_file=_visible_device_token_file(request),
+    )
+
+
+@router.post("/auth/token")
+async def create_api_token(request: Request) -> ApiTokenCreateResponse:
+    """轮换默认 device token，并只在本次响应返回新 token 明文。"""
+    token = rotate_device_token()
+    return ApiTokenCreateResponse(
+        token=token,
+        token_source=current_token_source(),
+        token_file=_visible_device_token_file(request),
+    )
+
+
+@router.delete("/auth/token")
+async def delete_api_token(request: Request) -> ApiTokenDeleteResponse:
+    """撤销当前默认 device token：轮换但不返回新 token 明文。"""
+    rotate_device_token()
+    return ApiTokenDeleteResponse(
+        token_source=current_token_source(),
+        token_file=_visible_device_token_file(request),
     )
 
 
