@@ -1,5 +1,12 @@
 # 开发进度
 
+## 2026-07-05 14:22 CST - 提交 OCR 硬件自适应改动并创建 CPU 插图/图表调研 Issue
+
+- **主题**：按用户要求先提交当前 OCR 硬件自适应、CPU profile 加固、状态接口与文档测试改动，再创建后续 CPU 保留插图/图表路线调研 issue，暂不写生产代码。
+- **完成**：提交 `fffb3d5 feat(ocr): 增加硬件自适应 OCR 配置`；创建 GitHub issue #1「调研 CPU 模式保留插图和图表的 OCR 路线」，范围限定为路线 3（CPU layout/structure pipeline）与路线 4（CPU 跑 VL/VLM 文档解析）的硬件成本、性能、输出质量对比。
+- **参考**：issue 正文引用 PaddleOCR latest、PP-StructureV3、PaddleOCR-VL、推理引擎配置、多硬件使用指南。
+- **遗留**：未开始实现 CPU 保留插图/图表链路；下一步应先跑 issue 中定义的 spike 和对比报告。
+
 ## 2026-07-05 11:49 CST - 修复 PaddleOCR CPU oneDNN/PIR 兼容失败
 
 - **主题**：用户实测 CPU profile 任务失败，PaddleOCR basic 抛 `(Unimplemented) ConvertPirAttribute2RuntimeAttribute not support [pir::ArrayAttribute<pir::DoubleAttribute>]`，栈位于 Paddle oneDNN executor。
