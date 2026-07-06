@@ -49,6 +49,7 @@ docs/zh/
 ├── progress.md                  # 开发进度记录
 ├── ppt-mode.md                  # PPT 还原模式设计
 ├── pdf-mode.md                  # PDF 输入支持设计（Epic A）
+├── pptx-input.md               # PPTX 输入支持设计（#6）
 ├── cursor-bbox-highlight.md     # 光标↔原图 bbox 高亮设计（Epic E · #74）
 ├── backend/                     # 后端文档
 │   ├── README.md                # 后端架构总览
@@ -83,6 +84,7 @@ docs/zh/
 - [处理层](backend/processing.md) - 清洗与去重算法
 - [LLM 层](backend/llm.md) - 精修接口与 prompt
 - [Pipeline](backend/pipeline.md) - 流程编排与调度
+- [PPTX 输入](pptx-input.md) - 直接解析 PPTX 为 Markdown
 - [API](backend/api.md) - REST 与 WebSocket 接口
 
 ### 前端开发

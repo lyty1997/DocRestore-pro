@@ -599,6 +599,15 @@ def _scan_pdfs(image_dir: Path) -> list[Path]:
     )
 
 
+def _scan_pptx(image_dir: Path) -> list[Path]:
+    """扫描目录根层的 PPTX 文件，排序返回（不递归，与 PDF 输入同层语义）。"""
+    return sorted(
+        p
+        for p in image_dir.iterdir()
+        if p.is_file() and p.suffix.lower() == ".pptx"
+    )
+
+
 class Pipeline:
     """核心编排器"""
 
@@ -732,6 +741,71 @@ class Pipeline:
         if self._refiner is None and self._config.llm.model:
             self._refiner = self._create_refiner(self._config.llm)
 
+    async def _ingest_pptx(
+        self, image_dir: Path, output_dir: Path,
+    ) -> list[PipelineResult]:
+        """摄取入口 PPTX 直解析（#6）：根层 *.pptx → document.md + images/。
+
+        - 单 PPTX → 输出到 output_dir 根（doc_dir=""）；
+        - 多 PPTX → 各输出到 ``output_dir/{safe_stem}/``（一个 PPTX 一个结果）。
+
+        PPTX 是结构化输入，直接用 python-pptx 解析，不进入 OCR、不持 gpu_lock。
+        损坏 / 依赖缺失 PPTX 转占位失败结果，交 TaskManager 聚合部分失败。
+        """
+        from docrestore.pipeline.render import pptx_to_markdown, safe_pptx_stem
+
+        pptxs = await asyncio.to_thread(_scan_pptx, image_dir)
+        if not pptxs:
+            return []
+
+        # process_tree 的公开入口也做自防御：调用方若绕过 API 闸口混入图片/PDF，
+        # 这里 fail-fast，避免静默忽略其它输入。
+        has_pdf = bool(await asyncio.to_thread(_scan_pdfs, image_dir))
+        has_images = bool(await asyncio.to_thread(find_image_dirs, image_dir))
+        if has_pdf or has_images:
+            msg = "PPTX 输入不能与图片或 PDF 混合"
+            raise ValueError(msg)
+
+        single = len(pptxs) == 1
+        used: set[str] = set()
+        results: list[PipelineResult] = []
+        for pptx in pptxs:
+            base = safe_pptx_stem(pptx.name)
+            stem, suffix = base, 2
+            while stem in used:
+                stem, suffix = f"{base}_{suffix}", suffix + 1
+            used.add(stem)
+            doc_dir = "" if single else stem
+            out_dir = output_dir if single else output_dir / stem
+            try:
+                parsed = await asyncio.to_thread(
+                    pptx_to_markdown, pptx, out_dir, safe_stem=stem,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "PPTX 解析失败（记为部分失败）: %s: %s",
+                    pptx.name, exc, exc_info=exc,
+                )
+                results.append(
+                    PipelineResult(
+                        output_path=out_dir / "document.md",
+                        markdown="",
+                        doc_title=stem,
+                        doc_dir=doc_dir,
+                        error=f"{type(exc).__name__}: {str(exc)[:200]}",
+                    ),
+                )
+                continue
+            results.append(
+                PipelineResult(
+                    output_path=parsed.output_path,
+                    markdown=parsed.markdown,
+                    doc_title=parsed.title,
+                    doc_dir=doc_dir,
+                ),
+            )
+        return results
+
     async def _expand_pdfs(
         self, image_dir: Path,
     ) -> tuple[list[PipelineResult], dict[str, int]]:
@@ -821,6 +895,13 @@ class Pipeline:
                 image_dir=str(image_dir),
                 mode="tree",
             ):
+                # #6：PPTX 输入是结构化源，直接解析为 Markdown + images/，不进入 OCR。
+                # 单 PPTX 落 output_dir 根，多 PPTX 分子目录；部分失败按
+                # PipelineResult.error 交 TaskManager 聚合。
+                pptx_results = await self._ingest_pptx(image_dir, output_dir)
+                if pptx_results:
+                    return pptx_results
+
                 # Epic A：PDF 输入 → 逐页 PNG 展开（摄取入口，未持 gpu_lock）。
                 # 单 PDF 落根命中 process_many 快路，多 PDF 分子目录走多文档分支；
                 # 坏 PDF 转占位失败结果，合入返回供 TaskManager 聚合。

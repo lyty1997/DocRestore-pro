@@ -337,9 +337,9 @@ export const zhTW: Record<TranslationKey, string> = {
   "fileUploader.selectFiles": "選擇檔案",
   "fileUploader.selectDir": "選擇目錄",
   "fileUploader.fileTypeHint":
-    "支援 JPG、PNG、BMP、TIFF 圖片，或 PDF 文件。同一批要麼全是圖片、要麼全是 PDF，不可混合。選擇目錄時自動遍歷子目錄。",
+    "支援 JPG、PNG、BMP、TIFF 圖片，或 PDF/PPTX 文件。同一批只能全是圖片、全是 PDF 或全是 PPTX，不可混合。選擇目錄時自動遍歷子目錄。",
   "fileUploader.mixedInputError":
-    "同一批輸入要麼全是圖片、要麼全是 PDF，不可混合。請分兩次上傳。",
+    "同一批輸入只能全是圖片、全是 PDF 或全是 PPTX，不可混合。請分批上傳。",
   "fileUploader.uploading": "正在上傳... {uploaded} / {total}",
   "fileUploader.cancelUpload": "取消上傳",
   "fileUploader.uploadComplete": "上傳完成：{count} 個檔案",
@@ -371,6 +371,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "uploadPreview.ungrouped": "未分組",
   "uploadPreview.noImages": "目前沒有可用檔案",
   "uploadPreview.deleting": "刪除中...",
+  "uploadPreview.pptxDocument": "PPTX 文件（點擊在新分頁開啟）",
   "uploadPreview.pdfDocument": "PDF 文件（點擊在新分頁開啟）",
 
   // ── 來源選擇（本地/伺服器） ──

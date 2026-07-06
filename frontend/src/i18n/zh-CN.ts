@@ -354,9 +354,9 @@ export const zhCN = {
   "fileUploader.selectFiles": "选择文件",
   "fileUploader.selectDir": "选择目录",
   "fileUploader.fileTypeHint":
-    "支持 JPG、PNG、BMP、TIFF 图片，或 PDF 文档。同一批要么全是图片、要么全是 PDF，不可混合。选择目录时自动遍历子目录。",
+    "支持 JPG、PNG、BMP、TIFF 图片，或 PDF/PPTX 文档。同一批只能全是图片、全是 PDF 或全是 PPTX，不可混合。选择目录时自动遍历子目录。",
   "fileUploader.mixedInputError":
-    "同一批输入要么全是图片、要么全是 PDF，不可混合。请分两次上传。",
+    "同一批输入只能全是图片、全是 PDF 或全是 PPTX，不可混合。请分批上传。",
   "fileUploader.uploading": "正在上传... {uploaded} / {total}",
   "fileUploader.cancelUpload": "取消上传",
   "fileUploader.uploadComplete": "上传完成：{count} 个文件",
@@ -388,6 +388,7 @@ export const zhCN = {
   "uploadPreview.ungrouped": "未分组",
   "uploadPreview.noImages": "当前没有可用文件",
   "uploadPreview.deleting": "删除中...",
+  "uploadPreview.pptxDocument": "PPTX 文档（点击在新标签页打开）",
   "uploadPreview.pdfDocument": "PDF 文档（点击在新标签页打开）",
 
   // ── 来源选择（本地/服务器） ──

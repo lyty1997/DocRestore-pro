@@ -352,9 +352,9 @@ export const en: Record<TranslationKey, string> = {
   "fileUploader.selectFiles": "Select Files",
   "fileUploader.selectDir": "Select Directory",
   "fileUploader.fileTypeHint":
-    "Supports JPG, PNG, BMP, TIFF images, or PDF documents. Each batch must be either all images or all PDFs, not mixed. Selecting a directory traverses subdirectories automatically.",
+    "Supports JPG, PNG, BMP, TIFF images, or PDF/PPTX documents. Each batch must be all images, all PDFs, or all PPTX files, not mixed. Selecting a directory traverses subdirectories automatically.",
   "fileUploader.mixedInputError":
-    "A batch must be either all images or all PDFs, not mixed. Please upload them separately.",
+    "Each batch must be all images, all PDFs, or all PPTX files, not mixed. Upload them separately.",
   "fileUploader.uploading": "Uploading... {uploaded} / {total}",
   "fileUploader.cancelUpload": "Cancel Upload",
   "fileUploader.uploadComplete": "Upload complete: {count} files",
@@ -387,6 +387,7 @@ export const en: Record<TranslationKey, string> = {
   "uploadPreview.ungrouped": "Ungrouped",
   "uploadPreview.noImages": "No files available",
   "uploadPreview.deleting": "Deleting...",
+  "uploadPreview.pptxDocument": "PPTX document (click to open in a new tab)",
   "uploadPreview.pdfDocument": "PDF document (click to open in a new tab)",
 
   // ── Source picker (local / server) ──

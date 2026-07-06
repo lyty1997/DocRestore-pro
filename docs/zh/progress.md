@@ -1,5 +1,15 @@
 # 开发进度
 
+## 2026-07-06 22:41 CST - #6 支持 PPTX 输入并输出 Markdown
+
+- **主题**：支持直接输入 `.pptx`，解析为 Markdown + images/，与图片/PDF 输入三类互斥。
+- **设计**：新增 `docs/zh/pptx-input.md`，选用 `python-pptx` 直接解析而非 LibreOffice/栅格化；范围限定为文本、表格、图片和 chart 元数据，复杂 SmartArt/动画不承诺像素级还原。
+- **后端**：新增 `docrestore.pipeline.render.pptx`，输出 `document.md` 与 `.document.anchored.md`；`Pipeline.process_tree()` 在 OCR/PDF 前旁路 PPTX，单 PPTX 落根、多 PPTX 分子目录，坏文件转 `PipelineResult.error`；上传、create_task、filesystem browse、server source stage 均支持 `.pptx` 并保持图片/PDF/PPTX 三类互斥。
+- **前端**：上传文件类型判断、accept MIME、互斥提示、上传预览占位卡和三语 i18n 增加 PPTX。
+- **验证**：`ruff check` 本次触碰 Python 文件通过；docrestore 环境目标 pytest `36 passed, 4 skipped, 1 warning`；前端 `npm run typecheck` 通过；`npm run lint` 0 error（保留既有 `MarkdownWysiwygEditor.tsx` Fast Refresh warning）；相关 vitest `19 passed`。
+- **视觉验证**：启动 `npm run dev -- --host 127.0.0.1 --port 3000`，Playwright 截图 `screenshots/current.png`（1440×1054）并生成 `screenshots/current.snapshot.md`；上传提示完整显示、无重叠或横向溢出。控制台 502 为未启动后端时 Vite proxy 访问 `/api/v1/*` 失败。
+- **遗留**：未跑 `bash scripts/check_quality.sh`，沿用 #5 记录的环境阻断；`scripts/screenshot.js` 仍不存在，按既有替代路径使用 Playwright 截图。
+
 ## 2026-07-06 12:17 CST - #5 结构化 JSON 验收与小修
 
 - **主题**：验收用户提交的 #5 机器可读 JSON 结构化输出与对外 API 端点。

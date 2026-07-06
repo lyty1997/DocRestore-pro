@@ -933,22 +933,36 @@ def _guard_ner_backend(pii_cfg: PIIConfig) -> None:
     )
 
 
-def _has_mixed_input(image_dir_str: str) -> bool:
-    """image_dir 是否同时含 PDF 与图片（全图片 xor 全 PDF 兜底闸，Epic A D6 闸二）。
+def _top_level_input_kinds(image_dir: Path) -> set[str]:
+    """根层非图片结构化输入类型：PDF / PPTX。"""
+    kinds: set[str] = set()
+    for p in image_dir.iterdir():
+        if not p.is_file():
+            continue
+        ext = p.suffix.lower()
+        if ext == ".pdf":
+            kinds.add("pdf")
+        elif ext == ".pptx":
+            kinds.add("pptx")
+    return kinds
 
-    PDF 只看根层（上传 / 直传约定），图片递归看（复用 find_image_dirs，覆盖
-    "根层 PDF + 子目录图片" 的混合形态）。不存在的目录返回 False，交 pipeline 报错。
+
+def _has_mixed_input(image_dir_str: str) -> bool:
+    """image_dir 是否混合图片 / PDF / PPTX（三类输入互斥兜底闸）。
+
+    PDF/PPTX 只看根层（上传 / 直传约定），图片递归看（复用 find_image_dirs，
+    覆盖"根层结构化文件 + 子目录图片" 的混合形态）。不存在的目录返回
+    False，交 pipeline 报错。
     """
     from docrestore.pipeline.pipeline import find_image_dirs
 
     image_dir = Path(image_dir_str)
     if not image_dir.is_dir():
         return False
-    has_pdf = any(
-        p.is_file() and p.suffix.lower() == ".pdf"
-        for p in image_dir.iterdir()
-    )
-    return has_pdf and bool(find_image_dirs(image_dir))
+    kinds = _top_level_input_kinds(image_dir)
+    if find_image_dirs(image_dir):
+        kinds.add("image")
+    return len(kinds) > 1
 
 
 @router.post("/tasks", response_model=TaskResponse)
@@ -964,12 +978,12 @@ async def create_task(
     logger.info("收到创建任务请求: image_dir=%s", req.image_dir)
     manager = _get_manager()
 
-    # D6 闸二：全图片 xor 全 PDF 兜底（绕过上传层的服务器源 / 直传 image_dir）。
-    # 混合 → 400 不建任务，避免渲染后产出半图半 PDF 文档。FS 扫描包 to_thread。
+    # 输入互斥兜底（绕过上传层的服务器源 / 直传 image_dir）：图片 / PDF / PPTX
+    # 三类不能混合。FS 扫描包 to_thread。
     if await asyncio.to_thread(_has_mixed_input, req.image_dir):
         raise ApiBusinessError(
             APIErrorCode.MODE_CONFLICT, 400,
-            "一批输入要么全是图片要么全是 PDF，不可混合",
+            "一批输入要么全是图片、要么全是 PDF、要么全是 PPTX，不可混合",
         )
 
     defaults = manager.pipeline.config
@@ -2205,9 +2219,9 @@ _IMAGE_COUNT_CAP = 9999
 _PAGE_SIZE_MAX = 100  # 任务列表分页上限（防止单次拉取过大结果）
 _STAGE_FILES_MAX = 5000  # 单次服务器侧文件暂存最大数量（防止滥用/超时）
 
-# 服务器浏览 / stage 可选输入文件扩展名：图片 + PDF，与本地上传
+# 服务器浏览 / stage 可选输入文件扩展名：图片 + PDF + PPTX，与本地上传
 # upload._ALLOWED_EXTENSIONS 同口径（源图预览/裁剪仍用窄口径 _IMAGE_EXTS）。
-_BROWSE_FILE_EXTS = _IMAGE_EXTS | {".pdf"}
+_BROWSE_FILE_EXTS = _IMAGE_EXTS | {".pdf", ".pptx"}
 
 
 def _count_top_images(dir_path: Path) -> int | None:
@@ -2368,14 +2382,21 @@ def _stage_files(raw_paths: list[str]) -> StageServerSourceResponse:
 
     resolved = [_resolve_stage_path(raw) for raw in raw_paths]
 
-    # 全图片 xor 全 PDF 互斥：与上传层闸一、建任务闸二对称，混合在此早拒，
+    # 图片 / PDF / PPTX 三类互斥：与上传层闸一、建任务闸二对称，混合在此早拒，
     # 避免先 stage 出临时目录、再被 create_task 闸二（_has_mixed_input）打回。
-    has_pdf = any(p.suffix.lower() == ".pdf" for p in resolved)
-    has_image = any(p.suffix.lower() in _IMAGE_EXTS for p in resolved)
-    if has_pdf and has_image:
+    kinds: set[str] = set()
+    for p in resolved:
+        ext = p.suffix.lower()
+        if ext in _IMAGE_EXTS:
+            kinds.add("image")
+        elif ext == ".pdf":
+            kinds.add("pdf")
+        elif ext == ".pptx":
+            kinds.add("pptx")
+    if len(kinds) > 1:
         raise ApiBusinessError(
             APIErrorCode.MODE_CONFLICT, 400,
-            "一批输入要么全是图片要么全是 PDF，不可混合",
+            "一批输入要么全是图片、要么全是 PDF、要么全是 PPTX，不可混合",
         )
 
     stage_dir = Path(tempfile.mkdtemp(prefix="docrestore_src_"))

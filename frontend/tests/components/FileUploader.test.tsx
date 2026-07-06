@@ -66,6 +66,23 @@ describe("FileUploader 互斥预校验", () => {
     expect(mockCreate).not.toHaveBeenCalled();
   });
 
+  it("PDF 与 PPTX 混选 → 显示互斥提示且不发起上传", async () => {
+    const container = renderUploader();
+    const user = userEvent.setup();
+
+    await user.upload(fileInput(container), [
+      new File(["pdf"], "a.pdf", { type: "application/pdf" }),
+      new File(["pptx"], "b.pptx", {
+        type: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      }),
+    ]);
+
+    expect(
+      screen.getByText(zhCN["fileUploader.mixedInputError"]),
+    ).toBeTruthy();
+    expect(mockCreate).not.toHaveBeenCalled();
+  });
+
   it("全 PDF 选择 → 无提示并发起上传", async () => {
     mockCreate.mockResolvedValue({
       session_id: "s1",
@@ -97,6 +114,49 @@ describe("FileUploader 互斥预校验", () => {
 
     await user.upload(fileInput(container), [
       new File(["pdf"], "doc.pdf", { type: "application/pdf" }),
+    ]);
+
+    await waitFor(() => {
+      expect(mockCreate).toHaveBeenCalledTimes(1);
+    });
+    expect(
+      screen.queryByText(zhCN["fileUploader.mixedInputError"]),
+    ).toBeNull();
+  });
+
+  it("全 PPTX 选择 → 无提示并发起上传", async () => {
+    mockCreate.mockResolvedValue({
+      session_id: "s1",
+      max_file_size_mb: 200,
+      allowed_extensions: [".pptx"],
+    });
+    mockUpload.mockResolvedValue({
+      session_id: "s1",
+      uploaded: ["deck.pptx"],
+      total_uploaded: 1,
+      failed: [],
+    });
+    mockGetFiles.mockResolvedValue({
+      session_id: "s1",
+      files: [
+        {
+          session_id: "s1",
+          file_id: "f1",
+          filename: "deck.pptx",
+          relative_path: "deck.pptx",
+          size_bytes: 10,
+          created_at: "2026-06-18T00:00:00Z",
+        },
+      ],
+    });
+
+    const container = renderUploader();
+    const user = userEvent.setup();
+
+    await user.upload(fileInput(container), [
+      new File(["pptx"], "deck.pptx", {
+        type: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      }),
     ]);
 
     await waitFor(() => {

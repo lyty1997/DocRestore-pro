@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 
 import { getUploadFileUrl } from "../api/client";
 import type { UploadFileItem } from "../api/schemas";
-import { isPdfFilename } from "../features/task/fileKind";
+import { fileKind } from "../features/task/fileKind";
 import { useTranslation } from "../i18n";
 
 interface UploadPreviewPanelProps {
@@ -106,23 +106,28 @@ export function UploadPreviewPanel({
                       file.session_id,
                       file.file_id,
                     );
-                    const isPdf = isPdfFilename(file.filename);
+                    const kind = fileKind(file.filename);
+                    const isDocument = kind === "pdf" || kind === "pptx";
+                    const documentLabel = kind === "pptx" ? "PPTX" : "PDF";
+                    const documentTitle = kind === "pptx"
+                      ? t("uploadPreview.pptxDocument")
+                      : t("uploadPreview.pdfDocument");
                     return (
                       <div key={file.file_id} className="upload-preview-card">
-                        {isPdf ? (
-                          // PDF 不能直接 <img>：用占位卡片，点击在新标签页打开
+                        {isDocument ? (
+                          // PDF / PPTX 不能直接 <img>：用占位卡片，点击在新标签页打开
                           <a
                             href={fileUrl}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="upload-preview-thumb-btn upload-preview-pdf"
-                            title={t("uploadPreview.pdfDocument")}
+                            title={documentTitle}
                           >
                             <span
                               className="upload-preview-pdf-badge"
                               aria-hidden="true"
                             >
-                              PDF
+                              {documentLabel}
                             </span>
                           </a>
                         ) : (

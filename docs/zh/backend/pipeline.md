@@ -25,6 +25,7 @@ Pipeline 是端到端编排层，负责把各处理模块按确定顺序串起�
 - **文档处理流水线**：
   OCR → 清洗 → 去重合并 → PII 脱敏（可选）→ 分段精修 → 重组 → 缺口补充（可选）→ 整篇精修（可选）→ 输出
 - **任务生命周期**：由 `TaskManager` 驱动 `Pipeline.process()`，维护任务状态（PENDING/PROCESSING/COMPLETED/FAILED）。
+- **输入摄取**：根层 PDF 会先渲染为页图再进入 OCR；根层 PPTX 会直接解析为 Markdown + images/，不进入 OCR。
 - **进度上报**：通过 `on_progress` 回调（API/WS 层转发）持续推送 `TaskProgress`。
 - **并发与资源**：
   - GPU 串行：OCR 及 re-OCR 使用 `asyncio.Lock` 串行化（跨任务共享锁由 Scheduler 提供）。
