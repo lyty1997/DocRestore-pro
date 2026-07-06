@@ -15,6 +15,7 @@ DocRestore 当前只输出 **markdown**（`document.md` + `images/`），下载�
 - **PDF**（D3）：版式化输出，公式与表格目视正确。
 - **xlsx**（D4，Phase-2a）：表格 → Excel 单元格。
 - **pptx**（D5，Phase-2a）：PPT 还原模式逐页 → 真幻灯片。
+- **json**（#5）：机器可读结构化 JSON（内容 ⊕ 几何 ⊕ 语义超集），无外部依赖。作为一个 `Exporter` 注册进本表，`?formats=json` 即可打进下载 zip；另有对外 API 端点直接取 JSON。完整设计见 [json-export.md](json-export.md)，本文其余章节（docx/pdf/xlsx/pptx）不含 json 细节。
 
 **核心洞察（决定全盘架构）**：docx/PDF 是**已落盘 `document.md` 的纯函数**——
 不需要任何 pipeline 中间数据。Epic `#73` 自己的目标也写明「改动收敛在 `output/` + 下载 API 一处」。

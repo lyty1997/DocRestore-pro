@@ -424,6 +424,7 @@ export const zhCN = {
   "errors.api.task_not_found": "任务不存在",
   "errors.api.task_result_not_ready": "任务尚未完成或已失败",
   "errors.api.task_no_results": "任务尚无结果（未完成或根级错误）",
+  "errors.api.task_result_index_out_of_range": "结果索引越界",
   "errors.api.task_action_conflict": "任务状态冲突：{reason}",
   "errors.api.asset_not_found": "资源不存在",
   "errors.api.file_not_found": "文件不存在",
@@ -459,6 +460,8 @@ export const zhCN = {
   "errors.api.ner_setup_in_progress": "本地 NER 环境安装进行中，请稍候。",
   "errors.api.ner_setup_invalid_model": "非法的模型名，已拒绝安装。",
   "errors.api.export_format_unsupported": "不支持的导出格式：{format}",
+  "errors.api.json_not_available":
+    "该结果不产出结构化 JSON（代码模式或缺 document.md）。",
   "errors.api.export_tool_unavailable":
     "导出依赖未安装：{tool}。请在服务器安装后重试，或改用 zip（markdown）下载。",
   "errors.api.export_failed": "导出失败（{format}），请重试或改用 zip 下载。",

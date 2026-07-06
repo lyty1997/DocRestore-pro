@@ -3169,3 +3169,46 @@ vitest 247 passed、tsc+eslint 绿）。**未提交**（待用户「提交」）
   （全项目 `tsc -b` 才报）；测试 null 用豁免注释具名常量 `NO_SRC`。
 
 **遗留**：本批未提交；#2 的 `\[...\]`/`\(...\)` 两种 LaTeX 定界符同源暴露未一并补（小步起见，待定）。
+
+---
+
+## 2026-07-06 #5 机器可读 JSON 结构化输出 + 对外 API 端点（对抗式审查后收口）
+
+**主题**：#5 落地——三层重组（内容 `document.md` ⊕ 几何 sidecar ⊕ 语义 `.doc_meta.json`）产出
+超集 JSON；新增对外 `/api/v1` 只读端点供外部机器消费；`?formats=json` 进导出注册表打包下载。
+设计见 `docs/zh/json-export.md`，端点见 `docs/zh/backend/api.md §3.3`。
+
+**新增/改动**：`output/block_geo_match.py`（逐字移植前端 `blockMatch.ts` 模糊匹配）、
+`output/doc_meta_sidecar.py`（`.doc_meta.json` 语义 sidecar）、`output/exporters/json_exporter.py`
+（`build_document_json` 三层重组 + `JsonExporter` 注册）、`pipeline.py`（收尾落 `.doc_meta.json`）、
+`api/routes.py`（`/result.json` + `/results/{i}/result.json` + zip 跳过 code）、`api/errors.py`
+（`JSON_NOT_AVAILABLE`）、三语 i18n。测：block_geo_match 13 / doc_meta 9+2 / json_exporter 8 /
+endpoint 9 / zip 4。
+
+**三项锁定决策**：精简 sidecar + 构建时重组（非预烘焙 JSON）；code 模式不产 JSON（只出源码）；
+`?detail=content|full` 开关（content 省 layout + 块级 geometry）。**诚实边界**（用户确认近似路径）：
+图片 `image_ref` 精确、源页锚点精确、页内 bbox 模糊带 score/`null`。`redaction_summary` v1 诚实留空
+（管线 `redaction_records` 恒空，待独立增量接入）。
+
+**对抗式审查（18 agent workflow：6 维 finder × 逐条 refute-verify）**：12 findings → **7 confirmed 全修**：
+- **[高] F3** `_parse_blocks` 串页：marker 行先进页再冲刷 → 上一页尾段错记新页。修：**页切换前按旧页
+  先冲刷挂起段落**（`dedup` 逐页 marker+body 无空行相接，是每个多页文档的必现路径）。
+- **[中] F4** 围栏/表格内跨页锚点泄漏进 `blocks[].text/html` 且块后正文继承旧页。修：`_clean_inner_line`
+  剥内联锚点 + 追踪末尾页，块归起始页、末尾页续用。
+- **[中] F2** `pdf_pages_missing` warning 在 sidecar 首次落盘后才追加 → JSON 漏缺页降级信号、与 DB 分叉。
+  修：`_apply_pdf_missing_warnings` 返回变更结果，`process_tree` 收尾 `_rewrite_doc_meta_for_pdf` 重写。
+- **[中] F7** 索引端点 `not result.markdown` 短路把 code 模式误报 `TASK_RESULT_NOT_READY`。修：改
+  `if result.error:`，交由 `build_document_json` 抛 `JSON_NOT_AVAILABLE`，与直取端点一致。
+- **[中] F0** `page_only` 方法/局部 geometry 未进 §5 契约。修文档：method 闭集 `image_ref|text_fuzzy|
+  page_only`，明确“页精确 bbox 落空”形态，删从未产出的 `none`。
+- **[低] F8** 越界复用 `TASK_RESULT_NOT_READY`（400 与 404 同码）。修：新增
+  `TASK_RESULT_INDEX_OUT_OF_RANGE` + 三语 i18n。
+- **[低] F1** `html_table` 用 `html` 键无 `text`，未进契约。修文档：§5 记 `html` 为表格专有字段。
+- **5 findings 判伪**（保留）：F5 layout 透传 PII（dedup 只删精确重叠行、词表覆盖 raw，无泄漏）、
+  F10 短标题子串误配满分（真实 bbox 落在正确页，属已披露近似）、F11/F6/F9 均经溯源反驳。
+
+**门禁**：ruff/typos/前端 typecheck+lint（0 error）全绿；`pytest` **1720 passed / 47 skipped**（+7 新回归测）。
+mypy 逐文件 hook 全绿；整包 mypy 被 numpy stub 环境问题阻断（与本改动无关，见下"已知坑点"）。
+
+**遗留/待接入**：`redaction_summary` 待管线累加 redactor 计数；页内 bbox「几何级精确」可镜像代码模式
+`build_refined_line_map`（拆为 #5 后独立增量）。本批未提交，待用户「提交」。

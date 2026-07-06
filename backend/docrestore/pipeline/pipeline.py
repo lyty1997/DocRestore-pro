@@ -314,14 +314,18 @@ def _make_repair_progress(
 
 def _apply_pdf_missing_warnings(
     results: list[PipelineResult], missing_by_doc: dict[str, int],
-) -> None:
+) -> list[PipelineResult]:
     """把 PDF 缺页数挂到对应文档结果的 warnings（#96，按 doc_dir 匹配，就地改）。
 
     单 PDF 落根=doc_dir ""、多 PDF=stem；坏页跳过后文档不完整但仍可用（任务仍
     COMPLETED，不翻 error），软降级 warning 让用户知道"缺了几页"。
+
+    返回实际追加了缺页 warning 的结果，供上层重写 ``.doc_meta.json``（#5 审查
+    F2：该 warning 在 sidecar 首次落盘之后才追加，需重写以让 JSON 导出同步）。
     """
     if not missing_by_doc:
-        return
+        return []
+    changed: list[PipelineResult] = []
     for r in results:
         missing = missing_by_doc.get(r.doc_dir)
         if missing:
@@ -329,6 +333,8 @@ def _apply_pdf_missing_warnings(
                 *r.warnings,
                 PipelineWarning("pdf_pages_missing", {"count": missing}),
             ]
+            changed.append(r)
+    return changed
 
 
 def _augment_metas_with_code_context(
@@ -843,6 +849,8 @@ class Pipeline:
                         msg = f"图片已全部被排除: {image_dir}"
                         raise FileNotFoundError(msg)
 
+                code_cfg = code if code is not None else self._config.code
+
                 # 单目录：直接委托 process_many（无需 warmup）
                 if len(leaf_dirs) == 1 and leaf_dirs[0] == image_dir:
                     result = await self.process_many(
@@ -850,7 +858,10 @@ class Pipeline:
                         llm, gpu_lock, pii, ocr, code=code, ppt=ppt,
                         overrides=overrides,
                     )
-                    _apply_pdf_missing_warnings([result], pdf_missing)
+                    changed = _apply_pdf_missing_warnings([result], pdf_missing)
+                    await self._rewrite_doc_meta_for_pdf(
+                        changed, output_dir, code_enabled=code_cfg.enable,
+                    )
                     return [result, *pdf_failures]
 
                 # 多子目录：warmup cold start + 并发剩余（详见 _process_subdirs）
@@ -858,7 +869,10 @@ class Pipeline:
                     leaf_dirs, image_dir, output_dir, on_progress,
                     llm, gpu_lock, pii, ocr, code, ppt, overrides,
                 )
-                _apply_pdf_missing_warnings(results, pdf_missing)
+                changed = _apply_pdf_missing_warnings(results, pdf_missing)
+                await self._rewrite_doc_meta_for_pdf(
+                    changed, output_dir, code_enabled=code_cfg.enable,
+                )
                 return [*results, *pdf_failures]
 
     async def _process_subdirs(
@@ -1261,6 +1275,11 @@ class Pipeline:
         result.warnings = [
             *result.warnings, *self._engine_degraded_warnings(captured_reason),
         ]
+        # JSON 导出 #5：doc/ppt 落文档语义 sidecar（代码模式内部跳过，不产 JSON）。
+        # 此刻 warnings 已含引擎降级项，从最终 result 取 gaps/脱敏/warnings 落盘。
+        await self._write_doc_meta_sidecar(
+            output_dir, result, code_enabled=code_cfg.enable,
+        )
         return result
 
     @staticmethod
@@ -1552,6 +1571,58 @@ class Pipeline:
             logger.warning(
                 "PPT 版面 sidecar 落盘失败（不阻断主流程，导出退竖排）",
                 exc_info=True,
+            )
+
+    async def _write_doc_meta_sidecar(
+        self, output_dir: Path, result: PipelineResult, *, code_enabled: bool,
+    ) -> None:
+        """落文档语义 sidecar ``.doc_meta.json``（JSON 导出 #5 的语义真相源）。
+
+        代码模式（``code_enabled=True``）直接跳过——不产 JSON。从最终
+        ``PipelineResult`` 取 ``gaps`` / ``redaction_records`` / ``warnings``
+        （此刻已含 #96 引擎降级 warning），经 ``build_doc_meta`` PII 安全裁剪后落盘。
+        落盘失败仅告警，不阻断主流程（JSON 导出退空语义字段，见 json-export.md §10）。
+
+        注（v1）：``redaction_records`` 当前管线恒空 → ``redaction_summary`` 诚实留空，
+        待独立增量把 redactor 计数接入（见 json-export.md §7）。
+        """
+        if code_enabled:
+            return
+        from docrestore.output.doc_meta_sidecar import (
+            build_doc_meta,
+            write_doc_meta,
+        )
+
+        meta = build_doc_meta(
+            result.gaps, result.redaction_records, result.warnings,
+        )
+        try:
+            await asyncio.to_thread(write_doc_meta, output_dir, meta)
+        except OSError:
+            logger.warning(
+                "文档语义 sidecar .doc_meta.json 落盘失败"
+                "（不阻断主流程，JSON 导出退空语义字段）",
+                exc_info=True,
+            )
+
+    async def _rewrite_doc_meta_for_pdf(
+        self,
+        changed: list[PipelineResult],
+        output_dir: Path,
+        *,
+        code_enabled: bool,
+    ) -> None:
+        """PDF 缺页 warning 追加后重写受影响文档的 ``.doc_meta.json``（#5 审查 F2）。
+
+        ``pdf_pages_missing`` 是在 ``_stream_pipeline`` 首次落 sidecar **之后**才由
+        ``_apply_pdf_missing_warnings`` 追加的，若不重写，JSON 导出（只读磁盘
+        sidecar）会漏掉缺页降级信号，与 DB/`/results` 的 warnings 分叉。按最终
+        ``result.warnings`` 重写，保证两条读取路径一致。仅重写实际有变化的结果。
+        """
+        for r in changed:
+            doc_dir = output_dir / r.doc_dir if r.doc_dir else output_dir
+            await self._write_doc_meta_sidecar(
+                doc_dir, r, code_enabled=code_enabled,
             )
 
     async def _write_doc_layout_sidecar(

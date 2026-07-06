@@ -28,7 +28,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.websockets import WebSocketDisconnect
 
 from docrestore.api.errors import APIErrorCode, ApiBusinessError
@@ -102,11 +102,14 @@ from docrestore.output.exporters import (
     SUPPORTED_FORMATS,
     ExportFailed,
     ExportToolUnavailable,
+    JsonExportNotAvailable,
+    build_document_json,
     export_cache_path,
     export_content_hash,
     export_to_cache,
     get_exporter,
 )
+from docrestore.output.exporters.json_exporter import Detail
 from docrestore.pipeline.path_guard import (
     OutputDirRejected,
     validate_output_dir,
@@ -403,11 +406,22 @@ def _add_exports_to_zip(
     prefix: str,
     formats: list[str],
 ) -> None:
-    """把选定格式的导出产物以 ``document.{ext}`` 写入 zip（doc_dir 无 md 则跳过）。"""
+    """把选定格式的导出产物以 ``document.{ext}`` 写入 zip（doc_dir 无 md 则跳过）。
+
+    ``json`` 格式对代码模式 doc_dir 不适用（``JsonExportNotAvailable``）：跳过该
+    doc_dir 的 json、不失败整包（#5）；其余格式照常。
+    """
     if not formats or not (doc_dir / "document.md").is_file():
         return
     for fmt in formats:
-        product = _ensure_export_product(doc_dir, fmt)
+        try:
+            product = _ensure_export_product(doc_dir, fmt)
+        except JsonExportNotAvailable:
+            logger.info(
+                "跳过 json 导出（该 doc_dir 不产结构化 JSON，如代码模式）: %s",
+                doc_dir,
+            )
+            continue
         suffix = product.suffix.lstrip(".")
         arcname = (
             f"{prefix}/document.{suffix}" if prefix else f"document.{suffix}"
@@ -1119,6 +1133,71 @@ async def get_results(
         task_id=task.task_id,
         results=items,
     )
+
+
+async def _build_result_json(doc_md: Path, detail: Detail) -> JSONResponse:
+    """从 ``document.md`` 构建机器可读结构化 JSON 响应（offload 线程池）。
+
+    代码模式 / 缺 ``document.md`` → :class:`JsonExportNotAvailable` → 404。
+    """
+    try:
+        payload = await asyncio.to_thread(
+            build_document_json, doc_md, doc_md.parent / "images", detail=detail,
+        )
+    except JsonExportNotAvailable as exc:
+        raise ApiBusinessError(
+            APIErrorCode.JSON_NOT_AVAILABLE, 404,
+            "该结果不产出结构化 JSON（代码模式或缺 document.md）",
+        ) from exc
+    return JSONResponse(content=payload)
+
+
+@router.get("/tasks/{task_id}/result.json")
+async def get_result_json(
+    task_id: str, detail: Detail = "full",
+) -> JSONResponse:
+    """首个子文档的机器可读结构化 JSON（对外接口层，#5）。
+
+    镜像 ``/result``：任务 completed 且 result 非空才返回。代码模式 / 缺
+    ``document.md`` → 404。``?detail=content`` 省 layout + 块级 geometry（轻量体）。
+    """
+    manager = _get_manager()
+    task = manager.get_task(task_id)
+    if task is None:
+        raise ApiBusinessError(APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在")
+    if task.status.value != "completed" or task.result is None:
+        raise ApiBusinessError(
+            APIErrorCode.TASK_RESULT_NOT_READY, 404, "任务尚未完成或已失败",
+        )
+    return await _build_result_json(Path(task.result.output_path), detail)
+
+
+@router.get("/tasks/{task_id}/results/{result_index}/result.json")
+async def get_result_index_json(
+    task_id: str, result_index: int, detail: Detail = "full",
+) -> JSONResponse:
+    """按索引获取子文档的机器可读结构化 JSON（多文档，对外接口层，#5）。"""
+    manager = _get_manager()
+    task = manager.get_task(task_id)
+    if task is None:
+        raise ApiBusinessError(APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在")
+    if not task.results:
+        raise ApiBusinessError(
+            APIErrorCode.TASK_NO_RESULTS, 404, "任务尚无结果（未完成或根级错误）",
+        )
+    if result_index < 0 or result_index >= len(task.results):
+        raise ApiBusinessError(
+            APIErrorCode.TASK_RESULT_INDEX_OUT_OF_RANGE, 400, "结果索引越界",
+            params={"index": result_index},
+        )
+    result = task.results[result_index]
+    # 仅拦真正失败的子文档；代码模式 / 缺 document.md 交由 build_document_json
+    # 抛 JsonExportNotAvailable → JSON_NOT_AVAILABLE，与直取端点一致（#5 审查 F7）。
+    if result.error:
+        raise ApiBusinessError(
+            APIErrorCode.TASK_RESULT_NOT_READY, 404, "该子文档未成功产出",
+        )
+    return await _build_result_json(Path(result.output_path), detail)
 
 
 @router.put(

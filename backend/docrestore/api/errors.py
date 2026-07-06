@@ -57,6 +57,8 @@ class APIErrorCode(StrEnum):
     TASK_NOT_FOUND = "TASK_NOT_FOUND"
     TASK_RESULT_NOT_READY = "TASK_RESULT_NOT_READY"
     TASK_NO_RESULTS = "TASK_NO_RESULTS"
+    #: 子文档索引越界（400 客户端错误，区别于 404 未就绪，#5 审查 F8）
+    TASK_RESULT_INDEX_OUT_OF_RANGE = "TASK_RESULT_INDEX_OUT_OF_RANGE"
     TASK_ACTION_CONFLICT = "TASK_ACTION_CONFLICT"
 
     # ── 任务资源（asset / file / image / files-index）─
@@ -116,6 +118,8 @@ class APIErrorCode(StrEnum):
     EXPORT_TOOL_UNAVAILABLE = "EXPORT_TOOL_UNAVAILABLE"
     #: 导出过程失败（子进程非零退出 / 渲染异常，params.tool / format）
     EXPORT_FAILED = "EXPORT_FAILED"
+    #: 结构化 JSON 对该结果不适用（代码模式 / 缺 document.md），#5 对外 JSON 端点
+    JSON_NOT_AVAILABLE = "JSON_NOT_AVAILABLE"
 
     # ── 本地 NER（人名/机构名上云前脱敏）─────────────
     #: 开启了人名/机构名脱敏但本地 NER（spaCy/模型）未就绪。fail-fast 拒绝建任务，

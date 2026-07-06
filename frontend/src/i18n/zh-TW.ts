@@ -428,6 +428,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "errors.api.task_not_found": "任務不存在",
   "errors.api.task_result_not_ready": "任務尚未完成或已失敗",
   "errors.api.task_no_results": "任務尚無結果（未完成或根級錯誤）",
+  "errors.api.task_result_index_out_of_range": "結果索引越界",
   "errors.api.task_action_conflict": "任務狀態衝突：{reason}",
   "errors.api.asset_not_found": "資源不存在",
   "errors.api.file_not_found": "檔案不存在",
@@ -463,6 +464,8 @@ export const zhTW: Record<TranslationKey, string> = {
   "errors.api.ner_setup_in_progress": "本地 NER 環境安裝進行中，請稍候。",
   "errors.api.ner_setup_invalid_model": "非法的模型名，已拒絕安裝。",
   "errors.api.export_format_unsupported": "不支援的匯出格式：{format}",
+  "errors.api.json_not_available":
+    "此結果不產出結構化 JSON（程式碼模式或缺 document.md）。",
   "errors.api.export_tool_unavailable":
     "匯出依賴未安裝：{tool}。請在伺服器安裝後重試，或改用 zip（markdown）下載。",
   "errors.api.export_failed": "匯出失敗（{format}），請重試或改用 zip 下載。",

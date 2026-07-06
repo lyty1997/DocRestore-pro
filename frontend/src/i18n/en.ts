@@ -447,6 +447,7 @@ export const en: Record<TranslationKey, string> = {
   "errors.api.task_not_found": "Task not found",
   "errors.api.task_result_not_ready": "Task is not completed or has failed",
   "errors.api.task_no_results": "Task has no results yet (not completed or root error)",
+  "errors.api.task_result_index_out_of_range": "Result index out of range",
   "errors.api.task_action_conflict": "Task action conflict: {reason}",
   "errors.api.asset_not_found": "Asset not found",
   "errors.api.file_not_found": "File not found",
@@ -485,6 +486,8 @@ export const en: Record<TranslationKey, string> = {
   "errors.api.ner_setup_invalid_model":
     "Invalid model name; installation rejected.",
   "errors.api.export_format_unsupported": "Unsupported export format: {format}",
+  "errors.api.json_not_available":
+    "Structured JSON is not available for this result (code mode or missing document.md).",
   "errors.api.export_tool_unavailable":
     "Export dependency not installed: {tool}. Install it on the server and retry, or download the zip (markdown) instead.",
   "errors.api.export_failed":
