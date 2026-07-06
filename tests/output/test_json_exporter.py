@@ -223,6 +223,7 @@ def test_missing_geometry_degrades_to_page_only(tmp_path: Path) -> None:
     assert geo["page"] == _PAGE
     assert geo["bbox"] is None
     assert geo["match"]["method"] == "page_only"
+    assert "layout" not in payload
 
 
 def test_parse_blocks_page_attribution_no_blank_line() -> None:
@@ -253,6 +254,25 @@ def test_consume_table_strips_interior_marker_and_tracks_page() -> None:
     assert table.page == p1  # 表格归起始页
     tail_block = next(b for b in blocks if b.payload.get("text") == tail)
     assert tail_block.page == p2  # 表格跨页后尾段继承新页
+
+
+def test_single_line_html_table_does_not_swallow_following_text() -> None:
+    """单行 ``<table>...</table>`` 应立即闭合，不吞掉后续段落。"""
+    page = "table.jpg"
+    tail = "表格之后的独立段落"
+    md = (
+        f"<!-- page: {page} -->\n"
+        "<table><tr><td>单元格</td></tr></table>\n"
+        f"{tail}\n"
+    )
+
+    blocks = _parse_blocks(md)
+
+    assert [b.type for b in blocks] == ["html_table", "paragraph"]
+    table = blocks[0]
+    assert tail not in str(table.payload["html"])
+    assert blocks[1].payload.get("text") == tail
+    assert blocks[1].page == page
 
 
 def test_consume_code_fence_strips_interior_marker_and_tracks_page() -> None:

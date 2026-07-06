@@ -1,5 +1,13 @@
 # 开发进度
 
+## 2026-07-06 12:17 CST - #5 结构化 JSON 验收与小修
+
+- **主题**：验收用户提交的 #5 机器可读 JSON 结构化输出与对外 API 端点。
+- **结论**：主线设计与实现对齐：`build_document_json` 统一重组内容/几何/语义三层，API 端点与 `?formats=json` 复用同一构建函数，code 模式返回 `JSON_NOT_AVAILABLE` 或 zip 跳过。
+- **修复**：补两处小偏差：单行 `<table>...</table>` 解析立即闭合，避免吞掉后续段落；无几何 sidecar 时按契约省略 `layout` 字段，而不是返回 `layout: null`。新增对应回归断言。
+- **验证**：#5 针对性回归 `48 passed`；`ruff check` 触碰文件通过；前端 `npm --prefix frontend run typecheck` 通过、`lint` 0 error（保留既有 Fast Refresh warning）；`PYTHONPATH=backend /home/lyty/work/ai/env/anaconda3/envs/docrestore/bin/python -m pytest --tb=short` 全量通过：`1721 passed, 47 skipped, 1 warning`。
+- **遗留**：`bash scripts/check_quality.sh` 仍受环境阻断：整包 `mypy --strict` 先停在 numpy stub `Type statement is only supported in Python 3.12 and greater`；脚本直接调用的 `pytest` 命中旧/未同步包路径，需带 `PYTHONPATH=backend` 或修正环境后再作为统一门禁使用。
+
 ## 2026-07-05 20:52 CST - #3 脱敏功能增加误识别风险提示
 
 - **主题**：在脱敏功能说明下方提示用户“可能误识别破坏文档内容”。

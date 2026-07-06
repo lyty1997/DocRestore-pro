@@ -183,6 +183,15 @@ def _consume_table(
     """从 ``<table>`` 起消费到 ``</table>``，返回 (块, 下一行下标, 末尾页)。"""
     first_clean, cur = _strip_page_marker(first_line, page)
     table_lines = [first_clean]
+    if _TABLE_END_RE.search(first_clean):
+        html = "\n".join(table_lines)
+        block = _Block(
+            type="html_table",
+            payload={"html": html},
+            match_text=_strip_images(html),
+            page=page,
+        )
+        return block, start + 1, cur
     i = start + 1
     while i < len(lines) and not _TABLE_END_RE.search(lines[i]):
         clean, cur = _clean_inner_line(lines[i], cur)
@@ -575,7 +584,9 @@ def build_document_json(
         "redaction_summary": meta_dict.get("redaction_summary", []),
     }
     if detail == "full":
-        result["layout"] = _load_raw_layout(doc_dir, mode)
+        layout = _load_raw_layout(doc_dir, mode)
+        if layout is not None:
+            result["layout"] = layout
     return result
 
 
