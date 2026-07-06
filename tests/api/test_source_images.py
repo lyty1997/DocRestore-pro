@@ -124,21 +124,26 @@ class TestListSourceImages:
         assert "nest/deep/x.jpeg" in names
 
     @pytest.mark.asyncio
-    async def test_filters_non_image_extensions(
+    async def test_lists_source_files_including_documents(
         self, api_client: AsyncClient, tmp_path: Path,
     ) -> None:
-        """非图片扩展名不应出现在列表中。"""
+        """列表兼容旧 images 字段，并额外返回图片/PDF/PPTX 源文件条目。"""
         _inject_task_with_images(
             "t-ext",
             tmp_path,
-            ["real.jpg", "note.txt", "data.json", "raw.bin"],
+            ["real.jpg", "slides.pptx", "doc.pdf", "note.txt", "raw.bin"],
         )
         resp = await api_client.get(
             "/api/v1/tasks/t-ext/source-images",
         )
         assert resp.status_code == 200
-        names = resp.json()["images"]
-        assert names == ["real.jpg"]
+        body = resp.json()
+        assert body["images"] == ["real.jpg"]
+        assert body["files"] == [
+            {"name": "doc.pdf", "kind": "pdf"},
+            {"name": "real.jpg", "kind": "image"},
+            {"name": "slides.pptx", "kind": "pptx"},
+        ]
 
 
 class TestGetSourceImage:
@@ -205,7 +210,7 @@ class TestGetSourceImage:
             "/api/v1/tasks/t-miss/source-images/ghost.jpg",
         )
         assert resp.status_code == 404
-        assert "图片不存在" in resp.json()["detail"]
+        assert "源文件不存在" in resp.json()["detail"]
 
     @pytest.mark.asyncio
     async def test_rejects_non_image_extension(
@@ -219,7 +224,7 @@ class TestGetSourceImage:
             "/api/v1/tasks/t-wrong/source-images/note.txt",
         )
         assert resp.status_code == 404
-        assert "图片不存在" in resp.json()["detail"]
+        assert "源文件不存在" in resp.json()["detail"]
 
     @pytest.mark.asyncio
     async def test_fetches_nested_image(
@@ -234,6 +239,20 @@ class TestGetSourceImage:
         )
         assert resp.status_code == 200
         assert resp.content == b"img_sub/dir/pic.png"
+
+    @pytest.mark.asyncio
+    async def test_returns_pptx_bytes(
+        self, api_client: AsyncClient, tmp_path: Path,
+    ) -> None:
+        """PPTX 原文件可通过 source-images 端点打开，供左侧源文件预览。"""
+        _inject_task_with_images(
+            "t-pptx", tmp_path, ["slides.pptx"], content_prefix=b"pptx_",
+        )
+        resp = await api_client.get(
+            "/api/v1/tasks/t-pptx/source-images/slides.pptx",
+        )
+        assert resp.status_code == 200
+        assert resp.content == b"pptx_slides.pptx"
 
     @pytest.mark.asyncio
     async def test_serves_symlinked_staged_image(

@@ -17,6 +17,7 @@ import { BlockHighlightOverlay } from "./BlockHighlightOverlay";
 import { ImageLightbox } from "./ImageLightbox";
 import { LayoutOverlay } from "./LayoutOverlay";
 
+
 interface SourceImageListProps {
   readonly taskId: string;
   readonly images: readonly SourceImageListItem[];
@@ -64,6 +65,8 @@ export const SourceImageList = forwardRef<
         {images.length === 0 && empty}
         {images.map((image) => {
           const src = getSourceImageUrl(taskId, image.name);
+          const activeClass =
+            activePageKey === image.pageKey ? " active" : "";
           // 处理图高亮：改显处理图(pageKey 仍原图名保三键对齐)；其余/缺失显原图。
           const displaySrc = processed
             ? getProcessedImageUrl(taskId, image.pageKey, docDir)
@@ -77,10 +80,7 @@ export const SourceImageList = forwardRef<
           return (
             <div
               key={image.name}
-              className={
-                "source-image-cell" +
-                (activePageKey === image.pageKey ? " active" : "")
-              }
+              className={`source-image-cell${activeClass}`}
               data-page={image.pageKey}
             >
               <img

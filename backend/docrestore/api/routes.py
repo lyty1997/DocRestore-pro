@@ -25,7 +25,7 @@ import logging
 import zipfile
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -74,6 +74,7 @@ from docrestore.api.schemas import (
     PIIConfigRequest,
     OCRWarmupRequest,
     ProgressResponse,
+    SourceFilePayload,
     SourceImagesResponse,
     StageServerSourceRequest,
     StageServerSourceResponse,
@@ -661,7 +662,7 @@ async def get_crop_image(image_dir: str, name: str) -> FileResponse:
     target = await asyncio.to_thread(_resolve_crop_image, image_dir, name)
     if target is None:
         raise ApiBusinessError(
-            APIErrorCode.IMAGE_NOT_FOUND, 404, "图片不存在",
+            APIErrorCode.IMAGE_NOT_FOUND, 404, "源文件不存在",
         )
     return FileResponse(target)
 
@@ -1629,6 +1630,47 @@ async def download_task_result(
 # ── 源图片访问 ──────────────────────────────────────────
 
 _IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif"})
+_SOURCE_DOC_EXTS = frozenset({".pdf", ".pptx"})
+_SOURCE_FILE_EXTS = _IMAGE_EXTS | _SOURCE_DOC_EXTS
+
+
+_SourceKind = Literal["image", "pdf", "pptx"]
+
+
+def _source_file_kind(suffix: str) -> _SourceKind | None:
+    """源文件后缀 → 类型标记（image/pdf/pptx）；不支持的后缀返回 None。"""
+    if suffix in _IMAGE_EXTS:
+        return "image"
+    if suffix == ".pdf":
+        return "pdf"
+    if suffix == ".pptx":
+        return "pptx"
+    return None
+
+
+def _scan_source_files(
+    img_dir: Path,
+) -> tuple[list[str], list[SourceFilePayload]]:
+    """递归扫描 image_dir，返回 (图片相对名列表, 源文件条目列表)。
+
+    图片同时进 images（保持旧契约）与 files；PDF / PPTX 只进 files。
+    两者均按相对路径排序，目录不存在时返回空列表。
+    """
+    if not img_dir.is_dir():
+        return [], []
+    images: list[str] = []
+    files: list[SourceFilePayload] = []
+    for p in sorted(img_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        kind = _source_file_kind(p.suffix.lower())
+        if kind is None:
+            continue
+        rel = p.relative_to(img_dir).as_posix()
+        if kind == "image":
+            images.append(rel)
+        files.append(SourceFilePayload(name=rel, kind=kind))
+    return images, files
 
 
 @router.get("/tasks/{task_id}/quality")
@@ -1692,7 +1734,7 @@ async def get_task_quality_report(task_id: str) -> dict[str, object]:
     response_model=SourceImagesResponse,
 )
 async def list_source_images(task_id: str) -> SourceImagesResponse:
-    """列出任务的源图片文件名（按文件名排序）。"""
+    """列出任务的源图片 / 源文件名（按文件名排序）。"""
     manager = _get_manager()
     task = manager.get_task(task_id)
     if task is None:
@@ -1700,28 +1742,16 @@ async def list_source_images(task_id: str) -> SourceImagesResponse:
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
         )
 
-    import asyncio
-
-    def _scan() -> list[str]:
-        img_dir = Path(task.image_dir)
-        if not img_dir.is_dir():
-            return []
-        # 递归扫描，返回相对于 image_dir 的路径
-        return sorted(
-            p.relative_to(img_dir).as_posix()
-            for p in img_dir.rglob("*")
-            if p.is_file() and p.suffix.lower() in _IMAGE_EXTS
-        )
-
-    images = await asyncio.to_thread(_scan)
-    return SourceImagesResponse(task_id=task_id, images=images)
+    # FS 扫描阻塞，offload 线程池（扫描逻辑见 _scan_source_files）。
+    images, files = await asyncio.to_thread(
+        _scan_source_files, Path(task.image_dir),
+    )
+    return SourceImagesResponse(task_id=task_id, images=images, files=files)
 
 
 @router.get("/tasks/{task_id}/source-images/{filename:path}")
 async def get_source_image(task_id: str, filename: str) -> FileResponse:
-    """提供单张源图片文件（含路径穿越防护）。"""
-    import asyncio
-
+    """提供单个源文件（图片 / PDF / PPTX，含路径穿越防护）。"""
     manager = _get_manager()
     task = manager.get_task(task_id)
     if task is None:
@@ -1736,15 +1766,15 @@ async def get_source_image(task_id: str, filename: str) -> FileResponse:
         )
 
     def _resolve() -> Path | None:
-        """同步解析并校验图片路径。
+        """同步解析并校验源文件路径。
 
         关键（issue #22）：不对拼接路径做 resolve()。服务端源任务的
-        image_dir 是 stage 目录，其中的源图是 `_stage_files` 用 `symlink_to`
+        image_dir 是 stage 目录，其中的源文件是 `_stage_files` 用 `symlink_to`
         指向外部真实文件的软链；resolve 跟随软链后落到 image_dir 之外 →
-        包含校验 False → 整个服务端源图预览 404。改为对【未跟随 symlink】
+        包含校验 False → 整个源文件预览 404。改为对【未跟随 symlink】
         的词法拼接路径做越界校验（filename 上方已禁止 `..` 与前导 `/`），
         再用 `is_file()` 跟随软链确认目标存在。stage 内软链均由本服务创建、
-        指向用户显式选定的图片，放行其目标是安全的。
+        指向用户显式选定的输入文件，放行其目标是安全的。
         """
         img_dir = Path(task.image_dir).resolve()
         candidate = img_dir / filename
@@ -1753,7 +1783,7 @@ async def get_source_image(task_id: str, filename: str) -> FileResponse:
             return None
         if not candidate.is_file():  # 跟随 symlink 判断目标是否存在
             return None
-        if candidate.suffix.lower() not in _IMAGE_EXTS:
+        if candidate.suffix.lower() not in _SOURCE_FILE_EXTS:
             return None
         return candidate
 
@@ -1761,7 +1791,7 @@ async def get_source_image(task_id: str, filename: str) -> FileResponse:
 
     if target is None:
         raise ApiBusinessError(
-            APIErrorCode.IMAGE_NOT_FOUND, 404, "图片不存在",
+            APIErrorCode.IMAGE_NOT_FOUND, 404, "源文件不存在",
         )
 
     return FileResponse(path=target)

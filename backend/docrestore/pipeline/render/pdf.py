@@ -123,11 +123,13 @@ def _write_sentinel(
     width: int,
     cfg: PdfRenderConfig,
     name_prefix: str,
+    page_word: str = "page",
 ) -> None:
     """落渲染完成 sentinel，记录幂等校验与排障所需信息。
 
     ``expected_pages`` 为本次预期渲染页数（min(源页数, 上限)）；幂等命中判定靠
-    它与 ``rendered`` 是否相等，缺页时不被复用。
+    它与 ``rendered`` 是否相等，缺页时不被复用。``page_word`` 是文件名中「页」的词
+    （PDF=``page``、PPTX 幻灯片=``slide``），只影响 naming 记录，不改判定逻辑。
     """
     payload = {
         "pdf_sha256": digest,
@@ -138,7 +140,7 @@ def _write_sentinel(
         "max_long_side": cfg.max_long_side,
         "width": width,
         "name_prefix": name_prefix,
-        "naming": f"{name_prefix}page_{{N:0{width}d}}.png",
+        "naming": f"{name_prefix}{page_word}_{{N:0{width}d}}.png",
         "pdfium": _pdfium_version(),
     }
     (out_dir / _SENTINEL_NAME).write_text(
@@ -170,6 +172,7 @@ def render_pdf_to_dir(
     *,
     cfg: PdfRenderConfig,
     name_prefix: str = "",
+    page_word: str = "page",
 ) -> PdfRenderResult:
     """把单个 PDF 逐页渲染成 RGB PNG 落 ``out_dir``，返回成功/预期页数（#96）。
 
@@ -177,6 +180,10 @@ def render_pdf_to_dir(
     加密 / 损坏 PDF 的 ``PdfDocument`` 构造异常**不在此捕获**，由调用方转
     ``PipelineResult.error``（单 PDF 失败不影响同任务其他 PDF）。
     ``rendered < expected`` = 部分缺页，调用方据此挂软降级 warning。
+
+    ``page_word`` 决定输出文件名中「页」的词：PDF 用默认 ``page`` →
+    ``{prefix}page_{N}.png``；PPTX 幻灯片预览复用本函数并传 ``slide`` →
+    ``{prefix}slide_{N}.png``，与幻灯片 page marker 对齐。
     """
     import pypdfium2 as pdfium
 
@@ -208,7 +215,7 @@ def render_pdf_to_dir(
             try:
                 raw = doc[i].render(scale=scale).to_pil()
                 image = _to_rgb_bounded(raw, cfg.max_long_side)
-                dst = out_dir / f"{name_prefix}page_{i + 1:0{width}d}.png"
+                dst = out_dir / f"{name_prefix}{page_word}_{i + 1:0{width}d}.png"
                 image.save(dst)
                 rendered += 1
             except (pdfium.PdfiumError, OSError, ValueError, RuntimeError) as exc:
@@ -238,5 +245,6 @@ def render_pdf_to_dir(
     _write_sentinel(
         out_dir, digest, source_pages=source_pages, rendered=rendered,
         expected_pages=limit, width=width, cfg=cfg, name_prefix=name_prefix,
+        page_word=page_word,
     )
     return PdfRenderResult(rendered, limit)

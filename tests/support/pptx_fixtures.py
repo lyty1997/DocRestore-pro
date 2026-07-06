@@ -18,13 +18,18 @@ from __future__ import annotations
 
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 import pytest
 from PIL import Image, ImageDraw
 
 
-def _load_pptx_helpers() -> tuple[object, object]:
-    """懒加载 python-pptx；缺依赖时跳过相关测试。"""
+def _load_pptx_helpers() -> tuple[Any, Any]:
+    """懒加载 python-pptx；缺依赖时跳过相关测试。
+
+    python-pptx 无类型存根，构造器 / 单位函数按 ``Any`` 返回（否则 mypy 视为
+    ``object`` 不可调用）；仅测试 fixture 使用。
+    """
     try:
         from pptx import Presentation
         from pptx.util import Inches

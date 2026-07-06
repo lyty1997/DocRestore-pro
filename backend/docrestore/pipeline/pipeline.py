@@ -608,6 +608,29 @@ def _scan_pptx(image_dir: Path) -> list[Path]:
     )
 
 
+#: 自产幻灯片渲染图命名尾巴：``{stem}_slide_0001.png``（见 render.pptx_slides）。
+_SLIDE_IMAGE_RE = re.compile(r"_slide_\d{4}\.png$")
+
+
+def _has_foreign_images(image_dir: Path) -> bool:
+    """image_dir 下是否存在「非本流程自产幻灯片渲染图」的图片。
+
+    PPTX 幻灯片预览会把渲染图写进 image_dir（见 ``_ingest_pptx`` / docs §8）；resume
+    二次运行若直接用 ``find_image_dirs`` 判定，会把上一轮自产的 ``*_slide_NNNN.png``
+    误判成「PPTX 与图片混合」而 fail-fast。这里排除自产命名，只在存在**真正外来图片**
+    时返回 True，其余交给 API 层的输入互斥闸做主防线。
+    """
+    for d in find_image_dirs(image_dir):
+        for p in d.iterdir():
+            if (
+                p.is_file()
+                and p.suffix.lower() in _IMAGE_EXTS
+                and not _SLIDE_IMAGE_RE.search(p.name)
+            ):
+                return True
+    return False
+
+
 class Pipeline:
     """核心编排器"""
 
@@ -761,7 +784,9 @@ class Pipeline:
         # process_tree 的公开入口也做自防御：调用方若绕过 API 闸口混入图片/PDF，
         # 这里 fail-fast，避免静默忽略其它输入。
         has_pdf = bool(await asyncio.to_thread(_scan_pdfs, image_dir))
-        has_images = bool(await asyncio.to_thread(find_image_dirs, image_dir))
+        # 用 _has_foreign_images 而非 find_image_dirs：忽略本流程自产的幻灯片渲染图，
+        # 否则 resume 二次运行会把上一轮 *_slide_NNNN.png 误判成混合输入（docs §8.3）。
+        has_images = bool(await asyncio.to_thread(_has_foreign_images, image_dir))
         if has_pdf or has_images:
             msg = "PPTX 输入不能与图片或 PDF 混合"
             raise ValueError(msg)
@@ -796,15 +821,55 @@ class Pipeline:
                     ),
                 )
                 continue
+            # 渲染每页幻灯片到 image_dir（单 PPTX 落根、多 PPTX 落 {stem}/），供左侧
+            # 「原文件」预览逐页对比；渲染 fail-closed 不阻断 Markdown（docs §8）。
+            slides_out = image_dir if single else image_dir / stem
+            slide_warnings = await self._render_pptx_slides(
+                pptx, slides_out, stem,
+            )
             results.append(
                 PipelineResult(
                     output_path=parsed.output_path,
                     markdown=parsed.markdown,
                     doc_title=parsed.title,
                     doc_dir=doc_dir,
+                    warnings=slide_warnings,
                 ),
             )
         return results
+
+    async def _render_pptx_slides(
+        self, pptx: Path, slides_out: Path, stem: str,
+    ) -> list[PipelineWarning]:
+        """渲染 PPTX 每页幻灯片到 ``slides_out``（供左侧原文件预览），**fail-closed**。
+
+        渲染图命名 ``{stem}_slide_NNNN.png``，与 page marker 对齐（docs §8.2）。soffice
+        不可用 / 转换失败 / 意外异常都只降级：记 ``pptx_slides_unavailable`` warning +
+        日志留痕（含 traceback），**绝不阻断**已产出的 Markdown——预览是增强项，不该让
+        整篇失败。返回要挂到该文档结果上的 warnings（成功为空）。
+        """
+        from docrestore.pipeline.render import (
+            PptxSlideRenderUnavailable,
+            render_pptx_to_dir,
+        )
+
+        try:
+            await asyncio.to_thread(
+                render_pptx_to_dir,
+                pptx, slides_out, cfg=self._config.pdf, name_prefix=f"{stem}_",
+            )
+        except PptxSlideRenderUnavailable as exc:
+            logger.warning(
+                "PPTX 幻灯片预览不可用（降级，左侧无预览）: %s: %s", pptx.name, exc,
+            )
+            return [PipelineWarning("pptx_slides_unavailable")]
+        except Exception:  # noqa: BLE001 — 预览渲染绝不阻断主 Markdown 产出，降级并留痕
+            logger.warning(
+                "PPTX 幻灯片预览渲染异常（降级，左侧无预览）: %s",
+                pptx.name, exc_info=True,
+            )
+            return [PipelineWarning("pptx_slides_unavailable")]
+        return []
 
     async def _expand_pdfs(
         self, image_dir: Path,

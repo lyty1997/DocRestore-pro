@@ -221,6 +221,7 @@ export const zhCN = {
   "taskDetail.docFailedTitle": "此子文档处理失败",
   "taskDetail.docFailedHint": "可点击页头的“继续”按钮，复用已完成内容、仅重跑失败部分。",
   "taskDetail.warnings.pdf_pages_missing": "源 PDF 渲染缺失 {count} 页（坏页已跳过），文档不完整",
+  "taskDetail.warnings.pptx_slides_unavailable": "未生成幻灯片预览（LibreOffice 不可用），还原 Markdown 不受影响",
   "taskDetail.warnings.vl_fell_back_to_local": "请求了 PaddleOCR-VL 但退回了本地推理（paddle_server_python 未配置或路径无效），OCR 结果与 VL 模式不符",
   "taskDetail.warnings.engine_degraded": "OCR 引擎降级：{reason}",
   "taskDetail.warnings.segment_truncated": "段 {index} 精修输出疑似被截断",
@@ -377,7 +378,7 @@ export const zhCN = {
   "dirPicker.accessError": "无法访问目录",
 
   // ── 原图面板 ──
-  "sourceImages.title": "原图（点击放大）",
+  "sourceImages.title": "原文件",
   "sourceImages.lightboxAlt": "放大查看",
   "sourceImages.layoutOverlay": "版面全览",
 

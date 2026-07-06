@@ -406,11 +406,21 @@ class StageServerSourceResponse(BaseModel):
     file_count: int
 
 
+class SourceFilePayload(BaseModel):
+    """源文件条目（图片 / PDF / PPTX）。"""
+
+    name: str
+    kind: Literal["image", "pdf", "pptx"]
+
+
 class SourceImagesResponse(BaseModel):
-    """源图片列表响应"""
+    """源图片 / 源文件列表响应。"""
 
     task_id: str
+    #: 兼容旧前端与代码模式：只包含图片。
     images: list[str]
+    #: 新前端用于左侧原文件预览：包含图片、PDF、PPTX。
+    files: list[SourceFilePayload] = Field(default_factory=list)
 
 
 class LayoutBlockPayload(BaseModel):

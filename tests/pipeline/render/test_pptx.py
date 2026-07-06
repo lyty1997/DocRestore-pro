@@ -46,7 +46,7 @@ def test_pptx_to_markdown_extracts_text_table_and_picture(tmp_path: Path) -> Non
 
     assert result.output_path == out_dir / "document.md"
     assert result.title == "Intro"
-    assert "<!-- page: deck_slide_0001 -->" in result.markdown
+    assert "<!-- page: deck_slide_0001.png -->" in result.markdown
     assert "# Intro" in result.markdown
     assert "First body line" in result.markdown
     assert "- Nested point" in result.markdown

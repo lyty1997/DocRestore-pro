@@ -242,13 +242,13 @@ def _chart_markdown(shape: Any) -> str | None:
     lines = [f"## 图表：{title}"]
     categories = _chart_categories(chart)
     try:
-        series = list(chart.series)
+        chart_series = list(chart.series)
     except (AttributeError, TypeError, ValueError):
-        series = []
-    for serie in series:
-        name = str(getattr(serie, "name", "系列") or "系列")
+        chart_series = []
+    for series in chart_series:
+        name = str(getattr(series, "name", "系列") or "系列")
         try:
-            values = list(serie.values)
+            values = list(series.values)
         except (AttributeError, TypeError, ValueError):
             values = []
         pairs: list[str] = []
@@ -268,7 +268,7 @@ def _is_picture_shape(shape: Any) -> bool:
     try:
         from pptx.enum.shapes import MSO_SHAPE_TYPE  # noqa: PLC0415
 
-        return shape.shape_type == MSO_SHAPE_TYPE.PICTURE
+        return bool(shape.shape_type == MSO_SHAPE_TYPE.PICTURE)
     except (AttributeError, ImportError):
         return hasattr(shape, "image")
 
@@ -341,11 +341,14 @@ def pptx_to_markdown(
         )
         if idx == 1:
             first_title = title
-        marker = f"<!-- page: {stem}_slide_{idx:04d} -->"
+        # marker 引用渲染出的幻灯片 PNG 文件名（见 render.pptx_slides / docs §8.2），
+        # 与 image/PDF 文档「marker=源图文件名」约定一致，左侧渲染图与右侧正文按页对齐。
+        marker = f"<!-- page: {stem}_slide_{idx:04d}.png -->"
         pages.append(f"{marker}\n{body}".strip())
     if not pages:
         pages.append(
-            f"<!-- page: {stem}_slide_0001 -->\n# {first_title}\n\n（PPTX 没有幻灯片）",
+            f"<!-- page: {stem}_slide_0001.png -->\n# {first_title}"
+            f"\n\n（PPTX 没有幻灯片）",
         )
 
     anchored = "\n\n---\n\n".join(pages).strip() + "\n"

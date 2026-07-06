@@ -1,5 +1,23 @@
 # 开发进度
 
+## 2026-07-07 03:15 CST - #6 续²：PPTX 左侧改为逐页真实幻灯片渲染图（推翻文件卡方案）
+
+- **背景/纠偏**：上一条（23:55）把「左侧预览」做成了一个 PPTX 文件名卡片（点击下载原文件）。用户澄清真实诉求是**左侧逐页显示幻灯片内容**、与右侧还原 Markdown 对比，且那个文件名按钮点了只会下载 .pptx（浏览器不渲染）＝「打不开」。原 `docs/zh/pptx-input.md` 把「渲染幻灯片截图 / 引入 LibreOffice」列为非目标，正是左侧空白的根因。经用户确认改用 **LibreOffice 渲染真实幻灯片**（本机已装 soffice）。
+- **设计文档**：改写 `docs/zh/pptx-input.md`——§1 增补「左侧逐页幻灯片渲染图」目标、§2.2 记录 soffice→pdf→pdfium 取舍、§5 幻灯片图落 image_dir 命名、§8 新增数据流（含 PlantUML 活动图，已 `java -jar plantuml.jar` 真编译 540×542 通过）/marker 对齐/fail-closed。
+- **后端**：新增 `render/pptx_slides.py`（`soffice --headless --convert-to pdf`，唯一 UserInstallation 临时 profile 避单实例锁 + start_new_session + 超时 killpg + stderr 捕获，复用 `run_export_command` 子进程纪律）→ 复用 `render_pdf_to_dir`（新增 `page_word` 参数，默认 `page` 不改 PDF 行为）栅格化成 `{stem}_slide_{N:04d}.png`。`pptx_to_markdown` 的 page marker 改引用该文件名（与「marker=源图文件名」约定一致，左右滚动同步）。`_ingest_pptx` 在成功解析后把幻灯片渲染进 image_dir（单落根/多落 `{stem}/`），**fail-closed**：soffice 缺失/失败只记 `pptx_slides_unavailable` warning + 日志留痕，不阻断 Markdown。混合输入自检改用 `_has_foreign_images`（忽略自产 `*_slide_NNNN.png`，避免 resume 误判）。新增 warning code 三语 i18n。
+- **前端（推翻文件卡）**：幻灯片渲染图即普通图片，走**现有图片链路**（与 PDF 逐页 PNG 完全同路），左侧直接逐页显示。删除上一条新增的 `filterSourceFilesForDoc`/`sourceDocumentKey`/源文件卡 UI/`.source-file-*` CSS 及相关测试；`SourceImagePanel`/`DocCodePreview` 回到 images-only。后端 `source-images` 的 `files` 字段保留（图片+原文件清单，前端暂不渲染，供未来「下载原文件」）。
+- **验证**：逐文件 mypy/ruff/typos hook 全绿；`pytest tests/` **1741 passed / 47 skipped**（+6：3 幻灯片渲染 + 3 ingest，含真 soffice 渲染、fail-closed 降级、resume 守卫）；前端 `typecheck` + `lint`（0 error，2 既存 warn）+ `vitest` **287 passed**。**端到端实测**：脚本造 3 页 PPTX 走 `process_tree`，真实产出 `review_slide_000{1,2,3}.png`（60/106/62 KB，CJK 标题/要点/表格清晰）并已发用户查看，marker `review_slide_0001.png` 与文件名对齐。
+- **遗留**：未起全栈跑浏览器截图（需后端+前端+建 pptx 任务）；已用「真实渲染图 + 前端复用 PDF 同款图片链路 + 组件测试」替代论证。`files` 字段前端未消费。未提交，待用户「提交」。
+
+## 2026-07-06 23:55 CST - #6 续：PPTX 输入的左侧原文件预览（已被上一条推翻，保留存档）
+
+- **主题**：为 PPTX/PDF 输入补上左侧「原文件」预览对比。图片仍显缩略图；PPTX/PDF 渲染成可点击文件卡（新标签打开）。承接被中断任务，完成收尾 + 修复首轮门禁暴露的 4 处问题。
+- **后端**：`/source-images` 响应新增 `files`（`{name, kind}`，kind ∈ image/pdf/pptx），旧 `images` 字段保留兼容；`list_source_images` 扫描逻辑拆 `_source_file_kind` + `_scan_source_files` 两个模块级 helper（C901 12→合规）；`get_source_image` 支持 PDF/PPTX 后缀，404 文案「图片不存在」→「源文件不存在」。顺带修 `render/pptx.py` 两处既存门禁失败：`_is_picture_shape` 返回 Any（包 `bool()`）、`serie`→`series` 拼写。
+- **前端**：`SourceFilePayload` schema + `files` 字段（zod `.default([])`）；`SourceImagePanel` 把 `files` 映射为带 `kind` 的列表项，`SourceImageList` 对非图片渲染 `.source-file-card`；`sourceImages.ts` 的 `sourceDocumentKey` 对齐后端 `safe_pptx_stem` 净化规则（去字符串 spread 改正则、`replaceAll`）；`CodeViewer`/`imageNameToListItem` 补 `kind` 字段；三语标题「原图（点击放大）」→「原文件」；App.css 新增文件卡样式（复用主题变量）。
+- **修复的首轮门禁问题**：list_source_images 复杂度、404 文案、`DocCodePreview.test.ts` 两处字符串误写成真实换行（未终止字符串）、`sourceImages.ts` 3 条 lint；另修 `FigureCropDialog.test.tsx` 两处 mock 缺 `files` 导致的 tsc 报错。
+- **验证**：逐文件 mypy/ruff/typos hook 全绿；`PYTHONPATH=backend .../docrestore/bin/python -m pytest tests/` **1735 passed / 47 skipped**；前端 `npm run typecheck` 通过、`npm run lint` 0 error（保留既有 2 条 Fast Refresh warning）、`vitest run` **289 passed / 36 files**。新增回归：后端 `files` 三类断言 + PPTX 字节；前端 PPTX 文件卡渲染（无 img、href/target/badge 断言）。
+- **遗留**：未跑活体 Playwright 截图（需真实 PPTX 任务 + 双服务），改以组件渲染级测试验证卡片结构；沿用 #5 记录的 `check_quality.sh` 整包 mypy/pytest 环境阻断。本批未提交，待用户「提交」。
+
 ## 2026-07-06 22:41 CST - #6 支持 PPTX 输入并输出 Markdown
 
 - **主题**：支持直接输入 `.pptx`，解析为 Markdown + images/，与图片/PDF 输入三类互斥。

@@ -213,6 +213,7 @@ export const en: Record<TranslationKey, string> = {
   "taskDetail.docFailedTitle": "This sub-document failed to process",
   "taskDetail.docFailedHint": "Click \"Resume\" in the header to reuse completed parts and retry only the failures.",
   "taskDetail.warnings.pdf_pages_missing": "Source PDF is missing {count} rendered page(s) (bad pages skipped); the document is incomplete",
+  "taskDetail.warnings.pptx_slides_unavailable": "Slide previews unavailable (LibreOffice not installed); the restored Markdown is unaffected",
   "taskDetail.warnings.vl_fell_back_to_local": "PaddleOCR-VL was requested but fell back to local inference (paddle_server_python unset or invalid path); OCR output does not match VL mode",
   "taskDetail.warnings.engine_degraded": "OCR engine degraded: {reason}",
   "taskDetail.warnings.segment_truncated": "Segment {index} refined output appears truncated",
@@ -376,7 +377,7 @@ export const en: Record<TranslationKey, string> = {
   "dirPicker.accessError": "Cannot access directory",
 
   // ── Source images ──
-  "sourceImages.title": "Source Images (click to enlarge)",
+  "sourceImages.title": "Source Files",
   "sourceImages.lightboxAlt": "Enlarged view",
   "sourceImages.layoutOverlay": "Layout overview",
 

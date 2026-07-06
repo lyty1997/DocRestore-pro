@@ -204,6 +204,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskDetail.docFailedTitle": "此子文件處理失敗",
   "taskDetail.docFailedHint": "可點擊頁首的「繼續」按鈕，複用已完成內容、僅重跑失敗部分。",
   "taskDetail.warnings.pdf_pages_missing": "來源 PDF 算繪缺失 {count} 頁（壞頁已略過），文件不完整",
+  "taskDetail.warnings.pptx_slides_unavailable": "未產生投影片預覽（LibreOffice 不可用），還原 Markdown 不受影響",
   "taskDetail.warnings.vl_fell_back_to_local": "已請求 PaddleOCR-VL 但退回本機推理（paddle_server_python 未設定或路徑無效），OCR 結果與 VL 模式不符",
   "taskDetail.warnings.engine_degraded": "OCR 引擎降級：{reason}",
   "taskDetail.warnings.segment_truncated": "段 {index} 精修輸出疑似被截斷",
@@ -360,7 +361,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "dirPicker.accessError": "無法存取目錄",
 
   // ── 原圖面板 ──
-  "sourceImages.title": "原圖（點擊放大）",
+  "sourceImages.title": "原文件",
   "sourceImages.lightboxAlt": "放大查看",
   "sourceImages.layoutOverlay": "版面全覽",
 

@@ -105,10 +105,18 @@ export const TaskListResponseSchema = z.object({
 });
 export type TaskListResponse = z.infer<typeof TaskListResponseSchema>;
 
-/** 源图片列表响应 */
+/** 源文件条目（图片 / PDF / PPTX） */
+export const SourceFilePayloadSchema = z.object({
+  name: z.string(),
+  kind: z.enum(["image", "pdf", "pptx"]),
+});
+export type SourceFilePayload = z.infer<typeof SourceFilePayloadSchema>;
+
+/** 源图片 / 源文件列表响应 */
 export const SourceImagesResponseSchema = z.object({
   task_id: z.string(),
   images: z.array(z.string()),
+  files: z.array(SourceFilePayloadSchema).default([]),
 });
 export type SourceImagesResponse = z.infer<typeof SourceImagesResponseSchema>;
 

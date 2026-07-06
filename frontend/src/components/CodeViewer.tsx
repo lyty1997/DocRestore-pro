@@ -117,6 +117,7 @@ function resolveSourceImages(
       out.push({
         name: imageName,
         pageKey: basename(imageName),
+        kind: "image",
         sourcePage,
       });
     }

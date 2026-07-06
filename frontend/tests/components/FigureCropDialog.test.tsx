@@ -46,6 +46,7 @@ describe("FigureCropDialog", () => {
     listSourceImagesMock.mockResolvedValue({
       task_id: "t1",
       images: ["a.jpg", "b.jpg"],
+      files: [],
     });
     getSourceImageUrlMock.mockImplementation((_t, name) => `blob:${name}`);
     cropFigureMock.mockResolvedValue({ asset_path: "images/manual_1.jpg" });
@@ -91,6 +92,7 @@ describe("FigureCropDialog", () => {
     listSourceImagesMock.mockResolvedValue({
       task_id: "t1",
       images: ["docA/p1.jpg", "docB/p1.jpg"],
+      files: [],
     });
     render(
       <LanguageProvider>

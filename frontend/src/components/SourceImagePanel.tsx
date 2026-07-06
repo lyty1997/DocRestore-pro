@@ -37,6 +37,7 @@ export const SourceImagePanel = forwardRef<
   scrollRef,
 ): React.JSX.Element {
   const { t } = useTranslation();
+  const items = images.map((name) => imageNameToListItem(name));
 
   return (
     <div className="preview-source-images">
@@ -44,7 +45,7 @@ export const SourceImagePanel = forwardRef<
       <SourceImageList
         ref={scrollRef}
         taskId={taskId}
-        images={images.map((name) => imageNameToListItem(name))}
+        images={items}
         listClassName="source-images-list"
         imageClassName="source-image-item"
         highlight={highlight}

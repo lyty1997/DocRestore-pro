@@ -26,6 +26,11 @@ from docrestore.pipeline.render.pptx import (
     pptx_to_markdown,
     safe_pptx_stem,
 )
+from docrestore.pipeline.render.pptx_slides import (
+    PptxSlideRenderUnavailable,
+    render_pptx_to_dir,
+    soffice_available,
+)
 
 __all__ = [
     "PdfRenderResult",
@@ -36,4 +41,7 @@ __all__ = [
     "PptxIngestUnavailable",
     "pptx_to_markdown",
     "safe_pptx_stem",
+    "PptxSlideRenderUnavailable",
+    "render_pptx_to_dir",
+    "soffice_available",
 ]

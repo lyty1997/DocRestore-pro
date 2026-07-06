@@ -22,7 +22,10 @@ import {
   listSourceImages,
   updateResultMarkdown,
 } from "../api/client";
-import type { LayoutPayload, TaskResultResponse } from "../api/schemas";
+import type {
+  LayoutPayload,
+  TaskResultResponse,
+} from "../api/schemas";
 import {
   computeBlockHighlight,
   type CursorBlock,
@@ -76,7 +79,7 @@ export function DocCodePreview({
   /* 文档选择 */
   const [selectedIdx, setSelectedIdx] = useState(0);
 
-  /* 源图 */
+  /* 源图（含 PPTX 逐页幻灯片渲染图，与 PDF 逐页 PNG 同走图片链路） */
   const [allSourceImages, setAllSourceImages] = useState<string[]>([]);
 
   /* 代码模式探测 + 视图切换 */
@@ -147,10 +150,12 @@ export function DocCodePreview({
     selectedDoc !== undefined &&
     editText !== selectedDoc.markdown;
 
+  const selectedMarkdown = selectedDoc?.markdown ?? "";
+  const selectedDocDir = selectedDoc?.doc_dir;
   const filteredImages = filterImagesForDoc(
     allSourceImages,
-    selectedDoc?.doc_dir,
-    selectedDoc?.markdown ?? "",
+    selectedDocDir,
+    selectedMarkdown,
   );
 
   /* Epic E：文档视图（预览或编辑）且选中文档正常时取版面、做高亮（E4 起
@@ -159,7 +164,7 @@ export function DocCodePreview({
     viewMode === "doc" &&
     !selectedDocFailed &&
     selectedDoc !== undefined;
-  const editDocDir = selectedDoc?.doc_dir;
+  const editDocDir = selectedDocDir;
 
   /* results 长度变化时收敛 selectedIdx */
   useEffect(() => {
@@ -173,7 +178,9 @@ export function DocCodePreview({
     let cancelled = false;
     listSourceImages(taskId)
       .then((res) => {
-        if (!cancelled) setAllSourceImages(res.images);
+        if (!cancelled) {
+          setAllSourceImages(res.images);
+        }
       })
       .catch(() => {
         /* 源图加载失败不阻断主流程 */

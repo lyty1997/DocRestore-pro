@@ -23,6 +23,7 @@ import pytest
 from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME
 from docrestore.pipeline.config import LLMConfig, PIIConfig, PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
+from docrestore.pipeline.render import pptx_slides, soffice_available
 from tests.support.pptx_fixtures import make_pptx
 
 
@@ -50,8 +51,8 @@ async def test_single_pptx_root_fastpath(tmp_path: Path) -> None:
     assert results[0].error == ""
     assert results[0].doc_dir == ""
     assert results[0].output_path == output_dir / "document.md"
-    assert "<!-- page: deck_slide_0001 -->" in results[0].markdown
-    assert "<!-- page: deck_slide_0002 -->" in results[0].markdown
+    assert "<!-- page: deck_slide_0001.png -->" in results[0].markdown
+    assert "<!-- page: deck_slide_0002.png -->" in results[0].markdown
     assert "正文 one" in results[0].markdown
     assert "正文 two" in results[0].markdown
     assert not (output_dir / ".content_crop").exists()
@@ -113,3 +114,58 @@ async def test_pptx_mixed_with_image_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="PPTX 输入不能与图片或 PDF 混合"):
         await _build_pipeline().process_tree(image_dir, output_dir)
+
+
+@pytest.mark.asyncio
+async def test_single_pptx_renders_slide_previews(tmp_path: Path) -> None:
+    """soffice 可用时：每页幻灯片渲染图落 image_dir，命名与 page marker 对齐。"""
+    if not soffice_available():
+        pytest.skip("需要 LibreOffice/soffice 渲染幻灯片")
+    image_dir = tmp_path / "in"
+    output_dir = tmp_path / "out"
+    image_dir.mkdir()
+    make_pptx(image_dir / "deck.pptx", ["one", "two"])
+
+    results = await _build_pipeline().process_tree(image_dir, output_dir)
+
+    assert results[0].error == ""
+    assert (image_dir / "deck_slide_0001.png").is_file()
+    assert (image_dir / "deck_slide_0002.png").is_file()
+    assert all(w.code != "pptx_slides_unavailable" for w in results[0].warnings)
+
+
+@pytest.mark.asyncio
+async def test_pptx_slides_unavailable_degrades_with_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """soffice 不可用：Markdown 照常产出，仅挂软降级 warning，不失败。"""
+    monkeypatch.setattr(pptx_slides, "_find_soffice", lambda: None)
+    image_dir = tmp_path / "in"
+    output_dir = tmp_path / "out"
+    image_dir.mkdir()
+    make_pptx(image_dir / "deck.pptx", ["one"])
+
+    results = await _build_pipeline().process_tree(image_dir, output_dir)
+
+    assert len(results) == 1
+    assert results[0].error == ""  # 预览缺失不阻断主产出
+    assert "正文 one" in results[0].markdown
+    assert not (image_dir / "deck_slide_0001.png").exists()
+    assert any(w.code == "pptx_slides_unavailable" for w in results[0].warnings)
+
+
+@pytest.mark.asyncio
+async def test_pptx_resume_ignores_self_rendered_slides(tmp_path: Path) -> None:
+    """resume：image_dir 已有上一轮自产 *_slide_NNNN.png 时，不误判为混合输入而失败。"""
+    image_dir = tmp_path / "in"
+    output_dir = tmp_path / "out"
+    image_dir.mkdir()
+    make_pptx(image_dir / "deck.pptx", ["one"])
+    # 模拟上一轮渲染残留的自产幻灯片图（应被 _has_foreign_images 忽略）
+    (image_dir / "deck_slide_0001.png").write_bytes(b"\x89PNG stale")
+
+    results = await _build_pipeline().process_tree(image_dir, output_dir)
+
+    assert len(results) == 1
+    assert results[0].error == ""
+    assert "正文 one" in results[0].markdown
