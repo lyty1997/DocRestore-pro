@@ -94,9 +94,10 @@
 - `main` 为稳定发布分支，不直接提交。
 - `dev` 为开发主干。
 - 功能分支格式：`feature/s{N}-{描述}`；修复分支格式：`bugfix/{描述}`；发布分支格式：`release/{版本}`。
-- 提交格式：`<type>(<scope>): <中文主题>`。
+- 提交格式：`<type>(<scope>): <English 主题> / <中文主题>`（中英双语、英文在前，用 ` / ` 分隔）。
 - `type` 使用 `feat|fix|docs|style|refactor|test|chore`。
 - 提交前运行风格检查和测试，并确认无敏感信息。
+- push 到 `main`/`dev`、或合并 PR 后，必须主动观察 CI 运行结果，不能推完/合完就视为任务结束；本仓库目前尚无 `.github/workflows`，此项待接入 CI 后生效，接入前以 `bash scripts/check_quality.sh` 全绿作为等效收尾检查。
 
 ## Codex 技能
 
