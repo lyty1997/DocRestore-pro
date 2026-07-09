@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TYPOS_VERSION: "1.44.0"
-      TYPOS_SHA256: "01defc2e42e5b8b2672ee34c131eb208e5b7b346ebcd7915f927dde9ac64775d"
+      TYPOS_SHA256: "1b788b7d764e2f20fe089487428a3944ed218d1fb6fcd8eac4230b5893a38779"
 
     steps:
       - name: Checkout
@@ -36,7 +36,7 @@ jobs:
 
       - name: Install typos-cli
         run: |
-          curl -sSL -o typos.tar.gz \
+          curl -fL --retry 5 --retry-all-errors -sS -o typos.tar.gz \
             "https://github.com/crate-ci/typos/releases/download/v${TYPOS_VERSION}/typos-v${TYPOS_VERSION}-x86_64-unknown-linux-musl.tar.gz"
           echo "${TYPOS_SHA256}  typos.tar.gz" | sha256sum -c -
           tar xzf typos.tar.gz typos
@@ -70,7 +70,7 @@ jobs:
 
       - name: Download pinned plantuml.jar
         run: |
-          curl -sSL -o plantuml.jar \
+          curl -fL --retry 5 --retry-all-errors -sS -o plantuml.jar \
             "https://github.com/plantuml/plantuml/releases/download/v${PUML_VERSION}/plantuml-${PUML_VERSION}.jar"
           echo "${PUML_SHA256}  plantuml.jar" | sha256sum -c -
 
