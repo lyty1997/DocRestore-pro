@@ -36,11 +36,12 @@ jobs:
 
       - name: Install typos-cli
         run: |
-          curl -fL --retry 5 --retry-all-errors -sS -o typos.tar.gz \
+          workdir="$(mktemp -d)"
+          curl -fL --retry 5 --retry-all-errors -sS -o "$workdir/typos.tar.gz" \
             "https://github.com/crate-ci/typos/releases/download/v${TYPOS_VERSION}/typos-v${TYPOS_VERSION}-x86_64-unknown-linux-musl.tar.gz"
-          echo "${TYPOS_SHA256}  typos.tar.gz" | sha256sum -c -
-          tar xzf typos.tar.gz
-          sudo install -m 0755 typos /usr/local/bin/typos
+          echo "${TYPOS_SHA256}  $workdir/typos.tar.gz" | sha256sum -c -
+          tar xzf "$workdir/typos.tar.gz" -C "$workdir"
+          sudo install -m 0755 "$workdir/typos" /usr/local/bin/typos
 
       - name: Install backend dependencies
         run: pip install -e ".[dev]"
