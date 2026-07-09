@@ -115,10 +115,10 @@ function getTurndown(): TurndownService {
   td.addRule("pageAnchor", {
     filter: (node: HTMLElement): boolean =>
       node.nodeName === "DIV"
-      && node.dataset.pageAnchor !== undefined,
+      && node.dataset["pageAnchor"] !== undefined,
     replacement: (_content: string, node: Node): string => {
       const el = node as HTMLElement;
-      const page = el.dataset.page ?? "";
+      const page = el.dataset["page"] ?? "";
       return `\n<!-- page: ${page} -->\n`;
     },
   });
@@ -136,15 +136,15 @@ function getTurndown(): TurndownService {
   // 不 turndown 其内部（避免 KaTeX/源码文本被转义破坏 LaTeX）。
   td.addRule("mathInline", {
     filter: (node: HTMLElement): boolean =>
-      node.nodeName === "SPAN" && node.dataset.mathInline !== undefined,
+      node.nodeName === "SPAN" && node.dataset["mathInline"] !== undefined,
     replacement: (_content: string, node: Node): string =>
-      `$${(node as HTMLElement).dataset.latex ?? ""}$`,
+      `$${(node as HTMLElement).dataset["latex"] ?? ""}$`,
   });
   td.addRule("mathBlock", {
     filter: (node: HTMLElement): boolean =>
-      node.nodeName === "DIV" && node.dataset.mathDisplay !== undefined,
+      node.nodeName === "DIV" && node.dataset["mathDisplay"] !== undefined,
     replacement: (_content: string, node: Node): string =>
-      `\n$$\n${(node as HTMLElement).dataset.latex ?? ""}\n$$\n`,
+      `\n$$\n${(node as HTMLElement).dataset["latex"] ?? ""}\n$$\n`,
   });
 
   _turndown = td;

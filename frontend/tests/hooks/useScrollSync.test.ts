@@ -46,7 +46,7 @@ function makeContainer(
   const anchorEls: HTMLElement[] = [];
   for (const { key, top, height = 0 } of anchors) {
     const el = document.createElement("span");
-    el.dataset.page = key;
+    el.dataset["page"] = key;
     container.append(el);
     // 虚拟锚点默认高度 0；图片锚点测试可显式传 height。
     Object.defineProperty(el, "getBoundingClientRect", {

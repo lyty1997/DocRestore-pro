@@ -95,9 +95,13 @@
 - `dev` 为开发主干。
 - 功能分支格式：`feature/s{N}-{描述}`；修复分支格式：`bugfix/{描述}`；发布分支格式：`release/{版本}`。
 - 提交格式：`<type>(<scope>): <English 主题> / <中文主题>`（中英双语、英文在前，用 ` / ` 分隔）。
-- `type` 使用 `feat|fix|docs|style|refactor|test|chore`。
+- `type` 使用 `feat|fix|docs|style|refactor|test|chore`。提交信息格式由 `.pre-commit-config.yaml` 的
+  `commit-msg-format` hook（`scripts/check_commit_msg.sh`）机器校验；首次克隆后除 `pre-commit install`
+  外还需额外执行一次 `pre-commit install --hook-type commit-msg` 才会生效。
 - 提交前运行风格检查和测试，并确认无敏感信息。
-- push 到 `main`/`dev`、或合并 PR 后，必须主动观察 CI 运行结果，不能推完/合完就视为任务结束；本仓库目前尚无 `.github/workflows`，此项待接入 CI 后生效，接入前以 `bash scripts/check_quality.sh` 全绿作为等效收尾检查。
+- push 到 `main`/`dev`、或合并 PR 后，必须主动观察 CI 运行结果，不能推完/合完就视为任务结束；CI 见
+  `.github/workflows/ci.yml`（`quality` job 跑 `bash scripts/check_quality.sh`，`diagrams` job 编译校验
+  `docs/` 下所有 PlantUML 图），用 `gh run watch` / `gh pr checks --watch` 跟踪。
 
 ## Codex 技能
 

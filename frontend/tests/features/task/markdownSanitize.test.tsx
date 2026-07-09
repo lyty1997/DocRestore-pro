@@ -39,7 +39,7 @@ describe("PREVIEW_SANITIZE_SCHEMA", () => {
     );
     const anchor = c.querySelector<HTMLElement>("[data-page]");
     expect(anchor).not.toBeNull();
-    expect(anchor?.dataset.page).toBe("a.jpg");
+    expect(anchor?.dataset["page"]).toBe("a.jpg");
   });
 
   it("剥离 <img onerror> 事件处理器", () => {

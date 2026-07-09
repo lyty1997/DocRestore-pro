@@ -16,3 +16,5 @@ dEfineFOO_BAR_H = "dEfineFOO_BAR_H"
 [default.extend-words]
 # OCR 误改业务变量反例（演示 LLM 不该修业务拼写）
 regsiter = "regsiter"
+# progress.md 历史条目描述"serie→series 拼写修复"时引用了旧拼写本身
+serie = "serie"

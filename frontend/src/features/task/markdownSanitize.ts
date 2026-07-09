@@ -28,11 +28,11 @@ export const PREVIEW_SANITIZE_SCHEMA = {
   attributes: {
     ...defaultSchema.attributes,
     span: [
-      ...(defaultSchema.attributes?.span ?? []),
+      ...(defaultSchema.attributes?.["span"] ?? []),
       "className",
       "dataPage",
     ],
-    div: [...(defaultSchema.attributes?.div ?? []), "className"],
+    div: [...(defaultSchema.attributes?.["div"] ?? []), "className"],
   },
 };
 

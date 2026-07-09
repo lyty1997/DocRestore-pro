@@ -179,7 +179,7 @@ class ImagePreprocessor:
         self._image_token = "<image>"  # noqa: S105
         vocab = self._tokenizer.get_vocab()
         self._image_token_id = int(vocab[self._image_token])
-        self._pad_token = "<｜▁pad▁｜>"  # noqa: S105
+        self._pad_token = "<｜▁pad▁｜>"  # noqa: S105 pragma: allowlist secret
         if self._tokenizer.pad_token is None:
             self._tokenizer.add_special_tokens(
                 {"pad_token": self._pad_token}

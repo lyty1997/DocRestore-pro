@@ -1177,3 +1177,51 @@ query param 鉴权本身照常解析，零行为变化。
 测试：后端 `test_log_redaction.py`（脱敏 + 幂等安装）+ `test_auth.py` 扩（source 解析 + `/auth/info`
 免鉴权可读且不含 token 值）；前端 `MissingTokenBanner` / `TokenSettings`（按来源定制指引）/ `useAuthStatus`
 （needsToken 派生 4 路）/ `getAuthInfo`（zod 校验）。
+
+## mypy --strict 在 numpy stub 上硬 abort（已修复 2026-07-10）
+
+背景：接入 CI（`.github/workflows/ci.yml`）前跑 `bash scripts/check_quality.sh` 复检，
+`mypy --strict` 在检查任何业务代码之前就整体报错退出：
+
+```
+numpy/__init__.pyi:737: error: Type statement is only supported in Python 3.12 and greater  [syntax]
+Found 1 error in 1 file (errors prevented further checking)
+```
+
+根因：本机 numpy 2.5.0 的内置 stub（`__init__.pyi`）用了 PEP 695 `type X = ...` 语法；
+而 `pyproject.toml` 的 `[tool.mypy] python_version = "3.11"` 让 mypy 按 3.11 语法解析所有
+stub，PEP 695 语句直接触发解析期硬错误（不是普通类型错误，`ignore_errors`/`follow_imports = skip`
+都拦不住，因为失败发生在把 `.pyi` 解析成 AST 这一步，早于任何per-module 规则生效）。
+
+排查过的无效方案：`[mypy-numpy.*] ignore_errors = true`（同样拦不住解析期错误）；
+`[mypy-numpy] follow_imports = skip`（对 `import numpy as np` 这种直接导入无效，
+只影响被间接 import 的模块）。
+
+修复：`python_version` 改成 `"3.12"`（本机实际开发环境 `envs/docrestore` 就是
+Python 3.12.13，`requires-python = ">=3.11"` 只是允许的下限、并未被本地或 CI 实测验证过，
+`python_version` 只影响 mypy 自身的类型检查假设，不影响 `requires-python` 声明的运行时下限，
+也不影响 CI 里实际跑代码的解释器版本）。改完本地 `mypy --strict` **98 个源文件全绿**，
+之前被 abort 挡住、从未被真正检查过的文件也一并过了。
+
+## 本机 `bash scripts/check_quality.sh` 裸 `pytest` 步骤 ModuleNotFoundError（机器局部问题，非回归）
+
+现象：直接跑 `bash scripts/check_quality.sh`，`pytest --tb=short` 步骤在收集阶段对多个较新模块
+（如 `docrestore.output.block_geo_match`、`docrestore.output.doc_meta_sidecar`、
+`docrestore.ocr.hardware_profile`）报 `ModuleNotFoundError`，或从
+`docrestore.pipeline.render` 导入较新符号（`PptxIngestUnavailable` 等）报 `ImportError`。
+
+根因：conda `envs/docrestore` 环境里的 editable 安装是**静态 finder**，且实际指向的是
+另一个旧 checkout `/home/lyty/work/personal_projects/test/DocRestore/backend`（从报错
+traceback 的文件路径可见），不是当前工作目录 `DocRestore/DocRestore-pro`；新增/改名的模块
+不会被识别。这是本机历史遗留的环境状态，与本次改动无关，也**不会在 CI 里复现**——CI 每次都是
+全新 `pip install -e ".[dev]"`，editable 安装天然指向当前 checkout。
+
+本机拿真实回归信号的正确姿势：
+
+```bash
+PYTHONPATH=backend /home/lyty/work/ai/env/anaconda3/envs/docrestore/bin/python -m pytest --tb=short -q
+```
+
+`PYTHONPATH=backend` 覆盖 `.pth` 里的旧路径，指回当前工作目录；用这条命令跑出的结果
+（如 1741 passed / 47 skipped）才是权威信号，`scripts/check_quality.sh` 裸 `pytest` 在本机
+的失败可忽略，不代表改动有问题。

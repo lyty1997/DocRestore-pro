@@ -62,10 +62,10 @@ function loadLlmConfig(): StoredLLMConfig | undefined {
     if (typeof parsed !== "object" || parsed === null) return undefined;
     const obj = parsed as Record<string, unknown>;
     return {
-      provider: normalizeProvider(obj.provider),
-      model: typeof obj.model === "string" ? obj.model : "",
-      api_base: typeof obj.api_base === "string" ? obj.api_base : "",
-      api_key: typeof obj.api_key === "string" ? obj.api_key : "",
+      provider: normalizeProvider(obj["provider"]),
+      model: typeof obj["model"] === "string" ? obj["model"] : "",
+      api_base: typeof obj["api_base"] === "string" ? obj["api_base"] : "",
+      api_key: typeof obj["api_key"] === "string" ? obj["api_key"] : "",
     };
   } catch {
     return undefined;

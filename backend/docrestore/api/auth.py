@@ -45,7 +45,7 @@ from docrestore.api.errors import APIErrorCode, ApiBusinessError
 logger = logging.getLogger(__name__)
 
 # ── 环境变量名 ──────────────────────────────────────────────
-_ENV_API_TOKEN = "DOCRESTORE_API_TOKEN"  # noqa: S105 — 变量名含 token 触发误报，此为环境变量名非密钥
+_ENV_API_TOKEN = "DOCRESTORE_API_TOKEN"  # noqa: S105 — 变量名含 token 触发误报，此为环境变量名非密钥 pragma: allowlist secret
 _ENV_ALLOW_INSECURE = "DOCRESTORE_ALLOW_INSECURE"
 _ENV_BIND_HOST = "DOCRESTORE_BIND_HOST"
 

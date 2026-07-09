@@ -42,7 +42,7 @@ Pipeline 是端到端编排层，负责把各处理模块按确定顺序串起�
 | `pipeline/config.py` | `PipelineConfig` 总配置（含 `db_path`；详见 [data-models.md](data-models.md)） |
 | `pipeline/pipeline.py` | `Pipeline` 核心编排器 |
 | `pipeline/task_manager.py` | `TaskManager` 任务生命周期管理 |
-| `pipeline/scheduler.py` | `PipelineScheduler` 全局调度器（详见 [scheduler.md](scheduler.md)） |
+| `pipeline/scheduler.py` | `PipelineScheduler` 全局调度器（详见 §9） |
 
 ## 3. 对外接口
 

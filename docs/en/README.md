@@ -46,9 +46,11 @@ docs/en/
 │   ├── privacy.md               # PII Redaction
 │   ├── pipeline.md              # Pipeline Orchestration
 │   ├── api.md                   # REST API
+│   ├── performance_toolkit.md   # Performance Observability & Throughput Tuning
 │   └── references/              # Reference Documentation
 │       ├── deepseek-ocr2.md     # DeepSeek-OCR-2 Reference
-│       └── streaming-pipeline.md # Streaming Pipeline Design (Pending)
+│       ├── streaming-pipeline.md # Streaming Pipeline Design
+│       └── pipeline-parallel.md # Pipeline-Level Parallelism Design
 └── frontend/                    # Frontend Documentation
     ├── README.md                # Frontend Architecture Overview
     ├── tech-stack.md            # Tech Stack & Engineering Standards
@@ -68,6 +70,7 @@ docs/en/
 - [OCR Layer](backend/ocr.md) - OCR engine interfaces and implementations
 - [Processing Layer](backend/processing.md) - Cleaning and deduplication algorithms
 - [LLM Layer](backend/llm.md) - Refinement interfaces and prompts
+- [PII Redaction Layer](backend/privacy.md) - PII detection and redaction overview
 - [Pipeline](backend/pipeline.md) - Workflow orchestration and scheduling
 - [API](backend/api.md) - REST and WebSocket interfaces
 
@@ -77,6 +80,9 @@ docs/en/
 
 ### Reference
 - [DeepSeek-OCR-2 Reference](backend/references/deepseek-ocr2.md)
+- [Pipeline-Level Parallelism Design](backend/references/pipeline-parallel.md)
+- [Streaming Pipeline Design](backend/references/streaming-pipeline.md)
+- [Performance Observability & Throughput Tuning Toolchain](backend/performance_toolkit.md)
 - [Development Progress (active, Chinese)](../zh/progress.md)
 - [Development Progress Archive (2026-03 ~ 2026-05-11)](../progress.archive.md)
 

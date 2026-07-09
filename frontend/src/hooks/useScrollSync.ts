@@ -152,12 +152,12 @@ function findActivePageKey(
       if (rect.top <= threshold) {
         if (rect.top > bestTop) {
           bestTop = rect.top;
-          bestKey = el.dataset.page;
+          bestKey = el.dataset["page"];
         }
       } else if (rect.top < firstTop) {
         // 所有 anchor 都在阈值下方时的 fallback：取最靠近阈值的
         firstTop = rect.top;
-        firstKey = el.dataset.page;
+        firstKey = el.dataset["page"];
       }
     }
     return bestKey ?? firstKey;
@@ -173,7 +173,7 @@ function findActivePageKey(
     const dist = Math.abs(elCenter - probeY);
     if (dist < bestDist) {
       bestDist = dist;
-      bestKey = el.dataset.page;
+      bestKey = el.dataset["page"];
     }
   }
   return bestKey;
@@ -293,7 +293,7 @@ function getAnchorMetrics(container: HTMLElement): AnchorMetric[] {
   const containerRect = container.getBoundingClientRect();
   return [...container.querySelectorAll<HTMLElement>("[data-page]")]
     .map((el): AnchorMetric | undefined => {
-      const key = el.dataset.page;
+      const key = el.dataset["page"];
       if (key === undefined) return undefined;
       const rect = el.getBoundingClientRect();
       return {

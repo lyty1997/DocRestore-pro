@@ -87,7 +87,7 @@ export const PageAnchor = TiptapNode.create({
     return {
       page: {
         default: "",
-        parseHTML: (el: HTMLElement): string => el.dataset.page ?? "",
+        parseHTML: (el: HTMLElement): string => el.dataset["page"] ?? "",
         renderHTML: (attrs: { page?: unknown }): Record<string, string> => {
           const v = attrs.page;
           return {
@@ -129,7 +129,7 @@ function pageAtCursor(editor: Editor): string | undefined {
   let page: string | undefined;
   editor.state.doc.nodesBetween(0, from, (node) => {
     if (node.type.name === "pageAnchor") {
-      const value: unknown = node.attrs.page;
+      const value: unknown = node.attrs["page"];
       if (typeof value === "string" && value.trim() !== "") {
         page = value.trim();
       }
@@ -146,7 +146,7 @@ function firstImageRef(node: ProseMirrorNode): string | undefined {
   const take = (n: ProseMirrorNode): boolean => {
     if (ref !== undefined) return false;
     if (n.type.name === "image") {
-      const src: unknown = n.attrs.src;
+      const src: unknown = n.attrs["src"];
       if (typeof src === "string") ref = extractImageRef(src);
     }
     return ref === undefined;

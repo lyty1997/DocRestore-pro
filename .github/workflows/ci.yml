@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - dev
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Quality gates
+    runs-on: ubuntu-latest
+    env:
+      TYPOS_VERSION: "1.44.0"
+      TYPOS_SHA256: "01defc2e42e5b8b2672ee34c131eb208e5b7b346ebcd7915f927dde9ac64775d"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install typos-cli
+        run: |
+          curl -sSL -o typos.tar.gz \
+            "https://github.com/crate-ci/typos/releases/download/v${TYPOS_VERSION}/typos-v${TYPOS_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          echo "${TYPOS_SHA256}  typos.tar.gz" | sha256sum -c -
+          tar xzf typos.tar.gz typos
+          sudo install -m 0755 typos /usr/local/bin/typos
+
+      - name: Install backend dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Install frontend dependencies
+        run: npm ci --prefix frontend
+
+      - name: Run quality gate
+        run: bash scripts/check_quality.sh
+
+  diagrams:
+    name: Diagram compile check
+    runs-on: ubuntu-latest
+    env:
+      PUML_VERSION: "1.2026.1"
+      PUML_SHA256: "89c116168a2a0f7cf5292e11617ba22abd743f891914f1fec5bc9c7d257b3092"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Download pinned plantuml.jar
+        run: |
+          curl -sSL -o plantuml.jar \
+            "https://github.com/plantuml/plantuml/releases/download/v${PUML_VERSION}/plantuml-${PUML_VERSION}.jar"
+          echo "${PUML_SHA256}  plantuml.jar" | sha256sum -c -
+
+      - name: Check diagrams compile
+        run: bash scripts/check_diagrams.sh
+        env:
+          PUML_JAR: ${{ github.workspace }}/plantuml.jar

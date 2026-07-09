@@ -58,6 +58,11 @@ if [ -f frontend/package.json ]; then
   fi
 fi
 
+if require_tool python3; then
+  run_required python3 scripts/check_secrets.py
+  run_required python3 scripts/check_docs_links.py
+fi
+
 if require_tool pytest; then
   run_required pytest --tb=short
 fi

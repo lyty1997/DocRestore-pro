@@ -37,3 +37,22 @@ repos:
         language: system
         files: ^frontend/.*\.(ts|tsx|js|jsx)$
         pass_filenames: false
+
+      - id: commit-msg-format
+        name: commit message format
+        entry: scripts/check_commit_msg.sh
+        language: system
+        stages: [commit-msg]
+
+      - id: check-secrets
+        name: secret scan
+        entry: python3 scripts/check_secrets.py
+        language: system
+        pass_filenames: false
+
+      - id: check-docs-links
+        name: docs links and index
+        entry: python3 scripts/check_docs_links.py
+        language: system
+        files: ^docs/.*\.md$
+        pass_filenames: false

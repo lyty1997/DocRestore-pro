@@ -1,5 +1,59 @@
 # 开发进度
 
+## 2026-07-10 - 参考 project-scaffold 补工程脚手架（CI / 提交门禁 / 密钥扫描 / 文档链接门禁）
+
+- **背景**：参考另一项目抽象出的通用脚手架 `project-scaffold`，按"只取缺少的、适合本项目的，不
+  简单复制"原则查缺补漏。核心证据：`AGENTS.md` 原第 100 行自己写着"本仓库目前尚无
+  `.github/workflows`，此项待接入 CI 后生效"；且最近一次提交刚把提交规范升级为中英双语格式，
+  与 scaffold 的 commit-msg 校验逐字符一致，但本仓库没有任何东西在强制。scaffold 里契约词表防
+  漂移、跨机协同预览、`codex-rules/` 多文件拆分、`.claude/` 本地规则副本这几块判断为不适合（内容
+  站/多机协作场景专用，硬套会制造与本仓库现状矛盾的第二套真相源），未吸收。
+- **CI**：新增 `.github/workflows/ci.yml`，`quality` job（ubuntu-latest）跑
+  `bash scripts/check_quality.sh`；`diagrams` job 用固定版本 `plantuml-1.2026.1.jar`（SHA256 与本机
+  `/home/lyty/work/envcfg/plantuml-1.2026.1.jar` 逐字节核对一致）编译校验 `docs/` 下全部 5 处
+  PlantUML 图。新增 `scripts/check_diagrams.sh` 复用既有 `.codex/skills/plantuml-in-markdown` 技能脚
+  本做提取/编译，不重新发明逻辑。
+- **提交信息门禁**：没有新开 scaffold 的 `.githooks/`（会和本仓库已用的 `pre-commit` 框架争
+  `core.hooksPath`），改为把校验正则移植成 `scripts/check_commit_msg.sh`，挂到
+  `.pre-commit-config.yaml` 的 `commit-msg` stage（需额外 `pre-commit install --hook-type commit-msg`
+  才生效）。
+- **密钥扫描 / 文档链接门禁**：`scripts/check_secrets.py`、`scripts/check_docs_links.py`（零依赖
+  Python，而非照搬 scaffold 的 Node ESM——根目录本无 `package.json`）。密钥扫描刻意不扫
+  `tests/`（Python 测试固件的假 token/密码已由 ruff `S105`/`S106` + 既有 `# noqa` 把关，另开一套
+  `pragma: allowlist secret` 标注体系只会冲突）；"不带引号 keyword=value"规则只对 shell/YAML 等配置
+  文件生效，避免把 `token = get_token()` 这类正常 Python/TS 变量赋值大批量误报（实测过，直接照搬
+  scaffold 全量规则会在 backend 源码里炸出十几处误报）。跑出 5 处历史误报（环境变量名常量、
+  tokenizer 特殊 token 字面量、正则注释里的 URL 示例）逐条打 `pragma: allowlist secret` 消音。
+  文档链接门禁按本仓库双语目录结构适配（`docs/zh/README.md` 索引 `docs/zh/` 全部文档、
+  `docs/en/README.md` 索引 `docs/en/` 全部文档，而不是 scaffold 单层索引），实跑后揪出 6 处真实断链
+  （`docs/en` 遗留的 `ws_progress.md`/`result_delivery.md`/`scheduler.md` 幻链、`pdf-mode.md` 指向本地
+  生成产物的链接）和 22 处未入索引的文档（`docs/zh/README.md` 18 处、`docs/en/README.md` 4 处，多是
+  PII 专题设计文档和后续新增的功能设计文档），全部修复。
+- **其它脚手架件**：`.editorconfig`/`.gitattributes`（裁剪掉 scaffold 里不适用的 `.ps1`/`.githooks`
+  条目）、`.github/pull_request_template.md`（检查项换成本项目实际红线：隐私脱敏契约、UI 截图验证、
+  `check_quality.sh`、`progress.md`）、`.github/CODEOWNERS`（单人维护，最小版 `* @lyty1997`）。
+- **顺手修复的环境阻断**：`mypy --strict` 在检查任何业务代码前就因 numpy 2.5.0 stub 用 PEP 695
+  `type` 语句、而 `pyproject.toml` 配的是 `python_version = "3.11"` 而硬 abort；`ignore_errors`/
+  `follow_imports=skip` 都拦不住（失败在 stub 解析成 AST 这一步，早于 per-module 规则）。改
+  `python_version` 为 `"3.12"`（本机实际开发环境就是 3.12.13）后 **mypy --strict 98 个源文件全绿**，
+  之前被 abort 挡住、从未真正跑到的文件也一并过了。详见 `docs/zh/known-issues.md` 新增两条。
+- **前端**：`frontend/tsconfig.app.json` 补齐全局 TS 规范要求但此前缺失的
+  `noPropertyAccessFromIndexSignature`，打开后暴露 39 处 `obj.prop`（应为 `obj["prop"]`）的索引签名
+  访问，逐条改完，`typecheck`/`lint` 0 error、`vitest run` 287 passed。
+- **验证**：`bash scripts/check_quality.sh` 全绿（mypy/ruff/typos/前端 typecheck+lint/密钥扫描/文档
+  链接门禁），唯独脚本裸 `pytest` 步骤在本机因**历史遗留的 editable 安装指向另一个旧 checkout**
+  报 `ModuleNotFoundError`（与本次改动无关，CI 里全新安装不会复现，详见 known-issues.md）；改用
+  `PYTHONPATH=backend .../envs/docrestore/bin/python -m pytest --tb=short -q` 拿到权威信号
+  **1741 passed / 47 skipped**，与改动前基线一致，无回归。`scripts/check_diagrams.sh` 对现有 5 处
+  PlantUML 图实跑通过。`scripts/check_commit_msg.sh` 用合规/不合规/merge 例外几种提交信息文件手工
+  验证退出码，未触发真实 `git commit`。
+- **遗留**：CI 是否真正在 GitHub Actions 上跑绿需要实际 push 触发验证——本次未主动 push，由用户
+  确认后 push，按 `git-workflow.md` 规矩跟踪到转绿为止。用户提出"整个应用需要能在 Windows 平台部署
+  运行"，范围远超本次脚手架任务（涉及 `engine_manager.py` 的 `SIGHUP`/`killpg`、pipeline 子进程的
+  `start_new_session`+`PDEATHSIG` 等 Linux 专属机制，需要独立的跨平台子进程生命周期管理设计），已存
+  项目 memory，按用户既有规范应作为独立任务先出设计文档再动工，本次未展开。本次未提交（是否提交
+  由用户决定）。
+
 ## 2026-07-07 03:15 CST - #6 续²：PPTX 左侧改为逐页真实幻灯片渲染图（推翻文件卡方案）
 
 - **背景/纠偏**：上一条（23:55）把「左侧预览」做成了一个 PPTX 文件名卡片（点击下载原文件）。用户澄清真实诉求是**左侧逐页显示幻灯片内容**、与右侧还原 Markdown 对比，且那个文件名按钮点了只会下载 .pptx（浏览器不渲染）＝「打不开」。原 `docs/zh/pptx-input.md` 把「渲染幻灯片截图 / 引入 LibreOffice」列为非目标，正是左侧空白的根因。经用户确认改用 **LibreOffice 渲染真实幻灯片**（本机已装 soffice）。
@@ -152,7 +206,7 @@
 - **确证并修复（CONFIRMED）**：
   - **放大预览裂图**：`SourceImageList` lightbox onClick 改传原图 `src`（原传 `displaySrc` 处理图 URL，404 回退只改 `<img>.src` 不改闭包 → 点开全屏裂图；全屏无 bbox 叠框本就该用原图）。
   - **i18n 插值被 `$` 吃字**：`t()` 用 `String.prototype.replaceAll(pattern, 字符串)` 会把值里 `$&`/`$'`/`` $` ``/`$<name>` 当替换模式解释（OCR 文件名含 `$` 序列时降级警告文案 garble）。抽 `config.interpolate` 改**函数式替换**（按字面插入）一处根治全项目 `t()` 插值 + 补 `tests/i18n/interpolate.test.ts` 锁定。
-  - **log_redaction「零分配快路径」写反**：`"token=" in item or "token=" in item.lower()` 对无 token 的公共日志行第一个 `in` 恒 False → 仍走 `.lower()`、还多一次 `in`（脱敏仍正确、但注释误导且略慢）。退回 `"token=" in item.lower()`。
+  - **log_redaction「零分配快路径」写反**：`"token=" in item or "token=" in item.lower()` 对无 token 的公共日志行第一个 `in` 恒 False → 仍走 `.lower()`、还多一次 `in`（脱敏仍正确、但注释误导且略慢）。退回 `"token=" in item.lower()`。<!-- pragma: allowlist secret -->
   - **`/auth/info` 给 `unknown` 来源发错 token 路径**：`unknown`（注入式，token 非取自设备文件）不再回传 `token_file`（原前端引导 `cat` 到空/过期文件）。
 - **安全 + 正确性修复（PLAUSIBLE）**：
   - **`/auth/info` 免鉴权泄露 device_token 绝对路径**（含 OS 用户名/home 布局）：新增 `_is_loopback_client`，**仅来源确为 device_file 且请求来自本机回环**才回传路径；远程/LAN 客户端拿 `None`（token 本由部署者带外下发）。补 2 个测试（远程客户端 + unknown 来源均 → None）。

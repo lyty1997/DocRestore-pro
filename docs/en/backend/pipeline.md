@@ -40,7 +40,7 @@ Core responsibilities:
 | `pipeline/config.py` | `PipelineConfig` master configuration (includes `db_path`; see [data-models.md](data-models.md)) |
 | `pipeline/pipeline.py` | `Pipeline` core orchestrator |
 | `pipeline/task_manager.py` | `TaskManager` task lifecycle management |
-| `pipeline/scheduler.py` | `PipelineScheduler` global scheduler (see [scheduler.md](scheduler.md)) |
+| `pipeline/scheduler.py` | `PipelineScheduler` global scheduler (see §9 below) |
 
 ## 3. Public Interface
 

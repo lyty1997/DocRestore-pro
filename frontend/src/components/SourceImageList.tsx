@@ -101,8 +101,8 @@ export const SourceImageList = forwardRef<
                     : (event) => {
                         // 该页无处理图（bbox 本就在原图坐标）→ 一次性回退原图。
                         const img = event.currentTarget;
-                        if (img.dataset.fellBack !== "1") {
-                          img.dataset.fellBack = "1";
+                        if (img.dataset["fellBack"] !== "1") {
+                          img.dataset["fellBack"] = "1";
                           img.src = src;
                         }
                       }

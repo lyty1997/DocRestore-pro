@@ -195,10 +195,10 @@ function parseBusinessErrorBody(text: string): {
     const data: unknown = JSON.parse(text);
     if (typeof data !== "object" || data === null) return { params: {} };
     const obj = data as Record<string, unknown>;
-    const code = typeof obj.code === "string" ? obj.code : undefined;
-    const detail = typeof obj.detail === "string" ? obj.detail : undefined;
+    const code = typeof obj["code"] === "string" ? obj["code"] : undefined;
+    const detail = typeof obj["detail"] === "string" ? obj["detail"] : undefined;
     const rawParams =
-      typeof obj.params === "object" && obj.params !== null ? obj.params : {};
+      typeof obj["params"] === "object" && obj["params"] !== null ? obj["params"] : {};
     /* params 只接收 string | number | string[]，其余字段静默忽略 */
     const params: ApiErrorParams = {};
     for (const [k, v] of Object.entries(rawParams)) {
