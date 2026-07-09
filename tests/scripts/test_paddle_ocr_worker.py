@@ -1,0 +1,117 @@
+# Copyright 2026 @lyty1997
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""PaddleOCR worker 轻量单测。"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+import types
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+
+def _load_worker_module() -> ModuleType:
+    module_path = (
+        Path(__file__).resolve().parents[2] / "scripts" / "paddle_ocr_worker.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "docrestore_test_paddle_ocr_worker", module_path,
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("无法加载 paddle_ocr_worker.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_basic_initialize_passes_cpu_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPU profile 到 worker 后必须传给 PaddleOCR(device="cpu")。"""
+    captured: dict[str, object] = {}
+
+    class FakePaddleOCR:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    class FakePaddleOCRModule(types.ModuleType):
+        PaddleOCR: type[FakePaddleOCR]
+
+    fake_paddleocr = FakePaddleOCRModule("paddleocr")
+    fake_paddleocr.PaddleOCR = FakePaddleOCR
+    monkeypatch.setitem(sys.modules, "paddleocr", fake_paddleocr)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+
+    module = _load_worker_module()
+    worker = module.Worker()
+
+    response = worker.handle_initialize(
+        pipeline="basic", device="cpu", cpu_threads=10,
+    )
+
+    assert response == {"ok": True}
+    assert captured["device"] == "cpu"
+    assert captured["enable_mkldnn"] is False
+    assert captured["mkldnn_cache_capacity"] == 0
+    assert captured["cpu_threads"] == 10
+    assert captured["use_doc_orientation_classify"] is False
+    assert captured["use_doc_unwarping"] is False
+    assert captured["use_textline_orientation"] is False
+    os_environ = os.environ
+    assert os_environ["CUDA_VISIBLE_DEVICES"] == ""
+    assert os_environ["FLAGS_use_mkldnn"] == "0"
+    assert os_environ["FLAGS_enable_mkldnn"] == "0"
+    assert os_environ["FLAGS_use_onednn"] == "0"
+    assert os_environ["OMP_NUM_THREADS"] == "10"
+    assert os_environ["MKL_NUM_THREADS"] == "10"
+
+
+def test_cpu_ocr_skips_cuda_cache_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """CPU profile OCR 完成后不 import torch / 清理 CUDA cache。"""
+    module = _load_worker_module()
+    worker = module.Worker()
+    worker._device = "cpu"
+
+    class FakePipeline:
+        def predict(self, image_path: str) -> list[object]:
+            del image_path
+            return [types.SimpleNamespace(json={"res": {}})]
+
+    called = {"clear": False}
+
+    def fake_clear_gpu_cache() -> None:
+        called["clear"] = True
+
+    worker._pipeline = FakePipeline()
+    worker._pipeline_kind = "basic"
+    monkeypatch.setattr(worker, "_clear_gpu_cache", fake_clear_gpu_cache)
+    monkeypatch.setattr(worker, "_extract_text_lines", lambda result: [])
+    monkeypatch.setattr(worker, "_get_image_size", lambda path: (10, 20))
+
+    image_path = tmp_path / "page.jpg"
+    image_path.write_bytes(b"fake")
+
+    response: dict[str, Any] = worker.handle_ocr(str(image_path), str(tmp_path))
+
+    assert response["ok"] is True
+    assert called["clear"] is False

@@ -359,7 +359,7 @@ Returns `TaskResultsResponse` where each item in `results` corresponds to a sub-
 - WebSocket connection; the sender pushes initial progress first, then incrementally pushes progress events, and closes the connection when the task terminates
 - Authentication is verified during handshake via `require_auth_ws`; unauthenticated or non-existent tasks receive close codes 1008/1011
 - Payload matches `TaskProgress` dataclass fields (`stage/current/total/percent/message`)
-- See [ws_progress.md](ws_progress.md) for details
+- Current contract is defined by this file and `tests/api/test_ws_progress.py`
 
 #### GET /api/v1/tasks/{task_id}/assets/{asset_path:path} -- Restricted Asset Access
 
@@ -367,7 +367,7 @@ Returns `TaskResultsResponse` where each item in `results` corresponds to a sub-
 - Security policy (`_validate_asset_path` + `_resolve_asset_path`):
   - Rejects absolute paths, `..`, `.`, and other illegal segments
   - `Path.resolve()` + `is_relative_to()` prevents symlink/path traversal attacks
-- Used for frontend preview/incremental resource loading. See [result_delivery.md](result_delivery.md) for details
+- Used for frontend preview/incremental resource loading.
 
 #### GET /api/v1/tasks/{task_id}/download -- Download Result Zip
 

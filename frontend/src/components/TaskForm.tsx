@@ -62,10 +62,10 @@ function loadLlmConfig(): StoredLLMConfig | undefined {
     if (typeof parsed !== "object" || parsed === null) return undefined;
     const obj = parsed as Record<string, unknown>;
     return {
-      provider: normalizeProvider(obj.provider),
-      model: typeof obj.model === "string" ? obj.model : "",
-      api_base: typeof obj.api_base === "string" ? obj.api_base : "",
-      api_key: typeof obj.api_key === "string" ? obj.api_key : "",
+      provider: normalizeProvider(obj["provider"]),
+      model: typeof obj["model"] === "string" ? obj["model"] : "",
+      api_base: typeof obj["api_base"] === "string" ? obj["api_base"] : "",
+      api_key: typeof obj["api_key"] === "string" ? obj["api_key"] : "",
     };
   } catch {
     return undefined;
@@ -1028,6 +1028,9 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
         <p className="pii-desc">
           {t("taskForm.piiDesc")}
+        </p>
+        <p className="pii-risk-note">
+          {t("taskForm.piiRiskNote")}
         </p>
 
         {/* 本地 NER：开 PII 后人名/机构名走本地模型；未就绪则一键配置并禁止提交 */}

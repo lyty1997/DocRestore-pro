@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+from contextlib import suppress
 import os
 import secrets
 import stat
@@ -44,7 +45,7 @@ from docrestore.api.errors import APIErrorCode, ApiBusinessError
 logger = logging.getLogger(__name__)
 
 # ── 环境变量名 ──────────────────────────────────────────────
-_ENV_API_TOKEN = "DOCRESTORE_API_TOKEN"  # noqa: S105 — 变量名含 token 触发误报，此为环境变量名非密钥
+_ENV_API_TOKEN = "DOCRESTORE_API_TOKEN"  # noqa: S105 — 变量名含 token 触发误报，此为环境变量名非密钥 pragma: allowlist secret
 _ENV_ALLOW_INSECURE = "DOCRESTORE_ALLOW_INSECURE"
 _ENV_BIND_HOST = "DOCRESTORE_BIND_HOST"
 
@@ -111,6 +112,36 @@ def _read_device_token(token_path: Path) -> str:
         return ""
 
 
+def _generate_device_token() -> str:
+    """生成强随机 device token。"""
+    return secrets.token_urlsafe(_DEVICE_TOKEN_NBYTES)
+
+
+def _write_device_token(token_path: Path, token: str) -> None:
+    """原子写入 device token 文件，POSIX 下固定 0600 权限。"""
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = token_path.with_name(f".{token_path.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(
+            tmp_path,
+            os.O_CREAT | os.O_TRUNC | os.O_WRONLY,
+            stat.S_IRUSR | stat.S_IWUSR,
+        )
+        try:
+            os.write(fd, token.encode("utf-8"))
+        finally:
+            os.close(fd)
+        if os.name != "nt":
+            os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+        os.replace(tmp_path, token_path)
+        if os.name != "nt":
+            os.chmod(token_path, stat.S_IRUSR | stat.S_IWUSR)
+    except OSError:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _load_or_create_device_token() -> str:
     """读取持久化 device token；不存在/为空则生成强随机 token 落地（POSIX 0600）。
 
@@ -122,7 +153,7 @@ def _load_or_create_device_token() -> str:
     if existing:
         return existing
 
-    token = secrets.token_urlsafe(_DEVICE_TOKEN_NBYTES)
+    token = _generate_device_token()
     try:
         token_path.parent.mkdir(parents=True, exist_ok=True)
         # 原子创建：权限在 open 时即固定为 0600，消除 write_text→chmod 之间
@@ -198,6 +229,40 @@ def configure_auth_from_env() -> None:
         "或设 %s=<自定义token> 后重启改用自定义 token。",
         _ENV_API_TOKEN, device_token_path(), _ENV_API_TOKEN,
     )
+
+
+def is_device_token_manageable() -> bool:
+    """当前 token 是否可由 UI 管理（仅默认 device_file 模式允许）。"""
+    return _TOKEN_SOURCE == "device_file" and bool(_API_TOKEN)  # noqa: S105
+
+
+def rotate_device_token() -> str:
+    """轮换 device token 并立即让旧 token 失效。
+
+    只允许默认 ``device_file`` 来源；环境变量 token 由部署配置管理，UI 不应改写。
+    """
+    if not is_device_token_manageable():
+        raise ApiBusinessError(
+            APIErrorCode.TASK_ACTION_CONFLICT,
+            status.HTTP_409_CONFLICT,
+            "当前 API Token 来源不支持通过 UI 管理",
+            params={"reason": _TOKEN_SOURCE},
+        )
+
+    token_path = device_token_path()
+    new_token = _generate_device_token()
+    try:
+        _write_device_token(token_path, new_token)
+    except OSError as exc:
+        raise ApiBusinessError(
+            APIErrorCode.TASK_ACTION_CONFLICT,
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "写入 device token 文件失败",
+            params={"reason": str(exc)},
+        ) from exc
+    configure_auth(new_token, source="device_file")
+    logger.info("已轮换 device token: %s", token_path)
+    return new_token
 
 
 def _is_loopback_host(host: str) -> bool:

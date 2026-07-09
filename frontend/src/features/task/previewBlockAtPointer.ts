@@ -49,7 +49,7 @@ function nearestPrecedingPage(
   for (const anchor of anchors) {
     const relation = block.compareDocumentPosition(anchor);
     if ((relation & Node.DOCUMENT_POSITION_PRECEDING) === 0) break;
-    const key = anchor.dataset.page;
+    const key = anchor.dataset["page"];
     if (key !== undefined && key !== "") page = key;
   }
   return page;

@@ -1,0 +1,19 @@
+# 统一换行策略，避免跨平台漂移，覆盖各机器上不同的 core.autocrlf 设置。
+
+# 默认：仓库内一律以 LF 存储；文本/二进制由 git 自动判定。
+* text=auto eol=lf
+
+# Shell 脚本与 Python 用 LF，否则在 Linux/macOS 上会因 CRLF 导致
+# `bad interpreter: /usr/bin/env bash^M` 或每行结尾的 \r 破坏解析。
+*.sh text eol=lf
+*.py text eol=lf
+
+# 明确的二进制类型，禁止任何换行/编码转换。
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.woff binary
+*.woff2 binary

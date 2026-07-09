@@ -49,7 +49,13 @@ docs/zh/
 ├── progress.md                  # 开发进度记录
 ├── ppt-mode.md                  # PPT 还原模式设计
 ├── pdf-mode.md                  # PDF 输入支持设计（Epic A）
+├── pptx-input.md                # PPTX 输入支持设计（#6）
 ├── cursor-bbox-highlight.md     # 光标↔原图 bbox 高亮设计（Epic E · #74）
+├── code-source-magnifier.md     # 代码模式源图放大镜
+├── doc-content-crop.md          # 文档模式正文区自动裁剪
+├── export-mode.md               # 输出导出设计（Epic D）
+├── json-export.md               # JSON 结构化导出（#5）
+├── ppt-layout-export.md         # PPT 版面位置导出（Epic D Phase-2b）
 ├── backend/                     # 后端文档
 │   ├── README.md                # 后端架构总览
 │   ├── data-models.md           # 数据模型与配置
@@ -59,6 +65,12 @@ docs/zh/
 │   ├── privacy.md               # PII 脱敏
 │   ├── pipeline.md              # Pipeline 编排
 │   ├── api.md                   # REST API
+│   ├── performance_toolkit.md   # 性能观测与吞吐优化工具链
+│   ├── pii-unification.md       # PII 脱敏统一设计
+│   ├── pii-local-ner.md         # PII 本地 NER 详细设计（S3）
+│   ├── ner-benchmark.md         # 本地 NER benchmark 留证（S3.6）
+│   ├── pii-cloud-egress-gate.md # 出云闸口下沉设计（#67）
+│   ├── pii-entity-overredaction-fix.md # PII 实体脱敏误伤修复
 │   └── references/              # 历史/专题参考文档
 │       ├── deepseek-ocr2.md     # DeepSeek-OCR-2 参考
 │       ├── streaming-pipeline.md # 流式并行设计记录
@@ -66,7 +78,9 @@ docs/zh/
 └── frontend/                    # 前端文档
     ├── README.md                # 前端架构总览
     ├── tech-stack.md            # 技术栈与工程规范
-    └── features.md              # 功能与交互设计
+    ├── features.md              # 功能与交互设计
+    ├── code-viewer-perf.md      # 代码模式预览加载性能优化
+    └── editor-math-design.md    # 编辑器数学公式渲染设计
 ```
 
 ## 快速导航
@@ -82,15 +96,39 @@ docs/zh/
 - [OCR 层](backend/ocr.md) - OCR 引擎接口与实现
 - [处理层](backend/processing.md) - 清洗与去重算法
 - [LLM 层](backend/llm.md) - 精修接口与 prompt
+- [PII 脱敏层](backend/privacy.md) - PII 检测与脱敏总览
 - [Pipeline](backend/pipeline.md) - 流程编排与调度
+- [PDF 输入支持](pdf-mode.md) - PDF 输入解析与渲染（Epic A）
+- [PPTX 输入](pptx-input.md) - 直接解析 PPTX 为 Markdown
+- [PPT 还原模式](ppt-mode.md) - PPT 精修模式设计（S1）
 - [API](backend/api.md) - REST 与 WebSocket 接口
 
 ### 前端开发
 - [技术栈](frontend/tech-stack.md) - TypeScript/React/Vite 规范
 - [功能设计](frontend/features.md) - 交互流程与状态管理
+- [代码模式预览加载性能优化](frontend/code-viewer-perf.md)
+- [数学公式渲染设计](frontend/editor-math-design.md) - 文档模式编辑器
+
+### 功能与专题设计
+- [光标↔原图 bbox 高亮](cursor-bbox-highlight.md) - Epic E · #74
+- [代码模式源图放大镜](code-source-magnifier.md) - 悬停行 → 原图局部放大
+- [文档模式正文区自动裁剪](doc-content-crop.md) - OCR 前版面预处理
+- [输出导出设计](export-mode.md) - Epic D：docx / PDF / xlsx / pptx
+- [JSON 结构化导出](json-export.md) - 机器可读 JSON（#5）
+- [PPT 版面位置导出](ppt-layout-export.md) - Epic D Phase-2b · 关联 #74
+
+### PII / 隐私专题
+- [PII 脱敏统一设计](backend/pii-unification.md) - PIIGuard + 本地 NER
+- [PII 本地 NER 详细设计](backend/pii-local-ner.md) - S3
+- [本地 NER benchmark 留证](backend/ner-benchmark.md) - S3.6
+- [出云闸口下沉设计](backend/pii-cloud-egress-gate.md) - #67
+- [PII 实体脱敏误伤修复](backend/pii-entity-overredaction-fix.md) - 结构损坏 + 误检
 
 ### 参考资料
 - [DeepSeek-OCR-2 参考](backend/references/deepseek-ocr2.md)
+- [Pipeline 级并行设计](backend/references/pipeline-parallel.md)
+- [流式并行 Pipeline 设计](backend/references/streaming-pipeline.md)
+- [性能观测与吞吐优化工具链](backend/performance_toolkit.md)
 - [已知问题](known-issues.md)
 - [开发进度](progress.md)
 - [开发进度归档（2026-03 ~ 2026-05-11）](../progress.archive.md)

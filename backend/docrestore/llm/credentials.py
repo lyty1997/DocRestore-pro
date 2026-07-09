@@ -32,7 +32,7 @@ from docrestore.pipeline.config import LLMConfig
 
 #: 云端 LLM API 密钥的环境变量名。应用启动回填全局默认配置、任务水合回填均读
 #: 此键，保持单一真相源（改名只此一处）。
-ENV_LLM_API_KEY = "DOCRESTORE_LLM_API_KEY"
+ENV_LLM_API_KEY = "DOCRESTORE_LLM_API_KEY"  # pragma: allowlist secret
 
 
 def refill_api_key_from_env(llm: LLMConfig) -> LLMConfig:

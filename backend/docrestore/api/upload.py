@@ -48,21 +48,23 @@ logger = logging.getLogger(__name__)
 
 upload_router = APIRouter()
 
-# 允许的扩展名：图片 + PDF（Epic A）。一批上传要么全图片要么全 PDF（互斥闸见
-# upload_files）；PDF 在 pipeline 摄取入口逐页渲染成图片后复用图片链路。
+# 允许的扩展名：图片 + PDF + PPTX。一批上传三类输入互斥（闸见 upload_files）。
 _IMAGE_EXTENSIONS = frozenset({
     ".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif",
 })
 _PDF_EXTENSION = ".pdf"
-_ALLOWED_EXTENSIONS = _IMAGE_EXTENSIONS | {_PDF_EXTENSION}
+_PPTX_EXTENSION = ".pptx"
+_DOC_EXTENSIONS = frozenset({_PDF_EXTENSION, _PPTX_EXTENSION})
+_ALLOWED_EXTENSIONS = _IMAGE_EXTENSIONS | _DOC_EXTENSIONS
 
 # 输入类型标识（会话内互斥）
 _IMAGE_KIND = "image"
 _PDF_KIND = "pdf"
+_PPTX_KIND = "pptx"
 
 # 默认配置：PDF 多页/扫描件常超图片上限，单独放宽
 _MAX_FILE_SIZE_MB = 50  # 图片单文件上限
-_MAX_PDF_SIZE_MB = 200  # PDF 单文件上限
+_MAX_DOC_SIZE_MB = 200  # PDF / PPTX 单文件上限
 _SESSION_TTL_SECONDS = 3600  # 1 小时
 _CLEANUP_INTERVAL_SECONDS = 1800  # 过期上传会话清理轮询间隔（半小时）
 
@@ -226,14 +228,22 @@ async def _save_uploaded_file(
         return None
 
 
+def _input_kind(ext: str) -> str:
+    """扩展名 → 输入类型。"""
+    if ext == _PDF_EXTENSION:
+        return _PDF_KIND
+    if ext == _PPTX_EXTENSION:
+        return _PPTX_KIND
+    return _IMAGE_KIND
+
+
 def _session_input_kind(session: UploadSession) -> str | None:
     """会话已确立的输入类型（首个已上传文件决定；空会话返回 None）。
 
-    会话内全图片 xor 全 PDF（互斥闸保证），故取任一已上传文件的扩展名即可判定。
+    会话内图片 / PDF / PPTX 三者互斥，故取任一已上传文件的扩展名即可判定。
     """
     for record in session.files.values():
-        ext = Path(record.filename).suffix.lower()
-        return _PDF_KIND if ext == _PDF_EXTENSION else _IMAGE_KIND
+        return _input_kind(Path(record.filename).suffix.lower())
     return None
 
 
@@ -265,7 +275,7 @@ async def upload_files(
 
     uploaded: list[str] = []
     failed: list[str] = []
-    # 全图片 xor 全 PDF 互斥（D6 闸一）：首个文件确立会话类型，后续异类进 failed
+    # 图片 / PDF / PPTX 三类互斥：首个文件确立会话类型，后续异类进 failed
     session_kind = _session_input_kind(session)
 
     for idx, file in enumerate(files):
@@ -277,7 +287,7 @@ async def upload_files(
             failed.append(filename)
             continue
 
-        kind = _PDF_KIND if ext == _PDF_EXTENSION else _IMAGE_KIND
+        kind = _input_kind(ext)
         if session_kind is None:
             session_kind = kind
         elif kind != session_kind:
@@ -285,7 +295,7 @@ async def upload_files(
             continue
 
         max_bytes = (
-            _MAX_PDF_SIZE_MB if kind == _PDF_KIND else _MAX_FILE_SIZE_MB
+            _MAX_FILE_SIZE_MB if kind == _IMAGE_KIND else _MAX_DOC_SIZE_MB
         ) * 1024 * 1024
         target, relative_path = _resolve_upload_target(
             session, filename, paths, idx,

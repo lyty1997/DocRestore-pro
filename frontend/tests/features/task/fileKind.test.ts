@@ -3,10 +3,12 @@ import { describe, expect, it } from "vitest";
 import {
   ACCEPT_ATTR,
   ALLOWED_EXTENSIONS,
+  PPTX_EXTENSION,
   classifySelection,
   fileKind,
   isAcceptedFilename,
   isPdfFilename,
+  isPptxFilename,
 } from "../../../src/features/task/fileKind";
 
 describe("fileKind", () => {
@@ -27,21 +29,33 @@ describe("fileKind", () => {
     expect(isPdfFilename("doc.jpg")).toBe(false);
   });
 
+  it("识别 PPTX 扩展名（大小写不敏感）", () => {
+    expect(fileKind("deck.pptx")).toBe("pptx");
+    expect(fileKind("deck.PPTX")).toBe("pptx");
+    expect(isPptxFilename("deck.PpTx")).toBe(true);
+    expect(isPptxFilename("deck.pdf")).toBe(false);
+  });
+
   it("不支持的扩展名 / 无扩展名返回 undefined", () => {
     expect(fileKind("a.txt")).toBeUndefined();
     expect(fileKind("noext")).toBeUndefined();
     expect(isAcceptedFilename("a.txt")).toBe(false);
     expect(isAcceptedFilename("a.png")).toBe(true);
+    expect(isAcceptedFilename("a.pptx")).toBe(true);
   });
 
-  it("ALLOWED_EXTENSIONS 同时含图片与 PDF", () => {
+  it("ALLOWED_EXTENSIONS 同时含图片、PDF 与 PPTX", () => {
     expect(ALLOWED_EXTENSIONS.has(".png")).toBe(true);
     expect(ALLOWED_EXTENSIONS.has(".pdf")).toBe(true);
+    expect(ALLOWED_EXTENSIONS.has(PPTX_EXTENSION)).toBe(true);
     expect(ALLOWED_EXTENSIONS.has(".txt")).toBe(false);
   });
 
-  it("ACCEPT_ATTR 含 PDF MIME", () => {
+  it("ACCEPT_ATTR 含 PDF/PPTX MIME", () => {
     expect(ACCEPT_ATTR).toContain("application/pdf");
+    expect(ACCEPT_ATTR).toContain(
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    );
     expect(ACCEPT_ATTR).toContain("image/jpeg");
   });
 });
@@ -55,8 +69,14 @@ describe("classifySelection", () => {
     expect(classifySelection(["a.pdf", "b.PDF"])).toBe("pdf");
   });
 
-  it("图片 + PDF 混合 → mixed", () => {
+  it("全 PPTX → pptx", () => {
+    expect(classifySelection(["a.pptx", "b.PPTX"])).toBe("pptx");
+  });
+
+  it("图片 / PDF / PPTX 任意跨类混合 → mixed", () => {
     expect(classifySelection(["a.jpg", "b.pdf"])).toBe("mixed");
+    expect(classifySelection(["a.jpg", "b.pptx"])).toBe("mixed");
+    expect(classifySelection(["a.pdf", "b.pptx"])).toBe("mixed");
   });
 
   it("无受支持文件 → empty（忽略不支持扩展名）", () => {
@@ -67,5 +87,6 @@ describe("classifySelection", () => {
   it("受支持文件混杂不支持文件时，只按受支持文件判定", () => {
     expect(classifySelection(["a.jpg", "note.txt"])).toBe("image");
     expect(classifySelection(["a.pdf", "note.txt"])).toBe("pdf");
+    expect(classifySelection(["a.pptx", "note.txt"])).toBe("pptx");
   });
 });

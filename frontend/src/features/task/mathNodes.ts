@@ -139,7 +139,7 @@ function createMathNodeView(
       teardown?.();
       teardown = undefined;
       const pos = getPos();
-      if (save && dirty && typeof pos === "number" && latex !== current.attrs.latex) {
+      if (save && dirty && typeof pos === "number" && latex !== current.attrs["latex"]) {
         editor.view.dispatch(
           editor.view.state.tr.setNodeMarkup(pos, undefined, {
             ...current.attrs,

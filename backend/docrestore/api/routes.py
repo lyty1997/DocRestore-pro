@@ -25,10 +25,10 @@ import logging
 import zipfile
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.websockets import WebSocketDisconnect
 
 from docrestore.api.errors import APIErrorCode, ApiBusinessError
@@ -39,10 +39,13 @@ from docrestore.api.auth import (
     device_token_path,
     is_auth_required,
     require_auth_ws,
+    rotate_device_token,
 )
 
 from docrestore.api.schemas import (
     ActionResponse,
+    ApiTokenCreateResponse,
+    ApiTokenDeleteResponse,
     AuthInfoResponse,
     BrowseDirsResponse,
     CodeDiagnosticResponse,
@@ -71,6 +74,7 @@ from docrestore.api.schemas import (
     PIIConfigRequest,
     OCRWarmupRequest,
     ProgressResponse,
+    SourceFilePayload,
     SourceImagesResponse,
     StageServerSourceRequest,
     StageServerSourceResponse,
@@ -99,11 +103,14 @@ from docrestore.output.exporters import (
     SUPPORTED_FORMATS,
     ExportFailed,
     ExportToolUnavailable,
+    JsonExportNotAvailable,
+    build_document_json,
     export_cache_path,
     export_content_hash,
     export_to_cache,
     get_exporter,
 )
+from docrestore.output.exporters.json_exporter import Detail
 from docrestore.pipeline.path_guard import (
     OutputDirRejected,
     validate_output_dir,
@@ -157,6 +164,14 @@ def _is_loopback_client(request: Request) -> bool:
     return host.is_loopback
 
 
+def _visible_device_token_file(request: Request) -> str | None:
+    """按回环门控返回 device token 文件路径；绝不读取 token 值。"""
+    source = current_token_source()
+    if source == "device_file" and _is_loopback_client(request):
+        return str(device_token_path())
+    return None
+
+
 @health_router.get("/auth/info", include_in_schema=False)
 async def auth_info(request: Request) -> AuthInfoResponse:
     """无鉴权：返回是否需要 API Token 及 token 来源（**绝不返回 token 值**）。
@@ -174,11 +189,31 @@ async def auth_info(request: Request) -> AuthInfoResponse:
     token 非取自该文件）一律不回传。**只暴露路径、绝不含 token 值**。
     """
     source = current_token_source()
-    expose_path = source == "device_file" and _is_loopback_client(request)
     return AuthInfoResponse(
         auth_required=is_auth_required(),
         token_source=source,
-        token_file=str(device_token_path()) if expose_path else None,
+        token_file=_visible_device_token_file(request),
+    )
+
+
+@router.post("/auth/token")
+async def create_api_token(request: Request) -> ApiTokenCreateResponse:
+    """轮换默认 device token，并只在本次响应返回新 token 明文。"""
+    token = rotate_device_token()
+    return ApiTokenCreateResponse(
+        token=token,
+        token_source=current_token_source(),
+        token_file=_visible_device_token_file(request),
+    )
+
+
+@router.delete("/auth/token")
+async def delete_api_token(request: Request) -> ApiTokenDeleteResponse:
+    """撤销当前默认 device token：轮换但不返回新 token 明文。"""
+    rotate_device_token()
+    return ApiTokenDeleteResponse(
+        token_source=current_token_source(),
+        token_file=_visible_device_token_file(request),
     )
 
 
@@ -372,11 +407,22 @@ def _add_exports_to_zip(
     prefix: str,
     formats: list[str],
 ) -> None:
-    """把选定格式的导出产物以 ``document.{ext}`` 写入 zip（doc_dir 无 md 则跳过）。"""
+    """把选定格式的导出产物以 ``document.{ext}`` 写入 zip（doc_dir 无 md 则跳过）。
+
+    ``json`` 格式对代码模式 doc_dir 不适用（``JsonExportNotAvailable``）：跳过该
+    doc_dir 的 json、不失败整包（#5）；其余格式照常。
+    """
     if not formats or not (doc_dir / "document.md").is_file():
         return
     for fmt in formats:
-        product = _ensure_export_product(doc_dir, fmt)
+        try:
+            product = _ensure_export_product(doc_dir, fmt)
+        except JsonExportNotAvailable:
+            logger.info(
+                "跳过 json 导出（该 doc_dir 不产结构化 JSON，如代码模式）: %s",
+                doc_dir,
+            )
+            continue
         suffix = product.suffix.lstrip(".")
         arcname = (
             f"{prefix}/document.{suffix}" if prefix else f"document.{suffix}"
@@ -616,7 +662,7 @@ async def get_crop_image(image_dir: str, name: str) -> FileResponse:
     target = await asyncio.to_thread(_resolve_crop_image, image_dir, name)
     if target is None:
         raise ApiBusinessError(
-            APIErrorCode.IMAGE_NOT_FOUND, 404, "图片不存在",
+            APIErrorCode.IMAGE_NOT_FOUND, 404, "源文件不存在",
         )
     return FileResponse(target)
 
@@ -888,22 +934,36 @@ def _guard_ner_backend(pii_cfg: PIIConfig) -> None:
     )
 
 
-def _has_mixed_input(image_dir_str: str) -> bool:
-    """image_dir 是否同时含 PDF 与图片（全图片 xor 全 PDF 兜底闸，Epic A D6 闸二）。
+def _top_level_input_kinds(image_dir: Path) -> set[str]:
+    """根层非图片结构化输入类型：PDF / PPTX。"""
+    kinds: set[str] = set()
+    for p in image_dir.iterdir():
+        if not p.is_file():
+            continue
+        ext = p.suffix.lower()
+        if ext == ".pdf":
+            kinds.add("pdf")
+        elif ext == ".pptx":
+            kinds.add("pptx")
+    return kinds
 
-    PDF 只看根层（上传 / 直传约定），图片递归看（复用 find_image_dirs，覆盖
-    "根层 PDF + 子目录图片" 的混合形态）。不存在的目录返回 False，交 pipeline 报错。
+
+def _has_mixed_input(image_dir_str: str) -> bool:
+    """image_dir 是否混合图片 / PDF / PPTX（三类输入互斥兜底闸）。
+
+    PDF/PPTX 只看根层（上传 / 直传约定），图片递归看（复用 find_image_dirs，
+    覆盖"根层结构化文件 + 子目录图片" 的混合形态）。不存在的目录返回
+    False，交 pipeline 报错。
     """
     from docrestore.pipeline.pipeline import find_image_dirs
 
     image_dir = Path(image_dir_str)
     if not image_dir.is_dir():
         return False
-    has_pdf = any(
-        p.is_file() and p.suffix.lower() == ".pdf"
-        for p in image_dir.iterdir()
-    )
-    return has_pdf and bool(find_image_dirs(image_dir))
+    kinds = _top_level_input_kinds(image_dir)
+    if find_image_dirs(image_dir):
+        kinds.add("image")
+    return len(kinds) > 1
 
 
 @router.post("/tasks", response_model=TaskResponse)
@@ -919,12 +979,12 @@ async def create_task(
     logger.info("收到创建任务请求: image_dir=%s", req.image_dir)
     manager = _get_manager()
 
-    # D6 闸二：全图片 xor 全 PDF 兜底（绕过上传层的服务器源 / 直传 image_dir）。
-    # 混合 → 400 不建任务，避免渲染后产出半图半 PDF 文档。FS 扫描包 to_thread。
+    # 输入互斥兜底（绕过上传层的服务器源 / 直传 image_dir）：图片 / PDF / PPTX
+    # 三类不能混合。FS 扫描包 to_thread。
     if await asyncio.to_thread(_has_mixed_input, req.image_dir):
         raise ApiBusinessError(
             APIErrorCode.MODE_CONFLICT, 400,
-            "一批输入要么全是图片要么全是 PDF，不可混合",
+            "一批输入要么全是图片、要么全是 PDF、要么全是 PPTX，不可混合",
         )
 
     defaults = manager.pipeline.config
@@ -1088,6 +1148,71 @@ async def get_results(
         task_id=task.task_id,
         results=items,
     )
+
+
+async def _build_result_json(doc_md: Path, detail: Detail) -> JSONResponse:
+    """从 ``document.md`` 构建机器可读结构化 JSON 响应（offload 线程池）。
+
+    代码模式 / 缺 ``document.md`` → :class:`JsonExportNotAvailable` → 404。
+    """
+    try:
+        payload = await asyncio.to_thread(
+            build_document_json, doc_md, doc_md.parent / "images", detail=detail,
+        )
+    except JsonExportNotAvailable as exc:
+        raise ApiBusinessError(
+            APIErrorCode.JSON_NOT_AVAILABLE, 404,
+            "该结果不产出结构化 JSON（代码模式或缺 document.md）",
+        ) from exc
+    return JSONResponse(content=payload)
+
+
+@router.get("/tasks/{task_id}/result.json")
+async def get_result_json(
+    task_id: str, detail: Detail = "full",
+) -> JSONResponse:
+    """首个子文档的机器可读结构化 JSON（对外接口层，#5）。
+
+    镜像 ``/result``：任务 completed 且 result 非空才返回。代码模式 / 缺
+    ``document.md`` → 404。``?detail=content`` 省 layout + 块级 geometry（轻量体）。
+    """
+    manager = _get_manager()
+    task = manager.get_task(task_id)
+    if task is None:
+        raise ApiBusinessError(APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在")
+    if task.status.value != "completed" or task.result is None:
+        raise ApiBusinessError(
+            APIErrorCode.TASK_RESULT_NOT_READY, 404, "任务尚未完成或已失败",
+        )
+    return await _build_result_json(Path(task.result.output_path), detail)
+
+
+@router.get("/tasks/{task_id}/results/{result_index}/result.json")
+async def get_result_index_json(
+    task_id: str, result_index: int, detail: Detail = "full",
+) -> JSONResponse:
+    """按索引获取子文档的机器可读结构化 JSON（多文档，对外接口层，#5）。"""
+    manager = _get_manager()
+    task = manager.get_task(task_id)
+    if task is None:
+        raise ApiBusinessError(APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在")
+    if not task.results:
+        raise ApiBusinessError(
+            APIErrorCode.TASK_NO_RESULTS, 404, "任务尚无结果（未完成或根级错误）",
+        )
+    if result_index < 0 or result_index >= len(task.results):
+        raise ApiBusinessError(
+            APIErrorCode.TASK_RESULT_INDEX_OUT_OF_RANGE, 400, "结果索引越界",
+            params={"index": result_index},
+        )
+    result = task.results[result_index]
+    # 仅拦真正失败的子文档；代码模式 / 缺 document.md 交由 build_document_json
+    # 抛 JsonExportNotAvailable → JSON_NOT_AVAILABLE，与直取端点一致（#5 审查 F7）。
+    if result.error:
+        raise ApiBusinessError(
+            APIErrorCode.TASK_RESULT_NOT_READY, 404, "该子文档未成功产出",
+        )
+    return await _build_result_json(Path(result.output_path), detail)
 
 
 @router.put(
@@ -1505,6 +1630,47 @@ async def download_task_result(
 # ── 源图片访问 ──────────────────────────────────────────
 
 _IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif"})
+_SOURCE_DOC_EXTS = frozenset({".pdf", ".pptx"})
+_SOURCE_FILE_EXTS = _IMAGE_EXTS | _SOURCE_DOC_EXTS
+
+
+_SourceKind = Literal["image", "pdf", "pptx"]
+
+
+def _source_file_kind(suffix: str) -> _SourceKind | None:
+    """源文件后缀 → 类型标记（image/pdf/pptx）；不支持的后缀返回 None。"""
+    if suffix in _IMAGE_EXTS:
+        return "image"
+    if suffix == ".pdf":
+        return "pdf"
+    if suffix == ".pptx":
+        return "pptx"
+    return None
+
+
+def _scan_source_files(
+    img_dir: Path,
+) -> tuple[list[str], list[SourceFilePayload]]:
+    """递归扫描 image_dir，返回 (图片相对名列表, 源文件条目列表)。
+
+    图片同时进 images（保持旧契约）与 files；PDF / PPTX 只进 files。
+    两者均按相对路径排序，目录不存在时返回空列表。
+    """
+    if not img_dir.is_dir():
+        return [], []
+    images: list[str] = []
+    files: list[SourceFilePayload] = []
+    for p in sorted(img_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        kind = _source_file_kind(p.suffix.lower())
+        if kind is None:
+            continue
+        rel = p.relative_to(img_dir).as_posix()
+        if kind == "image":
+            images.append(rel)
+        files.append(SourceFilePayload(name=rel, kind=kind))
+    return images, files
 
 
 @router.get("/tasks/{task_id}/quality")
@@ -1568,7 +1734,7 @@ async def get_task_quality_report(task_id: str) -> dict[str, object]:
     response_model=SourceImagesResponse,
 )
 async def list_source_images(task_id: str) -> SourceImagesResponse:
-    """列出任务的源图片文件名（按文件名排序）。"""
+    """列出任务的源图片 / 源文件名（按文件名排序）。"""
     manager = _get_manager()
     task = manager.get_task(task_id)
     if task is None:
@@ -1576,28 +1742,16 @@ async def list_source_images(task_id: str) -> SourceImagesResponse:
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
         )
 
-    import asyncio
-
-    def _scan() -> list[str]:
-        img_dir = Path(task.image_dir)
-        if not img_dir.is_dir():
-            return []
-        # 递归扫描，返回相对于 image_dir 的路径
-        return sorted(
-            p.relative_to(img_dir).as_posix()
-            for p in img_dir.rglob("*")
-            if p.is_file() and p.suffix.lower() in _IMAGE_EXTS
-        )
-
-    images = await asyncio.to_thread(_scan)
-    return SourceImagesResponse(task_id=task_id, images=images)
+    # FS 扫描阻塞，offload 线程池（扫描逻辑见 _scan_source_files）。
+    images, files = await asyncio.to_thread(
+        _scan_source_files, Path(task.image_dir),
+    )
+    return SourceImagesResponse(task_id=task_id, images=images, files=files)
 
 
 @router.get("/tasks/{task_id}/source-images/{filename:path}")
 async def get_source_image(task_id: str, filename: str) -> FileResponse:
-    """提供单张源图片文件（含路径穿越防护）。"""
-    import asyncio
-
+    """提供单个源文件（图片 / PDF / PPTX，含路径穿越防护）。"""
     manager = _get_manager()
     task = manager.get_task(task_id)
     if task is None:
@@ -1612,15 +1766,15 @@ async def get_source_image(task_id: str, filename: str) -> FileResponse:
         )
 
     def _resolve() -> Path | None:
-        """同步解析并校验图片路径。
+        """同步解析并校验源文件路径。
 
         关键（issue #22）：不对拼接路径做 resolve()。服务端源任务的
-        image_dir 是 stage 目录，其中的源图是 `_stage_files` 用 `symlink_to`
+        image_dir 是 stage 目录，其中的源文件是 `_stage_files` 用 `symlink_to`
         指向外部真实文件的软链；resolve 跟随软链后落到 image_dir 之外 →
-        包含校验 False → 整个服务端源图预览 404。改为对【未跟随 symlink】
+        包含校验 False → 整个源文件预览 404。改为对【未跟随 symlink】
         的词法拼接路径做越界校验（filename 上方已禁止 `..` 与前导 `/`），
         再用 `is_file()` 跟随软链确认目标存在。stage 内软链均由本服务创建、
-        指向用户显式选定的图片，放行其目标是安全的。
+        指向用户显式选定的输入文件，放行其目标是安全的。
         """
         img_dir = Path(task.image_dir).resolve()
         candidate = img_dir / filename
@@ -1629,7 +1783,7 @@ async def get_source_image(task_id: str, filename: str) -> FileResponse:
             return None
         if not candidate.is_file():  # 跟随 symlink 判断目标是否存在
             return None
-        if candidate.suffix.lower() not in _IMAGE_EXTS:
+        if candidate.suffix.lower() not in _SOURCE_FILE_EXTS:
             return None
         return candidate
 
@@ -1637,7 +1791,7 @@ async def get_source_image(task_id: str, filename: str) -> FileResponse:
 
     if target is None:
         raise ApiBusinessError(
-            APIErrorCode.IMAGE_NOT_FOUND, 404, "图片不存在",
+            APIErrorCode.IMAGE_NOT_FOUND, 404, "源文件不存在",
         )
 
     return FileResponse(path=target)
@@ -2095,9 +2249,9 @@ _IMAGE_COUNT_CAP = 9999
 _PAGE_SIZE_MAX = 100  # 任务列表分页上限（防止单次拉取过大结果）
 _STAGE_FILES_MAX = 5000  # 单次服务器侧文件暂存最大数量（防止滥用/超时）
 
-# 服务器浏览 / stage 可选输入文件扩展名：图片 + PDF，与本地上传
+# 服务器浏览 / stage 可选输入文件扩展名：图片 + PDF + PPTX，与本地上传
 # upload._ALLOWED_EXTENSIONS 同口径（源图预览/裁剪仍用窄口径 _IMAGE_EXTS）。
-_BROWSE_FILE_EXTS = _IMAGE_EXTS | {".pdf"}
+_BROWSE_FILE_EXTS = _IMAGE_EXTS | {".pdf", ".pptx"}
 
 
 def _count_top_images(dir_path: Path) -> int | None:
@@ -2258,14 +2412,21 @@ def _stage_files(raw_paths: list[str]) -> StageServerSourceResponse:
 
     resolved = [_resolve_stage_path(raw) for raw in raw_paths]
 
-    # 全图片 xor 全 PDF 互斥：与上传层闸一、建任务闸二对称，混合在此早拒，
+    # 图片 / PDF / PPTX 三类互斥：与上传层闸一、建任务闸二对称，混合在此早拒，
     # 避免先 stage 出临时目录、再被 create_task 闸二（_has_mixed_input）打回。
-    has_pdf = any(p.suffix.lower() == ".pdf" for p in resolved)
-    has_image = any(p.suffix.lower() in _IMAGE_EXTS for p in resolved)
-    if has_pdf and has_image:
+    kinds: set[str] = set()
+    for p in resolved:
+        ext = p.suffix.lower()
+        if ext in _IMAGE_EXTS:
+            kinds.add("image")
+        elif ext == ".pdf":
+            kinds.add("pdf")
+        elif ext == ".pptx":
+            kinds.add("pptx")
+    if len(kinds) > 1:
         raise ApiBusinessError(
             APIErrorCode.MODE_CONFLICT, 400,
-            "一批输入要么全是图片要么全是 PDF，不可混合",
+            "一批输入要么全是图片、要么全是 PDF、要么全是 PPTX，不可混合",
         )
 
     stage_dir = Path(tempfile.mkdtemp(prefix="docrestore_src_"))
@@ -2335,6 +2496,7 @@ def _get_engine_manager(request: Request) -> EngineManager:
 async def get_ocr_status(request: Request) -> OCRStatusResponse:
     """查询当前 OCR 引擎状态。"""
     em = _get_engine_manager(request)
+    ocr_config = em.current_config
     return OCRStatusResponse(
         current_model=em.current_model,
         current_gpu=em.current_gpu,
@@ -2342,6 +2504,18 @@ async def get_ocr_status(request: Request) -> OCRStatusResponse:
         is_ready=em.is_ready,
         is_switching=em.is_switching,
         degraded_reason=em.degraded_reason,
+        ocr_acceleration_profile=ocr_config.ocr_acceleration_profile,
+        resolved_ocr_acceleration_profile=(
+            ocr_config.resolved_ocr_acceleration_profile
+        ),
+        ocr_acceleration_reason=ocr_config.ocr_acceleration_reason,
+        paddle_pipeline=ocr_config.paddle_pipeline,
+        ocr_batch_size=ocr_config.ocr_batch_size,
+        ocr_cpu_threads=ocr_config.ocr_cpu_threads,
+        gpu_memory_utilization=ocr_config.gpu_memory_utilization,
+        max_model_len=ocr_config.max_model_len,
+        max_tokens=ocr_config.max_tokens,
+        paddle_server_backend_config=ocr_config.paddle_server_backend_config,
     )
 
 

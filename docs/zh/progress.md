@@ -1,5 +1,176 @@
 # 开发进度
 
+## 2026-07-10 - 参考 project-scaffold 补工程脚手架（CI / 提交门禁 / 密钥扫描 / 文档链接门禁）
+
+- **背景**：参考另一项目抽象出的通用脚手架 `project-scaffold`，按"只取缺少的、适合本项目的，不
+  简单复制"原则查缺补漏。核心证据：`AGENTS.md` 原第 100 行自己写着"本仓库目前尚无
+  `.github/workflows`，此项待接入 CI 后生效"；且最近一次提交刚把提交规范升级为中英双语格式，
+  与 scaffold 的 commit-msg 校验逐字符一致，但本仓库没有任何东西在强制。scaffold 里契约词表防
+  漂移、跨机协同预览、`codex-rules/` 多文件拆分、`.claude/` 本地规则副本这几块判断为不适合（内容
+  站/多机协作场景专用，硬套会制造与本仓库现状矛盾的第二套真相源），未吸收。
+- **CI**：新增 `.github/workflows/ci.yml`，`quality` job（ubuntu-latest）跑
+  `bash scripts/check_quality.sh`；`diagrams` job 用固定版本 `plantuml-1.2026.1.jar`（SHA256 与本机
+  `/home/lyty/work/envcfg/plantuml-1.2026.1.jar` 逐字节核对一致）编译校验 `docs/` 下全部 5 处
+  PlantUML 图。新增 `scripts/check_diagrams.sh` 复用既有 `.codex/skills/plantuml-in-markdown` 技能脚
+  本做提取/编译，不重新发明逻辑。
+- **提交信息门禁**：没有新开 scaffold 的 `.githooks/`（会和本仓库已用的 `pre-commit` 框架争
+  `core.hooksPath`），改为把校验正则移植成 `scripts/check_commit_msg.sh`，挂到
+  `.pre-commit-config.yaml` 的 `commit-msg` stage（需额外 `pre-commit install --hook-type commit-msg`
+  才生效）。
+- **密钥扫描 / 文档链接门禁**：`scripts/check_secrets.py`、`scripts/check_docs_links.py`（零依赖
+  Python，而非照搬 scaffold 的 Node ESM——根目录本无 `package.json`）。密钥扫描刻意不扫
+  `tests/`（Python 测试固件的假 token/密码已由 ruff `S105`/`S106` + 既有 `# noqa` 把关，另开一套
+  `pragma: allowlist secret` 标注体系只会冲突）；"不带引号 keyword=value"规则只对 shell/YAML 等配置
+  文件生效，避免把 `token = get_token()` 这类正常 Python/TS 变量赋值大批量误报（实测过，直接照搬
+  scaffold 全量规则会在 backend 源码里炸出十几处误报）。跑出 5 处历史误报（环境变量名常量、
+  tokenizer 特殊 token 字面量、正则注释里的 URL 示例）逐条打 `pragma: allowlist secret` 消音。
+  文档链接门禁按本仓库双语目录结构适配（`docs/zh/README.md` 索引 `docs/zh/` 全部文档、
+  `docs/en/README.md` 索引 `docs/en/` 全部文档，而不是 scaffold 单层索引），实跑后揪出 6 处真实断链
+  （`docs/en` 遗留的 `ws_progress.md`/`result_delivery.md`/`scheduler.md` 幻链、`pdf-mode.md` 指向本地
+  生成产物的链接）和 22 处未入索引的文档（`docs/zh/README.md` 18 处、`docs/en/README.md` 4 处，多是
+  PII 专题设计文档和后续新增的功能设计文档），全部修复。
+- **其它脚手架件**：`.editorconfig`/`.gitattributes`（裁剪掉 scaffold 里不适用的 `.ps1`/`.githooks`
+  条目）、`.github/pull_request_template.md`（检查项换成本项目实际红线：隐私脱敏契约、UI 截图验证、
+  `check_quality.sh`、`progress.md`）、`.github/CODEOWNERS`（单人维护，最小版 `* @lyty1997`）。
+- **顺手修复的环境阻断**：`mypy --strict` 在检查任何业务代码前就因 numpy 2.5.0 stub 用 PEP 695
+  `type` 语句、而 `pyproject.toml` 配的是 `python_version = "3.11"` 而硬 abort；`ignore_errors`/
+  `follow_imports=skip` 都拦不住（失败在 stub 解析成 AST 这一步，早于 per-module 规则）。改
+  `python_version` 为 `"3.12"`（本机实际开发环境就是 3.12.13）后 **mypy --strict 98 个源文件全绿**，
+  之前被 abort 挡住、从未真正跑到的文件也一并过了。详见 `docs/zh/known-issues.md` 新增两条。
+- **前端**：`frontend/tsconfig.app.json` 补齐全局 TS 规范要求但此前缺失的
+  `noPropertyAccessFromIndexSignature`，打开后暴露 39 处 `obj.prop`（应为 `obj["prop"]`）的索引签名
+  访问，逐条改完，`typecheck`/`lint` 0 error、`vitest run` 287 passed。
+- **验证**：`bash scripts/check_quality.sh` 全绿（mypy/ruff/typos/前端 typecheck+lint/密钥扫描/文档
+  链接门禁），唯独脚本裸 `pytest` 步骤在本机因**历史遗留的 editable 安装指向另一个旧 checkout**
+  报 `ModuleNotFoundError`（与本次改动无关，CI 里全新安装不会复现，详见 known-issues.md）；改用
+  `PYTHONPATH=backend .../envs/docrestore/bin/python -m pytest --tb=short -q` 拿到权威信号
+  **1741 passed / 47 skipped**，与改动前基线一致，无回归。`scripts/check_diagrams.sh` 对现有 5 处
+  PlantUML 图实跑通过。`scripts/check_commit_msg.sh` 用合规/不合规/merge 例外几种提交信息文件手工
+  验证退出码，未触发真实 `git commit`。
+- **遗留**：CI 是否真正在 GitHub Actions 上跑绿需要实际 push 触发验证——本次未主动 push，由用户
+  确认后 push，按 `git-workflow.md` 规矩跟踪到转绿为止。用户提出"整个应用需要能在 Windows 平台部署
+  运行"，范围远超本次脚手架任务（涉及 `engine_manager.py` 的 `SIGHUP`/`killpg`、pipeline 子进程的
+  `start_new_session`+`PDEATHSIG` 等 Linux 专属机制，需要独立的跨平台子进程生命周期管理设计），已存
+  项目 memory，按用户既有规范应作为独立任务先出设计文档再动工，本次未展开。本次未提交（是否提交
+  由用户决定）。
+
+## 2026-07-07 03:15 CST - #6 续²：PPTX 左侧改为逐页真实幻灯片渲染图（推翻文件卡方案）
+
+- **背景/纠偏**：上一条（23:55）把「左侧预览」做成了一个 PPTX 文件名卡片（点击下载原文件）。用户澄清真实诉求是**左侧逐页显示幻灯片内容**、与右侧还原 Markdown 对比，且那个文件名按钮点了只会下载 .pptx（浏览器不渲染）＝「打不开」。原 `docs/zh/pptx-input.md` 把「渲染幻灯片截图 / 引入 LibreOffice」列为非目标，正是左侧空白的根因。经用户确认改用 **LibreOffice 渲染真实幻灯片**（本机已装 soffice）。
+- **设计文档**：改写 `docs/zh/pptx-input.md`——§1 增补「左侧逐页幻灯片渲染图」目标、§2.2 记录 soffice→pdf→pdfium 取舍、§5 幻灯片图落 image_dir 命名、§8 新增数据流（含 PlantUML 活动图，已 `java -jar plantuml.jar` 真编译 540×542 通过）/marker 对齐/fail-closed。
+- **后端**：新增 `render/pptx_slides.py`（`soffice --headless --convert-to pdf`，唯一 UserInstallation 临时 profile 避单实例锁 + start_new_session + 超时 killpg + stderr 捕获，复用 `run_export_command` 子进程纪律）→ 复用 `render_pdf_to_dir`（新增 `page_word` 参数，默认 `page` 不改 PDF 行为）栅格化成 `{stem}_slide_{N:04d}.png`。`pptx_to_markdown` 的 page marker 改引用该文件名（与「marker=源图文件名」约定一致，左右滚动同步）。`_ingest_pptx` 在成功解析后把幻灯片渲染进 image_dir（单落根/多落 `{stem}/`），**fail-closed**：soffice 缺失/失败只记 `pptx_slides_unavailable` warning + 日志留痕，不阻断 Markdown。混合输入自检改用 `_has_foreign_images`（忽略自产 `*_slide_NNNN.png`，避免 resume 误判）。新增 warning code 三语 i18n。
+- **前端（推翻文件卡）**：幻灯片渲染图即普通图片，走**现有图片链路**（与 PDF 逐页 PNG 完全同路），左侧直接逐页显示。删除上一条新增的 `filterSourceFilesForDoc`/`sourceDocumentKey`/源文件卡 UI/`.source-file-*` CSS 及相关测试；`SourceImagePanel`/`DocCodePreview` 回到 images-only。后端 `source-images` 的 `files` 字段保留（图片+原文件清单，前端暂不渲染，供未来「下载原文件」）。
+- **验证**：逐文件 mypy/ruff/typos hook 全绿；`pytest tests/` **1741 passed / 47 skipped**（+6：3 幻灯片渲染 + 3 ingest，含真 soffice 渲染、fail-closed 降级、resume 守卫）；前端 `typecheck` + `lint`（0 error，2 既存 warn）+ `vitest` **287 passed**。**端到端实测**：脚本造 3 页 PPTX 走 `process_tree`，真实产出 `review_slide_000{1,2,3}.png`（60/106/62 KB，CJK 标题/要点/表格清晰）并已发用户查看，marker `review_slide_0001.png` 与文件名对齐。
+- **遗留**：未起全栈跑浏览器截图（需后端+前端+建 pptx 任务）；已用「真实渲染图 + 前端复用 PDF 同款图片链路 + 组件测试」替代论证。`files` 字段前端未消费。未提交，待用户「提交」。
+
+## 2026-07-06 23:55 CST - #6 续：PPTX 输入的左侧原文件预览（已被上一条推翻，保留存档）
+
+- **主题**：为 PPTX/PDF 输入补上左侧「原文件」预览对比。图片仍显缩略图；PPTX/PDF 渲染成可点击文件卡（新标签打开）。承接被中断任务，完成收尾 + 修复首轮门禁暴露的 4 处问题。
+- **后端**：`/source-images` 响应新增 `files`（`{name, kind}`，kind ∈ image/pdf/pptx），旧 `images` 字段保留兼容；`list_source_images` 扫描逻辑拆 `_source_file_kind` + `_scan_source_files` 两个模块级 helper（C901 12→合规）；`get_source_image` 支持 PDF/PPTX 后缀，404 文案「图片不存在」→「源文件不存在」。顺带修 `render/pptx.py` 两处既存门禁失败：`_is_picture_shape` 返回 Any（包 `bool()`）、`serie`→`series` 拼写。
+- **前端**：`SourceFilePayload` schema + `files` 字段（zod `.default([])`）；`SourceImagePanel` 把 `files` 映射为带 `kind` 的列表项，`SourceImageList` 对非图片渲染 `.source-file-card`；`sourceImages.ts` 的 `sourceDocumentKey` 对齐后端 `safe_pptx_stem` 净化规则（去字符串 spread 改正则、`replaceAll`）；`CodeViewer`/`imageNameToListItem` 补 `kind` 字段；三语标题「原图（点击放大）」→「原文件」；App.css 新增文件卡样式（复用主题变量）。
+- **修复的首轮门禁问题**：list_source_images 复杂度、404 文案、`DocCodePreview.test.ts` 两处字符串误写成真实换行（未终止字符串）、`sourceImages.ts` 3 条 lint；另修 `FigureCropDialog.test.tsx` 两处 mock 缺 `files` 导致的 tsc 报错。
+- **验证**：逐文件 mypy/ruff/typos hook 全绿；`PYTHONPATH=backend .../docrestore/bin/python -m pytest tests/` **1735 passed / 47 skipped**；前端 `npm run typecheck` 通过、`npm run lint` 0 error（保留既有 2 条 Fast Refresh warning）、`vitest run` **289 passed / 36 files**。新增回归：后端 `files` 三类断言 + PPTX 字节；前端 PPTX 文件卡渲染（无 img、href/target/badge 断言）。
+- **遗留**：未跑活体 Playwright 截图（需真实 PPTX 任务 + 双服务），改以组件渲染级测试验证卡片结构；沿用 #5 记录的 `check_quality.sh` 整包 mypy/pytest 环境阻断。本批未提交，待用户「提交」。
+
+## 2026-07-06 22:41 CST - #6 支持 PPTX 输入并输出 Markdown
+
+- **主题**：支持直接输入 `.pptx`，解析为 Markdown + images/，与图片/PDF 输入三类互斥。
+- **设计**：新增 `docs/zh/pptx-input.md`，选用 `python-pptx` 直接解析而非 LibreOffice/栅格化；范围限定为文本、表格、图片和 chart 元数据，复杂 SmartArt/动画不承诺像素级还原。
+- **后端**：新增 `docrestore.pipeline.render.pptx`，输出 `document.md` 与 `.document.anchored.md`；`Pipeline.process_tree()` 在 OCR/PDF 前旁路 PPTX，单 PPTX 落根、多 PPTX 分子目录，坏文件转 `PipelineResult.error`；上传、create_task、filesystem browse、server source stage 均支持 `.pptx` 并保持图片/PDF/PPTX 三类互斥。
+- **前端**：上传文件类型判断、accept MIME、互斥提示、上传预览占位卡和三语 i18n 增加 PPTX。
+- **验证**：`ruff check` 本次触碰 Python 文件通过；docrestore 环境目标 pytest `36 passed, 4 skipped, 1 warning`；前端 `npm run typecheck` 通过；`npm run lint` 0 error（保留既有 `MarkdownWysiwygEditor.tsx` Fast Refresh warning）；相关 vitest `19 passed`。
+- **视觉验证**：启动 `npm run dev -- --host 127.0.0.1 --port 3000`，Playwright 截图 `screenshots/current.png`（1440×1054）并生成 `screenshots/current.snapshot.md`；上传提示完整显示、无重叠或横向溢出。控制台 502 为未启动后端时 Vite proxy 访问 `/api/v1/*` 失败。
+- **遗留**：未跑 `bash scripts/check_quality.sh`，沿用 #5 记录的环境阻断；`scripts/screenshot.js` 仍不存在，按既有替代路径使用 Playwright 截图。
+
+## 2026-07-06 12:17 CST - #5 结构化 JSON 验收与小修
+
+- **主题**：验收用户提交的 #5 机器可读 JSON 结构化输出与对外 API 端点。
+- **结论**：主线设计与实现对齐：`build_document_json` 统一重组内容/几何/语义三层，API 端点与 `?formats=json` 复用同一构建函数，code 模式返回 `JSON_NOT_AVAILABLE` 或 zip 跳过。
+- **修复**：补两处小偏差：单行 `<table>...</table>` 解析立即闭合，避免吞掉后续段落；无几何 sidecar 时按契约省略 `layout` 字段，而不是返回 `layout: null`。新增对应回归断言。
+- **验证**：#5 针对性回归 `48 passed`；`ruff check` 触碰文件通过；前端 `npm --prefix frontend run typecheck` 通过、`lint` 0 error（保留既有 Fast Refresh warning）；`PYTHONPATH=backend /home/lyty/work/ai/env/anaconda3/envs/docrestore/bin/python -m pytest --tb=short` 全量通过：`1721 passed, 47 skipped, 1 warning`。
+- **遗留**：`bash scripts/check_quality.sh` 仍受环境阻断：整包 `mypy --strict` 先停在 numpy stub `Type statement is only supported in Python 3.12 and greater`；脚本直接调用的 `pytest` 命中旧/未同步包路径，需带 `PYTHONPATH=backend` 或修正环境后再作为统一门禁使用。
+
+## 2026-07-05 20:52 CST - #3 脱敏功能增加误识别风险提示
+
+- **主题**：在脱敏功能说明下方提示用户“可能误识别破坏文档内容”。
+- **完成**：`TaskForm` 脱敏区域新增 `taskForm.piiRiskNote` 文案；三语 i18n 同步；新增轻量 warning 样式，提示位于脱敏描述和自定义敏感词输入区之间。
+- **验证**：前端 `npm run typecheck` 通过；`npm run lint` 通过但保留既有 `MarkdownWysiwygEditor.tsx` Fast Refresh warning；沿用正在运行的 Vite dev server，用 Playwright 滚动到脱敏区域并截图验证提示未重叠、未溢出。
+- **遗留**：无。
+
+## 2026-07-05 20:47 CST - #4 API Token 服务端管理与前端 UI
+
+- **主题**：API Token 设置从“仅本地保存/清除”扩展为可管理默认 device token；环境变量 Token 仍由部署环境管理。
+- **完成**：新增受保护的 `POST /api/v1/auth/token` 与 `DELETE /api/v1/auth/token`。生成操作会轮换 device token、写入配置文件并仅本次返回新 token；删除操作会撤销当前 token、轮换服务端 token 但不返回明文，前端清除本地保存值并提示重新读取。`env` / `unknown` / `insecure` 来源不允许 UI 管理。
+- **前端**：Token 设置弹窗新增“生成新 Token / 撤销服务端 Token”操作区；未保存有效 token 时禁用服务端操作；环境变量来源展示部署管理提示；弹窗在矮视口下增加内部滚动，避免按钮和标题被裁切。
+- **验证**：`tests/api/test_auth.py` 27 passed；相关 `ruff check` 通过；前端 `npm run typecheck` 通过；`npm run lint` 通过但保留既有 `MarkdownWysiwygEditor.tsx` Fast Refresh warning；按 UI 规范启动 `npm run dev -- --host 127.0.0.1 --port 3000`，用 Playwright 打开 Token 弹窗并截图验证布局，仓库无 `scripts/screenshot.js` 可用。
+- **遗留**：未做后端真实运行实例的手工 curl 联调；下一项继续处理脱敏误识别风险提示。
+
+## 2026-07-05 14:42 CST - #2 CPU OCR 线程数自动扩展
+
+- **主题**：CPU profile 不再固定 4 线程，按逻辑 CPU 自动扩展并支持环境变量覆盖。
+- **完成**：新增 `OCRConfig.ocr_cpu_threads`，`DOCRESTORE_OCR_CPU_THREADS` 可配置线程数；`cpu` profile 默认按逻辑核数自动，封顶 16，显式配置可超过封顶；`PaddleOCREngine` 向 worker 传 `cpu_threads`，worker 用该值设置 `OMP_NUM_THREADS` / `MKL_NUM_THREADS` 和 PaddleOCR `cpu_threads`；`/api/v1/ocr/status` 返回实际 `ocr_cpu_threads`。
+- **文档**：更新 README、部署文档、OCR 文档、数据模型文档和 `scripts/start.sh --help`。
+- **验证**：`tests/test_config.py`、`tests/ocr/test_hardware_profile.py`、`tests/ocr/test_paddle_ocr.py`、`tests/scripts/test_paddle_ocr_worker.py`、`tests/api/test_ocr_endpoints.py` 共 72 passed；相关 `ruff check`、`mypy`、`bash -n scripts/start.sh`、`git diff --check` 通过。
+
+## 2026-07-05 14:22 CST - 提交 OCR 硬件自适应改动并创建 CPU 插图/图表调研 Issue
+
+- **主题**：按用户要求先提交当前 OCR 硬件自适应、CPU profile 加固、状态接口与文档测试改动，再创建后续 CPU 保留插图/图表路线调研 issue，暂不写生产代码。
+- **完成**：提交 `fffb3d5 feat(ocr): 增加硬件自适应 OCR 配置`；创建 GitHub issue #1「调研 CPU 模式保留插图和图表的 OCR 路线」，范围限定为路线 3（CPU layout/structure pipeline）与路线 4（CPU 跑 VL/VLM 文档解析）的硬件成本、性能、输出质量对比。
+- **参考**：issue 正文引用 PaddleOCR latest、PP-StructureV3、PaddleOCR-VL、推理引擎配置、多硬件使用指南。
+- **遗留**：未开始实现 CPU 保留插图/图表链路；下一步应先跑 issue 中定义的 spike 和对比报告。
+
+## 2026-07-05 11:49 CST - 修复 PaddleOCR CPU oneDNN/PIR 兼容失败
+
+- **主题**：用户实测 CPU profile 任务失败，PaddleOCR basic 抛 `(Unimplemented) ConvertPirAttribute2RuntimeAttribute not support [pir::ArrayAttribute<pir::DoubleAttribute>]`，栈位于 Paddle oneDNN executor。
+- **判断**：该错误来自 Paddle CPU / oneDNN 路径，不是旧 vLLM/GPU 链路；当前 `nvidia-smi` 仅远程桌面占 185MiB，无 ppocr-server / vLLM / OCR worker 残留。
+- **修复**：`scripts/paddle_ocr_worker.py` 在 CPU profile 下除 `device="cpu"` 外，显式设置 `enable_mkldnn=False`、`mkldnn_cache_capacity=0`、`cpu_threads`，并设置 `FLAGS_use_mkldnn=0` / `FLAGS_enable_mkldnn=0` / `FLAGS_use_onednn=0`，绕开 oneDNN/MKLDNN；CPU OCR 完成后跳过 `_clear_gpu_cache()`，避免 CPU 路径再触碰 torch/cuda。
+- **验证**：确认本机 `ppocr_client` 环境 `PaddleOCR.__init__` 支持 `**kwargs`；扩展目标回归 86 passed；相关 `ruff check` 与 `mypy` 通过。
+- **遗留**：需用户重新启动后端并重跑 CPU 任务做真实样张验证；若 PaddleOCR 版本仍在 CPU native 路径失败，需要进一步评估锁定 Paddle/PaddleOCR 版本或新增 OCR CPU 专用轻量引擎。
+
+## 2026-07-05 00:23 CST - 修正 CPU Profile 仍占 GPU 与旧包导入问题
+
+- **主题**：用户实测 `DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu` 后仍看到 vLLM / GPU 显存 9GB+，且 `/ocr/status` 返回 `UNAUTHORIZED` 未见新增字段。
+- **定位**：`UNAUTHORIZED` 是鉴权层提前拦截，需带有效 token 后才会返回 OCR status 字段；当前运行中的 uvicorn 工作目录在 `DocRestore-pro`，但同一 Python 解释器 `import docrestore` 实际落到 `/home/lyty/work/personal_projects/test/DocRestore/backend/docrestore/__init__.py`，导致 8000 端口跑的是旧 checkout。进程列表也显示 ppocr-server / worker 路径来自旧 checkout。
+- **修复**：`scripts/start.sh` 在启动后端前强制 `PYTHONPATH=$PROJECT_ROOT/backend:$PYTHONPATH`，确保 uvicorn 优先加载当前 checkout 源码；help 示例补 `DOCRESTORE_OCR_ACCELERATION_PROFILE`。
+- **CPU 加固**：`PaddleOCREngine` 在 CPU profile 下向 worker 初始化命令传 `device=cpu`；`scripts/paddle_ocr_worker.py` 初始化 basic pipeline 时显式 `PaddleOCR(device="cpu")`，不再只依赖 `CUDA_VISIBLE_DEVICES=""`。
+- **验证**：`bash -n scripts/start.sh` 通过；用当前运行后端的同一 Python 解释器验证前置 `PYTHONPATH` 后 import 到 `DocRestore-pro/backend/docrestore`；扩展目标回归 `tests/test_config.py`、`tests/ocr/test_hardware_profile.py`、`tests/ocr/test_paddle_ocr.py`、`tests/scripts/test_paddle_ocr_worker.py`、`tests/api/test_ocr_endpoints.py` 与相关 pipeline 测试共 85 passed；相关 `ruff check` 与 `mypy` 通过。
+- **遗留**：未自动杀掉当前仍在运行的旧 uvicorn / ppocr-server / worker 进程；需要用户停止旧服务后从当前仓库重新启动，或明确授权后由 Codex 清理这些进程。
+
+## 2026-07-04 23:02 CST - README 补充 OCR Profile 配置入口
+
+- **主题**：把 `DOCRESTORE_OCR_ACCELERATION_PROFILE` 的设置方式和 `/api/v1/ocr/status` 查询方式同步到根目录 `README.md`，方便部署时直接查阅。
+- **完成**：README 环境变量表新增 OCR 硬件自适应 profile；启动示例新增强制 CPU/basic OCR；OCR 引擎说明段补充 `auto/manual/gpu_server/gpu_balanced/gpu_low/cpu` 含义、重启要求和状态查询字段。
+- **验证**：人工核对 README 表格、命令块和指向 `docs/zh/deployment.md#4-ocr-引擎配置` 的锚点。
+
+## 2026-07-04 22:40 CST - 暴露当前 OCR 硬件 Profile 状态
+
+- **主题**：补齐 OCR 硬件自适应配置的可观测性，避免只能从启动日志判断当前到底命中了哪个 profile。
+- **完成**：`GET /api/v1/ocr/status` 新增返回 `ocr_acceleration_profile`、`resolved_ocr_acceleration_profile`、`ocr_acceleration_reason`、`paddle_pipeline`、`ocr_batch_size`、`gpu_memory_utilization`、`max_model_len`、`max_tokens` 和 `paddle_server_backend_config`。`EngineManager` 保存当前生效 `OCRConfig`，引擎切换后 status 反映当前配置；未初始化时返回启动默认配置。
+- **文档**：`docs/zh/backend/ocr.md` 与 `docs/zh/deployment.md` 增加通过 `/api/v1/ocr/status` 查看实际硬件 profile 的说明。
+- **验证**：`tests/api/test_ocr_endpoints.py` 与 `tests/ocr/test_hardware_profile.py` 通过；相关 `ruff check` 与 `mypy` 通过。
+
+## 2026-07-04 19:20 CST - 落地硬件感知 OCR 加速 Profile
+
+- **主题**：把 OCR 显存/CPU 调研推进为可运行配置：服务启动时按部署机器 GPU/显存自动选择 OCR 加速 profile，强 GPU 服务器放大 batch/吞吐，普通 PC 自动降级到低显存或 CPU 可跑路径。
+- **完成**：新增 `backend/docrestore/ocr/hardware_profile.py`，提供 `auto/manual/gpu_server/gpu_balanced/gpu_low/cpu` 六档 profile；`auto` 按 NVIDIA GPU 总显存、可用显存、compute capability 决策。`DOCRESTORE_OCR_ACCELERATION_PROFILE` 可强制覆盖，`manual` 保留用户显式配置。
+- **配置效果**：`gpu_server` 面向 24GB+ 服务器，batch 8、较大上下文并启用 vLLM CUDA graph；`gpu_balanced` 面向 12GB 桌面卡，batch 2、`max_model_len/max_tokens=4096`、较低 `gpu_memory_utilization` 并使用低显存 PaddleOCR-VL backend YAML；`gpu_low`/`cpu` 强制退到 `paddle-ocr/ppocr-v4` basic pipeline、batch 1，避免 VL/server 形态硬吃显存。
+- **Pipeline 行为修复**：正式 `_ocr_producer` 已消费 `OCRConfig.ocr_batch_size`，对支持 `ocr_batch()` 的引擎按 batch 预处理、推理、发布结果；之前 batch 主要只在 bench/直接调用中生效。
+- **CPU 路线**：`cpu` profile 会隐藏 CUDA、关闭 GPU monitor，并让 `EngineManager` 使用 CPU 目标，不再默认挑 GPU `0`。这是“能跑”的 fallback，不保证完整 VL 版面/公式/Markdown 结构质量。
+- **文档**：更新 `docs/zh/backend/ocr.md`、`docs/zh/deployment.md`、`docs/zh/backend/data-models.md`，记录 profile 决策、环境变量、各硬件档位、工程取舍和低硬件能力边界。
+- **验证**：硬件 profile 单测、配置默认值测试、正式 Pipeline batch 测试、相关 pipeline 回归均通过；`ruff check` 与 `mypy` 针对改动文件通过。
+- **遗留**：尚未在真实 4GB GPU 上跑峰值显存实测；Paddle worker 的 HTTP server 并发队列仍未做，当前主要通过 Pipeline batch 提升吞吐；PPT 模式仍依赖 VL 能力，低硬件强退 basic 后会牺牲版面还原质量。`tests/pipeline/test_pdf_ingest.py` 在当前环境因缺 `pypdfium2` 未能纳入回归。
+
+## 2026-07-04 18:30 CST - OCR 显存/CPU 路线调研
+
+- **主题**：摸排 OCR 模块显存占用与低硬件门槛可行性，目标评估 PaddleOCR-VL / DeepSeek-OCR-2 是否能从 9GB+ 降到 4GB 内，以及纯 CPU / llama.cpp / ktransformers 路线是否可作为生产方案。
+- **本地代码结论**：当前 OCR 通过独立 worker/conda 环境运行，`EngineManager` 保证同一时刻只有一个 OCR 引擎占 GPU；正式 Pipeline 的 `_ocr_producer` 仍逐张 `engine.ocr()`，没有走 `engine.ocr_batch()`，所以 `OCRConfig.ocr_batch_size=4` 主要影响 bench / 直接调用，不是当前正式任务显存高的根因。
+- **显存来源判断**：PaddleOCR-VL 的 ppocr-server 走 vLLM，仓库默认 `ppocr_vl_backend.yaml` 为 12GB 卡能启动而设 `enforce_eager: true` + `gpu_memory_utilization: 0.92`，会主动预留大块 KV cache；DeepSeek worker 走 BF16 vLLM，默认 `max_model_len=8192` / `max_tokens=8192` / `gpu_memory_utilization=0.75`。显存高主要来自框架预留、KV cache、视觉 token / activation、BF16 权重和完整文档解析 pipeline，而非仅参数量。
+- **事实纠正**：PaddleOCR-VL-1.6 约 1.0B params；DeepSeek-OCR-2 Hugging Face 卡片显示 3B params / BF16，不是 0.9B。两者不能只按 0.9B 文本模型估算显存。
+- **本机状态**：RTX 4070 SUPER 12GB 当前仅远程桌面占约 185MiB，无 ppocr-server / vLLM / OCR worker 残留；历史 9GB+ 不是脏进程导致。
+- **可落地优化方向**：新增服务端低显存预设（非前端任意覆盖）更合适：DeepSeek 方向先试 `max_model_len=4096/2048`、`max_tokens=2048/1024`、`gpu_memory_utilization=0.35~0.5`、`vllm_disable_mm_preprocessor_cache=True`、`vllm_swap_space_gb=0`、`ocr_batch_size=1`、必要时降 `max_crops/base_size/crop_size`；PaddleOCR-VL 方向新增 backend YAML（低 `gpu_memory_utilization`，可评估 `kv_cache_memory_bytes`）并接受吞吐下降。4GB 内运行完整 VL pipeline 预计风险很高，需以实测为准。
+- **CPU/替代引擎判断**：PaddleOCR 官方文档列出 x64 CPU 可走 PaddlePaddle 手动安装，适合作为慢速 fallback；DeepSeek 官方示例仍以 CUDA + BF16/flash-attn/vLLM 为主。llama.cpp 已支持多模态和若干预量化视觉模型，PaddleOCR-VL / DeepSeek-OCR 相关 OCR 模型仍需按特定 prompt/input 结构验证，适合作为新引擎 spike；ktransformers 当前更偏 CPU-GPU 异构 LLM/MoE 推理，未见对本项目这两类 OCR VLM 的直接生产路径，暂不应作为首选。
+- **遗留**：未改默认运行配置；若要落地低显存/CPU 模式，建议先更新 `docs/zh/backend/ocr.md`/`deployment.md` 设计，再实现服务端 profile 字段或环境变量，最后用 `scripts/bench_ocr.py` 加低显存 preset 跑 PaddleOCR-VL / DeepSeek 各 1-3 张图的 init、峰值显存、单页耗时、输出质量对比。
+
 ## 2026-07-03 - README 中英双语对齐代码现状
 
 - **主题**：README 正文最后一次内容更新停在 2026-05-26，其后 Epic A（PDF 输入）/ PPT 模式 / Epic D（多格式导出）/ Epic E（bbox 高亮·版面全览·放大镜）/ 默认鉴权 / v1.0.0 均未反映。按代码现状同步 `README.md` + `README.en.md`（双语 1:1）。
@@ -35,7 +206,7 @@
 - **确证并修复（CONFIRMED）**：
   - **放大预览裂图**：`SourceImageList` lightbox onClick 改传原图 `src`（原传 `displaySrc` 处理图 URL，404 回退只改 `<img>.src` 不改闭包 → 点开全屏裂图；全屏无 bbox 叠框本就该用原图）。
   - **i18n 插值被 `$` 吃字**：`t()` 用 `String.prototype.replaceAll(pattern, 字符串)` 会把值里 `$&`/`$'`/`` $` ``/`$<name>` 当替换模式解释（OCR 文件名含 `$` 序列时降级警告文案 garble）。抽 `config.interpolate` 改**函数式替换**（按字面插入）一处根治全项目 `t()` 插值 + 补 `tests/i18n/interpolate.test.ts` 锁定。
-  - **log_redaction「零分配快路径」写反**：`"token=" in item or "token=" in item.lower()` 对无 token 的公共日志行第一个 `in` 恒 False → 仍走 `.lower()`、还多一次 `in`（脱敏仍正确、但注释误导且略慢）。退回 `"token=" in item.lower()`。
+  - **log_redaction「零分配快路径」写反**：`"token=" in item or "token=" in item.lower()` 对无 token 的公共日志行第一个 `in` 恒 False → 仍走 `.lower()`、还多一次 `in`（脱敏仍正确、但注释误导且略慢）。退回 `"token=" in item.lower()`。<!-- pragma: allowlist secret -->
   - **`/auth/info` 给 `unknown` 来源发错 token 路径**：`unknown`（注入式，token 非取自设备文件）不再回传 `token_file`（原前端引导 `cat` 到空/过期文件）。
 - **安全 + 正确性修复（PLAUSIBLE）**：
   - **`/auth/info` 免鉴权泄露 device_token 绝对路径**（含 OS 用户名/home 布局）：新增 `_is_loopback_client`，**仅来源确为 device_file 且请求来自本机回环**才回传路径；远程/LAN 客户端拿 `None`（token 本由部署者带外下发）。补 2 个测试（远程客户端 + unknown 来源均 → None）。
@@ -3088,3 +3259,46 @@ vitest 247 passed、tsc+eslint 绿）。**未提交**（待用户「提交」）
   （全项目 `tsc -b` 才报）；测试 null 用豁免注释具名常量 `NO_SRC`。
 
 **遗留**：本批未提交；#2 的 `\[...\]`/`\(...\)` 两种 LaTeX 定界符同源暴露未一并补（小步起见，待定）。
+
+---
+
+## 2026-07-06 #5 机器可读 JSON 结构化输出 + 对外 API 端点（对抗式审查后收口）
+
+**主题**：#5 落地——三层重组（内容 `document.md` ⊕ 几何 sidecar ⊕ 语义 `.doc_meta.json`）产出
+超集 JSON；新增对外 `/api/v1` 只读端点供外部机器消费；`?formats=json` 进导出注册表打包下载。
+设计见 `docs/zh/json-export.md`，端点见 `docs/zh/backend/api.md §3.3`。
+
+**新增/改动**：`output/block_geo_match.py`（逐字移植前端 `blockMatch.ts` 模糊匹配）、
+`output/doc_meta_sidecar.py`（`.doc_meta.json` 语义 sidecar）、`output/exporters/json_exporter.py`
+（`build_document_json` 三层重组 + `JsonExporter` 注册）、`pipeline.py`（收尾落 `.doc_meta.json`）、
+`api/routes.py`（`/result.json` + `/results/{i}/result.json` + zip 跳过 code）、`api/errors.py`
+（`JSON_NOT_AVAILABLE`）、三语 i18n。测：block_geo_match 13 / doc_meta 9+2 / json_exporter 8 /
+endpoint 9 / zip 4。
+
+**三项锁定决策**：精简 sidecar + 构建时重组（非预烘焙 JSON）；code 模式不产 JSON（只出源码）；
+`?detail=content|full` 开关（content 省 layout + 块级 geometry）。**诚实边界**（用户确认近似路径）：
+图片 `image_ref` 精确、源页锚点精确、页内 bbox 模糊带 score/`null`。`redaction_summary` v1 诚实留空
+（管线 `redaction_records` 恒空，待独立增量接入）。
+
+**对抗式审查（18 agent workflow：6 维 finder × 逐条 refute-verify）**：12 findings → **7 confirmed 全修**：
+- **[高] F3** `_parse_blocks` 串页：marker 行先进页再冲刷 → 上一页尾段错记新页。修：**页切换前按旧页
+  先冲刷挂起段落**（`dedup` 逐页 marker+body 无空行相接，是每个多页文档的必现路径）。
+- **[中] F4** 围栏/表格内跨页锚点泄漏进 `blocks[].text/html` 且块后正文继承旧页。修：`_clean_inner_line`
+  剥内联锚点 + 追踪末尾页，块归起始页、末尾页续用。
+- **[中] F2** `pdf_pages_missing` warning 在 sidecar 首次落盘后才追加 → JSON 漏缺页降级信号、与 DB 分叉。
+  修：`_apply_pdf_missing_warnings` 返回变更结果，`process_tree` 收尾 `_rewrite_doc_meta_for_pdf` 重写。
+- **[中] F7** 索引端点 `not result.markdown` 短路把 code 模式误报 `TASK_RESULT_NOT_READY`。修：改
+  `if result.error:`，交由 `build_document_json` 抛 `JSON_NOT_AVAILABLE`，与直取端点一致。
+- **[中] F0** `page_only` 方法/局部 geometry 未进 §5 契约。修文档：method 闭集 `image_ref|text_fuzzy|
+  page_only`，明确“页精确 bbox 落空”形态，删从未产出的 `none`。
+- **[低] F8** 越界复用 `TASK_RESULT_NOT_READY`（400 与 404 同码）。修：新增
+  `TASK_RESULT_INDEX_OUT_OF_RANGE` + 三语 i18n。
+- **[低] F1** `html_table` 用 `html` 键无 `text`，未进契约。修文档：§5 记 `html` 为表格专有字段。
+- **5 findings 判伪**（保留）：F5 layout 透传 PII（dedup 只删精确重叠行、词表覆盖 raw，无泄漏）、
+  F10 短标题子串误配满分（真实 bbox 落在正确页，属已披露近似）、F11/F6/F9 均经溯源反驳。
+
+**门禁**：ruff/typos/前端 typecheck+lint（0 error）全绿；`pytest` **1720 passed / 47 skipped**（+7 新回归测）。
+mypy 逐文件 hook 全绿；整包 mypy 被 numpy stub 环境问题阻断（与本改动无关，见下"已知坑点"）。
+
+**遗留/待接入**：`redaction_summary` 待管线累加 redactor 计数；页内 bbox「几何级精确」可镜像代码模式
+`build_refined_line_map`（拆为 #5 后独立增量）。本批未提交，待用户「提交」。

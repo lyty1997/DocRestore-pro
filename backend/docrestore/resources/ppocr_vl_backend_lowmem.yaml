@@ -1,0 +1,8 @@
+# PaddleOCR-VL 低显存 profile（由硬件自适应 OCR 配置选择）。
+# 目标是普通 8-12GB 桌面卡尽量能启动；代价是吞吐下降、可用 KV cache 变小。
+enforce_eager: true
+gpu_memory_utilization: 0.55
+max_model_len: 4096
+swap_space: 0
+disable_mm_preprocessor_cache: true
+disable_log_stats: true

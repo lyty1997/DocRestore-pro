@@ -34,28 +34,39 @@ async function expandAll(user: ReturnType<typeof userEvent.setup>): Promise<void
   await user.click(screen.getByText(zhCN["uploadPreview.ungrouped"]));
 }
 
-describe("UploadPreviewPanel PDF 占位", () => {
+describe("UploadPreviewPanel 文档占位", () => {
   it("PDF 文件渲染占位卡（无 img，链接在新标签页打开）", async () => {
     const user = userEvent.setup();
     renderPanel([item("doc.pdf", "f1")]);
     await expandAll(user);
 
-    // PDF 占位是链接，title 为 i18n 文案，且带 PDF 角标
     const link = screen.getByTitle(zhCN["uploadPreview.pdfDocument"]);
     expect(link.tagName).toBe("A");
     expect(link.getAttribute("target")).toBe("_blank");
     expect(screen.getByText("PDF")).toBeTruthy();
-    // PDF 卡不应渲染 <img>
+    expect(screen.queryByRole("img")).toBeNull();
+  });
+
+  it("PPTX 文件渲染占位卡（无 img，链接在新标签页打开）", async () => {
+    const user = userEvent.setup();
+    renderPanel([item("slides.pptx", "f2")]);
+    await expandAll(user);
+
+    const link = screen.getByTitle(zhCN["uploadPreview.pptxDocument"]);
+    expect(link.tagName).toBe("A");
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(screen.getByText("PPTX")).toBeTruthy();
     expect(screen.queryByRole("img")).toBeNull();
   });
 
   it("图片文件仍渲染 <img>（alt = 文件名）", async () => {
     const user = userEvent.setup();
-    renderPanel([item("photo.jpg", "f2")]);
+    renderPanel([item("photo.jpg", "f3")]);
     await expandAll(user);
 
     const img = screen.getByAltText("photo.jpg");
     expect(img.tagName).toBe("IMG");
     expect(screen.queryByTitle(zhCN["uploadPreview.pdfDocument"])).toBeNull();
+    expect(screen.queryByTitle(zhCN["uploadPreview.pptxDocument"])).toBeNull();
   });
 });

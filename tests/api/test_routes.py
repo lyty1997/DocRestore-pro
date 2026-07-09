@@ -256,13 +256,14 @@ class TestFilesystemBrowse:
         assert by_name["empty"]["image_count"] == 0
 
     @pytest.mark.asyncio
-    async def test_browse_dirs_include_files_lists_pdf(
+    async def test_browse_dirs_include_files_lists_documents(
         self,
         api_client: AsyncClient,
         tmp_path: Path,
     ) -> None:
-        """include_files=true 时 PDF 文件也被列出（与本地上传同口径）。"""
+        """include_files=true 时 PDF/PPTX 文件也被列出（与本地上传同口径）。"""
         (tmp_path / "doc.pdf").write_bytes(b"%PDF-1.4")
+        (tmp_path / "deck.pptx").write_bytes(b"pptx")
         (tmp_path / "photo.jpg").write_bytes(b"jpegdata")
         (tmp_path / "note.txt").write_bytes(b"skip")
 
@@ -274,8 +275,10 @@ class TestFilesystemBrowse:
         by_name = {e["name"]: e for e in resp.json()["entries"]}
         assert "doc.pdf" in by_name
         assert by_name["doc.pdf"]["is_dir"] is False
+        assert "deck.pptx" in by_name
+        assert by_name["deck.pptx"]["is_dir"] is False
         assert "photo.jpg" in by_name
-        # 非图片 / 非 PDF 仍被过滤
+        # 非图片 / 非 PDF / 非 PPTX 仍被过滤
         assert "note.txt" not in by_name
 
 
@@ -395,12 +398,32 @@ class TestStageServerSource:
         assert linked.resolve() == src.resolve()  # noqa: ASYNC240
 
     @pytest.mark.asyncio
+    async def test_stage_accepts_single_pptx(
+        self,
+        api_client: AsyncClient,
+        tmp_path: Path,
+    ) -> None:
+        """合法单个 PPTX → stage 成功，符号链接指向源 PPTX。"""
+        src = tmp_path / "slides.pptx"
+        src.write_bytes(b"pptx")
+
+        resp = await api_client.post(
+            "/api/v1/sources/server",
+            json={"paths": [str(src)]},
+        )
+        assert resp.status_code == 200
+        image_dir = Path(resp.json()["image_dir"])
+        linked = image_dir / "slides.pptx"
+        assert linked.is_symlink()  # noqa: ASYNC240
+        assert linked.resolve() == src.resolve()  # noqa: ASYNC240
+
+    @pytest.mark.asyncio
     async def test_stage_rejects_mixed_image_and_pdf(
         self,
         api_client: AsyncClient,
         tmp_path: Path,
     ) -> None:
-        """图片 + PDF 混选 → 400（全图片 xor 全 PDF 互斥，闸一/闸二对称）。"""
+        """图片 + PDF 混选 → 400（三类输入互斥，闸一/闸二对称）。"""
         img = tmp_path / "a.jpg"
         pdf = tmp_path / "b.pdf"
         img.write_bytes(b"jpeg")
@@ -409,6 +432,24 @@ class TestStageServerSource:
         resp = await api_client.post(
             "/api/v1/sources/server",
             json={"paths": [str(img), str(pdf)]},
+        )
+        assert resp.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_stage_rejects_mixed_pdf_and_pptx(
+        self,
+        api_client: AsyncClient,
+        tmp_path: Path,
+    ) -> None:
+        """PDF + PPTX 混选 → 400（三类输入互斥）。"""
+        pdf = tmp_path / "a.pdf"
+        pptx = tmp_path / "b.pptx"
+        pdf.write_bytes(b"%PDF-1.4")
+        pptx.write_bytes(b"pptx")
+
+        resp = await api_client.post(
+            "/api/v1/sources/server",
+            json={"paths": [str(pdf), str(pptx)]},
         )
         assert resp.status_code == 400
 

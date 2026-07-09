@@ -56,6 +56,10 @@ from docrestore.ocr.engine_manager import (
     EngineManager,
     cleanup_stale_ppocr_servers,
 )
+from docrestore.ocr.hardware_profile import (
+    OCRAccelerationProfileError,
+    apply_ocr_acceleration_profile,
+)
 from docrestore.persistence.database import TaskDatabase
 from docrestore.pipeline.config import PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
@@ -144,6 +148,41 @@ def _auto_configure_deepseek(config: PipelineConfig) -> None:
             logger.info("自动检测 DeepSeek python: %s", detected)
 
 
+def _auto_configure_ocr_acceleration(config: PipelineConfig) -> None:
+    """按部署机器硬件选择 OCR 加速 profile。"""
+    env_profile = os.environ.get("DOCRESTORE_OCR_ACCELERATION_PROFILE", "").strip()
+    update: dict[str, object] = {}
+    if env_profile:
+        update["ocr_acceleration_profile"] = env_profile
+
+    env_cpu_threads = os.environ.get("DOCRESTORE_OCR_CPU_THREADS", "").strip()
+    if env_cpu_threads:
+        try:
+            cpu_threads = int(env_cpu_threads)
+        except ValueError:
+            logger.warning(
+                "DOCRESTORE_OCR_CPU_THREADS 非法，忽略: %s",
+                env_cpu_threads,
+            )
+        else:
+            if cpu_threads < 0:
+                logger.warning(
+                    "DOCRESTORE_OCR_CPU_THREADS 必须 >= 0，忽略: %s",
+                    env_cpu_threads,
+                )
+            else:
+                update["ocr_cpu_threads"] = cpu_threads
+
+    if update:
+        config.ocr = config.ocr.model_copy(update=update)
+    try:
+        tuned, _decision = apply_ocr_acceleration_profile(config.ocr)
+    except OCRAccelerationProfileError as exc:
+        logger.warning("OCR 加速 profile 配置无效，保留原配置: %s", exc)
+        return
+    config.ocr = tuned
+
+
 def _auto_configure_llm(config: PipelineConfig) -> None:
     """从环境变量自动填充 LLM 配置。
 
@@ -215,6 +254,7 @@ def create_app(  # noqa: C901
 
     _auto_configure_paddle(config)
     _auto_configure_deepseek(config)
+    _auto_configure_ocr_acceleration(config)
     _auto_configure_llm(config)
     # 鉴权 fail-closed：显式 token / insecure 逃生口 / 默认自动生成持久 token
     configure_auth_from_env()

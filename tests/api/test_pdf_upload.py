@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Epic A A1-③：PDF 上传放行 + 全图片 xor 全 PDF 互斥双闸。
-
-- 闸一（upload_files）：同一会话混传图片 + PDF → 异类进 failed
-- 闸二（create_task）：image_dir 同时含 PDF 与图片 → 400（兜底绕过上传层的直传）
-"""
+"""结构化文档上传放行 + 图片 / PDF / PPTX 三类互斥双闸。"""
 
 from __future__ import annotations
 
@@ -29,11 +25,16 @@ from docrestore.api.routes import _has_mixed_input
 
 
 def test_has_mixed_input(tmp_path: Path) -> None:
-    """兜底闸判定：仅 PDF/仅图片不算混合；同时含 PDF 与图片（含子目录）才算。"""
+    """兜底闸判定：单类输入不算混合；跨类输入才算混合。"""
     pure_pdf = tmp_path / "pdf"
     pure_pdf.mkdir()
     (pure_pdf / "a.pdf").write_bytes(b"x")
     assert _has_mixed_input(str(pure_pdf)) is False
+
+    pure_pptx = tmp_path / "pptx"
+    pure_pptx.mkdir()
+    (pure_pptx / "a.pptx").write_bytes(b"x")
+    assert _has_mixed_input(str(pure_pptx)) is False
 
     pure_img = tmp_path / "img"
     pure_img.mkdir()
@@ -46,9 +47,15 @@ def test_has_mixed_input(tmp_path: Path) -> None:
     (mixed_root / "b.jpg").write_bytes(b"x")
     assert _has_mixed_input(str(mixed_root)) is True
 
+    mixed_docs = tmp_path / "mix_docs"
+    mixed_docs.mkdir()
+    (mixed_docs / "a.pdf").write_bytes(b"x")
+    (mixed_docs / "b.pptx").write_bytes(b"x")
+    assert _has_mixed_input(str(mixed_docs)) is True
+
     mixed_sub = tmp_path / "mix_sub"
     mixed_sub.mkdir()
-    (mixed_sub / "a.pdf").write_bytes(b"x")
+    (mixed_sub / "a.pptx").write_bytes(b"x")
     sub = mixed_sub / "sub"
     sub.mkdir()
     (sub / "c.png").write_bytes(b"x")
@@ -58,11 +65,13 @@ def test_has_mixed_input(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_pdf_extension_in_allowed(api_client: AsyncClient) -> None:
-    """新建上传会话的 allowed_extensions 透出 .pdf。"""
+async def test_document_extensions_in_allowed(api_client: AsyncClient) -> None:
+    """新建上传会话的 allowed_extensions 透出 .pdf 和 .pptx。"""
     resp = await api_client.post("/api/v1/uploads")
     assert resp.status_code == 200
-    assert ".pdf" in resp.json()["allowed_extensions"]
+    allowed = resp.json()["allowed_extensions"]
+    assert ".pdf" in allowed
+    assert ".pptx" in allowed
 
 
 @pytest.mark.asyncio
@@ -70,6 +79,27 @@ async def test_upload_pdf_accepted(api_client: AsyncClient) -> None:
     """单独上传 PDF 被放行（不进 failed）。"""
     sid = (await api_client.post("/api/v1/uploads")).json()["session_id"]
     files = [("files", ("doc.pdf", b"%PDF-1.4 fake", "application/pdf"))]
+    up = await api_client.post(f"/api/v1/uploads/{sid}/files", files=files)
+    assert up.status_code == 200
+    body = up.json()
+    assert body["total_uploaded"] == 1
+    assert body["failed"] == []
+
+
+@pytest.mark.asyncio
+async def test_upload_pptx_accepted(api_client: AsyncClient) -> None:
+    """单独上传 PPTX 被放行（不进 failed）。"""
+    sid = (await api_client.post("/api/v1/uploads")).json()["session_id"]
+    files = [
+        (
+            "files",
+            (
+                "deck.pptx",
+                b"pptx fake",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ),
+        ),
+    ]
     up = await api_client.post(f"/api/v1/uploads/{sid}/files", files=files)
     assert up.status_code == 200
     body = up.json()
@@ -88,8 +118,32 @@ async def test_mixed_upload_rejected_gate_one(api_client: AsyncClient) -> None:
     up = await api_client.post(f"/api/v1/uploads/{sid}/files", files=files)
     assert up.status_code == 200
     body = up.json()
-    assert body["total_uploaded"] == 1  # 仅 jpg 入库
-    assert "b.pdf" in body["failed"]  # pdf 异类被拒
+    assert body["total_uploaded"] == 1
+    assert "b.pdf" in body["failed"]
+
+
+@pytest.mark.asyncio
+async def test_mixed_pptx_upload_rejected_gate_one(
+    api_client: AsyncClient,
+) -> None:
+    """同一会话混传 pptx + pdf → 第二个异类进 failed（闸一）。"""
+    sid = (await api_client.post("/api/v1/uploads")).json()["session_id"]
+    files = [
+        (
+            "files",
+            (
+                "deck.pptx",
+                b"pptx fake",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ),
+        ),
+        ("files", ("b.pdf", b"%PDF-1.4 fake", "application/pdf")),
+    ]
+    up = await api_client.post(f"/api/v1/uploads/{sid}/files", files=files)
+    assert up.status_code == 200
+    body = up.json()
+    assert body["total_uploaded"] == 1
+    assert "b.pdf" in body["failed"]
 
 
 @pytest.mark.asyncio
@@ -108,6 +162,21 @@ async def test_create_task_mixed_dir_rejected_gate_two(
 
 
 @pytest.mark.asyncio
+async def test_create_task_mixed_pptx_dir_rejected_gate_two(
+    api_client: AsyncClient, tmp_path: Path,
+) -> None:
+    """直传含 PDF + PPTX 的 image_dir → 400（闸二兜底）。"""
+    mixed = tmp_path / "mixed_docs"
+    mixed.mkdir()
+    (mixed / "a.pdf").write_bytes(b"x")
+    (mixed / "b.pptx").write_bytes(b"x")
+    create = await api_client.post(
+        "/api/v1/tasks", json={"image_dir": str(mixed)},
+    )
+    assert create.status_code == 400
+
+
+@pytest.mark.asyncio
 async def test_create_task_pure_pdf_dir_ok(
     api_client: AsyncClient, tmp_path: Path,
 ) -> None:
@@ -117,5 +186,19 @@ async def test_create_task_pure_pdf_dir_ok(
     (pdfs / "a.pdf").write_bytes(b"x")
     create = await api_client.post(
         "/api/v1/tasks", json={"image_dir": str(pdfs)},
+    )
+    assert create.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_create_task_pure_pptx_dir_ok(
+    api_client: AsyncClient, tmp_path: Path,
+) -> None:
+    """纯 PPTX 目录 → 闸二放行，任务可创建。"""
+    pptxs = tmp_path / "pptxs"
+    pptxs.mkdir()
+    (pptxs / "a.pptx").write_bytes(b"x")
+    create = await api_client.post(
+        "/api/v1/tasks", json={"image_dir": str(pptxs)},
     )
     assert create.status_code == 200

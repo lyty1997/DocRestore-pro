@@ -37,6 +37,16 @@ from pathlib import Path
 os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
 
 
+def _resolve_cpu_threads(requested_threads: int) -> int:
+    """解析 worker CPU 线程数；主进程未传时兜底按逻辑核数自动。"""
+    if requested_threads > 0:
+        return requested_threads
+    detected = os.cpu_count()
+    if detected is None or detected < 1:
+        return 4
+    return min(detected, 16)
+
+
 def _send(data: dict[str, object], *, seq: object = None) -> None:
     """向 stdout 写一行 JSON；seq 非空时注入 `seq` 字段以便主进程对齐响应。"""
     if seq is not None and "seq" not in data:
@@ -61,6 +71,7 @@ class Worker:
         from typing import Any
 
         self._pipeline: Any = None
+        self._device = ""
 
     def handle_initialize(
         self,
@@ -68,6 +79,8 @@ class Worker:
         server_model_name: str = "",
         pipeline: str = "vl",
         pipeline_version: str = "v1.6",
+        device: str = "",
+        cpu_threads: int = 0,
     ) -> dict[str, object]:
         """初始化 PaddleOCR pipeline。
 
@@ -78,22 +91,46 @@ class Worker:
                 （PP-OCRv5 行级 bbox，IDE 代码场景）
             pipeline_version: PaddleOCR-VL 版本（``v1`` / ``v1.5`` / ``v1.6``，
                 仅 vl pipeline 生效）；VL-1.5 已废弃，默认 ``v1.6``
+            device: PaddleOCR 设备选择；CPU profile 传入 ``cpu``，避免 Paddle
+                自动探测并占用 GPU。
+            cpu_threads: CPU profile 下 PaddleOCR 使用的线程数；0 时 worker 兜底
+                按逻辑核数自动。
         """
         try:
             self._pipeline_kind = pipeline
+            self._device = device
+            if device == "cpu":
+                os.environ["CUDA_VISIBLE_DEVICES"] = ""
+                # CPU profile 目标是稳定可跑，禁用 oneDNN/MKLDNN。部分
+                # Paddle 版本在 oneDNN executor 中会触发 PIR attribute 转换错误。
+                os.environ["FLAGS_use_mkldnn"] = "0"
+                os.environ["FLAGS_enable_mkldnn"] = "0"
+                thread_count = _resolve_cpu_threads(cpu_threads)
+                os.environ["FLAGS_use_onednn"] = "0"
+                os.environ["OMP_NUM_THREADS"] = str(thread_count)
+                os.environ["MKL_NUM_THREADS"] = str(thread_count)
             if pipeline == "basic":
                 # PP-OCRv5 基础 pipeline：DBNet text_det + CRNN text_rec
                 # 输出行级 rec_boxes + texts + scores（填充 PageOCR.text_lines）
                 # 不需要 vllm-server。参数借鉴 MinerU 的调优值。
                 from paddleocr import PaddleOCR
 
-                self._pipeline = PaddleOCR(
-                    use_doc_orientation_classify=False,
-                    use_doc_unwarping=False,
-                    use_textline_orientation=False,
-                    text_det_box_thresh=0.3,
-                    text_det_unclip_ratio=1.8,
-                )
+                ocr_kwargs: dict[str, object] = {
+                    "use_doc_orientation_classify": False,
+                    "use_doc_unwarping": False,
+                    "use_textline_orientation": False,
+                    "text_det_box_thresh": 0.3,
+                    "text_det_unclip_ratio": 1.8,
+                }
+                if device:
+                    ocr_kwargs["device"] = device
+                if device == "cpu":
+                    ocr_kwargs.update({
+                        "enable_mkldnn": False,
+                        "mkldnn_cache_capacity": 0,
+                        "cpu_threads": int(os.environ["OMP_NUM_THREADS"]),
+                    })
+                self._pipeline = PaddleOCR(**ocr_kwargs)
                 print(
                     "PaddleOCR(basic) 初始化完成",
                     file=sys.stderr,
@@ -223,8 +260,9 @@ class Worker:
             # 获取图片尺寸
             image_size = self._get_image_size(img_path)
 
-            # 清理 GPU 显存（防止 KV cache 累积）
-            self._clear_gpu_cache()
+            # CPU profile 不触碰 torch/cuda；GPU/VL 路径才清理 CUDA cache。
+            if self._device != "cpu":
+                self._clear_gpu_cache()
 
             return {
                 "ok": True,
@@ -611,6 +649,12 @@ def main() -> None:
                 pipeline=str(request.get("pipeline", "vl")),
                 pipeline_version=str(
                     request.get("pipeline_version", "v1.6")
+                ),
+                device=str(request.get("device", "")),
+                cpu_threads=(
+                    int(request.get("cpu_threads", 0))
+                    if isinstance(request.get("cpu_threads", 0), (int, float))
+                    else 0
                 ),
             ), seq=seq)
         elif cmd == "ocr":

@@ -20,10 +20,28 @@ from docrestore.pipeline.render.pdf import (
     render_pdf_to_dir,
     safe_pdf_stem,
 )
+from docrestore.pipeline.render.pptx import (
+    PptxIngestResult,
+    PptxIngestUnavailable,
+    pptx_to_markdown,
+    safe_pptx_stem,
+)
+from docrestore.pipeline.render.pptx_slides import (
+    PptxSlideRenderUnavailable,
+    render_pptx_to_dir,
+    soffice_available,
+)
 
 __all__ = [
     "PdfRenderResult",
     "is_pdf_rendered_dir",
     "render_pdf_to_dir",
     "safe_pdf_stem",
+    "PptxIngestResult",
+    "PptxIngestUnavailable",
+    "pptx_to_markdown",
+    "safe_pptx_stem",
+    "PptxSlideRenderUnavailable",
+    "render_pptx_to_dir",
+    "soffice_available",
 ]

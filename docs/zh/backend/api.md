@@ -284,6 +284,8 @@ class GPUListResponse(BaseModel):
 | `GET` | `/tasks/{id}` | 查询任务状态 |
 | `GET` | `/tasks/{id}/result` | 单文档结果（多文档时返回首项） |
 | `GET` | `/tasks/{id}/results` | 多文档结果列表（`TaskResultsResponse`） |
+| `GET` | `/tasks/{id}/result.json?detail=full\|content` | 首个子文档机器可读结构化 JSON（#5，对外对接） |
+| `GET` | `/tasks/{id}/results/{result_index}/result.json?detail=` | 按索引取子文档结构化 JSON（多文档） |
 | `PUT` | `/tasks/{id}/results/{result_index}` | 更新指定子文档 Markdown（按索引定位，人工精修） |
 | `GET` | `/tasks/{id}/assets/{asset_path:path}` | 受限资源访问（白名单 + 路径穿越防护） |
 | `GET` | `/tasks/{id}/files-index` | 读取代码模式 `files-index.json`；非代码模式或未完成返回 404 |
@@ -400,6 +402,16 @@ class GPUListResponse(BaseModel):
 #### GET /api/v1/tasks/{task_id}/results — 多文档结果列表
 
 返回 `TaskResultsResponse`，`results` 中每项对应一个子文档（单文档任务长度为 1，`doc_title` / `doc_dir` 可能为空）。
+
+#### GET /api/v1/tasks/{task_id}/result.json — 机器可读结构化 JSON（#5）
+
+对外对接端点：把最终产物重组为一份超集 JSON（内容 ⊕ 几何 ⊕ 语义），供外部机器消费。设计与契约见 `docs/zh/json-export.md`。
+
+- 覆盖**文档 / PPT** 模式；**代码模式不产 JSON**（交付源码文件）→ `404 JSON_NOT_AVAILABLE`。
+- `result.json` 镜像 `/result`（首个子文档）；`results/{result_index}/result.json` 按索引取（多文档）。
+- `?detail=full`（默认）返回超集；`?detail=content` 省 `layout` + 块级 `geometry`（DB/Agent 轻量体）。非法 `detail` → 422。
+- 响应 `application/json`，`build_document_json` 实时构建（offload 线程池），继承主 router 的 `require_auth` 鉴权（配合 API Token）。
+- 顶层稳定字段：`mode` / `document.{title,markdown,blocks[]}` / `pages` / `assets` / `warnings` / `gaps` / `redaction_summary`（+ `full` 时 `layout`）。块 `geometry` 带 `match.{method,score}`，图片 `image_ref` 精确、源页精确、页内 bbox 近似不命中给 `null`（诚实透出，见 json-export.md §6.1）。
 
 #### PUT /api/v1/tasks/{task_id}/results/{result_index} — 人工精修保存
 

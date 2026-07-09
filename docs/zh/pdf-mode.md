@@ -13,8 +13,9 @@ DocRestore 当前只接受文档屏摄照片（jpg/png/...）。Epic A 让用户
 
 - 一批输入**要么全是图片，要么全是 PDF**，不做混合批。
 - **一个 PDF = 一篇文档 = 一个 `PipelineResult`**；不做 PDF 内章节自动拆分。
-- 维持 **PaddleOCR-VL** 为唯一 OCR 引擎，**不引入 MinerU**（见
-  [benchmark 结论](../../output/bench/quality/report.md)：MinerU 公式增量狭窄、屏摄场景更差、~20× 慢）。
+- 维持 **PaddleOCR-VL** 为唯一 OCR 引擎，**不引入 MinerU**（结论见
+  `progress.md` 2026-06-17「Epic A（PDF 输入）设计定稿」条目：MinerU 公式增量狭窄、屏摄场景更差、
+  ~20× 慢；原始 benchmark 报告 `output/bench/quality/report.md` 是本地生成产物，未入库）。
 - PDF 是**输入源维度**，正交于文档/代码/PPT 三种**精修模式**——渲染出页图后仍可走任一模式，
   **不引入第四个互斥模式**。
 

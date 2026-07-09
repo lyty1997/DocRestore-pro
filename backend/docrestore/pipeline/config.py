@@ -126,6 +126,17 @@ class OCRConfig(BaseModel):
     # 显式传入如 "0"/"1" 时以配置为准。
     gpu_id: str | None = None
 
+    # === 硬件感知 OCR 加速 profile ===
+    # auto: 启动时按 GPU/CPU 能力自动调参；manual: 完全保留显式配置。
+    # gpu_server / gpu_balanced / gpu_low / cpu 可由服务端环境变量强制指定。
+    ocr_acceleration_profile: Literal[
+        "auto", "manual", "gpu_server", "gpu_balanced", "gpu_low", "cpu"
+    ] = "auto"
+    resolved_ocr_acceleration_profile: str = ""
+    ocr_acceleration_reason: str = ""
+    # CPU profile 下 PaddleOCR basic 的 CPU 线程数；0 表示按逻辑核数自动。
+    ocr_cpu_threads: int = 0
+
     # === 两引擎共有的 vLLM 优化参数 ===
     # DeepSeek 进程内直接透传到 AsyncEngineArgs；
     # PaddleOCR 通过 scripts/bench_ocr.py 生成的 backend_config YAML 注入

@@ -117,6 +117,7 @@ function resolveSourceImages(
       out.push({
         name: imageName,
         pageKey: basename(imageName),
+        kind: "image",
         sourcePage,
       });
     }
@@ -520,7 +521,7 @@ export function CodeViewer({
       const node = event.target;
       if (!(node instanceof globalThis.HTMLElement)) return;
       const lineEl = node.closest<HTMLElement>("[data-line]");
-      const raw = lineEl?.dataset.line;
+      const raw = lineEl?.dataset["line"];
       if (raw === undefined) return;
       const lineNo = Number.parseInt(raw, 10);
       if (Number.isNaN(lineNo)) return;

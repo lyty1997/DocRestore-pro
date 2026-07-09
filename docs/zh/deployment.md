@@ -147,6 +147,8 @@ bash scripts/start.sh frontend  # 前端页面：http://localhost:5173
 | `PPOCR_GPU_ID` | 空（自动） | PaddleOCR server 使用的 GPU；留空时由 `gpu_detect.pick_best_gpu` 自动推荐 |
 | `PPOCR_PORT` | `8119` | PaddleOCR server 端口 |
 | `PPOCR_MODEL` | `PaddleOCR-VL-1.6-0.9B` | PaddleOCR 模型名 |
+| `DOCRESTORE_OCR_ACCELERATION_PROFILE` | `auto` | OCR 硬件自适应 profile：`auto`/`manual`/`gpu_server`/`gpu_balanced`/`gpu_low`/`cpu` |
+| `DOCRESTORE_OCR_CPU_THREADS` | `0` | CPU profile 下 PaddleOCR basic 线程数；`0` 表示按逻辑核数自动（默认最多 16），可显式设更高 |
 
 ### 3.2 PaddleOCR 安装变量
 
@@ -301,6 +303,23 @@ issue #35 原修复方案写的是「未配 token 时仅绑 loopback 或拒启�
 | `deepseek` | DeepSeek-OCR-2 | 简写形式 |
 
 **GPU 选择**：`OCRConfig.gpu_id`（默认 `None`）统一控制两个引擎使用的 GPU。未显式指定时，后端在启动 ppocr-server 前调用 `docrestore.ocr.gpu_detect.pick_best_gpu()` 自动挑选 GPU（优先 CUDA compute capability，其次空闲显存、总显存）；前端任务表单会调用 `GET /api/v1/gpus` 拉取列表并允许用户在下拉中切换；也可通过环境变量 `PPOCR_GPU_ID` 显式指定。
+
+**OCR 硬件自适应**：`DOCRESTORE_OCR_ACCELERATION_PROFILE=auto` 为默认值。后端启动时会按 GPU/CPU 能力自动调整 OCR 加速参数：高显存 GPU 服务器使用更大的 `ocr_batch_size` 和高吞吐 vLLM 参数；12GB 级桌面卡走均衡 profile；低显存 GPU / 无 GPU 会降级到 PaddleOCR `basic`，优先保证能跑。启动后可请求 `GET /api/v1/ocr/status` 查看 `resolved_ocr_acceleration_profile`、`ocr_acceleration_reason`、`ocr_batch_size`、`ocr_cpu_threads` 等实际生效配置。
+
+可强制指定：
+
+```bash
+# 完全保留显式 OCR 配置，不自动改 batch / 上下文 / pipeline
+DOCRESTORE_OCR_ACCELERATION_PROFILE=manual bash scripts/start.sh backend
+
+# 普通无 GPU PC：强制 CPU/basic fallback
+DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu DOCRESTORE_OCR_CPU_THREADS=8 bash scripts/start.sh backend
+
+# GPU 服务器：强制高吞吐 profile
+DOCRESTORE_OCR_ACCELERATION_PROFILE=gpu_server bash scripts/start.sh backend
+```
+
+注意：`gpu_low` / `cpu` 会牺牲 PaddleOCR-VL 的版面结构、公式/图表裁图和 markdown 结构能力，只适合作为“能跑”的 fallback。PPT 模式仍需要 VL 能力；低硬件下应优先使用文档/代码基础能力。
 
 ### 4.2 PaddleOCR 配置
 

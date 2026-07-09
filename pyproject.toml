@@ -88,7 +88,7 @@ ignore = [
 
 [tool.mypy]
 strict = true
-python_version = "3.11"
+python_version = "3.12"
 mypy_path = "backend"
 packages = ["docrestore"]
 explicit_package_bases = true

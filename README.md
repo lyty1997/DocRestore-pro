@@ -80,6 +80,8 @@ bash scripts/start.sh --help
 | `PPOCR_GPU_ID` | 留空 | 绑定 GPU 编号；留空则不导出 `CUDA_VISIBLE_DEVICES`，由 vLLM 自动枚举 + `gpu_detect.pick_best_gpu` 按显存挑卡 |
 | `PPOCR_PORT` | `8119` | PaddleOCR `genai_server` 端口 |
 | `PPOCR_MODEL` | `PaddleOCR-VL-1.6-0.9B` | PaddleOCR 模型名 |
+| `DOCRESTORE_OCR_ACCELERATION_PROFILE` | `auto` | OCR 硬件自适应档位：`auto`/`manual`/`gpu_server`/`gpu_balanced`/`gpu_low`/`cpu` |
+| `DOCRESTORE_OCR_CPU_THREADS` | `0` | CPU profile 下 PaddleOCR basic 线程数；`0` 表示按逻辑核数自动（默认最多 16），可显式设更高 |
 
 鉴权相关环境变量见下方 [访问鉴权](#访问鉴权token)。
 
@@ -88,6 +90,7 @@ bash scripts/start.sh --help
 ```bash
 BACKEND_PORT=8080 bash scripts/start.sh backend       # 后端改 8080
 PPOCR_GPU_ID=1 bash scripts/start.sh ppocr-server     # 绑 GPU 1 启 OCR server
+DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu DOCRESTORE_OCR_CPU_THREADS=8 bash scripts/start.sh backend  # 强制 CPU/basic OCR，使用 8 线程
 FRONTEND_PORT=3000 bash scripts/start.sh frontend     # 前端改 3000
 ```
 
@@ -96,6 +99,17 @@ FRONTEND_PORT=3000 bash scripts/start.sh frontend     # 前端改 3000
 `Ctrl+C` 触发优雅关闭：SIGTERM → 最长 20s 等 lifespan 跑完 OCR / vLLM 清理 → SIGKILL 兜底。连按两次 `Ctrl+C` 立即强杀所有子进程。
 
 OCR 引擎由 `EngineManager` 按需管理：前端选择引擎并提交任务后，后端自动启动对应 worker（含 ppocr-server），切换引擎时自动释放旧引擎 GPU。
+
+OCR 硬件自适应默认使用 `DOCRESTORE_OCR_ACCELERATION_PROFILE=auto`：高显存服务器走 `gpu_server` 高吞吐，12GB 级桌面卡走 `gpu_balanced`，低显存 GPU 走 `gpu_low`，无 GPU / 强制 CPU 走 `cpu`。`gpu_low` 和 `cpu` 会降级到 PaddleOCR basic，优先保证能跑；如需完全保留手写 OCR 参数，设为 `manual`。修改该变量后需重启后端。
+
+启动后可查询当前实际命中的档位和参数：
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8000/api/v1/ocr/status | jq
+```
+
+重点看 `resolved_ocr_acceleration_profile`、`ocr_acceleration_reason`、`paddle_pipeline`、`ocr_batch_size`、`ocr_cpu_threads`、`gpu_memory_utilization`、`max_model_len`。详细说明见 [docs/zh/deployment.md](docs/zh/deployment.md#4-ocr-引擎配置)。
 
 > 若系统设置了 `http_proxy`，访问 localhost 需先 `export no_proxy="localhost,127.0.0.1"`。
 

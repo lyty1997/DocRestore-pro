@@ -120,6 +120,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskForm.piiTitle": "脫敏功能",
   "taskForm.piiDesc":
     "開啟後自動檢測並脫敏手機號碼、電子郵件、身分證號等隱私資訊。也可新增自定義敏感詞，無需開啟即生效。",
+  "taskForm.piiRiskNote": "可能誤識別並破壞文件內容。",
   "taskForm.piiWordPlaceholder": "輸入自定義敏感詞，按 Enter 新增",
   "taskForm.piiCodePlaceholder": "代號（可選，留空使用預設佔位符）",
   "taskForm.piiWordAdd": "新增",
@@ -203,6 +204,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskDetail.docFailedTitle": "此子文件處理失敗",
   "taskDetail.docFailedHint": "可點擊頁首的「繼續」按鈕，複用已完成內容、僅重跑失敗部分。",
   "taskDetail.warnings.pdf_pages_missing": "來源 PDF 算繪缺失 {count} 頁（壞頁已略過），文件不完整",
+  "taskDetail.warnings.pptx_slides_unavailable": "未產生投影片預覽（LibreOffice 不可用），還原 Markdown 不受影響",
   "taskDetail.warnings.vl_fell_back_to_local": "已請求 PaddleOCR-VL 但退回本機推理（paddle_server_python 未設定或路徑無效），OCR 結果與 VL 模式不符",
   "taskDetail.warnings.engine_degraded": "OCR 引擎降級：{reason}",
   "taskDetail.warnings.segment_truncated": "段 {index} 精修輸出疑似被截斷",
@@ -310,6 +312,24 @@ export const zhTW: Record<TranslationKey, string> = {
     "向部署該服務的人索取該 token，或查看啟動設定，複製後貼到下方儲存",
   "tokenSettings.insecureNote":
     "目前服務執行在本機無鑑權模式，無需設定 Token。",
+  "tokenSettings.generate": "產生新 Token",
+  "tokenSettings.generating": "產生中...",
+  "tokenSettings.revoke": "撤銷伺服端 Token",
+  "tokenSettings.revoking": "撤銷中...",
+  "tokenSettings.deviceManageHint":
+    "可輪換或撤銷伺服端自動產生的 device token；操作需要目前已儲存的有效 Token。",
+  "tokenSettings.manageNeedsSavedToken":
+    "先儲存目前有效 Token，才能在 UI 中產生或撤銷伺服端 device token。",
+  "tokenSettings.envManagedNote":
+    "目前 Token 由部署環境變數管理，不能在 UI 中產生或刪除。",
+  "tokenSettings.unmanagedNote":
+    "目前 Token 來源不支援在 UI 中產生或刪除。",
+  "tokenSettings.createSuccess": "已產生並儲存新 Token，舊 Token 已失效。",
+  "tokenSettings.deleteSuccess":
+    "目前 Token 已撤銷。請在部署機器重新讀取 device token 後再儲存。",
+  "tokenSettings.deleteConfirm":
+    "撤銷後目前瀏覽器儲存的 Token 會立即失效，需要重新讀取並儲存新 Token。繼續嗎？",
+  "tokenSettings.operationFailed": "Token 操作失敗",
   // ── 缺少 Token 頂部橫幅 ──
   "tokenBanner.message": "未設定 API Token，無法存取後端服務",
   "tokenBanner.action": "前往設定",
@@ -318,9 +338,9 @@ export const zhTW: Record<TranslationKey, string> = {
   "fileUploader.selectFiles": "選擇檔案",
   "fileUploader.selectDir": "選擇目錄",
   "fileUploader.fileTypeHint":
-    "支援 JPG、PNG、BMP、TIFF 圖片，或 PDF 文件。同一批要麼全是圖片、要麼全是 PDF，不可混合。選擇目錄時自動遍歷子目錄。",
+    "支援 JPG、PNG、BMP、TIFF 圖片，或 PDF/PPTX 文件。同一批只能全是圖片、全是 PDF 或全是 PPTX，不可混合。選擇目錄時自動遍歷子目錄。",
   "fileUploader.mixedInputError":
-    "同一批輸入要麼全是圖片、要麼全是 PDF，不可混合。請分兩次上傳。",
+    "同一批輸入只能全是圖片、全是 PDF 或全是 PPTX，不可混合。請分批上傳。",
   "fileUploader.uploading": "正在上傳... {uploaded} / {total}",
   "fileUploader.cancelUpload": "取消上傳",
   "fileUploader.uploadComplete": "上傳完成：{count} 個檔案",
@@ -341,7 +361,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "dirPicker.accessError": "無法存取目錄",
 
   // ── 原圖面板 ──
-  "sourceImages.title": "原圖（點擊放大）",
+  "sourceImages.title": "原文件",
   "sourceImages.lightboxAlt": "放大查看",
   "sourceImages.layoutOverlay": "版面全覽",
 
@@ -352,6 +372,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "uploadPreview.ungrouped": "未分組",
   "uploadPreview.noImages": "目前沒有可用檔案",
   "uploadPreview.deleting": "刪除中...",
+  "uploadPreview.pptxDocument": "PPTX 文件（點擊在新分頁開啟）",
   "uploadPreview.pdfDocument": "PDF 文件（點擊在新分頁開啟）",
 
   // ── 來源選擇（本地/伺服器） ──
@@ -409,6 +430,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "errors.api.task_not_found": "任務不存在",
   "errors.api.task_result_not_ready": "任務尚未完成或已失敗",
   "errors.api.task_no_results": "任務尚無結果（未完成或根級錯誤）",
+  "errors.api.task_result_index_out_of_range": "結果索引越界",
   "errors.api.task_action_conflict": "任務狀態衝突：{reason}",
   "errors.api.asset_not_found": "資源不存在",
   "errors.api.file_not_found": "檔案不存在",
@@ -444,6 +466,8 @@ export const zhTW: Record<TranslationKey, string> = {
   "errors.api.ner_setup_in_progress": "本地 NER 環境安裝進行中，請稍候。",
   "errors.api.ner_setup_invalid_model": "非法的模型名，已拒絕安裝。",
   "errors.api.export_format_unsupported": "不支援的匯出格式：{format}",
+  "errors.api.json_not_available":
+    "此結果不產出結構化 JSON（程式碼模式或缺 document.md）。",
   "errors.api.export_tool_unavailable":
     "匯出依賴未安裝：{tool}。請在伺服器安裝後重試，或改用 zip（markdown）下載。",
   "errors.api.export_failed": "匯出失敗（{format}），請重試或改用 zip 下載。",

@@ -171,4 +171,4 @@ docrestore/
 - [Backend Documentation Index](backend/README.md)
 - [Frontend Documentation Index](frontend/README.md)
 - [Deployment Guide](deployment.md)
-- [Development Progress](progress.md)
+- [Development Progress](../zh/progress.md) (Chinese only)

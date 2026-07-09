@@ -32,6 +32,11 @@ from docrestore.output.exporters.base import (
     export_to_cache,
 )
 from docrestore.output.exporters.docx import DocxExporter
+from docrestore.output.exporters.json_exporter import (
+    JsonExporter,
+    JsonExportNotAvailable,
+    build_document_json,
+)
 from docrestore.output.exporters.pdf import PdfExporter
 from docrestore.output.exporters.pptx import PptxExporter
 from docrestore.output.exporters.xlsx import XlsxExporter
@@ -42,6 +47,7 @@ EXPORTERS: dict[str, Exporter] = {
     "pdf": PdfExporter(),
     "xlsx": XlsxExporter(),
     "pptx": PptxExporter(),
+    "json": JsonExporter(),
 }
 
 #: 支持的导出格式集合（供下载路由 fail-closed 白名单校验）
@@ -61,6 +67,9 @@ __all__ = [
     "ExportError",
     "ExportFailed",
     "ExportToolUnavailable",
+    "JsonExportNotAvailable",
+    "JsonExporter",
+    "build_document_json",
     "clear_export_caches",
     "export_cache_path",
     "export_content_hash",

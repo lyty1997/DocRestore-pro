@@ -128,6 +128,7 @@ export const zhCN = {
   "taskForm.piiTitle": "脱敏功能",
   "taskForm.piiDesc":
     "开启后自动检测并脱敏手机号、邮箱、身份证号等隐私信息。也可添加自定义敏感词，无需开启即生效。",
+  "taskForm.piiRiskNote": "可能误识别破坏文档内容。",
   "taskForm.piiWordPlaceholder": "输入自定义敏感词，按回车添加",
   "taskForm.piiCodePlaceholder": "代号（可选，留空用默认占位符）",
   "taskForm.piiWordAdd": "添加",
@@ -220,6 +221,7 @@ export const zhCN = {
   "taskDetail.docFailedTitle": "此子文档处理失败",
   "taskDetail.docFailedHint": "可点击页头的“继续”按钮，复用已完成内容、仅重跑失败部分。",
   "taskDetail.warnings.pdf_pages_missing": "源 PDF 渲染缺失 {count} 页（坏页已跳过），文档不完整",
+  "taskDetail.warnings.pptx_slides_unavailable": "未生成幻灯片预览（LibreOffice 不可用），还原 Markdown 不受影响",
   "taskDetail.warnings.vl_fell_back_to_local": "请求了 PaddleOCR-VL 但退回了本地推理（paddle_server_python 未配置或路径无效），OCR 结果与 VL 模式不符",
   "taskDetail.warnings.engine_degraded": "OCR 引擎降级：{reason}",
   "taskDetail.warnings.segment_truncated": "段 {index} 精修输出疑似被截断",
@@ -327,6 +329,24 @@ export const zhCN = {
     "向部署该服务的人索取该 token，或查看启动配置，复制后粘贴到下方保存",
   "tokenSettings.insecureNote":
     "当前服务运行在本机无鉴权模式，无需设置 Token。",
+  "tokenSettings.generate": "生成新 Token",
+  "tokenSettings.generating": "生成中...",
+  "tokenSettings.revoke": "撤销服务端 Token",
+  "tokenSettings.revoking": "撤销中...",
+  "tokenSettings.deviceManageHint":
+    "可轮换或撤销服务端自动生成的 device token；操作需要当前已保存的有效 Token。",
+  "tokenSettings.manageNeedsSavedToken":
+    "先保存当前有效 Token，才能在 UI 中生成或撤销服务端 device token。",
+  "tokenSettings.envManagedNote":
+    "当前 Token 由部署环境变量管理，不能在 UI 中生成或删除。",
+  "tokenSettings.unmanagedNote":
+    "当前 Token 来源不支持在 UI 中生成或删除。",
+  "tokenSettings.createSuccess": "已生成并保存新 Token，旧 Token 已失效。",
+  "tokenSettings.deleteSuccess":
+    "当前 Token 已撤销。请在部署机器重新读取 device token 后再保存。",
+  "tokenSettings.deleteConfirm":
+    "撤销后当前浏览器保存的 Token 会立即失效，需要重新读取并保存新 Token。继续吗？",
+  "tokenSettings.operationFailed": "Token 操作失败",
   // ── 缺少 Token 顶部横幅 ──
   "tokenBanner.message": "未设置 API Token，无法访问后端服务",
   "tokenBanner.action": "去设置",
@@ -335,9 +355,9 @@ export const zhCN = {
   "fileUploader.selectFiles": "选择文件",
   "fileUploader.selectDir": "选择目录",
   "fileUploader.fileTypeHint":
-    "支持 JPG、PNG、BMP、TIFF 图片，或 PDF 文档。同一批要么全是图片、要么全是 PDF，不可混合。选择目录时自动遍历子目录。",
+    "支持 JPG、PNG、BMP、TIFF 图片，或 PDF/PPTX 文档。同一批只能全是图片、全是 PDF 或全是 PPTX，不可混合。选择目录时自动遍历子目录。",
   "fileUploader.mixedInputError":
-    "同一批输入要么全是图片、要么全是 PDF，不可混合。请分两次上传。",
+    "同一批输入只能全是图片、全是 PDF 或全是 PPTX，不可混合。请分批上传。",
   "fileUploader.uploading": "正在上传... {uploaded} / {total}",
   "fileUploader.cancelUpload": "取消上传",
   "fileUploader.uploadComplete": "上传完成：{count} 个文件",
@@ -358,7 +378,7 @@ export const zhCN = {
   "dirPicker.accessError": "无法访问目录",
 
   // ── 原图面板 ──
-  "sourceImages.title": "原图（点击放大）",
+  "sourceImages.title": "原文件",
   "sourceImages.lightboxAlt": "放大查看",
   "sourceImages.layoutOverlay": "版面全览",
 
@@ -369,6 +389,7 @@ export const zhCN = {
   "uploadPreview.ungrouped": "未分组",
   "uploadPreview.noImages": "当前没有可用文件",
   "uploadPreview.deleting": "删除中...",
+  "uploadPreview.pptxDocument": "PPTX 文档（点击在新标签页打开）",
   "uploadPreview.pdfDocument": "PDF 文档（点击在新标签页打开）",
 
   // ── 来源选择（本地/服务器） ──
@@ -405,6 +426,7 @@ export const zhCN = {
   "errors.api.task_not_found": "任务不存在",
   "errors.api.task_result_not_ready": "任务尚未完成或已失败",
   "errors.api.task_no_results": "任务尚无结果（未完成或根级错误）",
+  "errors.api.task_result_index_out_of_range": "结果索引越界",
   "errors.api.task_action_conflict": "任务状态冲突：{reason}",
   "errors.api.asset_not_found": "资源不存在",
   "errors.api.file_not_found": "文件不存在",
@@ -440,6 +462,8 @@ export const zhCN = {
   "errors.api.ner_setup_in_progress": "本地 NER 环境安装进行中，请稍候。",
   "errors.api.ner_setup_invalid_model": "非法的模型名，已拒绝安装。",
   "errors.api.export_format_unsupported": "不支持的导出格式：{format}",
+  "errors.api.json_not_available":
+    "该结果不产出结构化 JSON（代码模式或缺 document.md）。",
   "errors.api.export_tool_unavailable":
     "导出依赖未安装：{tool}。请在服务器安装后重试，或改用 zip（markdown）下载。",
   "errors.api.export_failed": "导出失败（{format}），请重试或改用 zip 下载。",

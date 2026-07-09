@@ -106,7 +106,7 @@ describe("双击编辑（MathLive 回退源码）", () => {
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     const pos = findPos(ed, "mathBlock");
     if (pos === undefined) throw new Error("no mathBlock");
-    expect(ed.state.doc.nodeAt(pos)?.attrs.latex).toBe("a^2+b^2");
+    expect(ed.state.doc.nodeAt(pos)?.attrs["latex"]).toBe("a^2+b^2");
     expect(htmlToMarkdown(ed.getHTML())).toContain("a^2+b^2");
   });
 
@@ -122,7 +122,7 @@ describe("双击编辑（MathLive 回退源码）", () => {
     input.dispatchEvent(new FocusEvent("blur"));
     const pos = findPos(ed, "mathBlock");
     if (pos === undefined) throw new Error("no mathBlock");
-    expect(ed.state.doc.nodeAt(pos)?.attrs.latex).toBe("E=mc^2"); // 0 腐蚀
+    expect(ed.state.doc.nodeAt(pos)?.attrs["latex"]).toBe("E=mc^2"); // 0 腐蚀
   });
 
   it("Esc 取消：丢弃改动、还原原 latex", async () => {
@@ -138,7 +138,7 @@ describe("双击编辑（MathLive 回退源码）", () => {
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     const pos = findPos(ed, "mathBlock");
     if (pos === undefined) throw new Error("no mathBlock");
-    expect(ed.state.doc.nodeAt(pos)?.attrs.latex).toBe("E=mc^2");
+    expect(ed.state.doc.nodeAt(pos)?.attrs["latex"]).toBe("E=mc^2");
   });
 });
 
@@ -148,7 +148,7 @@ describe("插入公式（工具栏）", () => {
     insertMathNode(ed, true);
     const pos = findPos(ed, "mathBlock");
     if (pos === undefined) throw new Error("no mathBlock");
-    expect(ed.state.doc.nodeAt(pos)?.attrs.latex).toBe("");
+    expect(ed.state.doc.nodeAt(pos)?.attrs["latex"]).toBe("");
     // 空公式自动进入编辑 → 源码框出现，填入并回车
     const input = await waitForEl<HTMLTextAreaElement>(
       ed, "textarea.wysiwyg-math-edit",
@@ -156,7 +156,7 @@ describe("插入公式（工具栏）", () => {
     input.value = "x^2";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    expect(ed.state.doc.nodeAt(pos)?.attrs.latex).toBe("x^2");
+    expect(ed.state.doc.nodeAt(pos)?.attrs["latex"]).toBe("x^2");
     expect(htmlToMarkdown(ed.getHTML())).toContain("x^2");
   });
 

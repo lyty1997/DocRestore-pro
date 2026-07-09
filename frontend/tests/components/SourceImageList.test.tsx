@@ -9,8 +9,8 @@ import { LanguageProvider } from "../../src/i18n";
 afterEach(cleanup);
 
 const IMAGES: readonly SourceImageListItem[] = [
-  { name: "IMG_0001.jpg", pageKey: "IMG_0001.jpg" },
-  { name: "IMG_0002.jpg", pageKey: "IMG_0002.jpg" },
+  { name: "IMG_0001.jpg", pageKey: "IMG_0001.jpg", kind: "image" },
+  { name: "IMG_0002.jpg", pageKey: "IMG_0002.jpg", kind: "image" },
 ];
 
 function renderList(

@@ -327,6 +327,10 @@ class ColumnFilterThresholds(BaseModel):
 - `prompt: str` — OCR 提示词模板（含 `<|grounding|>`）
 - `gpu_id: str | None = None` — `CUDA_VISIBLE_DEVICES`，两引擎通用；`None` 表示自动，`EngineManager.ensure()` 调 `gpu_detect.pick_best_gpu()` 推荐 OCR 默认卡
 
+- `ocr_acceleration_profile: "auto" | "manual" | "gpu_server" | "gpu_balanced" | "gpu_low" | "cpu" = "auto"` — 服务端硬件自适应 profile；`manual` 保留显式配置
+- `resolved_ocr_acceleration_profile: str` / `ocr_acceleration_reason: str` — 启动后记录实际命中的 profile 与选择依据
+- `ocr_cpu_threads: int = 0` — CPU profile 下 PaddleOCR basic 线程数；`0` 表示自动，profile 解析后落成实际值
+
 **侧栏过滤**
 - `enable_column_filter: bool = False` — 默认关闭，PaddleOCR 精度不足
 - `column_filter_min_sidebar: int = 5`

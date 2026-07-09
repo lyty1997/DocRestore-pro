@@ -69,7 +69,8 @@ _CRED_KV_RE = re.compile(
     re.IGNORECASE,
 )
 
-# URL 内联凭据：scheme://user:pass@host —— 替换 user:pass，保留 scheme 和 @host。
+# URL 内联凭据：替换 user:pass，保留 scheme 和 @host。
+# 形如 scheme://user:pass@host  pragma: allowlist secret
 _URL_CRED_RE = re.compile(
     r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.\-]*://)"
     r"(?P<cred>[^/\s:@]+:[^/\s:@]+)@"

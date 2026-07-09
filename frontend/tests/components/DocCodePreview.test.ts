@@ -75,4 +75,20 @@ describe("DocCodePreview source image filtering", () => {
       "p2.jpg",
     ]);
   });
+
+  it("按 slide 渲染图 marker 过滤出当前 PPTX 子文档的每页幻灯片", () => {
+    const images = [
+      "alpha/alpha_slide_0001.png",
+      "alpha/alpha_slide_0002.png",
+      "beta/beta_slide_0001.png",
+    ];
+    const markdown = [
+      "<!-- page: beta_slide_0001.png -->",
+      "beta 第一页",
+    ].join("\n");
+
+    expect(filterImagesForDoc(images, "beta", markdown)).toEqual([
+      "beta/beta_slide_0001.png",
+    ]);
+  });
 });

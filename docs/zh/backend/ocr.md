@@ -152,6 +152,31 @@ class EngineManager:
 
 **GPU 选择**：`OCRConfig.gpu_id` 默认 `None`，表示"自动"。`EngineManager.ensure()` 入口会调 `docrestore.ocr.gpu_detect.pick_best_gpu()` 落地成具体物理索引，再通过 `CUDA_VISIBLE_DEVICES` 传给 ppocr-server 和 DeepSeek worker。自动推荐优先更高 CUDA compute capability，其次空闲显存、总显存和物理索引；前端任务表单调用 `GET /api/v1/gpus`（返回 `gpus + recommended`）渲染下拉；"自动（推荐）"项传空字符串，后端再次调 `pick_best_gpu` 保持权威。
 
+### 5.1.1 硬件感知 OCR 加速 Profile
+
+服务端启动时会在 `_auto_configure_paddle()` / `_auto_configure_deepseek()` 之后调用 `apply_ocr_acceleration_profile()`，按部署机器硬件生成最终 `OCRConfig`。这是服务端可信配置，不通过前端任务请求开放底层 vLLM / worker 参数。
+
+配置字段：
+- `ocr_acceleration_profile: "auto" | "manual" | "gpu_server" | "gpu_balanced" | "gpu_low" | "cpu" = "auto"`
+- `resolved_ocr_acceleration_profile: str` — 启动后记录实际命中的 profile
+- `ocr_acceleration_reason: str` — 记录选择依据，供日志 / 调试查看
+- `ocr_cpu_threads: int` — CPU profile 下 PaddleOCR basic 使用的线程数；0 表示自动，profile 解析后会落成实际值
+- `GET /api/v1/ocr/status` 会返回当前生效的 profile、选择原因、pipeline、batch size、CPU 线程数、显存比例和上下文长度，便于确认实际跑在哪个硬件档位。
+- 环境变量 `DOCRESTORE_OCR_ACCELERATION_PROFILE` 可强制指定 profile；`manual` 表示完全保留显式配置，不自动调参。
+
+`auto` 规则（保守阈值）：
+- 无 NVIDIA GPU：`cpu`，切到 PaddleOCR `basic`，不启动 ppocr-server。
+- GPU 总显存 ≥24GB、空闲 ≥18GB、CUDA compute capability ≥8：`gpu_server`，启高吞吐 batch（`ocr_batch_size=8`），放开 PaddleOCR-VL CUDA graph。
+- GPU 总显存 ≥12GB、空闲 ≥8GB：`gpu_balanced`，保留 PaddleOCR-VL 能力，但降低上下文和 batch（`ocr_batch_size=2`、`max_model_len=4096`、`max_tokens=4096`）。
+- 低于上述阈值：`gpu_low`，降级到 PaddleOCR `basic`，优先保证能跑，牺牲版面 / 裁图 / markdown 结构能力。
+
+Pipeline 的 OCR producer 会按 `OCRConfig.ocr_batch_size` 分块调用 `engine.ocr_batch()`；只有引擎类真实实现该方法时才启用，避免测试 mock 动态属性误判。DeepSeek worker 已支持 vLLM continuous batching；PaddleOCR 当前默认 `ocr_batch()` 仍是逐张兼容路径，后续可单独把 ppocr-server HTTP 并发补上。
+
+工程取舍：
+- 这是**刚刚好**的抽象：把硬件选择集中在 OCR 层入口，避免在 API、前端和 Pipeline 到处散落显存阈值。
+- 不是过度工程：没有做复杂 benchmark 自学习或远程硬件数据库；阈值来自当前模型与项目实测，必要时可通过 `manual`/强制 profile 逃生。
+- 不是欠工程：正式 Pipeline 已消费 batch 配置，低显存机器不会继续按 12GB VL 默认硬顶。
+
 ### 5.2 DeepSeekOCR2Engine（ocr/deepseek_ocr2.py）
 
 **子进程客户端**，通过 JSON Lines 协议与 `scripts/deepseek_ocr_worker.py` 通信。后端不直接依赖 vLLM/torch。

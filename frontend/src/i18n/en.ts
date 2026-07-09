@@ -125,6 +125,8 @@ export const en: Record<TranslationKey, string> = {
   "taskForm.piiTitle": "Privacy Redaction",
   "taskForm.piiDesc":
     "When enabled, automatically detects and masks phone numbers, emails, ID numbers, and other PII. Custom sensitive words can also be added and work even when this is off.",
+  "taskForm.piiRiskNote":
+    "May misidentify text and damage document content.",
   "taskForm.piiWordPlaceholder": "Enter a sensitive word, press Enter to add",
   "taskForm.piiCodePlaceholder": "Code (optional, falls back to default placeholder)",
   "taskForm.piiWordAdd": "Add",
@@ -211,6 +213,7 @@ export const en: Record<TranslationKey, string> = {
   "taskDetail.docFailedTitle": "This sub-document failed to process",
   "taskDetail.docFailedHint": "Click \"Resume\" in the header to reuse completed parts and retry only the failures.",
   "taskDetail.warnings.pdf_pages_missing": "Source PDF is missing {count} rendered page(s) (bad pages skipped); the document is incomplete",
+  "taskDetail.warnings.pptx_slides_unavailable": "Slide previews unavailable (LibreOffice not installed); the restored Markdown is unaffected",
   "taskDetail.warnings.vl_fell_back_to_local": "PaddleOCR-VL was requested but fell back to local inference (paddle_server_python unset or invalid path); OCR output does not match VL mode",
   "taskDetail.warnings.engine_degraded": "OCR engine degraded: {reason}",
   "taskDetail.warnings.segment_truncated": "Segment {index} refined output appears truncated",
@@ -323,6 +326,25 @@ export const en: Record<TranslationKey, string> = {
     "config, then paste it below and save",
   "tokenSettings.insecureNote":
     "This service runs in local insecure mode; no token is required.",
+  "tokenSettings.generate": "Generate New Token",
+  "tokenSettings.generating": "Generating...",
+  "tokenSettings.revoke": "Revoke Server Token",
+  "tokenSettings.revoking": "Revoking...",
+  "tokenSettings.deviceManageHint":
+    "Rotate or revoke the backend-generated device token. A currently saved valid token is required.",
+  "tokenSettings.manageNeedsSavedToken":
+    "Save the current valid token before generating or revoking the backend device token from the UI.",
+  "tokenSettings.envManagedNote":
+    "This token is managed by the deployment environment and cannot be generated or deleted in the UI.",
+  "tokenSettings.unmanagedNote":
+    "This token source cannot be generated or deleted in the UI.",
+  "tokenSettings.createSuccess":
+    "A new token was generated and saved. The old token is no longer valid.",
+  "tokenSettings.deleteSuccess":
+    "The current token was revoked. Read the device token again on the deployment machine before saving it here.",
+  "tokenSettings.deleteConfirm":
+    "Revoking this token will immediately invalidate the token saved in this browser. You will need to read and save the new token again. Continue?",
+  "tokenSettings.operationFailed": "Token operation failed",
   // ── Missing-token top banner ──
   "tokenBanner.message": "No API token set — set one to access the backend",
   "tokenBanner.action": "Set token",
@@ -331,9 +353,9 @@ export const en: Record<TranslationKey, string> = {
   "fileUploader.selectFiles": "Select Files",
   "fileUploader.selectDir": "Select Directory",
   "fileUploader.fileTypeHint":
-    "Supports JPG, PNG, BMP, TIFF images, or PDF documents. Each batch must be either all images or all PDFs, not mixed. Selecting a directory traverses subdirectories automatically.",
+    "Supports JPG, PNG, BMP, TIFF images, or PDF/PPTX documents. Each batch must be all images, all PDFs, or all PPTX files, not mixed. Selecting a directory traverses subdirectories automatically.",
   "fileUploader.mixedInputError":
-    "A batch must be either all images or all PDFs, not mixed. Please upload them separately.",
+    "Each batch must be all images, all PDFs, or all PPTX files, not mixed. Upload them separately.",
   "fileUploader.uploading": "Uploading... {uploaded} / {total}",
   "fileUploader.cancelUpload": "Cancel Upload",
   "fileUploader.uploadComplete": "Upload complete: {count} files",
@@ -355,7 +377,7 @@ export const en: Record<TranslationKey, string> = {
   "dirPicker.accessError": "Cannot access directory",
 
   // ── Source images ──
-  "sourceImages.title": "Source Images (click to enlarge)",
+  "sourceImages.title": "Source Files",
   "sourceImages.lightboxAlt": "Enlarged view",
   "sourceImages.layoutOverlay": "Layout overview",
 
@@ -366,6 +388,7 @@ export const en: Record<TranslationKey, string> = {
   "uploadPreview.ungrouped": "Ungrouped",
   "uploadPreview.noImages": "No files available",
   "uploadPreview.deleting": "Deleting...",
+  "uploadPreview.pptxDocument": "PPTX document (click to open in a new tab)",
   "uploadPreview.pdfDocument": "PDF document (click to open in a new tab)",
 
   // ── Source picker (local / server) ──
@@ -426,6 +449,7 @@ export const en: Record<TranslationKey, string> = {
   "errors.api.task_not_found": "Task not found",
   "errors.api.task_result_not_ready": "Task is not completed or has failed",
   "errors.api.task_no_results": "Task has no results yet (not completed or root error)",
+  "errors.api.task_result_index_out_of_range": "Result index out of range",
   "errors.api.task_action_conflict": "Task action conflict: {reason}",
   "errors.api.asset_not_found": "Asset not found",
   "errors.api.file_not_found": "File not found",
@@ -464,6 +488,8 @@ export const en: Record<TranslationKey, string> = {
   "errors.api.ner_setup_invalid_model":
     "Invalid model name; installation rejected.",
   "errors.api.export_format_unsupported": "Unsupported export format: {format}",
+  "errors.api.json_not_available":
+    "Structured JSON is not available for this result (code mode or missing document.md).",
   "errors.api.export_tool_unavailable":
     "Export dependency not installed: {tool}. Install it on the server and retry, or download the zip (markdown) instead.",
   "errors.api.export_failed":

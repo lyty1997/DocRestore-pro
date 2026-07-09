@@ -406,11 +406,21 @@ class StageServerSourceResponse(BaseModel):
     file_count: int
 
 
+class SourceFilePayload(BaseModel):
+    """源文件条目（图片 / PDF / PPTX）。"""
+
+    name: str
+    kind: Literal["image", "pdf", "pptx"]
+
+
 class SourceImagesResponse(BaseModel):
-    """源图片列表响应"""
+    """源图片 / 源文件列表响应。"""
 
     task_id: str
+    #: 兼容旧前端与代码模式：只包含图片。
     images: list[str]
+    #: 新前端用于左侧原文件预览：包含图片、PDF、PPTX。
+    files: list[SourceFilePayload] = Field(default_factory=list)
 
 
 class LayoutBlockPayload(BaseModel):
@@ -558,6 +568,18 @@ class OCRStatusResponse(BaseModel):
     #: 降级原因码（#96，空=未降级）：请求 VL 但退回本地推理时为
     #: vl_no_server_python / vl_server_python_missing，前端徽章据此提示。
     degraded_reason: str = ""
+    #: OCR 硬件自适应 profile：requested/resolved/reason 用于排查
+    #: 当前到底跑在 gpu_server / gpu_balanced / gpu_low / cpu 哪档。
+    ocr_acceleration_profile: str = ""
+    resolved_ocr_acceleration_profile: str = ""
+    ocr_acceleration_reason: str = ""
+    paddle_pipeline: str = ""
+    ocr_batch_size: int = 1
+    ocr_cpu_threads: int = 0
+    gpu_memory_utilization: float = 0.0
+    max_model_len: int = 0
+    max_tokens: int = 0
+    paddle_server_backend_config: str = ""
 
 
 # ── 本地 NER 可用性 ───────────────────────────────────────
@@ -622,4 +644,19 @@ class AuthInfoResponse(BaseModel):
     token_source: TokenSource
     #: device token 文件真实路径（仅 device_file / unknown 来源提供，遵循 XDG /
     #: 平台约定）；供前端显示精确 ``cat <path>``。env/insecure → None。只路径无值。
+    token_file: str | None = None
+
+
+class ApiTokenCreateResponse(BaseModel):
+    """POST /auth/token 响应：新生成的 device token 只在本次响应返回。"""
+
+    token: str
+    token_source: TokenSource
+    token_file: str | None = None
+
+
+class ApiTokenDeleteResponse(BaseModel):
+    """DELETE /auth/token 响应：当前 token 已撤销，响应不返回新 token。"""
+
+    token_source: TokenSource
     token_file: str | None = None
