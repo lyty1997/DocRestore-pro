@@ -1,5 +1,40 @@
 # 开发进度
 
+## 2026-07-10 - Pro 版立项：阻碍点评审 + 架构草案（Windows / 移动 App / SaaS / 开放 API）
+
+- **背景**：用户提出在公版基础上做私有 Pro 版，四大新能力——① Windows 部署（本地跑通全功能、硬
+  件自检测智能配置）；② Android/iOS App 配对连接自部署服务、实时拍照远程处理移动端渲染；③ SaaS
+  7×24 高并发；④ 开放接口对接知识库/图书馆系统。要求先评审现状 block 点、再出架构草案。
+- **评审报告**：新增 `docs/zh/pro-blockers-review.md`。串行内联通读 engine_manager / database /
+  task_manager / app / auth / config / hardware_profile / gpu_detect / base / upload / routes /
+  start.sh 后按四维度定级：Windows 4 硬阻塞（killpg 等 POSIX API 在正常 shutdown 主路径、vLLM 无
+  Windows 原生支持、bash+setsid 脚本、conda `which` 探测）；移动 2 硬阻塞（无配对发现、无 TLS）；
+  SaaS 6 硬阻塞（任务执行内嵌 API 进程、全量任务驻内存、SQLite、本地路径贯穿全栈、无租户模型、
+  进度/上传会话单进程态）；开放 API 1 硬阻塞（无 webhook）。同时清点有利基础：硬件 auto profile、
+  pynvml/nvidia-smi 双路径 Windows 可用、device token 已预留手机配对语义、ppocr-server 已支持异机
+  部署、OCR worker JSON Lines 协议可演化为远程推理服务。
+- **架构草案**：新增 `docs/zh/pro-architecture.md`（约 420 行，3 张 PlantUML 图全部
+  `java -jar plantuml.jar` 真编译通过：总体分层组件图 / SaaS 部署组件图 / 移动配对时序图）。核心
+  决策：换底盘不换引擎（core 零重写）；P0 先立 `Storage` + `ProcessSupervisor` 两根抽象柱子（
+  Repository/TaskQueue/EventBus 刻意推迟到 P3 避免死代码）；部署形态矩阵 D1-D4 由装配层选择实现、
+  core 不感知形态；Windows 用 Job Object 等价 killpg+PDEATHSIG、vLLM 靠"原生 basic 档 + 远程 VL +
+  WSL2"三档绕行不硬移植；移动端二维码配对（URL+token+自签证书指纹 pinning）+ React Native 建议；
+  SaaS 走 PG/Redis/S3 + worker 池；开放 API 补 webhook/一步提交/schema_version/多 token。演进路线
+  P0 → {P1 Windows, P2 移动, P2.5 开放 API} 并行 → P3 队列化 → P4 多租户。文末列 5 个开放问题
+  （App 技术栈、SaaS 规模、Windows 降级预期、计费范围、私有仓库策略）待用户确认。
+- **验证**：`check_docs_links.py` / `check_secrets.py` / typos / `check_diagrams.sh`（全仓 10 张图
+  含新增 3 张）全绿；两份新文档已入 `docs/zh/README.md` 索引（新增"Pro 版规划"分类）。
+- **协作机制**：应用户要求固化"禁止并行 subagent、重活串行、撞额度墙等 5 小时续作"协议入项目
+  memory；本次评审全程主会话内联串行完成，未开任何 subagent。
+- **决策确认（2026-07-11）**：五个开放问题全部获用户确认——① App 技术栈 React Native + Expo；
+  ② SaaS 本机 docker-compose 自测先行、后期迁高算力云；③ Windows 不接受只有 basic 降级，§5.3 扩充
+  为原生加速候选矩阵（VL paddle 原生推理首选 / llama.cpp GGUF+Vulkan / transformers 直跑 /
+  DirectML+OpenVINO 增强 basic 档）+ P1.0 选型 spike 作为 P1 首个子 issue；④ 开放 API 含计费（计量
+  + 计费网关入 P4）；⑤ 本仓库即私有 Pro 版，公版另仓库按 feature 做 upstream（已存项目 memory
+  `repo-strategy`）。草案状态改为"已确认，可立项拆解"，§11 改写为决策记录。
+- **遗留**：未动任何代码；下一步按 issue-workflow 拆 P0（Storage + ProcessSupervisor 抽象）子
+  issue 开工。本次未提交（是否提交由用户决定）。
+
 ## 2026-07-10 - 参考 project-scaffold 补工程脚手架（CI / 提交门禁 / 密钥扫描 / 文档链接门禁）
 
 - **背景**：参考另一项目抽象出的通用脚手架 `project-scaffold`，按"只取缺少的、适合本项目的，不
