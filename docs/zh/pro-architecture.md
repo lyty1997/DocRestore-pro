@@ -174,9 +174,22 @@ vLLM 无 Windows 原生支持是**上游硬约束，不移植、只绕行**。�
 
 ### 5.5 验收口径
 
-- Windows 11 物理机（有/无 NVIDIA GPU 各一）跑通：安装 → 启动 → 上传 → 三模式任务 → 导出（docx/xlsx/pptx；PDF 视 GTK 依赖 fail-closed 可接受）→ 关闭无孤儿进程（任务管理器验证 + 强杀后端后 GPU 进程被 Job Object 带走）。
+- Windows 11 实机跑通：安装 → 启动 → 上传 → 三模式任务 → 导出（docx/xlsx/pptx；PDF 视 GTK 依赖 fail-closed 可接受）→ 关闭无孤儿进程（任务管理器验证 + 强杀后端后 GPU 进程被 Job Object 带走）。"无 GPU 机"验收项用同一台禁用 CUDA 或虚拟机覆盖。
 - CI 增加 `windows-latest` job：单测全量（POSIX-only 用例平台标记 skip）+ mypy/ruff。
 - 现有 Linux CI 全绿不回归。
+
+### 5.6 开发环境与验证策略（已确认 2026-07-11）
+
+Windows 支持的开发**不整体迁移到 Windows 环境**，按三层分工：
+
+| 层 | 覆盖内容 | 环境 |
+|---|---|---|
+| Linux 主开发 | 全部代码编写（含 Windows 分支代码，配 `sys.platform` 守卫与平台标记单测）、P0.3 POSIX 实现、启动器/conda 探测/数据目录主体逻辑、mypy/ruff/全量门禁 | 现有 Linux 工作机，工具链不动 |
+| Windows CI（windows-latest） | 单测全量（POSIX 用例平台标记 skip）、Job Object 哑子进程树行为验证（spawn → 强杀 → 无孤儿，无需 GPU）、启动器冒烟——无 GPU 可覆盖的全部验证 | GitHub Actions，随 push 自动跑 |
+| Windows 实机（仅两个节点） | ① P1.0 加速选型 spike（#12）：paddle 原生 VL / llama.cpp 的速度与精度必须实卡；② P1 最终验收（§5.5）：端到端安装 → 三模式 → 导出 → 强杀无孤儿 | Windows 11 + NVIDIA 独显；无实机时租云 GPU Windows（AWS g4dn / Azure NV 系列）短时验证 |
+
+- 实机验证方式：靶机装 OpenSSH Server，从 Linux 侧 SSH / VS Code Remote 执行验证命令，不切换主工作环境；spike 阶段到真机前看一次端到端体验即可。
+- 排期含义：#9（Storage）→ #11（ProcessSupervisor POSIX 侧）**不等 Windows 机器即可开工**；实机需求只锁定在 #12 与 P1 收尾两个时点，届时无实机则按云 GPU 方案执行、不阻塞排期。
 
 ## 6. G2：移动 App 设计
 

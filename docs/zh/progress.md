@@ -1,5 +1,23 @@
 # 开发进度
 
+## 2026-07-11 - Pro 版 issues 建立（#8–#17）+ Windows 开发环境策略固化
+
+- **设计文档已提交推送**：ff4024c（`docs(core): add Pro edition blockers review and architecture
+  draft`），CI 双 job 绿，diagrams job 编译新增 3 张图通过。
+- **GitHub issues #8–#17 建立**（按 issue-workflow 规范）：P0 Epic #8（子 issue：#9 Storage 接口与
+  本地实现 / #10 调用点收口 blocked-by #9 / #11 ProcessSupervisor POSIX 收口）、P1.0 Windows 加速
+  选型 spike #12（可与 P0 并行）、P1 Windows Epic #13（blocked-by #11+#12）、P2 移动 App #14、
+  P2.5 开放 API 自部署版 #15、P3 SaaS 队列化 #16（blocked-by #8）、P4 多租户计费 #17（blocked-by
+  #16）。可开工子 issue（#9/#10/#11/#12）均含 API 签名草案与 mock 自测验收门槛。
+- **Windows 开发环境策略（用户确认，写入 pro-architecture.md §5.6）**：不整体迁移到 Windows 开发；
+  三层分工——Linux 主开发（全部代码含 Windows 分支）+ windows-latest CI（无 GPU 可覆盖的全部验证：
+  单测全量、Job Object 哑子进程树、启动器冒烟）+ Windows 实机仅两个节点（#12 spike 与 P1 验收，需
+  NVIDIA 独显，无实机可租云 GPU Windows）。§5.5 验收口径同步微调（无 GPU 项允许同机禁用 CUDA 或
+  VM 覆盖）。排期含义：#9 → #11 不等 Windows 机器即可开工。
+- **顺带发现**：旧 issue #5（JSON 结构化导出）、#6（PPTX 输入）对应功能已合入（c32c288 /
+  fd39738），可关闭——留用户决定。
+- **下一步**：从 #9 开工（Storage 接口定义与本地 FS 实现）。
+
 ## 2026-07-10 - Pro 版立项：阻碍点评审 + 架构草案（Windows / 移动 App / SaaS / 开放 API）
 
 - **背景**：用户提出在公版基础上做私有 Pro 版，四大新能力——① Windows 部署（本地跑通全功能、硬
