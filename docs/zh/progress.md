@@ -1,5 +1,28 @@
 # 开发进度
 
+## 2026-07-13 - 数据完整性三连修复（#18 / #20 / #21）完成并验收
+
+- **提交**：`cd3b88e`（`fix(core): 数据完整性三连——持久层 rollback / 共享 output_dir 保护 /
+  上传同名消解`）。三条 high 缺陷均补回归测试、对照旧代码复现（含实测证据），full
+  `check_quality.sh` 全绿（mypy/ruff/typos/前端/secrets/docs-links/pytest 1751 passed 47 skipped）。
+- **#18 持久层零 rollback**：`database.py` 新增 `_write_txn` 上下文管理器统一写事务边界，`execute`
+  失败或协程取消（`except BaseException` 覆盖 `CancelledError`）时显式 `rollback` 后重抛；5 个运行时
+  写方法全部改走它，杜绝半开事务被下一个无关写者的 `commit` 连带提交造成的“终态但零结果”不可恢复态。
+  `task_manager._persist_results` 落库失败改为留痕不埋雷（不退化成“只写状态不写结果”，DB 行经回滚保持
+  非终态、重启 `_recover_interrupted` 安全恢复）。回归：`executemany` 抛 `OperationalError` 后断言
+  ①任务状态不变 ②无关写者 commit 不携带半开事务。
+- **#20 delete/cleanup 误删共享 output_dir**：`delete_task` 先摘记录再按引用判定，新增
+  `_output_dir_referenced`（内存 + DB 全状态扫描，DB 失败 fail-safe 保留目录）——仅当目录不再被任何
+  任务引用才 `rmtree`，镜像 `image_dir` 的引用保护；`resume_task` 把“active 检查 + create_task”放进
+  同一把 `self._lock` 内原子完成，防双击产生两个共享同目录的并发任务。回归 5 条 + `repro_20.py` 对照
+  复现（无护栏时删 A 直接毁 B 工作目录）。
+- **#21 上传同名静默覆盖**：新增 `_dedupe_relpath`（镜像 stage 路径 `_allocate_link_name`，仅对文件名
+  加 `_1` 后缀、保留子目录前缀），`upload_files` 维护 `used_relpaths` 逐份避让；一并修复超限第二份
+  `unlink` 连带删掉第一份的加重变体。回归 4 条，对照旧代码全部复现（含加重变体 `len(files)==0`）。
+- **已知本地坑复现**：`docrestore` editable 陈旧指向 `personal_projects/test/DocRestore`，本地跑
+  pytest 须 `PYTHONPATH=$PWD/backend` 才用本仓库代码（CI 走 `pip install -e` 自动正确）。
+- **下一步**：#19 流式分段 overlap → #23/#24 门禁 → medium 批次；Pro 版 #9 开工顺序由用户定。
+
 ## 2026-07-12 - 全量评审（设计+实现）完成，34 条确认缺陷入 issues #18–#30
 
 - **评审方式**：7 维度（并发/后端正确性/API 持久化/安全隐私/前端/设计文档一致性/测试门禁）xhigh

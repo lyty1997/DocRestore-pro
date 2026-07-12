@@ -1225,3 +1225,36 @@ PYTHONPATH=backend /home/lyty/work/ai/env/anaconda3/envs/docrestore/bin/python -
 `PYTHONPATH=backend` 覆盖 `.pth` 里的旧路径，指回当前工作目录；用这条命令跑出的结果
 （如 1741 passed / 47 skipped）才是权威信号，`scripts/check_quality.sh` 裸 `pytest` 在本机
 的失败可忽略，不代表改动有问题。
+
+## 持久层写路径零 rollback，半开事务被下一写者连带提交（#18，已修复 2026-07-13）
+
+现象：
+- 共享单连接（#41 写锁串行化）下，所有写方法在 `execute` 与 `commit` 之间发生异常或协程被 cancel 时无任何 `rollback`（全文件零 rollback）。
+- `complete_task_with_results` 的 `UPDATE(status=completed)` 已执行、`executemany(结果)` 抛错（磁盘满 / IO 错 / 外键失败）→ 未提交的 UPDATE 残留在连接上，被随后 `update_status(另一任务)` 的 `commit()` 连带提交 → `tasks` 行呈 completed 但 `task_results` 为空的不可恢复终态，且污染跨任务事务边界。#15 的原子写只解决“两次 commit 之间崩溃”，未覆盖“语句级失败不回滚”。
+
+处理策略：
+- `database` 新增 `_write_txn` async 上下文管理器：锁内执行 → 正常收尾 `commit`；`except BaseException` 兜住普通异常与 `CancelledError` 两条路径统一 `rollback` 后重抛（取消路径尽力而为，`suppress(Exception)` 不吞二次取消）。5 个运行时写方法（insert_task / update_status / insert_results / complete_task_with_results / delete_task）全部改走它。
+- `task_manager._persist_results` 落库失败不再退化成“只写 failed 状态、不写 results”（那正是要消灭的不可恢复态）：DB 行经回滚保持非终态，重启 `_recover_interrupted` 安全恢复为 failed；日志升级为说明降级后果。
+- 回归：`tests/persistence/test_database.py::test_write_failure_rolls_back_no_cross_writer_leak`（`executemany` 抛 `OperationalError` 后断言 ①任务状态不变 ②无关写者 commit 不携带半开事务，独立连接只读已提交快照判定）。
+
+## delete_task/cleanup 误删 resume 共享的 output_dir（#20，已修复 2026-07-13）
+
+现象：
+- `delete_task`/`cleanup_tasks` 只校验被删任务自身状态就 `rmtree(output_dir)`，不检查该目录是否正被 resume 出的任务共享。
+- 失败任务 A 被『继续』出任务 B（`resume_task` 复用 `A.output_dir`）→ 删除 A（或一键清理 failed）→ 连根删掉 B 仍在用的工作目录（B 可 PROCESSING，或已 COMPLETED 且含用户手工编辑产物，B 仍显示 COMPLETED 但资产 404）。双击『继续』还会产生两个共享同一 output_dir 的并发任务互相覆写。
+
+处理策略：
+- `delete_task` 先摘除本任务记录（内存 + DB）再判断引用，最后才 rmtree——摘除在前关闭“删除中途又被 resume 复用”竞态窗口。新增 `_output_dir_referenced`（内存 + DB 全状态扫描；DB 失败 fail-safe 返回 True 保留目录），仅当目录不再被任何任务引用才 rmtree，镜像 `collect_referenced_image_dirs` 对 `image_dir` 的引用保护。
+- `resume_task` 防双击：把“in-memory active(pending/processing) 检查 + create_task”放进同一把 `self._lock` 内原子完成（活跃任务只存在于内存，重启后 `_recover_interrupted` 复原为 failed，故只需扫内存；create_task 同步不 await）。
+- 回归：`tests/pipeline/test_task_manager.py::TestDeleteTaskSharedOutputDir`（3 条：PROCESSING/COMPLETED 共享保留、引用计数删最后一个才 rmtree）+ `TestResumeDoubleClick`（顺序 + 并发 gather 各 1 条）。
+
+## 上传同名文件静默覆盖并谎报成功（#21，已修复 2026-07-13）
+
+现象：
+- 同会话上传两个同名文件（不传 paths），`_resolve_upload_target` 返回相同 target，`aiofiles.open('wb')` 无声截断覆盖第一份，但响应仍报两个 uploaded、留两条指向同一路径的记录；删除其一 unlink 共享文件，另一条记录预览 404。
+- 加重变体：同名第二份超限时，`open('wb')` 已截断第一份、`unlink` 再把它整份删掉——第一份已成功文件被连带销毁。
+
+处理策略：
+- 新增 `_dedupe_relpath`（镜像服务器 stage 路径的 `_allocate_link_name`）：`rel_path` 已占用时对**文件名**追加 `_1`/`_2` 后缀、保留目录前缀。`upload_files` 维护 `used_relpaths`（跨请求=已存文件；批内=本轮成功文件，循环串行成功即登记），逐份写盘前消解。
+- 各文件 target 消解后互不相同，超限第二份的 `unlink` 只删自己的 target，不再连带删第一份——加重变体一并修复。
+- 回归：`tests/api/test_upload.py::TestUploadSameNameConflict`（4 条：同请求两同名内容各存 / 删其一另一可预览 / 跨请求去重 / 超限第二份不毁第一份）。
