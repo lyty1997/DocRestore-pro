@@ -240,6 +240,133 @@ class TestUpload:
                 assert str(f).startswith(str(session.upload_dir))
 
 
+class TestUploadSameNameConflict:
+    """#21：同名文件冲突消解——不静默覆盖、不谎报成功、删其一不误伤另一。"""
+
+    @pytest.mark.asyncio
+    async def test_same_name_files_get_distinct_targets(
+        self, api_client: AsyncClient,
+    ) -> None:
+        """同一请求上传两张同名图片：两份内容各自完好、记录 relative_path 不同。"""
+        resp = await api_client.post("/api/v1/uploads")
+        sid = resp.json()["session_id"]
+
+        resp = await api_client.post(
+            f"/api/v1/uploads/{sid}/files",
+            files=[
+                ("files", ("IMG_0001.jpg", b"first-photo", "image/jpeg")),
+                ("files", ("IMG_0001.jpg", b"second-photo", "image/jpeg")),
+            ],
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total_uploaded"] == 2
+        assert len(data["uploaded"]) == 2
+        # 两条 uploaded 路径互不相同（第二份被消解为 IMG_0001_1.jpg）
+        assert len(set(data["uploaded"])) == 2
+
+        # 两份物理文件内容各自完好，无覆盖
+        session = _sessions[sid]
+        contents = {
+            f.read_bytes()
+            for f in session.upload_dir.rglob("*") if f.is_file()
+        }
+        assert contents == {b"first-photo", b"second-photo"}
+
+        # 列表接口：两条记录 relative_path 不同
+        listing = await api_client.get(f"/api/v1/uploads/{sid}/files")
+        records = listing.json()["files"]
+        assert len(records) == 2
+        assert len({r["relative_path"] for r in records}) == 2
+
+    @pytest.mark.asyncio
+    async def test_delete_one_same_name_keeps_other(
+        self, api_client: AsyncClient,
+    ) -> None:
+        """删除同名两文件之一，另一条记录内容仍可预览（不共享物理文件）。"""
+        resp = await api_client.post("/api/v1/uploads")
+        sid = resp.json()["session_id"]
+        await api_client.post(
+            f"/api/v1/uploads/{sid}/files",
+            files=[
+                ("files", ("dup.jpg", b"content-A", "image/jpeg")),
+                ("files", ("dup.jpg", b"content-B", "image/jpeg")),
+            ],
+        )
+        listing = await api_client.get(f"/api/v1/uploads/{sid}/files")
+        records = listing.json()["files"]
+        assert len(records) == 2
+
+        # 删除第一条，第二条仍可预览且内容完整（未被共享文件的 unlink 误伤）
+        first_id = records[0]["file_id"]
+        second_id = records[1]["file_id"]
+        deleted = await api_client.delete(
+            f"/api/v1/uploads/{sid}/files/{first_id}",
+        )
+        assert deleted.status_code == 200
+
+        preview = await api_client.get(
+            f"/api/v1/uploads/{sid}/files/{second_id}",
+        )
+        assert preview.status_code == 200
+        assert preview.content in (b"content-A", b"content-B")
+
+    @pytest.mark.asyncio
+    async def test_same_name_across_requests_deduped(
+        self, api_client: AsyncClient,
+    ) -> None:
+        """跨请求同名：第二次上传同名文件被消解，不覆盖第一次的产物。"""
+        resp = await api_client.post("/api/v1/uploads")
+        sid = resp.json()["session_id"]
+        await api_client.post(
+            f"/api/v1/uploads/{sid}/files",
+            files=[("files", ("x.jpg", b"req1", "image/jpeg"))],
+        )
+        await api_client.post(
+            f"/api/v1/uploads/{sid}/files",
+            files=[("files", ("x.jpg", b"req2", "image/jpeg"))],
+        )
+        session = _sessions[sid]
+        contents = {
+            f.read_bytes()
+            for f in session.upload_dir.rglob("*") if f.is_file()
+        }
+        assert contents == {b"req1", b"req2"}
+        assert session.file_count == 2
+
+    @pytest.mark.asyncio
+    async def test_oversized_second_same_name_preserves_first(
+        self, api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """加重变体：同名第二份超限被拒时，其 unlink 不得删掉第一份已成功文件。
+
+        旧实现里两份解析到同一 target：第二份 open('wb') 先截断第一份，超限后 unlink
+        再把它整份删掉。冲突消解后 target 互不相同，超限份只删自己的 target。
+        """
+        # 先建会话（此时上限仍是整数，create 响应校验通过）
+        resp = await api_client.post("/api/v1/uploads")
+        sid = resp.json()["session_id"]
+        # 再把图片上限压到 ~52 字节，让小文件过、稍大文件超限（只影响本次上传路径）
+        monkeypatch.setattr(
+            "docrestore.api.upload._MAX_FILE_SIZE_MB", 0.00005,
+        )
+        resp = await api_client.post(
+            f"/api/v1/uploads/{sid}/files",
+            files=[
+                ("files", ("big.jpg", b"ok", "image/jpeg")),        # 2 字节，过
+                ("files", ("big.jpg", b"x" * 200, "image/jpeg")),   # 200 字节，超限
+            ],
+        )
+        data = resp.json()
+        assert data["total_uploaded"] == 1
+        assert "big.jpg" in data["failed"]
+        # 第一份完好（旧代码会因共享 target 被 open('wb') 截断 + unlink 连带销毁）
+        session = _sessions[sid]
+        files = [f for f in session.upload_dir.rglob("*") if f.is_file()]
+        assert len(files) == 1
+        assert files[0].read_bytes() == b"ok"
+
+
 class TestCleanupExpiredSessions:
     """cleanup_expired_sessions 行为：TTL + 引用保护。
 

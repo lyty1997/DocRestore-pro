@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -171,6 +173,31 @@ class TaskDatabase:
         # 下读不阻塞写）。启动期 initialize 内的写为单线程，不经此锁。
         self._write_lock = asyncio.Lock()
 
+    @asynccontextmanager
+    async def _write_txn(self) -> AsyncIterator[aiosqlite.Connection]:
+        """统一写事务边界：锁内执行 → 正常收尾 commit；任何异常/取消 → rollback 重抛。
+
+        共享单连接（#41）下，``execute`` 与 ``commit`` 之间发生异常或协程被 cancel
+        时若不回滚，未提交的半开事务会残留在连接上，被下一个无关写者的 ``commit()``
+        连带提交，破坏本方法声称的原子性（database.py 曾全文件零 rollback）。这里
+        用 ``except BaseException`` 兜住普通异常与 ``CancelledError`` 两条路径统一
+        回滚。
+
+        取消路径为尽力而为：aiosqlite 在工作线程串行执行入队语句，回滚会排在已入队
+        的写之后生效；但若 ``await db.rollback()`` 自身再次被取消则无法保证落地，
+        故仅 ``suppress(Exception)`` 不吞二次 ``CancelledError``。异常路径（磁盘满 /
+        IO 错 / 外键失败）则被完整覆盖。
+        """
+        db = self._get_db()
+        async with self._write_lock:
+            try:
+                yield db
+                await db.commit()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await db.rollback()
+                raise
+
     async def initialize(self) -> None:
         """打开连接、建表、恢复中断任务。"""
         # 确保目录存在
@@ -250,7 +277,6 @@ class TaskDatabase:
         created_at: str | None = None,
     ) -> None:
         """插入新任务。llm/ocr/pii/code/ppt 为完整 Config 快照。"""
-        db = self._get_db()
         now = created_at or datetime.now().isoformat()
         params = (
             task_id,
@@ -273,7 +299,7 @@ class TaskDatabase:
             now,
             now,
         )
-        async with self._write_lock:
+        async with self._write_txn() as db:
             await db.execute(
                 """\
                 INSERT INTO tasks
@@ -283,7 +309,6 @@ class TaskDatabase:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 params,
             )
-            await db.commit()
 
     async def update_status(
         self,
@@ -292,15 +317,13 @@ class TaskDatabase:
         error: str | None = None,
     ) -> None:
         """更新任务状态。"""
-        db = self._get_db()
         now = datetime.now().isoformat()
-        async with self._write_lock:
+        async with self._write_txn() as db:
             await db.execute(
                 "UPDATE tasks SET status=?, error=?, updated_at=? "
                 "WHERE task_id=?",
                 (status, error, now, task_id),
             )
-            await db.commit()
 
     async def insert_results(
         self,
@@ -317,9 +340,8 @@ class TaskDatabase:
             results: [(output_path, doc_title, doc_dir, error), ...]
                 兼容旧调用方的三元组，缺省 error 视为空串。
         """
-        db = self._get_db()
         normalized = self._normalize_results(results)
-        async with self._write_lock:
+        async with self._write_txn() as db:
             await db.executemany(
                 """\
                 INSERT INTO task_results
@@ -328,7 +350,6 @@ class TaskDatabase:
                 VALUES (?, ?, ?, ?, ?, ?)""",
                 [(task_id, *r) for r in normalized],
             )
-            await db.commit()
 
     @staticmethod
     def _normalize_results(
@@ -377,10 +398,9 @@ class TaskDatabase:
         tasks 行已是终态但 task_results 为空、且 _recover_interrupted 只修
         pending/processing 无法补救（"完成但零结果"不可恢复下载）。
         """
-        db = self._get_db()
         now = datetime.now().isoformat()
         normalized = self._normalize_results(results)
-        async with self._write_lock:
+        async with self._write_txn() as db:
             await db.execute(
                 "UPDATE tasks SET status=?, error=?, updated_at=? "
                 "WHERE task_id=?",
@@ -395,16 +415,14 @@ class TaskDatabase:
                     VALUES (?, ?, ?, ?, ?, ?)""",
                     [(task_id, *r) for r in normalized],
                 )
-            await db.commit()
 
     async def delete_task(self, task_id: str) -> bool:
         """删除任务及其结果（CASCADE）。返回是否存在并删除。"""
-        db = self._get_db()
-        async with self._write_lock:
+        async with self._write_txn() as db:
             cursor = await db.execute(
                 "DELETE FROM tasks WHERE task_id=?", (task_id,)
             )
-            await db.commit()
+            # return 触发 _write_txn.__aexit__ → commit（失败则回滚重抛）
             return cursor.rowcount > 0
 
     # ── 读操作 ──────────────────────────────────────────

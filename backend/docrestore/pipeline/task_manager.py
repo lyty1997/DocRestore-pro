@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import tempfile
 import traceback
 import uuid
@@ -93,6 +94,16 @@ class Task:
     def result(self) -> PipelineResult | None:
         """兼容属性：返回第一份结果。"""
         return self.results[0] if self.results else None
+
+
+def _norm_dir(path: str) -> str:
+    """归一化目录路径用于引用比较（纯字符串，不触碰 FS）。
+
+    resume 复用 output_dir 时子任务拿到与父任务逐字符相同的路径串，普通相等即可
+    命中；这里再用 ``os.path.normpath`` 收敛冗余分隔符/``.``/``..``，避免形态差异
+    导致共享目录护栏漏判。不做 ``resolve()``（会触发 FS/符号链接解析，且引入 IO）。
+    """
+    return os.path.normpath(path)
 
 
 def _read_text_or_empty(path: Path) -> str:
@@ -626,7 +637,19 @@ class TaskManager:
                 task_id, status, rows, error=error,
             )
         except Exception:
-            logger.exception("持久化结果失败: %s (status=%s)", task_id, status)
+            # 落库失败：DB 层 _write_txn 已回滚半开事务（#41 修复），共享连接上不
+            # 残留半截事务、不会被后续无关写者的 commit 连带提交（不再跨任务污染）。
+            # 此处刻意不上抛也不改写终态——终态已由 _finalize 定稿、results 仍在内存
+            # 与 output_dir 磁盘可下载，本会话不受影响；DB 行经回滚保持非终态
+            # （processing），重启时 _recover_interrupted 会安全地标记为 failed（可重跑
+            # 恢复）。注意：绝不能在这里退化成「只写 failed 状态、不写 results」——那正是
+            # complete_task_with_results 要消灭的"终态但零结果"不可恢复态。降级留痕：
+            logger.exception(
+                "结果落库失败，本会话结果仅存内存/磁盘、DB 未更新"
+                "（重启后该任务将恢复为失败需重跑）: %s (status=%s)",
+                task_id,
+                status,
+            )
 
     @staticmethod
     def _summarize_failed_docs(
@@ -903,24 +926,16 @@ class TaskManager:
                 "DOCRESTORE_WORK_ROOT 配置或手动清理该目录"
             )
 
-        # 清理文件（快速本地 IO，无需异步化）
         output_dir = Path(task.output_dir)
-        if output_dir.exists():  # noqa: ASYNC240
-            try:
-                shutil.rmtree(output_dir)  # noqa: ASYNC240
-            except OSError as exc:
-                # 不再 ignore_errors 静默吞：删除失败要可见（残留目录需后续/
-                # 人工处理），但不阻断内存/DB 清理，避免任务半删卡死。
-                logger.warning(
-                    "删除任务产物目录失败（可能残留）: task=%s dir=%s: %s",
-                    task_id, output_dir, exc,
-                )
 
-        # 从内存移除
+        # 先摘除本任务记录（内存 + DB），再判断目录是否仍被他人引用，最后才 rmtree。
+        # 摘除在前可关闭"删除进行中该任务又被 resume 复用其 output_dir"的竞态窗口
+        # （resume 需原任务存在，本任务已摘除后对它的 resume 直接落空）。
         self._tasks.pop(task_id, None)
 
-        # 从 DB 移除：失败不能再报成功——否则内存/文件已删、DB 行残留，
-        # 重启水合后"幽灵任务"回来。把失败作为错误返回让调用方/用户感知。
+        # 从 DB 移除：失败不能再报成功——否则内存已删、DB 行残留，重启水合后
+        # "幽灵任务"回来。把失败作为错误返回让调用方/用户感知（此时尚未 rmtree，
+        # 目录仍在，符合"记录删失败则不破坏产物"）。
         if self._db is not None:
             try:
                 await self._db.delete_task(task_id)
@@ -928,7 +943,74 @@ class TaskManager:
                 logger.exception("从 DB 删除任务失败: %s", task_id)
                 return f"任务记录删除失败，可能在重启后重现: {exc}"
 
+        # 共享目录护栏（#20）：失败任务 A 被『继续』出任务 B 复用 A.output_dir，删除
+        # A（或一键清理 failed）绝不能 rmtree 掉 B 仍在用的工作目录——B 可能 PROCESSING，
+        # 或已 COMPLETED 且目录内含用户在共享目录里的手工编辑产物。仅当目录不再被任何
+        # 任务引用时才 rmtree；否则只删记录、保留目录。镜像 image_dir 的引用保护。
+        if await self._output_dir_referenced(task.output_dir):
+            logger.info(
+                "output_dir 仍被其它任务引用（resume 复用），跳过 rmtree 仅删记录: "
+                "task=%s dir=%s",
+                task_id, task.output_dir,
+            )
+            return ""
+
+        # 清理文件（快速本地 IO，无需异步化）
+        if output_dir.exists():  # noqa: ASYNC240
+            try:
+                shutil.rmtree(output_dir)  # noqa: ASYNC240
+            except OSError as exc:
+                # 不再 ignore_errors 静默吞：删除失败要可见（残留目录需后续/
+                # 人工处理），但不阻断清理，避免任务半删卡死。
+                logger.warning(
+                    "删除任务产物目录失败（可能残留）: task=%s dir=%s: %s",
+                    task_id, output_dir, exc,
+                )
+
         return ""
+
+    async def _output_dir_referenced(self, output_dir: str) -> bool:
+        """output_dir 是否仍被任一任务引用（内存 + DB 全状态）。
+
+        delete_task/cleanup rmtree 前的护栏（#20）：镜像 collect_referenced_image_
+        dirs 对 image_dir 的引用保护，防止删 A 连根删掉 resume 复用同目录的 B。共享
+        任务可能是任意状态（B 可 PROCESSING，也可已 COMPLETED），故内存 + DB 全状态
+        扫描。调用前应已把待删任务自身从内存 + DB 摘除，使其不计入引用。
+
+        DB 扫描失败按 fail-safe 处理：宁可漏删残留目录，也不冒险 rmtree 掉可能共享
+        的目录 → 返回 True（跳过删除、保留目录），并留 warning 让残留可见。
+        """
+        norm = _norm_dir(output_dir)
+        async with self._lock:
+            if any(
+                _norm_dir(t.output_dir) == norm
+                for t in self._tasks.values()
+            ):
+                return True
+
+        if self._db is not None:
+            for status in ("pending", "processing", "completed", "failed"):
+                page = 1
+                while True:
+                    try:
+                        result = await self._db.list_tasks(
+                            status=status, page=page, page_size=200,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "校验 output_dir 引用时 DB 查询失败，按 fail-safe 保守"
+                            "跳过 rmtree（保留目录）: dir=%s status=%s",
+                            output_dir, status,
+                        )
+                        return True
+                    if any(
+                        _norm_dir(t.output_dir) == norm for t in result.tasks
+                    ):
+                        return True
+                    if len(result.tasks) < 200:
+                        break
+                    page += 1
+        return False
 
     async def collect_referenced_image_dirs(self) -> set[str]:
         """返回所有任务（内存 + DB）引用的 image_dir 集合。
@@ -1100,15 +1182,29 @@ class TaskManager:
         # 同 retry_task：code 命中优先，互斥时不再推断 ppt。
         code = self._retry_code_config(task)
         ppt = self._retry_ppt_config(task) if code is None else None
-        return self.create_task(
-            image_dir=task.image_dir,
-            output_dir=task.output_dir,  # 关键：复用 → OCR cache 命中
-            llm=task.llm,
-            ocr=task.ocr,
-            pii=task.pii,
-            code=code,
-            ppt=ppt,
-        )
+
+        # 防双击『继续』（#20）：同一 output_dir 已有在跑（pending/processing）任务时
+        # 拒绝再次续跑，否则两个任务并发写同一目录互相覆写产物。活跃任务只存在于内存
+        # （重启后 _recover_interrupted 把 pending/processing 复原为 failed），故只需扫
+        # 内存；把「检查 + create_task」放进同一把锁内原子完成——create_task 同步不
+        # await，保证并发双击里恰好一个胜出、另一个看到已建的 pending 子任务而被拒。
+        norm = _norm_dir(task.output_dir)
+        async with self._lock:
+            if any(
+                t.status in (TaskStatus.PENDING, TaskStatus.PROCESSING)
+                and _norm_dir(t.output_dir) == norm
+                for t in self._tasks.values()
+            ):
+                return "该任务已有续跑任务在运行，请勿重复点击继续"
+            return self.create_task(
+                image_dir=task.image_dir,
+                output_dir=task.output_dir,  # 关键：复用 → OCR cache 命中
+                llm=task.llm,
+                ocr=task.ocr,
+                pii=task.pii,
+                code=code,
+                ppt=ppt,
+            )
 
     @staticmethod
     def _retry_code_config(task: Task) -> CodeRestoreConfig | None:

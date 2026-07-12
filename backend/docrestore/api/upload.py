@@ -174,6 +174,29 @@ def _resolve_upload_target(
     return session.upload_dir / rel_path, rel_path
 
 
+def _dedupe_relpath(rel_path: str, used: set[str]) -> str:
+    """同名冲突消解：``rel_path`` 已被占用时给文件名追加 ``_1``/``_2``… 后缀。
+
+    修复 #21：上传同名文件时原实现让两个文件解析到同一 target，第二份 ``open('wb')``
+    直接截断覆盖第一份，却仍对两份各报 uploaded、各建一条记录（两条 relative_path
+    相同）——静默丢用户内容并谎报成功；随后删其一会 unlink 共享物理文件，另一条记录
+    预览 404。镜像服务器 stage 路径的 ``_allocate_link_name``（routes.py，项目自身
+    既有防覆盖标准）。仅对末段文件名加后缀，保留目录前缀（``paths`` 保留子目录结构
+    的场景）。附带修复加重变体：消解后各文件 target 互不相同，超限第二份的 unlink
+    只删自己的 target，不再连带删掉第一份已成功文件。
+    """
+    if rel_path not in used:
+        return rel_path
+    prefix, sep, base = rel_path.rpartition("/")
+    stem, ext = Path(base).stem, Path(base).suffix
+    idx = 1
+    while True:
+        candidate = f"{prefix}{sep}{stem}_{idx}{ext}"
+        if candidate not in used:
+            return candidate
+        idx += 1
+
+
 def _cleanup_empty_parents(root: Path, path: Path) -> None:
     """删除文件后清理 root 之下的空目录。"""
     current = path.parent
@@ -277,6 +300,11 @@ async def upload_files(
     failed: list[str] = []
     # 图片 / PDF / PPTX 三类互斥：首个文件确立会话类型，后续异类进 failed
     session_kind = _session_input_kind(session)
+    # 已占用的 relative_path 集合（跨请求：已保存文件；批内：本轮已写成功文件），
+    # 供 #21 同名冲突消解。上传循环串行，成功一份即登记，下一份据此避让。
+    used_relpaths: set[str] = {
+        record.relative_path for record in session.files.values()
+    }
 
     for idx, file in enumerate(files):
         filename = file.filename or "unnamed"
@@ -297,9 +325,12 @@ async def upload_files(
         max_bytes = (
             _MAX_FILE_SIZE_MB if kind == _IMAGE_KIND else _MAX_DOC_SIZE_MB
         ) * 1024 * 1024
-        target, relative_path = _resolve_upload_target(
+        _resolved, relative_path = _resolve_upload_target(
             session, filename, paths, idx,
         )
+        # #21 同名冲突消解：避免第二个同名文件截断覆盖第一个却仍谎报成功
+        relative_path = _dedupe_relpath(relative_path, used_relpaths)
+        target = session.upload_dir / relative_path
         target.parent.mkdir(parents=True, exist_ok=True)  # noqa: ASYNC240
 
         result = await _save_uploaded_file(
@@ -308,6 +339,8 @@ async def upload_files(
         if result is None:
             failed.append(filename)
         else:
+            # 登记已占用名，供批内后续同名文件避让（循环串行，成功即生效）
+            used_relpaths.add(relative_path)
             session.file_count += 1
             session.total_bytes += result
             relative = str(target.relative_to(session.upload_dir))
