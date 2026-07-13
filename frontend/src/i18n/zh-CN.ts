@@ -216,6 +216,7 @@ export const zhCN = {
   "taskDetail.loadingResults": "加载结果...",
   "taskDetail.docPreview": "文档预览",
   "taskDetail.noResults": "暂无可用结果",
+  "taskDetail.resultsError": "加载任务结果失败，请稍后重试",
   "taskDetail.docSummaryAll": "全部 {total} 个子文档已完成",
   "taskDetail.docSummaryPartial": "已完成 {done}/{total}，{failed} 个失败",
   "taskDetail.docFailedTitle": "此子文档处理失败",

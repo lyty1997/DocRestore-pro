@@ -1218,6 +1218,14 @@ body {
   background: var(--color-error-bg);
 }
 
+/* 取消失败提示（#30 C3）：取消请求失败时透出，不静默吞掉 */
+.cancel-error {
+  margin-top: 0.5rem;
+  color: var(--color-error);
+  font-size: 0.85rem;
+  text-align: center;
+}
+
 /* ── Tabs (legacy, kept for compat) ────────────── */
 .app-tabs {
   display: flex;

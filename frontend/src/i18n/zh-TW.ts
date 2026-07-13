@@ -199,6 +199,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskDetail.loadingResults": "載入結果...",
   "taskDetail.docPreview": "文件預覽",
   "taskDetail.noResults": "暫無可用結果",
+  "taskDetail.resultsError": "載入任務結果失敗，請稍後重試",
   "taskDetail.docSummaryAll": "全部 {total} 個子文件已完成",
   "taskDetail.docSummaryPartial": "已完成 {done}/{total}，{failed} 個失敗",
   "taskDetail.docFailedTitle": "此子文件處理失敗",

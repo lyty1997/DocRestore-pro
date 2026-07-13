@@ -79,7 +79,13 @@ interface UseTaskRunnerReturn {
         | readonly { word: string; code?: string | undefined }[]
         | undefined;
     },
-    ocr?: { model?: string | undefined; gpu_id?: string | undefined },
+    ocr?: {
+      model?: string | undefined;
+      gpu_id?: string | undefined;
+      // 与实现签名（startTask）及调用链（TaskForm OCRConfig → createTask）对齐：
+      // 任务级排除的输入图（相对 image_dir），不带会造成对外契约与实现漂移。
+      exclude_images?: readonly string[] | undefined;
+    },
     code?: { enable: boolean },
     ppt?: { enable: boolean },
     cropBoxes?: Record<string, CropBox>,

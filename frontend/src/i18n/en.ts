@@ -208,6 +208,7 @@ export const en: Record<TranslationKey, string> = {
   "taskDetail.loadingResults": "Loading results...",
   "taskDetail.docPreview": "Document Preview",
   "taskDetail.noResults": "No results available",
+  "taskDetail.resultsError": "Failed to load task results, please retry later",
   "taskDetail.docSummaryAll": "All {total} sub-documents completed",
   "taskDetail.docSummaryPartial": "Completed {done}/{total}, {failed} failed",
   "taskDetail.docFailedTitle": "This sub-document failed to process",
