@@ -25,6 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from litellm.exceptions import AuthenticationError
 
 from docrestore.models import PageOCR
 from docrestore.ocr.base import OCR_RESULT_FILENAME
@@ -322,11 +323,10 @@ class TestPipelineWithLLM:
                     p.stage
                 ),
             )
-        except Exception as e:
-            # API key 无效时跳过测试
-            if "AuthenticationError" in str(type(e).__name__):
-                pytest.skip(f"LLM API 认证失败: {e}")
-            raise
+        except AuthenticationError as e:
+            # API key 无效时跳过（#30 U20）：只收窄到认证错误，不再用宽 except +
+            # 类型名字符串匹配把其它真实失败一并降级为 skip（避免掩盖真问题）。
+            pytest.skip(f"LLM API 认证失败: {e}")
 
         await pipeline.shutdown()
 

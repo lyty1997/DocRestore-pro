@@ -162,6 +162,46 @@ class TestEnforceEgressUnit:
             enforce_egress(kwargs, "cloud")
         assert kwargs["messages"][0]["content"] == once
 
+    # ── provider=local 目标核验（#30 U12）──────────────────────
+    # provider 由请求 client 可控。旧实现「provider==local 一律短路」可被
+    # 「provider=local + 公网 api_base」绕过 PII 闸口。修复后仅**目标确为本机
+    # （环回/空 base_url）**才短路，非环回一律落闸。
+
+    def test_local_provider_loopback_base_url_passes(self) -> None:
+        """local + 环回 base_url + block_cloud → 放行（本地 vLLM 快路径保留）。"""
+        kwargs: dict[str, Any] = {
+            "messages": [], "base_url": "http://127.0.0.1:11434/v1",
+        }
+        with egress_scope(_policy(block_cloud=True)):
+            enforce_egress(kwargs, "local")  # 不抛即通过
+
+    def test_local_provider_localhost_base_url_passes(self) -> None:
+        """local + localhost base_url → 放行。"""
+        kwargs: dict[str, Any] = {
+            "messages": [], "base_url": "http://localhost:11434/v1",
+        }
+        with egress_scope(_policy(block_cloud=True)):
+            enforce_egress(kwargs, "local")
+
+    def test_local_provider_cloud_base_url_still_blocked(self) -> None:
+        """local 标签 + 非环回（公网）base_url + block_cloud → 仍拒发（#30 U12）。"""
+        kwargs: dict[str, Any] = {
+            "messages": [], "base_url": "https://api.example.com/v1",
+        }
+        with egress_scope(_policy(block_cloud=True)):
+            with pytest.raises(CloudEgressBlockedError):
+                enforce_egress(kwargs, "local")
+
+    def test_local_provider_cloud_base_url_redacts_entities(self) -> None:
+        """local 标签 + 非环回 base_url → 实体脱敏照常（不据 client 标签跳过）。"""
+        kwargs: dict[str, Any] = {
+            "messages": [{"role": "user", "content": f"作者 {_PERSON}"}],
+            "base_url": "https://api.example.com/v1",
+        }
+        with egress_scope(_policy(block_cloud=False)):
+            enforce_egress(kwargs, "local")
+        assert _PERSON not in kwargs["messages"][0]["content"]
+
 
 def _cloud_refiner() -> CloudLLMRefiner:
     return CloudLLMRefiner(LLMConfig(model="m", api_key="k"))

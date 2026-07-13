@@ -987,6 +987,43 @@ class TestShutdown:
         await mgr.shutdown()
         assert bg.done()
 
+    @pytest.mark.asyncio
+    async def test_shutdown_drains_tasks_spawned_during_cancel(self) -> None:
+        """#30 U1：被 cancel 的任务在其 CancelledError 分支里经 spawn_background
+        派生的新后台 task（不在首轮快照内）也必须被 cancel + await，不能被 clear 丢弃。
+        """
+        mgr = _make_manager()
+        spawned: list[asyncio.Task[None]] = []
+        late_cancelled = asyncio.Event()
+
+        async def _late_broadcast() -> None:
+            try:
+                await asyncio.Future()  # 挂起，等待被后续 drain 轮 cancel
+            except asyncio.CancelledError:
+                late_cancelled.set()
+                raise
+
+        async def run_and_spawn_on_cancel() -> None:
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # 模拟 run_task 取消分支经 publish_progress→spawn_background 派生
+                # 新广播 task（不在 shutdown 首轮快照内）
+                spawned.append(mgr.spawn_background(_late_broadcast()))
+                raise
+
+        bg = asyncio.create_task(run_and_spawn_on_cancel(), name="runner")
+        mgr.register_running_task("t-drain", bg)
+        await asyncio.sleep(0)
+
+        await mgr.shutdown()
+
+        # 首轮 cancel runner → 其 handler 新 spawn 的 late task 被后续轮 drain 收敛
+        assert len(spawned) == 1
+        assert spawned[0].done()
+        assert late_cancelled.is_set()
+        assert mgr._background_tasks == set()  # noqa: SLF001
+
 
 class TestLoadPersistedResilience:
     """#14：单条损坏行不应中断整个历史任务装回。"""

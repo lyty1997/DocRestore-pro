@@ -594,13 +594,22 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         x2 = int(crop_box_norm[2] * width / coord_range)
         y2 = int(crop_box_norm[3] * height / coord_range)
 
-        img = await asyncio.to_thread(Image.open, image_path)
-        cropped = img.crop((x1, y1, x2, y2))
-
         cropped_path = (
             output_dir / f"{image_path.stem}_cropped{image_path.suffix}"
         )
-        await asyncio.to_thread(cropped.save, cropped_path)
+
+        def _crop_to_file() -> None:
+            # 整个 open→crop→save 放线程池（#30 U2）：crop() 会触发整图惰性解码
+            # （多 MB JPEG），原实现在事件循环上同步执行会阻塞；且 img / cropped 两个
+            # PIL 句柄均未关闭，泄漏底层文件描述符。这里用 with + close 成对释放。
+            with Image.open(image_path) as img:
+                cropped = img.crop((x1, y1, x2, y2))
+                try:
+                    cropped.save(cropped_path)
+                finally:
+                    cropped.close()
+
+        await asyncio.to_thread(_crop_to_file)
 
         logger.info(
             "裁剪图片: %s → %s", image_path.name, cropped_path.name,

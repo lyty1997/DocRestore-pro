@@ -57,6 +57,11 @@ logger = logging.getLogger(__name__)
 #: 连续超过该次数才退到 12 位 id 兜底，绝不无声覆盖旧任务。
 _MAX_TASK_ID_ATTEMPTS = 8
 
+#: shutdown 后台协程 drain 的最大轮次（#30 U1）。被 cancel 的 run_task 在其
+#: CancelledError handler 里经 publish_progress→spawn_background 可能派生一轮新的
+#: 广播 task；正常一轮即收敛，多轮是防御性上界，超过则告警而非无限循环。
+_MAX_SHUTDOWN_DRAIN_ROUNDS = 5
+
 
 class TaskStatus(Enum):
     """任务状态"""
@@ -864,37 +869,54 @@ class TaskManager:
         "got Future <...> attached to a different loop" 或残留运行。
         """
         running = list(self._running_tasks.values())
-        background = list(self._background_tasks)
-        if not running and not background:
+        if not running and not self._background_tasks:
             return
 
         if running:
             logger.info(
                 "TaskManager.shutdown 取消 %d 个运行中任务", len(running),
             )
-        if background:
-            logger.info(
-                "TaskManager.shutdown 取消 %d 个后台协程", len(background),
-            )
+            for bg in running:
+                bg.cancel()
+        # shutdown 期间不会再注册新的运行中任务，可安全清空
+        self._running_tasks.clear()
 
-        for bg in running:
-            bg.cancel()
-        for bg in background:
-            bg.cancel()
-
-        all_tasks = running + background
-        results = await asyncio.gather(*all_tasks, return_exceptions=True)
-        for bg, result in zip(all_tasks, results, strict=True):
-            if isinstance(result, BaseException) and not isinstance(
-                result, asyncio.CancelledError,
-            ):
+        # 后台协程用多轮 drain 直到收敛（#30 U1）：被 cancel 的 run_task 在其
+        # CancelledError handler 里经 publish_progress→spawn_background 会派生新的
+        # 广播 task（不在首轮快照内）。原实现 gather 首轮快照后直接 clear，会漏掉
+        # 这些新 task（既未 cancel 也未 await）。这里用 seen 去重 + 每轮重采集
+        # _background_tasks，bounded 轮次收尾，超限告警不静默。
+        seen: set[asyncio.Task[None]] = set()
+        pending: list[asyncio.Task[None]] = running + list(
+            self._background_tasks,
+        )
+        for _round in range(_MAX_SHUTDOWN_DRAIN_ROUNDS):
+            batch = [t for t in pending if t not in seen]
+            if not batch:
+                break
+            seen.update(batch)
+            for bg in batch:
+                bg.cancel()
+            results = await asyncio.gather(*batch, return_exceptions=True)
+            for bg, result in zip(batch, results, strict=True):
+                if isinstance(result, BaseException) and not isinstance(
+                    result, asyncio.CancelledError,
+                ):
+                    logger.warning(
+                        "shutdown 期间任务 %s 抛出非预期异常",
+                        bg.get_name(),
+                        exc_info=result,
+                    )
+            # await 期间（cancel handler 内）可能又 spawn 了新的后台 task
+            pending = list(self._background_tasks)
+        else:
+            remaining = [t for t in self._background_tasks if t not in seen]
+            if remaining:
                 logger.warning(
-                    "shutdown 期间任务 %s 抛出非预期异常",
-                    bg.get_name(),
-                    exc_info=result,
+                    "shutdown drain 达到最大轮次(%d)，仍有 %d 个后台协程未收敛",
+                    _MAX_SHUTDOWN_DRAIN_ROUNDS, len(remaining),
                 )
 
-        self._running_tasks.clear()
         self._background_tasks.clear()
 
     async def cancel_task(self, task_id: str) -> str | None:

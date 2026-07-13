@@ -262,8 +262,12 @@ def create_app(  # noqa: C901
     enforce_bind_safety()
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        """启动时初始化 Pipeline + Scheduler，关闭时释放资源"""
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:  # noqa: C901
+        """启动时初始化 Pipeline + Scheduler，关闭时释放资源
+
+        本函数是启动/关闭资源编排的单一入口，分支多但顺序被 concurrency 规范约束
+        （见各 await 注释），拆分会打散关键的 shutdown 顺序，故整体豁免 C901。
+        """
         # 上次意外退出（kill -9 / OOM）可能留下 paddleocr genai_server 孤儿
         # 进程（含 vLLM EngineCore 占 GPU 显存），启动前扫描清理
         stale = await asyncio.to_thread(cleanup_stale_ppocr_servers)
@@ -300,55 +304,76 @@ def create_app(  # noqa: C901
             await pipeline.shutdown()
             raise
 
-        # 后台预热默认 OCR 引擎（尽力而为，不阻塞服务启动）
+        # pipeline.initialize() 之后到 yield 之间的启动段（预热 task / db /
+        # 清理循环）此前无 try/finally 保护：任一步抛异常时 warmup_task 不被 cancel、
+        # pipeline 不 shutdown、db 不 close，泄漏资源（#30 U5）。这里用 None 占位 +
+        # except 里逐个 None-guard 回滚已创建资源后再上抛。
         warmup_task: asyncio.Task[None] | None = None
-        if engine_manager is not None:
-
-            async def _warmup_default_engine() -> None:
-                try:
-                    logger.info(
-                        "后台预热默认 OCR 引擎: %s (GPU %s)",
-                        config.ocr.model, config.ocr.gpu_id,
-                    )
-                    await engine_manager.ensure()
-                    logger.info("默认 OCR 引擎预热完成")
-                except Exception:
-                    logger.warning(
-                        "默认 OCR 引擎预热失败（不影响服务）",
-                        exc_info=True,
-                    )
-
-            warmup_task = asyncio.create_task(_warmup_default_engine())
-
-        # 初始化持久化层
-        db = TaskDatabase(config.db_path)
-        await db.initialize()
-
-        manager = TaskManager(pipeline, scheduler=scheduler, db=db)
-        # 把 DB 里历史任务装回内存：让 GET /tasks/{id} / results /
-        # files-index 等同步路由在重启后仍能命中（不然 sidebar 列得到、
-        # 详情页打不开）。失败不阻断启动。
+        db: TaskDatabase | None = None
+        cleanup_task: asyncio.Task[None] | None = None
         try:
-            await manager.load_persisted_tasks()
-        except Exception:
-            logger.warning(
-                "从 DB 装回历史任务失败（不影响新任务）", exc_info=True,
-            )
-        set_task_manager(manager)
-        app.state.task_manager = manager
-        app.state.engine_manager = engine_manager
-        app.state.scheduler = scheduler
-        app.state.db = db
-        # 本地 NER 一键安装管理器（POST /ner/setup 驱动；shutdown 时 cancel 子进程）
-        ner_setup = NERSetupManager()
-        app.state.ner_setup = ner_setup
+            # 后台预热默认 OCR 引擎（尽力而为，不阻塞服务启动）
+            if engine_manager is not None:
 
-        # 启动上传会话清理后台任务：provider 从 TaskManager 收集活跃
-        # 任务的 image_dir，清理循环据此跳过仍被引用的 upload_dir，避免
-        # 预览原图在 TTL 到期后被 rmtree 擦掉（烂图 bug）。
-        cleanup_task = await start_cleanup_task(
-            manager.collect_referenced_image_dirs,
-        )
+                async def _warmup_default_engine() -> None:
+                    try:
+                        logger.info(
+                            "后台预热默认 OCR 引擎: %s (GPU %s)",
+                            config.ocr.model, config.ocr.gpu_id,
+                        )
+                        await engine_manager.ensure()
+                        logger.info("默认 OCR 引擎预热完成")
+                    except Exception:
+                        logger.warning(
+                            "默认 OCR 引擎预热失败（不影响服务）",
+                            exc_info=True,
+                        )
+
+                warmup_task = asyncio.create_task(_warmup_default_engine())
+
+            # 初始化持久化层
+            db = TaskDatabase(config.db_path)
+            await db.initialize()
+
+            manager = TaskManager(pipeline, scheduler=scheduler, db=db)
+            # 把 DB 里历史任务装回内存：让 GET /tasks/{id} / results /
+            # files-index 等同步路由在重启后仍能命中（不然 sidebar 列得到、
+            # 详情页打不开）。失败不阻断启动。
+            try:
+                await manager.load_persisted_tasks()
+            except Exception:
+                logger.warning(
+                    "从 DB 装回历史任务失败（不影响新任务）", exc_info=True,
+                )
+            set_task_manager(manager)
+            app.state.task_manager = manager
+            app.state.engine_manager = engine_manager
+            app.state.scheduler = scheduler
+            app.state.db = db
+            # 本地 NER 一键安装管理器（POST /ner/setup 驱动；shutdown 时 cancel 子进程）
+            ner_setup = NERSetupManager()
+            app.state.ner_setup = ner_setup
+
+            # 启动上传会话清理后台任务：provider 从 TaskManager 收集活跃
+            # 任务的 image_dir，清理循环据此跳过仍被引用的 upload_dir，避免
+            # 预览原图在 TTL 到期后被 rmtree 擦掉（烂图 bug）。
+            cleanup_task = await start_cleanup_task(
+                manager.collect_referenced_image_dirs,
+            )
+        except Exception:
+            logger.exception("服务启动段初始化失败，回滚已创建资源")
+            if warmup_task is not None and not warmup_task.done():
+                warmup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await warmup_task
+            if cleanup_task is not None:
+                cleanup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await cleanup_task
+            await pipeline.shutdown()
+            if db is not None:
+                await db.close()
+            raise
 
         yield
 

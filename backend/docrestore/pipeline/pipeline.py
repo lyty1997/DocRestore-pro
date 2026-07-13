@@ -3784,7 +3784,10 @@ class Pipeline:
         ``pii_cfg`` 为请求级 PII 配置（#36），透传给 _fill_gaps → _fill_one_gap，
         让 gap re-OCR 文本在送云端前按请求级配置脱敏（不回落 self._config.pii）。
         """
-        if not self._config.llm.enable_gap_fill or not gaps:
+        # 用请求级 llm 快照（非启动默认 self._config.llm）判开关，与 _get_refiner
+        # 的 effective 语义一致——Task 契约：非空 llm 为完整 Config 快照（#30 U6）。
+        effective_llm = llm if llm is not None else self._config.llm
+        if not effective_llm.enable_gap_fill or not gaps:
             return doc
 
         # OCR 引擎必须支持 reocr_page
@@ -4188,8 +4191,10 @@ class Pipeline:
         绕过缓存（旧结果已经被检测为有问题），把 hint 透传给 prompt。
         """
         refiner = self._get_refiner(llm)
+        # 用请求级 llm 快照判开关（非启动默认），与 _get_refiner 一致（#30 U6）
+        effective_llm = llm if llm is not None else self._config.llm
         if (
-            not self._config.llm.enable_final_refine
+            not effective_llm.enable_final_refine
             or refiner is None
         ):
             return doc, False
