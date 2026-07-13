@@ -1294,3 +1294,12 @@ PYTHONPATH=backend /home/lyty/work/ai/env/anaconda3/envs/docrestore/bin/python -
 - `tests/conftest.py` 统一 skip 理由为常量 `OCR_DATA_SKIP_REASON`（单一真相源，避免统计钩子字符串漂移）；新增 session 钩子：`pytest_runtest_logreport` 去重收集该类 skip、`pytest_terminal_summary` 打醒目红色横幅（数量+理由+逐条 nodeid+"CI 全绿不代表这些路径已验证"）、`pytest_sessionfinish` 在数量 > 基线时判 session 失败。
 - 数量告警默认启用：`OCR_SKIP_BASELINE=19`（当前门禁基线），`DOCRESTORE_OCR_SKIP_MAX` 可覆盖、非法回退基线；GPU 环境真跑 count=0 不触发。新增缺 fixture 用例使 count>19 → 本地与 CI 同时转红，迫使补 fixture 或显式上调基线（可见确认），防零覆盖面无声扩大。
 - 回归：`tests/test_ocr_skip_guard.py`（7 条：上限解析 env 覆盖/非法回退/基线正整数 + skip 理由三元组提取）+ 守卫三态实证（无 env→19/19 exit0、=19→exit0、=18→exit1）。
+
+## "静默吞失败/假成功"红线违规成批修复（#25，已修复 2026-07-13，4 处）
+
+现象与处理：
+- **代码模式部分页缺行级 OCR 静默丢失**：缺 text_lines 的页（其它页正常）仅 `logger.warning`+`continue`，成品 files/ 缺整页代码而任务 COMPLETED、结果侧零信号。→ `pipeline.py` 抽 `_code_result_warnings`，`missing_line_pages` 非空追加 `PipelineWarning("code_pages_missing_lines", {count,pages})` 进 result.warnings（DB 落盘 + zh-CN/en/zh-TW i18n 软提示）。
+- **OCR 缓存命中不校验非空**：`if result_mmd.exists()` 仅判存在即复用，空 result.mmd（模糊/过暗/worker 崩溃残留）当成功页永久固化。→ `paddle_ocr.py` 缓存命中先 load 再校验 `raw_text.strip()`，空则不复用、告警后重新 OCR；新鲜 OCR 空结果也留痕告警。
+- **新任务持久化 fire-and-forget + UPDATE 不校验 rowcount**：INSERT 失败仅 logger.exception 无用户信号，UPDATE 对缺失行静默 no-op。→ `database.py` 两处 UPDATE 校验 `cursor.rowcount==0` 留痕；`_persist_new_task` INSERT 失败把失败挂到内存 `task.error`（get_task 内存态对用户可见），不改 status 避免与 run_task 抢改。
+- **前端空 catch 伪装失败为空态**：`listSourceImages().catch(()=>{})` 全静默、`getTaskLayout`/`getTaskCodeLayout` catch 吞非 404 真错误。→ `client.ts` 抽 `logUnexpectedError`（404 静默、其它 console.error），DocCodePreview 3 处 + CodeViewer 1 处统一走它。
+- 回归：`tests/pipeline/test_silent_failure_25.py`（7）+ `tests/ocr/test_paddle_ocr.py`（2 缓存）+ `frontend/tests/api/logUnexpectedError.test.ts`（4）。

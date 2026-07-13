@@ -1,5 +1,20 @@
 # 开发进度
 
+## 2026-07-13 - #25 "静默吞失败/假成功"红线违规修复并验收（4 处）
+
+- **代码模式缺页透出**：`pipeline.py` 抽出 `_code_result_warnings`，部分页缺行级 OCR 时追加
+  `PipelineWarning("code_pages_missing_lines")` 进 result.warnings（DB 落盘 + 三语 i18n 软提示），
+  不再仅打日志静默丢整页代码。
+- **OCR 空缓存不复用**：`paddle_ocr.py` 缓存命中校验 `raw_text.strip()` 非空，空 result.mmd 不复用、
+  重新 OCR；新鲜 OCR 空结果也留痕告警，杜绝"空结果冒充成功 + 固化空页"。
+- **持久化断裂可见**：`database.py` 的 `update_status`/`complete_task_with_results` 校验 UPDATE
+  `rowcount==0` 留痕；`task_manager._persist_new_task` INSERT 失败把失败挂到内存 `task.error`
+  （get_task 对用户可见），不再 fire-and-forget 静默。
+- **前端真实失败留痕**：`client.ts` 抽出 `logUnexpectedError`（404 静默、其它 console.error），
+  DocCodePreview 3 处 + CodeViewer 1 处空/半吞 catch 统一走它，不再把 500/网络/鉴权伪装成空态。
+- **回归**：`test_silent_failure_25.py`（7）+ `test_paddle_ocr.py`（2）+ `logUnexpectedError.test.ts`（4）。
+- **门禁**：`check_quality.sh` EXIT=0，vitest 37/291、pytest 1780 passed / 47 skipped。
+
 ## 2026-07-13 - #23/#24 门禁缺口修复并验收（前端 vitest 上门禁 + OCR skip 可见性）
 
 - **#23 前端 vitest 纳入门禁**：`frontend/tests` 36 文件 287 用例此前无 `test` 脚本、从未被任何
