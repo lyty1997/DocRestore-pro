@@ -1,5 +1,24 @@
 # 开发进度
 
+## 2026-07-13 - #28 质量门禁缺口修复并验收（3 处）
+
+- **#28.1 删除引用未入库数据集的 18 条永久 skip 测试**：15 条依赖从未提交的 `tests/fixtures/age8-probe-basic`
+  （assembly 5 / ide_layout 3 / ide_meta_extract 3 / grouping 3 / renderer 1）、2 条依赖 output/ spike 产物、
+  1 条依赖 `test_images/PPT`——CI 与本机都零执行（死代码），且写死 `age8-probe-basic`/`page06835`/`f"{stem}.JPG"`
+  违反红线。与此前用户确认删除的 `test_age8_e2e.py` 一脉相承，逐块 anchor 定位删除，保留同文件内合成 fixture
+  真跑单测（覆盖由 `test_code_mode_e2e.py` 自包含 + 109 条单测承载），并清理连带失效 import/常量/docstring。
+  用户决策：删除。
+- **#28.2 mypy --strict 扩到 tests/ 与 scripts/**：`check_quality.sh` 原裸跑 `mypy --strict`（packages=["docrestore"]
+  只查 backend 98 文件），与 pre-commit 逐文件覆盖 backend|tests|scripts 漂移——`--no-verify`/网页编辑可让
+  tests/scripts 的类型错误绿灯入库。改为 `mypy --strict backend tests scripts`（284 文件），并修掉暴露的
+  4 类错误：slide_rectify 入参 float32、paddle_ocr_worker `int(object)` 先取局部量再收窄、test_export_xlsx 从
+  真源 html_table 导入避 no-implicit-reexport、pptx 单列 `follow_imports=skip` 让两模式对 RGBColor 判定一致。
+- **#28.3 pre-commit typos entry 去机器绝对路径**：`entry: /usr/local/bin/typos/typos`（本机解压目录布局）
+  在 CI/cargo/brew 标准安装（typos 是 PATH 单文件）下 executable not found，逼开发者 --no-verify 绕过整套
+  门禁。改 `entry: typos` 走 PATH 解析。
+- **门禁**：`check_quality.sh` EXIT=0（mypy 284 文件），vitest 303 用例、pytest 1793 passed / **29 skipped**
+  （较修复前 47 减 18，OCR skip 仍 19/19 基线内）。
+
 ## 2026-07-13 - #27 逻辑正确性缺陷修复并验收（3 处）
 
 - **#27.1 熔断告警订阅 key 未归一 → 前端收不到 llm_unavailable**：`pipeline._subscribe_breaker` 用原始
