@@ -56,15 +56,21 @@ export function normalizeDisplayMath(text: string): string {
 /**
  * 转义非白名单 HTML 标签，保留合法的 OCR 产出标签。
  *
- * 跳过数学公式区（`$$...$$` / `$...$`）：LaTeX 里的 `<`、`>`（如 `\langle`、
- * 不等式）不应被当成 HTML 标签转义，否则破坏公式。真正的 XSS 由后续
- * rehype-sanitize 兜底，本函数只负责渲染保真。
+ * 跳过以下"受保护区间"，其中的 `<`、`>` 一律原样保留：
+ * - 围栏代码块（```` ``` ````…```` ``` ````）与行内代码（`` `...` ``）：CommonMark 在代码
+ *   上下文里按字面渲染、且**不解码** HTML 实体，若把 `#include <vector>` / `List<String>`
+ *   转成 `&lt;...&gt;`，预览会显示字面 `&lt;vector&gt;`，与内容不符（#27）。
+ * - 数学公式区（`$$...$$` / `$...$`）：LaTeX 里的 `<`、`>`（如 `\langle`、不等式）
+ *   不应被当成 HTML 标签转义，否则破坏公式。
+ *
+ * 受保护分支在正则里排在 `<...>` 之前，故扫描到代码/公式区起始时整段被吞掉，
+ * 内部标签不会被单独匹配。真正的 XSS 由后续 rehype-sanitize 兜底，只负责渲染保真。
  */
 export function escapeNonHtmlTags(text: string): string {
   return text.replaceAll(
-    /(\$\$[\s\S]*?\$\$|\$[^$\n]*?\$)|<([^>]*)>/g,
-    (match, math: string | undefined, inner: string | undefined) => {
-      if (math !== undefined) return math; // 公式区原样保留
+    /(```[\s\S]*?```|`[^`\n]*`|\$\$[\s\S]*?\$\$|\$[^$\n]*?\$)|<([^>]*)>/g,
+    (match, protectedRegion: string | undefined, inner: string | undefined) => {
+      if (protectedRegion !== undefined) return match; // 代码/公式区原样保留
       if (inner === undefined) return match;
       if (ALLOWED_TAG_RE.test(inner)) return match;
       return `&lt;${inner}&gt;`;

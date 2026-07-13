@@ -171,6 +171,42 @@ describe("escapeNonHtmlTags 跳过公式区", () => {
   });
 });
 
+describe("escapeNonHtmlTags 跳过代码区（#27）", () => {
+  it("围栏代码块内的 <...> 原样保留（C++ include 不被转义）", () => {
+    const input = "```cpp\n#include <vector>\n```";
+    // 整段代码块受保护，<vector> 不应变成 &lt;vector&gt;
+    expect(escapeNonHtmlTags(input)).toBe(input);
+  });
+
+  it("行内代码内的 <...> 原样保留（Java 泛型不被转义）", () => {
+    const input = "用 `List<String>` 存字符串";
+    expect(escapeNonHtmlTags(input)).toBe(input);
+  });
+
+  it("代码区外的非白名单标签仍被转义（保护不外溢）", () => {
+    const out = escapeNonHtmlTags("`List<String>` 之后 <Unknown> 标签");
+    // 代码区内保真、代码区外照常转义
+    expect(out).toContain("`List<String>`");
+    expect(out).toContain("&lt;Unknown&gt;");
+  });
+
+  it("代码块与代码块之间的非白名单标签照常转义", () => {
+    const input = "```\n<a>\n```\n中间 <Widget>\n```\n<b>\n```";
+    const out = escapeNonHtmlTags(input);
+    // 两个代码块内的 <a>/<b> 保真，块间的 <Widget> 被转义
+    expect(out).toContain("```\n<a>\n```");
+    expect(out).toContain("```\n<b>\n```");
+    expect(out).toContain("&lt;Widget&gt;");
+  });
+
+  it("preprocessMarkdown 端到端：代码块内 <...> 往返不被转义", () => {
+    const input = "```cpp\n#include <vector>\n```";
+    const out = preprocessMarkdown(input, "task-1");
+    expect(out).toContain("#include <vector>");
+    expect(out).not.toContain("&lt;vector&gt;");
+  });
+});
+
 describe("editor 图片 URL 正逆变换", () => {
   const taskId = "abc-123";
 

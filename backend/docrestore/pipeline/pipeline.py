@@ -1494,8 +1494,14 @@ class Pipeline:
         """
         if not model:
             return lambda: None
+        from docrestore.llm.base import _normalize_model_id
         from docrestore.llm.circuit_breaker import get_breaker
-        breaker = await get_breaker(model, api_base)
+        # 与 BaseLLMRefiner._call_llm 用同一 breaker key（#27）：_call_llm 的 key 来自
+        # _build_kwargs → _normalize_model_id（自定义 api_base + 非 provider/ 前缀模型名
+        # 时加 openai/ 前缀），此处必须同样归一。否则订阅落在永不 OPEN 的裸 key 上，
+        # provider 故障时 llm_unavailable 进度帧永远推不给前端，与注释的契约矛盾。
+        normalized_model = _normalize_model_id(model, api_base)
+        breaker = await get_breaker(normalized_model, api_base)
 
         def listener(m: str, open_until: float) -> None:
             remain_s = max(0.0, open_until - time.monotonic())

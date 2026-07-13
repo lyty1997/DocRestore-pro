@@ -814,6 +814,19 @@ class TaskManager:
 
         result = task.results[result_index]
 
+        # 写 sink 二次守卫（#27，补 #62 缺口）：上面只校验了 task.output_dir，但真实
+        # 写入目标是 DB 水合而来、从未校验的 result.output_path（及其同目录 sidecar，
+        # with_name 共用父目录）。同一威胁模型下（#34：DB 篡改 / 历史越界行）越界
+        # output_path 可致任意路径文件写入——镜像 delete_task 对『真实 sink 目标』的
+        # 二次校验，越界拒写、不触碰磁盘。
+        if not output_dir_within_root(str(result.output_path)):
+            logger.warning(
+                "拒绝写入越界 result.output_path（不在工作根下，疑似历史/篡改任务）: "
+                "task=%s path=%s",
+                task_id, result.output_path,
+            )
+            return "输出路径越界（不在受信工作根下），拒绝写入"
+
         # 写回磁盘：document.md 保持前端原样（既有行为，不改归一化）；同时
         # 同步更新带 marker 的 sidecar，避免"已渲染文档有旧 sidecar、编辑后却没
         # 刷新"→ 水合读到旧内容。前端编辑器经 markdownRoundtrip 往返保留 page
