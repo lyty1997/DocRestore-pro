@@ -1,5 +1,25 @@
 # 开发进度
 
+## 2026-07-13 - #26 并发/资源生命周期红线修复并验收（4 处）
+
+- **#26.1 vLLM 取消路径漏 SIGKILL + 提前脱管**：`engine_manager._stop_ppocr_server` 原在 killpg 前就
+  `_untrack_pgid`，且 `wait_for` 抛 `CancelledError` 未捕获会跳过 SIGKILL 升级——无响应进程组既无人再杀、
+  也不在 atexit/SIGHUP 兜底名单，独占 GPU 显存。改：捕获 `CancelledError` 分支强制 SIGKILL 后 `raise`，
+  `_untrack_pgid` 与句柄清空移进 `finally`（杀之后才脱管）。
+- **#26.2 上传会话生命周期**：过期清理原按 `created_at` 判定→分批/慢速上传超 1h 被 rmtree；写盘与清理
+  无互斥→孤儿文件 + 事后 404。`upload.py` 给 `UploadSession` 增 `last_activity`（上传/完成刷新）与
+  `active_uploads` 活跃计数，`cleanup_expired_sessions` 只清 `active_uploads==0 且 last_activity 超 TTL`。
+- **#26.3 task_id 碰撞无声串档**：`uuid4().hex[:8]` 仅 32 位熵，碰撞时内存/DB 双向覆盖旧任务且无信号。
+  `task_manager` 抽 `_generate_task_id`——以启动即水合的 `self._tasks` 为碰撞池，命中即重生成，连续
+  `_MAX_TASK_ID_ATTEMPTS=8` 次才退 12 位 id 兜底，绝不覆盖。
+- **#26.4 WS 旧连接污染新任务**：`useTaskRunner` 的 open/message/close 仅靠组件级 isMounted 守卫（仅卸载
+  时 false），reset/取消任务后旧连接的 message/close 仍 setProgresses / 跑 REST 确认，把 UI 拉回旧任务
+  "处理失败"弹框。抽 `isConnectionLive`（wsRef===本连接）与 `isPostCloseConfirmLive`（close 后 wsRef===
+  undefined）两个纯谓词并复用于四处守卫，旧连接一律作废。
+- **回归**：`test_stop_ppocr_cancel_26.py`（2）+ `test_task_id_collision_26.py`（4）+ test_upload.py
+  `TestUploadLifecycleGuards26`（3）+ `wsConnectionGuard.test.ts`（7）。
+- **门禁**：`check_quality.sh` EXIT=0，vitest 38 文件 298 用例、pytest 1789 passed / 47 skipped（OCR skip 19/19 基线内）。
+
 ## 2026-07-13 - #25 "静默吞失败/假成功"红线违规修复并验收（4 处）
 
 - **代码模式缺页透出**：`pipeline.py` 抽出 `_code_result_warnings`，部分页缺行级 OCR 时追加
