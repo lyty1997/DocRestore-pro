@@ -1,5 +1,23 @@
 # 开发进度
 
+## 2026-07-13 - #27 逻辑正确性缺陷修复并验收（3 处）
+
+- **#27.1 熔断告警订阅 key 未归一 → 前端收不到 llm_unavailable**：`pipeline._subscribe_breaker` 用原始
+  `llm_cfg.model` 订阅，而 `_call_llm` 的 breaker key 经 `_normalize_model_id` 归一（自定义 api_base +
+  非 provider/ 前缀模型名时加 `openai/` 前缀）。二者是不同 breaker 单例 → 订阅落在永不 OPEN 的实例上，
+  provider 故障时"LLM 暂不可用，降级"提示永远推不出。改：订阅前复用同一个 `_normalize_model_id` 归一。
+- **#27.2 update_result_markdown 写 sink 守卫校错变量**：只校验 `task.output_dir` 在受信工作根内，实际写
+  入目标却是 DB 水合、从未校验的 `result.output_path`（及同目录 sidecar）。同一威胁模型（#34 DB 篡改/
+  历史越界行）下越界 output_path 可致任意路径写入。补 `output_dir_within_root(str(result.output_path))`
+  二次校验，镜像 `delete_task` 对真实 sink 的防线，越界拒写不落盘。
+- **#27.3 escapeNonHtmlTags 不跳过代码区 → 预览 `&lt;vector&gt;`**：`markdown.ts` 只跳过公式区，代码块/
+  行内代码中的 `<...>`（`#include <vector>`、`List<String>`）被转义成实体，而 CommonMark 在代码上下文
+  不解码实体 → 预览显示字面 `&lt;vector&gt;`。扩展受保护区间正则，把围栏代码块 ```` ``` ```` 与行内代码
+  `` `...` `` 排在 `<...>` 之前一并跳过。
+- **回归**：`test_breaker_subscribe_key_27.py`（2）+ `test_output_path_guard_27.py`（2）+ markdown.test.ts
+  "跳过代码区（#27）"（5）。
+- **门禁**：`check_quality.sh` EXIT=0，vitest 303 用例、pytest 1793 passed / 47 skipped（OCR skip 19/19 基线内）。
+
 ## 2026-07-13 - #26 并发/资源生命周期红线修复并验收（4 处）
 
 - **#26.1 vLLM 取消路径漏 SIGKILL + 提前脱管**：`engine_manager._stop_ppocr_server` 原在 killpg 前就
