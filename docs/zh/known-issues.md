@@ -16,6 +16,27 @@ limitations under the License.
 
 # 已知问题
 
+## 编辑器数学公式占位替换污染代码块（#22，已修复 2026-07-13）
+
+现象：
+- 文档含成对 `$` 的 shell/awk 代码块（`if [ "$a" = "$b" ]`、`echo $HOME$USER`）进入文档模式
+  WYSIWYG 编辑器后，代码内 `$...$` 被替换成 `<span data-math-inline data-latex="...">`。
+- 该 span 在代码块内是字面文本，保存（turndown 回写）后原样写进代码块，且 PUT 覆盖后端原
+  markdown——用户只改别处一字保存即固化污染，**不可逆**。
+
+根因：
+- `frontend/src/features/task/markdownRoundtrip.ts` 的 `mathToPlaceholders` 在 `marked.parse` 前对
+  **整份 markdown** 裸 `replaceAll` 抽公式，不排除围栏/行内代码区。
+- 与 `markdown.ts / escapeNonHtmlTags`（#27 预览侧标签转义未跳代码块）同类问题。
+
+处理策略：
+- 新增 `frontend/src/features/task/protectedRegions.ts` 的 `transformOutsideCode`：按"代码区（围栏
+  ```...``` + 行内 `...`）vs 非代码"切分，只对非代码片段做变换，代码区逐字节保留。
+- `mathToPlaceholders`（#22）与 `escapeNonHtmlTags`（#27）都改走它，单份代码区切分正则，避免漂移。
+- 注意保护范围差异：转义场景把公式区也算保护（LaTeX 的 `<`/`>` 不转义），占位场景要变换公式，故
+  工具只切"代码 vs 非代码"，公式差异各自在非代码片段里处理。
+- 回归：`tests/features/task/mathRoundtrip.test.ts` 的"代码块保护（#22）" + `protectedRegions.test.ts`。
+
 ## LLM 短段截断无法二分
 
 现象：

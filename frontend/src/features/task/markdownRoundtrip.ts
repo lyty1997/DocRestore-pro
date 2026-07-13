@@ -18,6 +18,7 @@ import {
   MATH_DISPLAY_DATA,
   MATH_INLINE_DATA,
 } from "./mathNodes";
+import { transformOutsideCode } from "./protectedRegions";
 
 const PAGE_ANCHOR_RE = /<!--\s*page:\s*([^>]+?)\s*-->/g;
 
@@ -50,24 +51,29 @@ function escapeHtmlText(s: string): string {
  * - 先块级后行内：`$$` 先被消费，避免行内规则把 `$$` 拆成两个 `$`
  * - 占位元素带可见文本（= latex）保证非空，否则 turndown blank 检测会丢弃它
  *   （与 page-anchor 同坑）；Tiptap 是 atom 节点，只认 data-latex、忽略可见文本
+ * - **只在代码区外替换**：`transformOutsideCode` 跳过围栏/行内代码，否则含成对
+ *   `$` 的 shell/awk 代码（如 `if [ "$a" = "$b" ]`）会被注入占位 span，经
+ *   turndown 回写后不可逆污染代码内容（#22）
  */
 function mathToPlaceholders(markdown: string): string {
-  const withBlock = markdown.replaceAll(
-    MATH_BLOCK_RE,
-    (_m, tex: string): string => {
-      const body = tex.trim();
-      return (
-        `\n<div ${MATH_DISPLAY_DATA} data-latex="${escapeHtmlAttr(body)}">`
-        + `${escapeHtmlText(body)}</div>\n`
-      );
-    },
-  );
-  return withBlock.replaceAll(
-    MATH_INLINE_RE,
-    (_m, tex: string): string =>
-      `<span ${MATH_INLINE_DATA} data-latex="${escapeHtmlAttr(tex)}">`
-      + `${escapeHtmlText(tex)}</span>`,
-  );
+  return transformOutsideCode(markdown, (plain: string): string => {
+    const withBlock = plain.replaceAll(
+      MATH_BLOCK_RE,
+      (_m, tex: string): string => {
+        const body = tex.trim();
+        return (
+          `\n<div ${MATH_DISPLAY_DATA} data-latex="${escapeHtmlAttr(body)}">`
+          + `${escapeHtmlText(body)}</div>\n`
+        );
+      },
+    );
+    return withBlock.replaceAll(
+      MATH_INLINE_RE,
+      (_m, tex: string): string =>
+        `<span ${MATH_INLINE_DATA} data-latex="${escapeHtmlAttr(tex)}">`
+        + `${escapeHtmlText(tex)}</span>`,
+    );
+  });
 }
 
 /**

@@ -107,3 +107,42 @@ describe("round-trip 保真（经 Tiptap 全链路）", () => {
     expect(out).toContain("$$"); // 块级仍是 $$ 形态
   });
 });
+
+describe("代码块保护（#22）：代码区内成对 $ 不被当公式替换", () => {
+  it("围栏代码块含成对 $（shell）编辑往返后内容逐字保留", () => {
+    // OCR 还原的 shell 代码块，同一行两个 $；派生断言：从输入取关键行
+    const codeLine = 'if [ "$a" = "$b" ]';
+    const md = "```bash\n" + codeLine + "\n```\n";
+    const out = stringRoundtrip(md);
+    // 代码内容逐字保留，且绝不出现公式占位污染
+    expect(out).toContain(codeLine);
+    expect(out).not.toContain("data-math");
+    expect(out).not.toContain("<span");
+  });
+
+  it("行内代码含成对 $ 编辑往返后逐字保留", () => {
+    const inlineCode = "echo $HOME$USER";
+    const md = "命令 `" + inlineCode + "` 结尾\n";
+    const out = stringRoundtrip(md);
+    expect(out).toContain("`" + inlineCode + "`");
+    expect(out).not.toContain("data-math");
+  });
+
+  it("经 Tiptap 全链路：代码块内 $ 不被破坏", () => {
+    const codeLine = 'awk "{print $1 $2}"';
+    const md = "```sh\n" + codeLine + "\n```\n";
+    const out = editorRoundtrip(md);
+    expect(out).toContain(codeLine);
+    expect(out).not.toContain("data-math");
+  });
+
+  it("回归：代码块外的真公式仍正常抽取并往返", () => {
+    // 代码块内 $ 保字面，代码块外 $x_1$ 仍是公式——两者互不干扰
+    const md = "正文 $x_1$ 见\n\n```py\ncost = $5\n```\n";
+    const html = markdownToHtml(md);
+    expect(html).toContain("data-math-inline"); // 代码块外的真公式被抽取
+    const out = stringRoundtrip(md);
+    expect(out).toContain("$x_1$"); // 正文公式往返保留
+    expect(out).toContain("cost = $5"); // 代码块内 $ 字面保留
+  });
+});

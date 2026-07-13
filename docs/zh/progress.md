@@ -1,5 +1,22 @@
 # 开发进度
 
+## 2026-07-13 - #22 编辑器公式占位替换跳过代码块（high）修复并验收
+
+- **根因**：`markdownRoundtrip.ts / mathToPlaceholders` 在 `marked.parse` 前对**全文**裸
+  `replaceAll` 抽取 `$...$`/`$$...$$` 为占位元素，不排除围栏/行内代码。含成对 `$` 的 shell/awk
+  代码（`if [ "$a" = "$b" ]`、`echo $HOME$USER`）被注入 `<span data-math-inline>`；该 span 落在
+  `<pre><code>` 里是**字面文本**，turndown 的 `mathInline` 规则只认元素节点、还原不了，用户在
+  WYSIWYG 里改别处一字保存即把占位串写回代码块并 PUT 覆盖后端原文——**不可逆数据损坏**。
+- **修复**：新增共享工具 `protectedRegions.ts / transformOutsideCode`（按"代码区 vs 非代码"切分，
+  只对非代码片段做变换）；`mathToPlaceholders` 改走它，只在代码区外替换公式。同时把 `markdown.ts /
+  escapeNonHtmlTags`（#27，同类"代码区不转义标签"）一并改走同一工具，消除两处重复的代码区正则漂移
+  （保护范围差异——转义场景连公式区一起保护、占位场景要变换公式——留各调用方在非代码片段内处理）。
+- **回归证据**：`mathRoundtrip.test.ts` 新增"代码块保护（#22）"4 用例（围栏/行内/Tiptap 全链路
+  代码内 `$` 逐字保留 + 代码块外真公式仍抽取往返）；修复前 3 条复现失败，修复后全绿。新增
+  `protectedRegions.test.ts` 8 条单测锁切分语义。
+- **门禁**：`check_quality.sh` EXIT=0，前端 vitest 全绿。文档 `editor-math-design.md` §5/§9.3 补记代码区
+  保护取舍。
+
 ## 2026-07-13 - #29 后端设计文档漂移成批更新并验收（8 处）
 
 逐条对照当前实现更新 3 个后端设计文档，消除与实现相反的表述（纯文档，无代码/测试改动）：
