@@ -1258,3 +1258,16 @@ PYTHONPATH=backend /home/lyty/work/ai/env/anaconda3/envs/docrestore/bin/python -
 - 新增 `_dedupe_relpath`（镜像服务器 stage 路径的 `_allocate_link_name`）：`rel_path` 已占用时对**文件名**追加 `_1`/`_2` 后缀、保留目录前缀。`upload_files` 维护 `used_relpaths`（跨请求=已存文件；批内=本轮成功文件，循环串行成功即登记），逐份写盘前消解。
 - 各文件 target 消解后互不相同，超限第二份的 `unlink` 只删自己的 target，不再连带删第一份——加重变体一并修复。
 - 回归：`tests/api/test_upload.py::TestUploadSameNameConflict`（4 条：同请求两同名内容各存 / 删其一另一可预览 / 跨请求去重 / 超限第二份不毁第一份）。
+
+## 流式分段 overlap 在非 LLM 路径直达成品造成段边界重复（#19，已修复 2026-07-13）
+
+现象：
+- `StreamSegmentExtractor._compose_with_overlap` 把上一段末 N 行（默认 5）前置拼进本段文本，设计意图为"由 LLM 精修时去重"。但非 LLM 路径——refiner=None（enable_refine=False 一级开关）/ 段级精修抛异常回退原文 / 熔断 OPEN fail-fast / PII 实体检测失败 block_cloud——原样返回段文本，`_reassemble` 纯 `"\n".join` 拼接，最终 `document.md` 每个段边界重复约 N 行，无任何程序化机制移除。
+- LLM 正常路径也仅靠模型自发去重：`RefineContext.overlap_before` 恒为空字符串，系统提示从未告知模型"段首这 N 行是与上一段重复的 overlap"。
+
+处理策略：
+- `segmenter.py` 新增只读属性 `last_overlap_lines`，暴露最近一次 `try_extract`/`extract_remaining` 组合进段首的 backward overlap 行数（`_compose_with_overlap` 更新、`reset` 清零）。不改动 2-tuple 返回签名，既有约 10 处解包测试保持兼容。
+- `pipeline.py` 新增纯函数 `_split_overlap_head(text, n)`：按前 N 个换行把段首 overlap 与正文切开，不依赖 overlap 内容匹配（对脱敏后文本稳定，脱敏不增删换行）；`n<=0` 或段不足 N 行有明确退化语义（后者整段视作 overlap、正文空，避免把正文误当 overlap 漏切）。
+- `_refine_segment_with_cache` 新增 `overlap_lines` 参数：refiner=None / 精修异常回退时返回**剥除段首 overlap 的正文**，消除段边界重复；LLM 路径把段首 overlap 作为 `overlap_before` 定位串传入 `RefineContext` 告知模型去重（系统提示 prompts.py:101-103 早已支持该字段）。overlap 在 redact **之后**按行数切分——PII 与 overlap_before 一致脱敏无泄漏；缓存键仍用完整 text（含 overlap），resume 命中行为不变。流式循环 / 尾段两处调用点在提取后立即捕获 `last_overlap_lines` 传入（下一次提取会覆盖）。
+- 伴生 RateController 冷启动（enable_refine=False 时 L* 停在 1500、段更密）：修复后段边界不再重复，"段更密"变无害，故未改 warmup，留后续可选优化。
+- 回归：`tests/pipeline/test_stream_overlap_dedup.py`（13 条）——`_split_overlap_head` 边界 + refiner=None/异常回退剥除 + LLM 路径 overlap_before + 端到端真实 `StreamSegmentExtractor`+refiner=None 多段文档 reassemble 后内容行多重集 == 输入（断言从输入派生），对照旧行为断言逐行重复证明修复承载。前后对照（60 行唯一内容、target=800、overlap=5）：旧 75 行 (重复 15) → 新 60 行 (重复 0)。

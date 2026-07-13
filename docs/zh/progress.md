@@ -1,5 +1,23 @@
 # 开发进度
 
+## 2026-07-13 - #19 流式分段 overlap 段边界重复修复并验收
+
+- **问题**：`StreamSegmentExtractor` 把上一段末 5 行前置拼进本段（供 LLM 去重），但非 LLM 路径
+  （refiner=None / 精修异常回退 / 熔断 OPEN / PII block_cloud）原样返回，`_reassemble` 纯 join →
+  最终 `document.md` 每个段边界重复约 5 行；LLM 路径 `overlap_before` 恒空、从未告知模型。
+- **修复**：`segmenter.py` 新增 `last_overlap_lines` 属性暴露段首 overlap 行数（不改 2-tuple 返回签名）；
+  `pipeline.py` 新增 `_split_overlap_head` 按行数切开段首 overlap 与正文，`_refine_segment_with_cache`
+  加 `overlap_lines` 参数——非 LLM 路径返回**剥除段首 overlap 的正文**（消除段边界重复），LLM 路径把
+  段首 overlap 作为 `overlap_before` 定位串告知模型（系统提示早已支持该字段，此前从未填充）。overlap 在
+  redact 之后按行数切分，缓存键仍用完整 text，PII 与 resume 行为不变。
+- **回归**：`tests/pipeline/test_stream_overlap_dedup.py`（13 条）——纯函数边界 + refiner=None/异常回退
+  剥除 + LLM 路径 overlap_before + 端到端多段文档 reassemble 后内容行多重集 **== 输入**（无重复无丢失，
+  断言从输入派生），并对照旧行为断言"确有逐行重复"证明修复承载。前后对照：60 行唯一内容 → 旧 75 行
+  (重复 15) / 新 60 行 (重复 0)。
+- **伴生 RateController 冷启动**：修复后段边界不再重复，"段更密"变无害，故本次不动 warmup，留后续可选优化。
+- **门禁**：`PYTHONPATH=$PWD/backend bash scripts/check_quality.sh` → EXIT=0（mypy/ruff/typos/前端/
+  secrets/docs-links/pytest 1764 passed 47 skipped）。
+
 ## 2026-07-13 - 数据完整性三连修复（#18 / #20 / #21）完成并验收
 
 - **提交**：`cd3b88e`（`fix(core): 数据完整性三连——持久层 rollback / 共享 output_dir 保护 /
