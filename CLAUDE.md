@@ -22,7 +22,7 @@
 - 架构变更前查看 `docs/zh/architecture.md` 和对应模块文档
 
 ## 质量门禁
-- 完整门禁统一入口：`bash scripts/check_quality.sh`，依次跑 `mypy --strict` → `ruff check backend tests scripts` → `typos` → 前端 `npm run typecheck` + `lint` → `scripts/check_secrets.py`（密钥扫描）→ `scripts/check_docs_links.py`（Markdown 链接与文档索引完整性）→ `pytest --tb=short`，汇总所有失败后整体返回非零。
+- 完整门禁统一入口：`bash scripts/check_quality.sh`，依次跑 `mypy --strict` → `ruff check backend tests scripts` → `typos` → 前端 `npm run typecheck` + `lint` + `test`（vitest 全量）→ `scripts/check_secrets.py`（密钥扫描）→ `scripts/check_docs_links.py`（Markdown 链接与文档索引完整性）→ `pytest --tb=short`，汇总所有失败后整体返回非零。
 - 交付或提交前按改动范围跑完该脚本；缺工具视为失败必须补齐，不得跳过。
 - PlantUML 图表编译校验（`scripts/check_diagrams.sh`）不在 `check_quality.sh` 主链路里（需要本机装 Java + `plantuml.jar`），只在 CI 的 `diagrams` job 和本地手工调用时跑：`PUML_JAR=/path/to/plantuml.jar bash scripts/check_diagrams.sh`。
 - CI：`.github/workflows/ci.yml` 的 `quality` job 跑 `bash scripts/check_quality.sh`（ubuntu-latest），`diagrams` job 跑上述图表编译校验；PR 与推送 `main`/`dev` 时触发。

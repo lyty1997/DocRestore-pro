@@ -240,6 +240,133 @@ class TestUpload:
                 assert str(f).startswith(str(session.upload_dir))
 
 
+class TestUploadSameNameConflict:
+    """#21：同名文件冲突消解——不静默覆盖、不谎报成功、删其一不误伤另一。"""
+
+    @pytest.mark.asyncio
+    async def test_same_name_files_get_distinct_targets(
+        self, api_client: AsyncClient,
+    ) -> None:
+        """同一请求上传两张同名图片：两份内容各自完好、记录 relative_path 不同。"""
+        resp = await api_client.post("/api/v1/uploads")
+        sid = resp.json()["session_id"]
+
+        resp = await api_client.post(
+            f"/api/v1/uploads/{sid}/files",
+            files=[
+                ("files", ("IMG_0001.jpg", b"first-photo", "image/jpeg")),
+                ("files", ("IMG_0001.jpg", b"second-photo", "image/jpeg")),
+            ],
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total_uploaded"] == 2
+        assert len(data["uploaded"]) == 2
+        # 两条 uploaded 路径互不相同（第二份被消解为 IMG_0001_1.jpg）
+        assert len(set(data["uploaded"])) == 2
+
+        # 两份物理文件内容各自完好，无覆盖
+        session = _sessions[sid]
+        contents = {
+            f.read_bytes()
+            for f in session.upload_dir.rglob("*") if f.is_file()
+        }
+        assert contents == {b"first-photo", b"second-photo"}
+
+        # 列表接口：两条记录 relative_path 不同
+        listing = await api_client.get(f"/api/v1/uploads/{sid}/files")
+        records = listing.json()["files"]
+        assert len(records) == 2
+        assert len({r["relative_path"] for r in records}) == 2
+
+    @pytest.mark.asyncio
+    async def test_delete_one_same_name_keeps_other(
+        self, api_client: AsyncClient,
+    ) -> None:
+        """删除同名两文件之一，另一条记录内容仍可预览（不共享物理文件）。"""
+        resp = await api_client.post("/api/v1/uploads")
+        sid = resp.json()["session_id"]
+        await api_client.post(
+            f"/api/v1/uploads/{sid}/files",
+            files=[
+                ("files", ("dup.jpg", b"content-A", "image/jpeg")),
+                ("files", ("dup.jpg", b"content-B", "image/jpeg")),
+            ],
+        )
+        listing = await api_client.get(f"/api/v1/uploads/{sid}/files")
+        records = listing.json()["files"]
+        assert len(records) == 2
+
+        # 删除第一条，第二条仍可预览且内容完整（未被共享文件的 unlink 误伤）
+        first_id = records[0]["file_id"]
+        second_id = records[1]["file_id"]
+        deleted = await api_client.delete(
+            f"/api/v1/uploads/{sid}/files/{first_id}",
+        )
+        assert deleted.status_code == 200
+
+        preview = await api_client.get(
+            f"/api/v1/uploads/{sid}/files/{second_id}",
+        )
+        assert preview.status_code == 200
+        assert preview.content in (b"content-A", b"content-B")
+
+    @pytest.mark.asyncio
+    async def test_same_name_across_requests_deduped(
+        self, api_client: AsyncClient,
+    ) -> None:
+        """跨请求同名：第二次上传同名文件被消解，不覆盖第一次的产物。"""
+        resp = await api_client.post("/api/v1/uploads")
+        sid = resp.json()["session_id"]
+        await api_client.post(
+            f"/api/v1/uploads/{sid}/files",
+            files=[("files", ("x.jpg", b"req1", "image/jpeg"))],
+        )
+        await api_client.post(
+            f"/api/v1/uploads/{sid}/files",
+            files=[("files", ("x.jpg", b"req2", "image/jpeg"))],
+        )
+        session = _sessions[sid]
+        contents = {
+            f.read_bytes()
+            for f in session.upload_dir.rglob("*") if f.is_file()
+        }
+        assert contents == {b"req1", b"req2"}
+        assert session.file_count == 2
+
+    @pytest.mark.asyncio
+    async def test_oversized_second_same_name_preserves_first(
+        self, api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """加重变体：同名第二份超限被拒时，其 unlink 不得删掉第一份已成功文件。
+
+        旧实现里两份解析到同一 target：第二份 open('wb') 先截断第一份，超限后 unlink
+        再把它整份删掉。冲突消解后 target 互不相同，超限份只删自己的 target。
+        """
+        # 先建会话（此时上限仍是整数，create 响应校验通过）
+        resp = await api_client.post("/api/v1/uploads")
+        sid = resp.json()["session_id"]
+        # 再把图片上限压到 ~52 字节，让小文件过、稍大文件超限（只影响本次上传路径）
+        monkeypatch.setattr(
+            "docrestore.api.upload._MAX_FILE_SIZE_MB", 0.00005,
+        )
+        resp = await api_client.post(
+            f"/api/v1/uploads/{sid}/files",
+            files=[
+                ("files", ("big.jpg", b"ok", "image/jpeg")),        # 2 字节，过
+                ("files", ("big.jpg", b"x" * 200, "image/jpeg")),   # 200 字节，超限
+            ],
+        )
+        data = resp.json()
+        assert data["total_uploaded"] == 1
+        assert "big.jpg" in data["failed"]
+        # 第一份完好（旧代码会因共享 target 被 open('wb') 截断 + unlink 连带销毁）
+        session = _sessions[sid]
+        files = [f for f in session.upload_dir.rglob("*") if f.is_file()]
+        assert len(files) == 1
+        assert files[0].read_bytes() == b"ok"
+
+
 class TestCleanupExpiredSessions:
     """cleanup_expired_sessions 行为：TTL + 引用保护。
 
@@ -270,6 +397,10 @@ class TestCleanupExpiredSessions:
             session_id=sid,
             upload_dir=upload_dir,
             created_at=datetime.now() - timedelta(
+                seconds=_SESSION_TTL_SECONDS + 10,
+            ),
+            # 过期判定改按 last_activity（#26）：把最近活动也设到 TTL 之外才算过期
+            last_activity=datetime.now() - timedelta(
                 seconds=_SESSION_TTL_SECONDS + 10,
             ),
         )
@@ -305,6 +436,10 @@ class TestCleanupExpiredSessions:
             session_id=sid,
             upload_dir=upload_dir,
             created_at=datetime.now() - timedelta(
+                seconds=_SESSION_TTL_SECONDS + 10,
+            ),
+            # 过期判定改按 last_activity（#26）：把最近活动也设到 TTL 之外才算过期
+            last_activity=datetime.now() - timedelta(
                 seconds=_SESSION_TTL_SECONDS + 10,
             ),
         )
@@ -344,6 +479,10 @@ class TestCleanupExpiredSessions:
             session_id=sid,
             upload_dir=upload_dir,
             created_at=datetime.now() - timedelta(
+                seconds=_SESSION_TTL_SECONDS + 10,
+            ),
+            # 过期判定改按 last_activity（#26）：把最近活动也设到 TTL 之外才算过期
+            last_activity=datetime.now() - timedelta(
                 seconds=_SESSION_TTL_SECONDS + 10,
             ),
         )
@@ -396,3 +535,124 @@ class TestCleanupExpiredSessions:
             shutil.rmtree(ref_dir, ignore_errors=True)
             shutil.rmtree(orphan_dir, ignore_errors=True)
             _sessions.clear()
+
+
+class TestUploadLifecycleGuards26:
+    """#26.2 回归：过期判定按 last_activity + 进行中会话（active_uploads>0）豁免。
+
+    修复前 cleanup 按 created_at 判定，分批/慢速上传超 1h 就被 rmtree；且写盘
+    与清理并发无互斥，会留下孤儿文件 + 事后 404。修复后：只清 active_uploads==0
+    且 last_activity 超 TTL 的会话，杜绝上述两类误删。
+    """
+
+    @pytest.mark.asyncio
+    async def test_recent_activity_preserved_despite_old_created_at(
+        self,
+    ) -> None:
+        """created_at 早已超 TTL、但 last_activity 仍新：判定按活动时间，不清。"""
+        import shutil
+        import tempfile
+        from datetime import datetime, timedelta
+        from pathlib import Path
+
+        from docrestore.api.upload import (
+            UploadSession,
+            _SESSION_TTL_SECONDS,
+            cleanup_expired_sessions,
+        )
+
+        sid = "upl_slow_batch"
+        upload_dir = Path(tempfile.mkdtemp(prefix="docrestore_test_"))
+        (upload_dir / "a.jpg").write_bytes(b"x")
+        _sessions[sid] = UploadSession(
+            session_id=sid,
+            upload_dir=upload_dir,
+            # 会话创建于很久以前（分批上传拖过 1h），但最近仍在活动
+            created_at=datetime.now() - timedelta(
+                seconds=_SESSION_TTL_SECONDS + 300,
+            ),
+            last_activity=datetime.now(),
+        )
+
+        try:
+            await cleanup_expired_sessions()
+
+            assert sid in _sessions, (
+                "last_activity 仍新的慢速上传会话不应按 created_at 被误删"
+            )
+            assert upload_dir.exists()  # noqa: ASYNC240
+        finally:
+            _sessions.pop(sid, None)
+            shutil.rmtree(upload_dir, ignore_errors=True)
+
+    @pytest.mark.asyncio
+    async def test_in_flight_upload_skips_cleanup(self) -> None:
+        """active_uploads>0（正在写盘）即便 last_activity 超 TTL 也跳过，防孤儿文件。"""
+        import shutil
+        import tempfile
+        from datetime import datetime, timedelta
+        from pathlib import Path
+
+        from docrestore.api.upload import (
+            UploadSession,
+            _SESSION_TTL_SECONDS,
+            cleanup_expired_sessions,
+        )
+
+        sid = "upl_in_flight"
+        upload_dir = Path(tempfile.mkdtemp(prefix="docrestore_test_"))
+        (upload_dir / "a.jpg").write_bytes(b"x")
+        _sessions[sid] = UploadSession(
+            session_id=sid,
+            upload_dir=upload_dir,
+            created_at=datetime.now() - timedelta(
+                seconds=_SESSION_TTL_SECONDS + 10,
+            ),
+            last_activity=datetime.now() - timedelta(
+                seconds=_SESSION_TTL_SECONDS + 10,
+            ),
+            active_uploads=1,  # 有请求正在写盘
+        )
+
+        try:
+            await cleanup_expired_sessions()
+
+            assert sid in _sessions, (
+                "active_uploads>0 的会话不应被清理（否则 rmtree 与写盘并发）"
+            )
+            assert upload_dir.exists()  # noqa: ASYNC240
+        finally:
+            _sessions.pop(sid, None)
+            shutil.rmtree(upload_dir, ignore_errors=True)
+
+    @pytest.mark.asyncio
+    async def test_idle_expired_by_last_activity_is_cleaned(self) -> None:
+        """active_uploads==0 且 last_activity 超 TTL：正常清理（不误留）。"""
+        import tempfile
+        from datetime import datetime, timedelta
+        from pathlib import Path
+
+        from docrestore.api.upload import (
+            UploadSession,
+            _SESSION_TTL_SECONDS,
+            cleanup_expired_sessions,
+        )
+
+        sid = "upl_idle_expired"
+        upload_dir = Path(tempfile.mkdtemp(prefix="docrestore_test_"))
+        (upload_dir / "a.jpg").write_bytes(b"x")
+        _sessions[sid] = UploadSession(
+            session_id=sid,
+            upload_dir=upload_dir,
+            # created_at 反而较新，验证判定只看 last_activity
+            created_at=datetime.now(),
+            last_activity=datetime.now() - timedelta(
+                seconds=_SESSION_TTL_SECONDS + 10,
+            ),
+            active_uploads=0,
+        )
+
+        await cleanup_expired_sessions()
+
+        assert sid not in _sessions
+        assert not upload_dir.exists()  # noqa: ASYNC240

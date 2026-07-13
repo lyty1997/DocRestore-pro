@@ -207,6 +207,37 @@ def _split_leading_comment(text: str) -> tuple[str, str]:
     return header, body
 
 
+def _split_overlap_head(
+    text: str, overlap_lines: int,
+) -> tuple[str, str]:
+    """按行数切开段首 backward overlap 与正文（#19）。
+
+    ``StreamSegmentExtractor`` 把上一段末 N 行前置拼进本段文本，供 LLM 精修时
+    去重。非 LLM 路径（refiner=None / 精修回退 / 熔断 / PII block_cloud）不会去重，
+    直接 ``_reassemble`` join 会让每个段边界重复这 N 行。此函数按 ``overlap_lines``
+    行数把段首 overlap 与正文切开：正文部分用于拼接（已剥除重复），overlap 部分
+    作为 ``overlap_before`` 定位串告知 LLM。
+
+    - overlap 组合恒为「N 行 overlap + 换行 + 正文」，故按前 N 个换行切分即可，
+      不依赖 overlap 内容匹配（对脱敏后文本也稳定：脱敏不增删换行）。
+    - ``overlap_lines <= 0``：无 overlap，返回 ``("", text)``。
+    - 段整体不足 N 行（退化：本段几乎全是 overlap）：整段视作 overlap、正文空，
+      避免把正文误判成 overlap 漏切。
+
+    返回 ``(overlap_head, body)``，``overlap_head`` 不含末尾换行。
+    """
+    if overlap_lines <= 0:
+        return "", text
+    idx = 0
+    for _ in range(overlap_lines):
+        nl = text.find("\n", idx)
+        if nl == -1:
+            # 不足 N 行：整段都是 overlap，无正文
+            return text, ""
+        idx = nl + 1
+    return text[:idx].rstrip("\n"), text[idx:]
+
+
 def _pick_cut_points(
     marker_starts: list[int],
     target_positions: list[int],
@@ -1463,8 +1494,14 @@ class Pipeline:
         """
         if not model:
             return lambda: None
+        from docrestore.llm.base import _normalize_model_id
         from docrestore.llm.circuit_breaker import get_breaker
-        breaker = await get_breaker(model, api_base)
+        # 与 BaseLLMRefiner._call_llm 用同一 breaker key（#27）：_call_llm 的 key 来自
+        # _build_kwargs → _normalize_model_id（自定义 api_base + 非 provider/ 前缀模型名
+        # 时加 openai/ 前缀），此处必须同样归一。否则订阅落在永不 OPEN 的裸 key 上，
+        # provider 故障时 llm_unavailable 进度帧永远推不给前端，与注释的契约矛盾。
+        normalized_model = _normalize_model_id(model, api_base)
+        breaker = await get_breaker(normalized_model, api_base)
 
         def listener(m: str, open_until: float) -> None:
             remain_s = max(0.0, open_until - time.monotonic())
@@ -2244,16 +2281,43 @@ class Pipeline:
         return PipelineResult(
             output_path=render_result.document_path,
             markdown="",
-            warnings=[
+            warnings=self._code_result_warnings(
+                written_files=len(render_result.written_files),
+                skipped=len(render_result.skipped),
+                missing_line_pages=missing_line_pages,
+            ),
+        )
+
+    @staticmethod
+    def _code_result_warnings(
+        *,
+        written_files: int,
+        skipped: int,
+        missing_line_pages: Sequence[str],
+    ) -> list[PipelineWarning]:
+        """代码模式 PipelineResult 的 warnings：文件汇总 + 缺行级 OCR 的页（#25）。
+
+        部分页缺行级 OCR 输出被跳过（其它页正常、all_pcs 非空）时，成品 files/ 缺整页
+        代码而任务照常 COMPLETED——把缺页透出到 result.warnings（前端软提示 + DB 落盘），
+        不再仅打服务端日志静默丢失（"缺失项要透出到结果"红线）。
+        """
+        warnings = [
+            PipelineWarning(
+                "code_files_summary",
+                {"files": written_files, "skipped": skipped},
+            ),
+        ]
+        if missing_line_pages:
+            warnings.append(
                 PipelineWarning(
-                    "code_files_summary",
+                    "code_pages_missing_lines",
                     {
-                        "files": len(render_result.written_files),
-                        "skipped": len(render_result.skipped),
+                        "count": len(missing_line_pages),
+                        "pages": ", ".join(missing_line_pages[:5]),
                     },
                 ),
-            ],
-        )
+            )
+        return warnings
 
     async def _redact_code_pii(
         self,
@@ -2672,6 +2736,7 @@ class Pipeline:
             remaining, _ = extractor.extract_remaining(
                 md, segmented_offset,
             )
+            tail_overlap_n = extractor.last_overlap_lines
             if remaining.strip():
                 t0 = time.perf_counter()
                 with profiler.stage(
@@ -2681,6 +2746,7 @@ class Pipeline:
                         await self._refine_segment_with_cache(
                             refiner, remaining, segment_index, 0,
                             cache, llm_cfg, quality,
+                            overlap_lines=tail_overlap_n,
                             guard=guard,
                             entity_lexicon=entity_lexicon,
                         )
@@ -2762,6 +2828,9 @@ class Pipeline:
                 )
                 break
             seg_text, new_offset = seg
+            # 立即捕获本段段首 overlap 行数（下一次 try_extract 会覆盖），
+            # 供 _refine_segment_with_cache 在非 LLM 路径剥除、LLM 路径告知模型（#19）
+            overlap_n = extractor.last_overlap_lines
             logger.info(
                 "refine 开始: seg_index=%d chars=%d",
                 segment_index, len(seg_text),
@@ -2775,6 +2844,7 @@ class Pipeline:
                     await self._refine_segment_with_cache(
                         refiner, seg_text, segment_index, 0,
                         cache, llm_cfg, quality,
+                        overlap_lines=overlap_n,
                         guard=guard, entity_lexicon=entity_lexicon,
                     )
                 )
@@ -3082,6 +3152,7 @@ class Pipeline:
         llm_cfg: LLMConfig,
         quality: QualityReport | None = None,
         *,
+        overlap_lines: int = 0,
         slide_mode: bool = False,
         guard: PIIGuard | None = None,
         entity_lexicon: EntityLexicon | None = None,
@@ -3106,9 +3177,19 @@ class Pipeline:
         `guard` + `entity_lexicon` 非空时，先把人名/机构名替换在送云端精修前
         （缓存键也用脱敏后文本，resume 一致）；`entity_lexicon=None`（早窗口/未开
         脱敏/检测失败）则跳过——结构化 PII 已由 producer 入队前正则脱敏。
+
+        `overlap_lines` 为 `StreamSegmentExtractor` 组合进段首的 backward overlap
+        行数（#19）：非 LLM 路径（refiner=None / 精修回退 / 熔断 / PII block_cloud）
+        返回时按行数剥除段首 overlap，避免 `_reassemble` join 后段边界重复；LLM
+        路径把段首 overlap 作为 `overlap_before` 定位串告知模型去重。默认 0（PPT
+        按页等非流式调用无 overlap）。
         """
         if guard is not None and entity_lexicon is not None:
             text = guard.redact_for_cloud(text, entity_lexicon)
+        # 段首 backward overlap（#19）：在 redact 之后按行数切开（redact 不增删换行，
+        # 行数稳定）。body=剥除段首 overlap 的正文，overlap_head=供 LLM 去重的定位串。
+        # 缓存键仍用完整 text（含 overlap），resume 命中行为不变。
+        overlap_head, body = _split_overlap_head(text, overlap_lines)
         if cache.enabled:
             cached = cache.get_segment(
                 model=llm_cfg.model,
@@ -3124,11 +3205,12 @@ class Pipeline:
                 return cached, False
 
         if refiner is None:
-            return RefinedResult(markdown=text), False
+            # 非 LLM 路径不去重 → 返回剥除段首 overlap 的正文，避免段边界重复。
+            return RefinedResult(markdown=body), False
         ctx = RefineContext(
             segment_index=index + 1,
             total_segments=total,
-            overlap_before="",
+            overlap_before=overlap_head,
             overlap_after="",
             is_slide=slide_mode,
         )
@@ -3146,11 +3228,12 @@ class Pipeline:
                     segment_index=index + 1,
                     truncated=False,
                     fallback_to_raw=True,
-                    output_markdown=text,
+                    output_markdown=body,
                 )
             # used_refiner=False：精修失败/熔断回退原文，未拿到真实模型输出，
             # 不能以"失败的极短耗时"喂 RateController 污染吞吐桶（#45）。
-            return RefinedResult(markdown=text), False
+            # 返回剥除段首 overlap 的正文，避免段边界重复（#19）。
+            return RefinedResult(markdown=body), False
 
         # A-2 信号 2：截断 → 递归二分重试，仍截断回退到原文。
         # 关键防护：流式 pipeline 历史 bug，截断后 LLM 输出会直接吞掉
@@ -3701,7 +3784,10 @@ class Pipeline:
         ``pii_cfg`` 为请求级 PII 配置（#36），透传给 _fill_gaps → _fill_one_gap，
         让 gap re-OCR 文本在送云端前按请求级配置脱敏（不回落 self._config.pii）。
         """
-        if not self._config.llm.enable_gap_fill or not gaps:
+        # 用请求级 llm 快照（非启动默认 self._config.llm）判开关，与 _get_refiner
+        # 的 effective 语义一致——Task 契约：非空 llm 为完整 Config 快照（#30 U6）。
+        effective_llm = llm if llm is not None else self._config.llm
+        if not effective_llm.enable_gap_fill or not gaps:
             return doc
 
         # OCR 引擎必须支持 reocr_page
@@ -4105,8 +4191,10 @@ class Pipeline:
         绕过缓存（旧结果已经被检测为有问题），把 hint 透传给 prompt。
         """
         refiner = self._get_refiner(llm)
+        # 用请求级 llm 快照判开关（非启动默认），与 _get_refiner 一致（#30 U6）
+        effective_llm = llm if llm is not None else self._config.llm
         if (
-            not self._config.llm.enable_final_refine
+            not effective_llm.enable_final_refine
             or refiner is None
         ):
             return doc, False

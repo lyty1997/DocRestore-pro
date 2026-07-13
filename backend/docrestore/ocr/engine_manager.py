@@ -638,9 +638,8 @@ class EngineManager:
         if self._ppocr_server_proc is None:
             return
 
-        pid = self._ppocr_server_proc.pid
-        # 正常路径清理走起：先从兜底名单移除，避免 atexit 重复 kill
-        _untrack_pgid(pid)
+        proc = self._ppocr_server_proc
+        pid = proc.pid
         logger.info("关闭 ppocr-server 进程组 (pid=%s)...", pid)
 
         try:
@@ -656,7 +655,7 @@ class EngineManager:
                 # 向整个进程组发送 SIGTERM
                 os.killpg(pid, signal.SIGTERM)
                 await asyncio.wait_for(
-                    self._ppocr_server_proc.wait(),
+                    proc.wait(),
                     timeout=(
                         self._default_config.paddle_server_shutdown_timeout
                     ),
@@ -668,14 +667,27 @@ class EngineManager:
                 )
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(pid, signal.SIGKILL)
-                await self._ppocr_server_proc.wait()
+                await proc.wait()
+            except asyncio.CancelledError:
+                # 取消路径（应用关停 / uvicorn 二次 cancel 该协程）也必须 SIGKILL
+                # 兜底再重抛：否则 vLLM 加载期不理 SIGTERM 的进程组会成孤儿独占 GPU
+                # 显存，且下方 _untrack_pgid 会把它移出 atexit/SIGHUP 名单无人再杀。
+                logger.warning(
+                    "关闭 ppocr-server 被取消，强制 SIGKILL 兜底 (pid=%s)", pid,
+                )
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.killpg(pid, signal.SIGKILL)
+                raise
             except ProcessLookupError:
                 logger.debug("ppocr-server 进程组已退出")
             except OSError:
                 logger.debug("关闭 ppocr-server 进程组异常", exc_info=True)
         finally:
-            # drain tasks 和 proc 句柄无论上面哪条路径失败都必须清空，
-            # 否则下次启动又会看到残留任务 / 句柄导致状态错乱。
+            # killpg 升级已完成后才摘兜底名单（原实现在杀之前就 _untrack_pgid，取消
+            # 路径跳过 SIGKILL 会留下既无人杀、也不在 atexit/SIGHUP 名单的孤儿）。放到
+            # finally：无论正常 / 取消 / 异常，进程组要么已被 SIGKILL，要么在名单内等
+            # 兜底清理，二者必居其一（#26）。drain tasks / proc 句柄一并清空。
+            _untrack_pgid(pid)
             self._ppocr_drain_tasks = []
             self._ppocr_server_proc = None
 

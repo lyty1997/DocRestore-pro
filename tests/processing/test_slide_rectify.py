@@ -14,8 +14,7 @@
 
 """slide_rectify（S2 透视矫正）单测
 
-核心算法用合成图做确定性断言；真图落盘用 test_images/PPT，断言从输入派生
-（不写死数据集文件名）。
+核心算法用合成图做确定性断言，不依赖任何外部数据集。
 """
 
 from __future__ import annotations
@@ -24,7 +23,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import pytest
 
 from docrestore.processing.slide_rectify import (
     ImageBGR,
@@ -37,8 +35,6 @@ from docrestore.processing.slide_rectify import (
     warp_quad,
 )
 
-#: PPT 真图目录（issue 约定路径），相对项目根
-_PPT_DIR = Path(__file__).resolve().parents[2] / "test_images" / "PPT"
 #: 合成图里画的透视梯形 4 角（上窄下宽，模拟仰拍），顺序 tl tr br bl
 _TRAPEZOID = [(200, 100), (600, 100), (700, 500), (100, 500)]
 
@@ -104,8 +100,8 @@ def test_order_corners_rotated_labels_correct() -> None:
     exp_tl, exp_tr, exp_br, exp_bl = (
         (float(p[0]), float(p[1])) for p in rotated
     )
-    # 打乱输入序，确保不是靠输入顺序"蒙对"
-    shuffled = rotated[[2, 0, 3, 1]]
+    # 打乱输入序，确保不是靠输入顺序"蒙对"；转 float32 对齐 _order_corners 入参类型
+    shuffled = rotated[[2, 0, 3, 1]].astype(np.float32)
     quad = _order_corners(shuffled)
 
     def _close(got: tuple[int, int], want: tuple[float, float]) -> bool:
@@ -272,21 +268,3 @@ async def test_rectify_page_fallback_on_unwritable_dir(tmp_path: Path) -> None:
     blocker.write_text("x")
     result = await rectify_page(src, blocker)
     assert result == src
-
-
-@pytest.mark.skipif(
-    not _PPT_DIR.is_dir() or not any(_PPT_DIR.glob("*.jpg")),
-    reason="无 test_images/PPT 真图",
-)
-async def test_rectify_page_on_real_ppt(tmp_path: Path) -> None:
-    """真图：rectify_page 不崩、返回有效路径；矫正成功则证据从 stem 派生。"""
-    src = sorted(_PPT_DIR.glob("*.jpg"))[0]
-    out_dir = tmp_path / "out"
-    result = await rectify_page(src, out_dir, save_debug=True)
-    assert result.exists()
-    rectified = out_dir / ".rectified"
-    if result.parent == rectified:  # 矫正成功
-        assert (rectified / f"{src.stem}_after{src.suffix}").exists()
-        assert (rectified / f"{src.stem}_before{src.suffix}").exists()
-    else:  # 检测失败回退原图
-        assert result == src

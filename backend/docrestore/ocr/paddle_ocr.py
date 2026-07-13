@@ -294,12 +294,26 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         cropped_mmd = cropped_ocr_dir / OCR_RESULT_FILENAME
         ocr_dir = output_dir / f"{image_path.stem}_OCR"
         result_mmd = ocr_dir / OCR_RESULT_FILENAME
+        # 缓存命中须校验内容非空：空 result.mmd（模糊/过暗产出空、或 worker 崩溃
+        # 留下 0 字节文件）不能当成功页复用、永久固化空页——重新 OCR，避免"空结果
+        # 冒充成功 + 失败结果写缓存"（#25）。
         if cropped_mmd.exists():
-            logger.info("跳过已有OCR结果(cropped): %s", image_path.name)
-            return await self._load_existing_ocr(image_path, cropped_ocr_dir)
+            cached = await self._load_existing_ocr(image_path, cropped_ocr_dir)
+            if cached.raw_text.strip():
+                logger.info("跳过已有OCR结果(cropped): %s", image_path.name)
+                return cached
+            logger.warning(
+                "已有 cropped OCR 结果为空，不复用空缓存、重新 OCR: %s",
+                image_path.name,
+            )
         if result_mmd.exists():
-            logger.info("跳过已有OCR结果: %s", image_path.name)
-            return await self._load_existing_ocr(image_path, ocr_dir)
+            cached = await self._load_existing_ocr(image_path, ocr_dir)
+            if cached.raw_text.strip():
+                logger.info("跳过已有OCR结果: %s", image_path.name)
+                return cached
+            logger.warning(
+                "已有 OCR 结果为空，不复用空缓存、重新 OCR: %s", image_path.name,
+            )
 
         # 定期重启 worker（防止显存累积）
         restart_interval = self._config.paddle_restart_interval
@@ -327,6 +341,12 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         self._ocr_count += 1
 
         raw_text = str(resp.get("raw_text", ""))
+        if not raw_text.strip():
+            # 整页 OCR 空结果（模糊/过暗）不静默：留痕告警。此页缓存虽落空 result.mmd，
+            # 但缓存命中处已改为不复用空结果（重新 OCR），不会永久固化空页（#25）。
+            logger.warning(
+                "OCR 结果为空（整页无文本，可能模糊/过暗）: %s", image_path.name,
+            )
         image_size = self._parse_image_size(resp.get("image_size", [0, 0]))
         text_lines = self._parse_text_lines(resp.get("text_lines", []))
 
@@ -574,13 +594,22 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         x2 = int(crop_box_norm[2] * width / coord_range)
         y2 = int(crop_box_norm[3] * height / coord_range)
 
-        img = await asyncio.to_thread(Image.open, image_path)
-        cropped = img.crop((x1, y1, x2, y2))
-
         cropped_path = (
             output_dir / f"{image_path.stem}_cropped{image_path.suffix}"
         )
-        await asyncio.to_thread(cropped.save, cropped_path)
+
+        def _crop_to_file() -> None:
+            # 整个 open→crop→save 放线程池（#30 U2）：crop() 会触发整图惰性解码
+            # （多 MB JPEG），原实现在事件循环上同步执行会阻塞；且 img / cropped 两个
+            # PIL 句柄均未关闭，泄漏底层文件描述符。这里用 with + close 成对释放。
+            with Image.open(image_path) as img:
+                cropped = img.crop((x1, y1, x2, y2))
+                try:
+                    cropped.save(cropped_path)
+                finally:
+                    cropped.close()
+
+        await asyncio.to_thread(_crop_to_file)
 
         logger.info(
             "裁剪图片: %s → %s", image_path.name, cropped_path.name,

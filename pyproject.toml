@@ -106,9 +106,16 @@ module = [
     "spacy", "spacy.*",
     "weasyprint", "weasyprint.*",
     "openpyxl", "openpyxl.*",
-    "pptx", "pptx.*",
 ]
 ignore_missing_imports = true
+
+# python-pptx 装了 py.typed 但函数多半无标注（如 RGBColor）：whole-project 模式会
+# 把它当"有类型模块"报 no-untyped-call，逐文件模式却当 Any，两套门禁判定漂移（#28）。
+# 用 follow_imports=skip 统一把 pptx 当 Any——两模式一致、无需散落的 type: ignore。
+[[tool.mypy.overrides]]
+module = ["pptx", "pptx.*"]
+ignore_missing_imports = true
+follow_imports = "skip"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

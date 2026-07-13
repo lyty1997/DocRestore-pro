@@ -14,10 +14,10 @@
 
 """PUT /tasks/{task_id}/results/{result_index} 端到端测试
 
-覆盖：
-- 404：任务不存在（实际返回 400，因 manager 返回字符串错误）
-- 未完成任务拒绝
-- 索引越界拒绝
+覆盖（错误码契约见 #30 C2）：
+- 404 TASK_NOT_FOUND：任务不存在
+- 409 TASK_ACTION_CONFLICT：任务未完成
+- 400 TASK_RESULT_INDEX_OUT_OF_RANGE：索引越界
 - 成功：HTTP 200 + 磁盘文件被改写 + GET /result 返回新内容
 """
 
@@ -77,24 +77,22 @@ class TestPutResultMarkdown:
     """PUT /tasks/{task_id}/results/{result_index}"""
 
     @pytest.mark.asyncio
-    async def test_update_missing_task_returns_400(
+    async def test_update_missing_task_returns_404(
         self, api_client: AsyncClient,
     ) -> None:
-        """任务不存在：manager 返回字符串 → HTTP 400。"""
+        """任务不存在：404 TASK_NOT_FOUND（#30 C2，与 GET 结果端点一致）。"""
         resp = await api_client.put(
             "/api/v1/tasks/ghost/results/0",
             json={"markdown": "x"},
         )
-        assert resp.status_code == 400
+        assert resp.status_code == 404
         assert "任务不存在" in resp.json()["detail"]
 
     @pytest.mark.asyncio
     async def test_update_incomplete_task_rejected(
         self, api_client: AsyncClient,
     ) -> None:
-        """任务未完成：返回 400。"""
-        # 先创建一个真实任务（FixtureOCREngine 无数据会 failed，但先立即 PUT）
-        # 更可靠：直接注入 PENDING 状态 task
+        """任务未完成：409 TASK_ACTION_CONFLICT（#30 C2，状态冲突而非通用写失败）。"""
         assert routes._task_manager is not None
         task = Task(
             task_id="pending-xx",
@@ -108,7 +106,7 @@ class TestPutResultMarkdown:
             f"/api/v1/tasks/{task.task_id}/results/0",
             json={"markdown": "x"},
         )
-        assert resp.status_code == 400
+        assert resp.status_code == 409
         assert "任务未完成" in resp.json()["detail"]
 
     @pytest.mark.asyncio

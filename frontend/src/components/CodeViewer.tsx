@@ -24,6 +24,7 @@ import {
   getCodeFileContent,
   getFilesIndex,
   getTaskCodeLayout,
+  logUnexpectedError,
   updateCodeFileContent,
 } from "../api/client";
 import type {
@@ -472,12 +473,15 @@ export function CodeViewer({
         );
         setCodeLayoutProcessed(payload?.processed ?? false);
       })
-      .catch(() => {
+      .catch((error_: unknown) => {
         if (!cancelled) {
           setCodeLayoutIndex(undefined);
           setCodeLineMaps(undefined);
           setCodeLayoutProcessed(false);
         }
+        // fetchOptionalLayout 已把 404（无 sidecar）映射为 undefined 走 then，
+        // 落入 catch 的必是真实失败（500/网络/鉴权），留痕不静默失效放大镜/版面。
+        logUnexpectedError("加载代码版面 sidecar 失败", error_);
       });
     return () => {
       cancelled = true;

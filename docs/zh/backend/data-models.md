@@ -158,7 +158,8 @@ class RefinedResult:
 @dataclass
 class RedactionRecord:
     """脱敏记录（不含原始 PII 文本）"""
-    kind: str                          # "phone"|"email"|"id_card"|"bank_card"|"person_name"|"org_name"
+    kind: str                          # 正则类："credential"|"id_card"|"email"|"host"|"phone"|"bank_card"|"internal_url"
+                                       # 词表/实体类："custom_word"|"person_name"|"org_name"
     method: str                        # "regex" | "llm"
     placeholder: str                   # 替换占位符
     count: int                         # 替换次数
@@ -174,13 +175,27 @@ class PipelineResult:
     markdown: str                      # 最终 markdown 内容
     images: list[Region] = field(default_factory=list)
     gaps: list[Gap] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)          # 流程警告信息（截断等）
+    # 结构化软降级警告（#96）：非字符串！是 code+params 对象，前端按 code 本地化渲染。
+    warnings: list[PipelineWarning] = field(default_factory=list)
     redaction_records: list[RedactionRecord] = field(default_factory=list)  # PII 脱敏统计
     doc_title: str = ""                # 文档标题（取首个标题，extract_first_heading）
     doc_dir: str = ""                  # 相对 task.output_dir 的子目录名（单目录为 ""）
+    # 子文档级错误占位：process_tree 某 leaf 失败时非空、markdown 可能为空；空串=成功。
+    error: str = ""
+
+@dataclass
+class PipelineWarning:
+    """软降级/不完整警告（#96）：i18n code + 参数，前端按 code 翻译渲染，后端不硬编码文案。
+
+    向后兼容：DB 里旧任务的纯中文串反序列化为 code="legacy" + params={"text": 原串}。
+    """
+    code: str
+    params: dict[str, str | int] = field(default_factory=dict)  # 值仅 str/int（可 JSON + i18n 插值）
 ```
 
 `process_many()` 返回**单个** `PipelineResult`（一个目录一篇文档）。`process_tree()` 多子目录时每个叶子目录一份、聚合为 `list[PipelineResult]`，各自产物位于 `output_dir/{doc_dir}/` 下。
+
+> **消费方契约（两处易踩坑）**：① `warnings` 是 `PipelineWarning` 对象列表（`{code, params}`），**不是** `list[str]`——直接拼接/字符串匹配会拿到对象；本地化展示按 `code` 翻译、`params` 插值（对外 JSON 形态见 `json-export.md`）。② `error` 字段是 `process_tree` 部分失败语义的关键：`error` 非空、`markdown` 可能为空的失败子文档**不能**当成功文档入库/展示，前端应显示错误文本而非预览。
 
 ### 3.12 TaskProgress
 
@@ -382,7 +397,11 @@ class LLMConfig(BaseModel):
     max_chars_per_segment: int = 8000
     segment_overlap_lines: int = 5
     max_retries: int = 2
-    timeout: int = 600
+    # 基础超时（秒）。默认 60（历史曾 600，改小以快速失败 + litellm 自动重试）。
+    # 实际 timeout 按 input 字符数线性放大后 clamp 到 [60, timeout_max_s]，见 effective_timeout。
+    timeout: int = 60
+    timeout_per_1k_chars_s: float = 3.0   # 每 1000 input 字符额外给的秒数（大段 LLM 本身慢）
+    timeout_max_s: int = 180              # 单次 timeout 上限，防超长 input 把超时放到天上
     enable_final_refine: bool = True
     enable_gap_fill: bool = True
     # 截断检测启发式
@@ -424,7 +443,10 @@ class PIIConfig(BaseModel):
     redact_email: bool = True
     redact_id_card: bool = True
     redact_bank_card: bool = True
-    # 实体 PII（LLM 检测）
+    redact_credential: bool = True       # 凭据/token（password=/sk-/ghp_/AKIA/JWT 等）
+    redact_host: bool = True             # user@host 连接目标（scp/ssh/rsync）
+    redact_internal_url: bool = True     # 私有内网 IP / sensitive_url_domains 的 URL
+    # 实体 PII（LLM/本地 NER 检测）
     redact_person_name: bool = True
     redact_org_name: bool = True
     # 占位符
@@ -432,13 +454,21 @@ class PIIConfig(BaseModel):
     email_placeholder: str = "[邮箱]"
     id_card_placeholder: str = "[身份证号]"
     bank_card_placeholder: str = "[银行卡号]"
+    credential_placeholder: str = "[凭据]"
+    host_placeholder: str = "[主机地址]"
+    internal_url_placeholder: str = "[内部链接]"
     person_name_placeholder: str = "[人名]"
     org_name_placeholder: str = "[机构名]"
     # 自定义敏感词（每项可选代号）
     custom_sensitive_words: list[CustomWord] = []
     custom_words_placeholder: str = "[敏感词]"
+    # 内部 URL 敏感域名后缀（如 antfin.com），host 命中即整体脱敏
+    sensitive_url_domains: list[str] = []
     # 安全策略
     block_cloud_on_detect_failure: bool = True
+    # 本地 NER（人名/机构名检测，上云前脱敏）
+    ner_backend: Literal["spacy", "none"] = "spacy"
+    ner_models: list[str] = ["zh_core_web_md", "en_core_web_md"]
 ```
 
 ### 4.8 CodeRestoreConfig
@@ -503,6 +533,9 @@ class PipelineConfig(BaseModel):
     output: OutputConfig = Field(default_factory=OutputConfig)
     pii: PIIConfig = Field(default_factory=PIIConfig)
     code: CodeRestoreConfig = Field(default_factory=CodeRestoreConfig)
+    ppt: PowerPointRestoreConfig = Field(default_factory=PowerPointRestoreConfig)   # PPTX 还原
+    content_crop: ContentCropConfig = Field(default_factory=ContentCropConfig)      # 内容裁剪
+    pdf: PdfRenderConfig = Field(default_factory=PdfRenderConfig)                   # PDF 渲染摄取
     db_path: str = "data/docrestore.db"    # SQLite 持久化路径
     debug: bool = True                     # 落盘中间产物到 output_dir/debug/
     profiling_enable: bool = False         # Pipeline 全流程埋点

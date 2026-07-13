@@ -1,5 +1,251 @@
 # 开发进度
 
+## 2026-07-13 - #30 low 批次清理（24 条）逐条裁决并验收
+
+- **完成内容**：核实 2026-07-11 全量评审 low 汇总的 24 条（4 确认 + 20 未验证线索），逐条取证裁决。
+  - **代码修复 16 条**：start.sh 二次 Ctrl+C 组杀（C1）；PUT results 错误码契约 404/409/400（C2）；App.tsx 取消任务 `.catch`（C3）；TaskManager.shutdown 多轮 drain 收敛 cancel 分支新 spawn 的 task（U1）；paddle_ocr 裁剪整体入线程池 + 关闭 PIL 句柄（U2）；ws_task_progress 并发 receive 感知断连（U3）+ finally 退订收窄告警不静默（U8）；upload 会话级锁消解 input_kind 竞态（U4）；app.py lifespan 启动段 try/except 回滚（U5）；pipeline refine 开关改读请求级 llm 快照（U6）；多处事件循环内同步文件 IO 入线程池（U9）；egress_gate provider=local 仅环回短路、非环回落闸防 PII 绕过（U12）；TaskDetail 结果拉取失败透出错误态（U14）；useTaskRunner startTask ocr 补 exclude_images（U15）；test_pipeline 收窄到 AuthenticationError（U20）。
+  - **文档修复 4 条**：data-models RedactionRecord.kind 枚举 + PIIConfig 缺字段 + PipelineConfig 缺 ppt/content_crop/pdf（C4/U19）；api.md retry 不复用 output_dir（U17）；privacy.md §2 模块结构补 guard/ner/ner_install/markup（U18）。
+  - **记录接受 / 延后 4 条**：stage 临时目录 TTL（U7）、幂等键（U10）、流式下载（U11）、token 明文入 URL（U16）——见 known-issues.md「#30 low 批次中按比例保留的事项」。U13（像素守卫）保留 PIL 默认。
+  - **新增/更新回归**：`test_egress_gate`（+4 U12）、`test_task_manager`（+1 U1 drain）、`test_ws_next_progress`（+3 U3）、`TaskDetailResultsError.test.tsx`（+2 U14）；`test_update_result` 改断言到新错误码（C2）。
+- **验收**：`check_quality.sh` 全绿；CI 两 job 观察转绿；证据贴回 #30 后关闭。
+- **遗留**：U7/U10/U11/U16 属特性级 / 规模化，延后到对应 epic。
+
+## 2026-07-13 - #22 编辑器公式占位替换跳过代码块（high）修复并验收
+
+- **根因**：`markdownRoundtrip.ts / mathToPlaceholders` 在 `marked.parse` 前对**全文**裸
+  `replaceAll` 抽取 `$...$`/`$$...$$` 为占位元素，不排除围栏/行内代码。含成对 `$` 的 shell/awk
+  代码（`if [ "$a" = "$b" ]`、`echo $HOME$USER`）被注入 `<span data-math-inline>`；该 span 落在
+  `<pre><code>` 里是**字面文本**，turndown 的 `mathInline` 规则只认元素节点、还原不了，用户在
+  WYSIWYG 里改别处一字保存即把占位串写回代码块并 PUT 覆盖后端原文——**不可逆数据损坏**。
+- **修复**：新增共享工具 `protectedRegions.ts / transformOutsideCode`（按"代码区 vs 非代码"切分，
+  只对非代码片段做变换）；`mathToPlaceholders` 改走它，只在代码区外替换公式。同时把 `markdown.ts /
+  escapeNonHtmlTags`（#27，同类"代码区不转义标签"）一并改走同一工具，消除两处重复的代码区正则漂移
+  （保护范围差异——转义场景连公式区一起保护、占位场景要变换公式——留各调用方在非代码片段内处理）。
+- **回归证据**：`mathRoundtrip.test.ts` 新增"代码块保护（#22）"4 用例（围栏/行内/Tiptap 全链路
+  代码内 `$` 逐字保留 + 代码块外真公式仍抽取往返）；修复前 3 条复现失败，修复后全绿。新增
+  `protectedRegions.test.ts` 8 条单测锁切分语义。
+- **门禁**：`check_quality.sh` EXIT=0，前端 vitest 全绿。文档 `editor-math-design.md` §5/§9.3 补记代码区
+  保护取舍。
+
+## 2026-07-13 - #29 后端设计文档漂移成批更新并验收（8 处）
+
+逐条对照当前实现更新 3 个后端设计文档，消除与实现相反的表述（纯文档，无代码/测试改动）：
+- **api.md（4 处）**：① OCRConfigRequest 删除已因 #32/#33 移除的 `paddle_python`/`paddle_server_url`/
+  `paddle_server_model_name`，补 `exclude_images` + allowlist 安全说明；② CreateTaskRequest 补 `ppt`/
+  `crop_boxes` 两个已实现字段；③ 端点总览补 14 个漏登记端点（healthz/auth/crop/quality/layout/code-layout/
+  processed-image/crop-figure/ner·ocr·gpus）+ `/download?formats=docx,pdf` 参数 + §2 文件清单补 5 个文件；
+  ④ §6 错误响应从"MVP traceback"改为结构化 `{code,detail,params}` + 任务 error 200 字符摘要 + debug/error.txt。
+- **pipeline.md（2 处 + 1 连带）**：⑤ process_tree/process_many 补 `ppt`/`overrides`、Task 补 `code`/`ppt`、
+  create_task 补 `code`/`ppt`；⑥ §9.3 把"fail-fast"纠正为 `return_exceptions=True` 部分失败聚合语义
+  （附集成方注意：FAILED 任务 results 可能非空）；连带修 §8.6 同类"MVP 错误"陈述。
+- **data-models.md（2 处）**：⑦ PipelineResult.warnings 从 `list[str]` 改为结构化 `list[PipelineWarning]`
+  并补 `error` 字段 + 消费方契约；⑧ LLMConfig.timeout 默认 600→60 并补 `timeout_per_1k_chars_s`/`timeout_max_s`
+  线性放大机制。
+- **门禁**：`check_quality.sh` EXIT=0（含 check_docs_links + typos），文档链接与索引完整性通过。
+
+## 2026-07-13 - #28 质量门禁缺口修复并验收（3 处）
+
+- **#28.1 删除引用未入库数据集的 18 条永久 skip 测试**：15 条依赖从未提交的 `tests/fixtures/age8-probe-basic`
+  （assembly 5 / ide_layout 3 / ide_meta_extract 3 / grouping 3 / renderer 1）、2 条依赖 output/ spike 产物、
+  1 条依赖 `test_images/PPT`——CI 与本机都零执行（死代码），且写死 `age8-probe-basic`/`page06835`/`f"{stem}.JPG"`
+  违反红线。与此前用户确认删除的 `test_age8_e2e.py` 一脉相承，逐块 anchor 定位删除，保留同文件内合成 fixture
+  真跑单测（覆盖由 `test_code_mode_e2e.py` 自包含 + 109 条单测承载），并清理连带失效 import/常量/docstring。
+  用户决策：删除。
+- **#28.2 mypy --strict 扩到 tests/ 与 scripts/**：`check_quality.sh` 原裸跑 `mypy --strict`（packages=["docrestore"]
+  只查 backend 98 文件），与 pre-commit 逐文件覆盖 backend|tests|scripts 漂移——`--no-verify`/网页编辑可让
+  tests/scripts 的类型错误绿灯入库。改为 `mypy --strict backend tests scripts`（284 文件），并修掉暴露的
+  4 类错误：slide_rectify 入参 float32、paddle_ocr_worker `int(object)` 先取局部量再收窄、test_export_xlsx 从
+  真源 html_table 导入避 no-implicit-reexport、pptx 单列 `follow_imports=skip` 让两模式对 RGBColor 判定一致。
+- **#28.3 pre-commit typos entry 去机器绝对路径**：`entry: /usr/local/bin/typos/typos`（本机解压目录布局）
+  在 CI/cargo/brew 标准安装（typos 是 PATH 单文件）下 executable not found，逼开发者 --no-verify 绕过整套
+  门禁。改 `entry: typos` 走 PATH 解析。
+- **门禁**：`check_quality.sh` EXIT=0（mypy 284 文件），vitest 303 用例、pytest 1793 passed / **29 skipped**
+  （较修复前 47 减 18，OCR skip 仍 19/19 基线内）。
+
+## 2026-07-13 - #27 逻辑正确性缺陷修复并验收（3 处）
+
+- **#27.1 熔断告警订阅 key 未归一 → 前端收不到 llm_unavailable**：`pipeline._subscribe_breaker` 用原始
+  `llm_cfg.model` 订阅，而 `_call_llm` 的 breaker key 经 `_normalize_model_id` 归一（自定义 api_base +
+  非 provider/ 前缀模型名时加 `openai/` 前缀）。二者是不同 breaker 单例 → 订阅落在永不 OPEN 的实例上，
+  provider 故障时"LLM 暂不可用，降级"提示永远推不出。改：订阅前复用同一个 `_normalize_model_id` 归一。
+- **#27.2 update_result_markdown 写 sink 守卫校错变量**：只校验 `task.output_dir` 在受信工作根内，实际写
+  入目标却是 DB 水合、从未校验的 `result.output_path`（及同目录 sidecar）。同一威胁模型（#34 DB 篡改/
+  历史越界行）下越界 output_path 可致任意路径写入。补 `output_dir_within_root(str(result.output_path))`
+  二次校验，镜像 `delete_task` 对真实 sink 的防线，越界拒写不落盘。
+- **#27.3 escapeNonHtmlTags 不跳过代码区 → 预览 `&lt;vector&gt;`**：`markdown.ts` 只跳过公式区，代码块/
+  行内代码中的 `<...>`（`#include <vector>`、`List<String>`）被转义成实体，而 CommonMark 在代码上下文
+  不解码实体 → 预览显示字面 `&lt;vector&gt;`。扩展受保护区间正则，把围栏代码块 ```` ``` ```` 与行内代码
+  `` `...` `` 排在 `<...>` 之前一并跳过。
+- **回归**：`test_breaker_subscribe_key_27.py`（2）+ `test_output_path_guard_27.py`（2）+ markdown.test.ts
+  "跳过代码区（#27）"（5）。
+- **门禁**：`check_quality.sh` EXIT=0，vitest 303 用例、pytest 1793 passed / 47 skipped（OCR skip 19/19 基线内）。
+
+## 2026-07-13 - #26 并发/资源生命周期红线修复并验收（4 处）
+
+- **#26.1 vLLM 取消路径漏 SIGKILL + 提前脱管**：`engine_manager._stop_ppocr_server` 原在 killpg 前就
+  `_untrack_pgid`，且 `wait_for` 抛 `CancelledError` 未捕获会跳过 SIGKILL 升级——无响应进程组既无人再杀、
+  也不在 atexit/SIGHUP 兜底名单，独占 GPU 显存。改：捕获 `CancelledError` 分支强制 SIGKILL 后 `raise`，
+  `_untrack_pgid` 与句柄清空移进 `finally`（杀之后才脱管）。
+- **#26.2 上传会话生命周期**：过期清理原按 `created_at` 判定→分批/慢速上传超 1h 被 rmtree；写盘与清理
+  无互斥→孤儿文件 + 事后 404。`upload.py` 给 `UploadSession` 增 `last_activity`（上传/完成刷新）与
+  `active_uploads` 活跃计数，`cleanup_expired_sessions` 只清 `active_uploads==0 且 last_activity 超 TTL`。
+- **#26.3 task_id 碰撞无声串档**：`uuid4().hex[:8]` 仅 32 位熵，碰撞时内存/DB 双向覆盖旧任务且无信号。
+  `task_manager` 抽 `_generate_task_id`——以启动即水合的 `self._tasks` 为碰撞池，命中即重生成，连续
+  `_MAX_TASK_ID_ATTEMPTS=8` 次才退 12 位 id 兜底，绝不覆盖。
+- **#26.4 WS 旧连接污染新任务**：`useTaskRunner` 的 open/message/close 仅靠组件级 isMounted 守卫（仅卸载
+  时 false），reset/取消任务后旧连接的 message/close 仍 setProgresses / 跑 REST 确认，把 UI 拉回旧任务
+  "处理失败"弹框。抽 `isConnectionLive`（wsRef===本连接）与 `isPostCloseConfirmLive`（close 后 wsRef===
+  undefined）两个纯谓词并复用于四处守卫，旧连接一律作废。
+- **回归**：`test_stop_ppocr_cancel_26.py`（2）+ `test_task_id_collision_26.py`（4）+ test_upload.py
+  `TestUploadLifecycleGuards26`（3）+ `wsConnectionGuard.test.ts`（7）。
+- **门禁**：`check_quality.sh` EXIT=0，vitest 38 文件 298 用例、pytest 1789 passed / 47 skipped（OCR skip 19/19 基线内）。
+
+## 2026-07-13 - #25 "静默吞失败/假成功"红线违规修复并验收（4 处）
+
+- **代码模式缺页透出**：`pipeline.py` 抽出 `_code_result_warnings`，部分页缺行级 OCR 时追加
+  `PipelineWarning("code_pages_missing_lines")` 进 result.warnings（DB 落盘 + 三语 i18n 软提示），
+  不再仅打日志静默丢整页代码。
+- **OCR 空缓存不复用**：`paddle_ocr.py` 缓存命中校验 `raw_text.strip()` 非空，空 result.mmd 不复用、
+  重新 OCR；新鲜 OCR 空结果也留痕告警，杜绝"空结果冒充成功 + 固化空页"。
+- **持久化断裂可见**：`database.py` 的 `update_status`/`complete_task_with_results` 校验 UPDATE
+  `rowcount==0` 留痕；`task_manager._persist_new_task` INSERT 失败把失败挂到内存 `task.error`
+  （get_task 对用户可见），不再 fire-and-forget 静默。
+- **前端真实失败留痕**：`client.ts` 抽出 `logUnexpectedError`（404 静默、其它 console.error），
+  DocCodePreview 3 处 + CodeViewer 1 处空/半吞 catch 统一走它，不再把 500/网络/鉴权伪装成空态。
+- **回归**：`test_silent_failure_25.py`（7）+ `test_paddle_ocr.py`（2）+ `logUnexpectedError.test.ts`（4）。
+- **门禁**：`check_quality.sh` EXIT=0，vitest 37/291、pytest 1780 passed / 47 skipped。
+
+## 2026-07-13 - #23/#24 门禁缺口修复并验收（前端 vitest 上门禁 + OCR skip 可见性）
+
+- **#23 前端 vitest 纳入门禁**：`frontend/tests` 36 文件 287 用例此前无 `test` 脚本、从未被任何
+  自动门禁执行。`package.json` 增 `test`(vitest run)；`check_quality.sh` 前端环节 + CI quality job
+  纳入 `npm run test`；`.pre-commit-config.yaml` 增 `frontend-vitest` hook；CLAUDE.md/AGENTS.md 门禁
+  链路同步。现存 287 用例全绿，无需先修。CI quality job 日志已见 vitest 全量执行且通过。commit `6476568`。
+- **#24 require_ocr_data 永久 skip 可见性**：19 条依赖 `require_ocr_data` 的测试（WS 契约/路径穿越
+  安全断言/pipeline e2e/routes/integration）在无 GPU 门禁环境永久 skip，被"47 skipped"掩盖成绿灯错觉。
+  取向：真跑需把 `_OCR` fixture 绑定当前数据集 stem（违反"禁止写死数据集标识符"红线）或自带独立
+  fixture 数据集（需用户确认），故落 acceptance 第二支——`tests/conftest.py` 统一 skip 理由为常量
+  `OCR_DATA_SKIP_REASON`，新增 session 钩子在终端摘要醒目呈现该类 skip 数量+理由+逐条 nodeid，并对
+  数量设默认基线 `OCR_SKIP_BASELINE=19`（`DOCRESTORE_OCR_SKIP_MAX` 可覆盖）硬告警：>基线即判 session
+  失败，防零覆盖面无声扩大。回归 `tests/test_ocr_skip_guard.py` 7 条 + 守卫三态实证。fixture 数据集
+  取向留用户决策。
+- **门禁**：`check_quality.sh` EXIT=0（含 vitest 全量 + OCR skip 横幅"19/19 基线内"），pytest
+  1771 passed / 47 skipped。
+
+## 2026-07-13 - #19 流式分段 overlap 段边界重复修复并验收
+
+- **问题**：`StreamSegmentExtractor` 把上一段末 5 行前置拼进本段（供 LLM 去重），但非 LLM 路径
+  （refiner=None / 精修异常回退 / 熔断 OPEN / PII block_cloud）原样返回，`_reassemble` 纯 join →
+  最终 `document.md` 每个段边界重复约 5 行；LLM 路径 `overlap_before` 恒空、从未告知模型。
+- **修复**：`segmenter.py` 新增 `last_overlap_lines` 属性暴露段首 overlap 行数（不改 2-tuple 返回签名）；
+  `pipeline.py` 新增 `_split_overlap_head` 按行数切开段首 overlap 与正文，`_refine_segment_with_cache`
+  加 `overlap_lines` 参数——非 LLM 路径返回**剥除段首 overlap 的正文**（消除段边界重复），LLM 路径把
+  段首 overlap 作为 `overlap_before` 定位串告知模型（系统提示早已支持该字段，此前从未填充）。overlap 在
+  redact 之后按行数切分，缓存键仍用完整 text，PII 与 resume 行为不变。
+- **回归**：`tests/pipeline/test_stream_overlap_dedup.py`（13 条）——纯函数边界 + refiner=None/异常回退
+  剥除 + LLM 路径 overlap_before + 端到端多段文档 reassemble 后内容行多重集 **== 输入**（无重复无丢失，
+  断言从输入派生），并对照旧行为断言"确有逐行重复"证明修复承载。前后对照：60 行唯一内容 → 旧 75 行
+  (重复 15) / 新 60 行 (重复 0)。
+- **伴生 RateController 冷启动**：修复后段边界不再重复，"段更密"变无害，故本次不动 warmup，留后续可选优化。
+- **门禁**：`PYTHONPATH=$PWD/backend bash scripts/check_quality.sh` → EXIT=0（mypy/ruff/typos/前端/
+  secrets/docs-links/pytest 1764 passed 47 skipped）。
+
+## 2026-07-13 - 数据完整性三连修复（#18 / #20 / #21）完成并验收
+
+- **提交**：`cd3b88e`（`fix(core): 数据完整性三连——持久层 rollback / 共享 output_dir 保护 /
+  上传同名消解`）。三条 high 缺陷均补回归测试、对照旧代码复现（含实测证据），full
+  `check_quality.sh` 全绿（mypy/ruff/typos/前端/secrets/docs-links/pytest 1751 passed 47 skipped）。
+- **#18 持久层零 rollback**：`database.py` 新增 `_write_txn` 上下文管理器统一写事务边界，`execute`
+  失败或协程取消（`except BaseException` 覆盖 `CancelledError`）时显式 `rollback` 后重抛；5 个运行时
+  写方法全部改走它，杜绝半开事务被下一个无关写者的 `commit` 连带提交造成的“终态但零结果”不可恢复态。
+  `task_manager._persist_results` 落库失败改为留痕不埋雷（不退化成“只写状态不写结果”，DB 行经回滚保持
+  非终态、重启 `_recover_interrupted` 安全恢复）。回归：`executemany` 抛 `OperationalError` 后断言
+  ①任务状态不变 ②无关写者 commit 不携带半开事务。
+- **#20 delete/cleanup 误删共享 output_dir**：`delete_task` 先摘记录再按引用判定，新增
+  `_output_dir_referenced`（内存 + DB 全状态扫描，DB 失败 fail-safe 保留目录）——仅当目录不再被任何
+  任务引用才 `rmtree`，镜像 `image_dir` 的引用保护；`resume_task` 把“active 检查 + create_task”放进
+  同一把 `self._lock` 内原子完成，防双击产生两个共享同目录的并发任务。回归 5 条 + `repro_20.py` 对照
+  复现（无护栏时删 A 直接毁 B 工作目录）。
+- **#21 上传同名静默覆盖**：新增 `_dedupe_relpath`（镜像 stage 路径 `_allocate_link_name`，仅对文件名
+  加 `_1` 后缀、保留子目录前缀），`upload_files` 维护 `used_relpaths` 逐份避让；一并修复超限第二份
+  `unlink` 连带删掉第一份的加重变体。回归 4 条，对照旧代码全部复现（含加重变体 `len(files)==0`）。
+- **已知本地坑复现**：`docrestore` editable 陈旧指向 `personal_projects/test/DocRestore`，本地跑
+  pytest 须 `PYTHONPATH=$PWD/backend` 才用本仓库代码（CI 走 `pip install -e` 自动正确）。
+- **下一步**：#19 流式分段 overlap → #23/#24 门禁 → medium 批次；Pro 版 #9 开工顺序由用户定。
+
+## 2026-07-12 - 全量评审（设计+实现）完成，34 条确认缺陷入 issues #18–#30
+
+- **评审方式**：7 维度（并发/后端正确性/API 持久化/安全隐私/前端/设计文档一致性/测试门禁）xhigh
+  串行 workflow（防限额，全程同时仅 1 个 subagent），60 条去重发现 → 40 条 medium+ 逐条对抗验证
+  → **确认 34 / 否决 6**，另 20 条 low 线索透出。全程撞限额 2 次，靠 workflow 断点续跑（缓存回放
+  已完成 agent）零重复消耗接力完成，总计 47 个 agent、约 3.4M tokens。
+- **High 8 条（7 个 issue，两条 DB 同根因合并）**：#18 持久层零 rollback 半开事务污染（实测复
+  现）、#19 流式分段 overlap 在非 LLM 路径成品重复正文（实测复现）、#20 delete_task 误删 resume
+  共享 output_dir、#21 上传同名覆盖谎报成功、#22 编辑器数学占位符破坏代码块、#23 前端 vitest 从
+  未进门禁、#24 19 条 OCR 测试永久 skip。
+- **Medium 22 条按主题 5 个 issue**：#25 静默吞失败/假成功红线违规（4 处）、#26 并发与生命周期
+  （4 处）、#27 逻辑正确性（3 处）、#29 后端文档漂移（8 处）、#28 质量门禁缺口（3 处）。
+- **Low 汇总 1 个 issue**：#30（4 条已确认 + 20 条未验线索 + 各维度 finder 轻量备注原文）。
+- **否决 6 条**均有验证 agent 的反驳证据（如 upload rmtree 实际在 to_thread、PII fail-closed 有
+  warning 透出等），留在评审 JSON 的 rejected 节备查。
+- **issue 质量**：每条含失败场景 + 折叠的对抗验证证据（多条带实测复现脚本结论）+ 修复方向 + 验
+  收标准（回归测试留证后才可关闭）。
+- **下一步**：修复顺序建议 #18/#20/#21（数据完整性）→ #19 → #23/#24（门禁）→ medium 批次；与
+  Pro 版 #9 开工顺序由用户定。
+
+## 2026-07-11 - Pro 版 issues 建立（#8–#17）+ Windows 开发环境策略固化
+
+- **设计文档已提交推送**：ff4024c（`docs(core): add Pro edition blockers review and architecture
+  draft`），CI 双 job 绿，diagrams job 编译新增 3 张图通过。
+- **GitHub issues #8–#17 建立**（按 issue-workflow 规范）：P0 Epic #8（子 issue：#9 Storage 接口与
+  本地实现 / #10 调用点收口 blocked-by #9 / #11 ProcessSupervisor POSIX 收口）、P1.0 Windows 加速
+  选型 spike #12（可与 P0 并行）、P1 Windows Epic #13（blocked-by #11+#12）、P2 移动 App #14、
+  P2.5 开放 API 自部署版 #15、P3 SaaS 队列化 #16（blocked-by #8）、P4 多租户计费 #17（blocked-by
+  #16）。可开工子 issue（#9/#10/#11/#12）均含 API 签名草案与 mock 自测验收门槛。
+- **Windows 开发环境策略（用户确认，写入 pro-architecture.md §5.6）**：不整体迁移到 Windows 开发；
+  三层分工——Linux 主开发（全部代码含 Windows 分支）+ windows-latest CI（无 GPU 可覆盖的全部验证：
+  单测全量、Job Object 哑子进程树、启动器冒烟）+ Windows 实机仅两个节点（#12 spike 与 P1 验收，需
+  NVIDIA 独显，无实机可租云 GPU Windows）。§5.5 验收口径同步微调（无 GPU 项允许同机禁用 CUDA 或
+  VM 覆盖）。排期含义：#9 → #11 不等 Windows 机器即可开工。
+- **顺带发现**：旧 issue #5（JSON 结构化导出）、#6（PPTX 输入）对应功能已合入（c32c288 /
+  fd39738），可关闭——留用户决定。
+- **下一步**：从 #9 开工（Storage 接口定义与本地 FS 实现）。
+
+## 2026-07-10 - Pro 版立项：阻碍点评审 + 架构草案（Windows / 移动 App / SaaS / 开放 API）
+
+- **背景**：用户提出在公版基础上做私有 Pro 版，四大新能力——① Windows 部署（本地跑通全功能、硬
+  件自检测智能配置）；② Android/iOS App 配对连接自部署服务、实时拍照远程处理移动端渲染；③ SaaS
+  7×24 高并发；④ 开放接口对接知识库/图书馆系统。要求先评审现状 block 点、再出架构草案。
+- **评审报告**：新增 `docs/zh/pro-blockers-review.md`。串行内联通读 engine_manager / database /
+  task_manager / app / auth / config / hardware_profile / gpu_detect / base / upload / routes /
+  start.sh 后按四维度定级：Windows 4 硬阻塞（killpg 等 POSIX API 在正常 shutdown 主路径、vLLM 无
+  Windows 原生支持、bash+setsid 脚本、conda `which` 探测）；移动 2 硬阻塞（无配对发现、无 TLS）；
+  SaaS 6 硬阻塞（任务执行内嵌 API 进程、全量任务驻内存、SQLite、本地路径贯穿全栈、无租户模型、
+  进度/上传会话单进程态）；开放 API 1 硬阻塞（无 webhook）。同时清点有利基础：硬件 auto profile、
+  pynvml/nvidia-smi 双路径 Windows 可用、device token 已预留手机配对语义、ppocr-server 已支持异机
+  部署、OCR worker JSON Lines 协议可演化为远程推理服务。
+- **架构草案**：新增 `docs/zh/pro-architecture.md`（约 420 行，3 张 PlantUML 图全部
+  `java -jar plantuml.jar` 真编译通过：总体分层组件图 / SaaS 部署组件图 / 移动配对时序图）。核心
+  决策：换底盘不换引擎（core 零重写）；P0 先立 `Storage` + `ProcessSupervisor` 两根抽象柱子（
+  Repository/TaskQueue/EventBus 刻意推迟到 P3 避免死代码）；部署形态矩阵 D1-D4 由装配层选择实现、
+  core 不感知形态；Windows 用 Job Object 等价 killpg+PDEATHSIG、vLLM 靠"原生 basic 档 + 远程 VL +
+  WSL2"三档绕行不硬移植；移动端二维码配对（URL+token+自签证书指纹 pinning）+ React Native 建议；
+  SaaS 走 PG/Redis/S3 + worker 池；开放 API 补 webhook/一步提交/schema_version/多 token。演进路线
+  P0 → {P1 Windows, P2 移动, P2.5 开放 API} 并行 → P3 队列化 → P4 多租户。文末列 5 个开放问题
+  （App 技术栈、SaaS 规模、Windows 降级预期、计费范围、私有仓库策略）待用户确认。
+- **验证**：`check_docs_links.py` / `check_secrets.py` / typos / `check_diagrams.sh`（全仓 10 张图
+  含新增 3 张）全绿；两份新文档已入 `docs/zh/README.md` 索引（新增"Pro 版规划"分类）。
+- **协作机制**：应用户要求固化"禁止并行 subagent、重活串行、撞额度墙等 5 小时续作"协议入项目
+  memory；本次评审全程主会话内联串行完成，未开任何 subagent。
+- **决策确认（2026-07-11）**：五个开放问题全部获用户确认——① App 技术栈 React Native + Expo；
+  ② SaaS 本机 docker-compose 自测先行、后期迁高算力云；③ Windows 不接受只有 basic 降级，§5.3 扩充
+  为原生加速候选矩阵（VL paddle 原生推理首选 / llama.cpp GGUF+Vulkan / transformers 直跑 /
+  DirectML+OpenVINO 增强 basic 档）+ P1.0 选型 spike 作为 P1 首个子 issue；④ 开放 API 含计费（计量
+  + 计费网关入 P4）；⑤ 本仓库即私有 Pro 版，公版另仓库按 feature 做 upstream（已存项目 memory
+  `repo-strategy`）。草案状态改为"已确认，可立项拆解"，§11 改写为决策记录。
+- **遗留**：未动任何代码；下一步按 issue-workflow 拆 P0（Storage + ProcessSupervisor 抽象）子
+  issue 开工。本次未提交（是否提交由用户决定）。
+
 ## 2026-07-10 - 参考 project-scaffold 补工程脚手架（CI / 提交门禁 / 密钥扫描 / 文档链接门禁）
 
 - **背景**：参考另一项目抽象出的通用脚手架 `project-scaffold`，按"只取缺少的、适合本项目的，不

@@ -224,6 +224,10 @@ class StreamSegmentExtractor:
     def __init__(self, overlap_lines: int = 5) -> None:
         self._overlap_lines = overlap_lines
         self._prev_tail_lines: list[str] = []
+        # 最近一次 try_extract/extract_remaining 组合进段首的 backward overlap 行数。
+        # 由 _compose_with_overlap 更新，供调用方在非 LLM 路径程序化剥除段首 overlap
+        # （避免 _reassemble join 后每个段边界重复 overlap 行，#19）。
+        self._last_overlap_lines = 0
 
     def try_extract(
         self, full_text: str, offset: int, max_chars: int,
@@ -267,6 +271,18 @@ class StreamSegmentExtractor:
     def reset(self) -> None:
         """清除 overlap 历史（新文档开始时使用）。"""
         self._prev_tail_lines = []
+        self._last_overlap_lines = 0
+
+    @property
+    def last_overlap_lines(self) -> int:
+        """最近一次提取组合进段首的 backward overlap 行数（无 overlap 为 0）。
+
+        非 LLM 路径（refiner=None / 精修回退 / 熔断 / PII block_cloud）据此按行数
+        剥除段首 overlap；LLM 路径据此把段首 overlap 作为 overlap_before 定位串
+        告知模型去重。必须在对应 try_extract/extract_remaining 调用后立即读取
+        （下一次提取会覆盖）。
+        """
+        return self._last_overlap_lines
 
     # ── 内部实现 ──────────────────────────────────────────
 
@@ -372,7 +388,9 @@ class StreamSegmentExtractor:
     def _compose_with_overlap(self, actual_segment: str) -> str:
         """在 actual_segment 头部附加 backward overlap（若有）。"""
         if not self._prev_tail_lines:
+            self._last_overlap_lines = 0
             return actual_segment
+        self._last_overlap_lines = len(self._prev_tail_lines)
         overlap = "\n".join(self._prev_tail_lines)
         if actual_segment.startswith("\n"):
             return overlap + actual_segment

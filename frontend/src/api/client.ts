@@ -177,6 +177,15 @@ export function isNotFoundError(error: unknown): boolean {
   return error instanceof ApiError && error.httpStatus === 404;
 }
 
+/** 404-aware 错误留痕（#25）：预期的 404（无此 sidecar / 源图等）静默；其它真实
+ * 失败（500 / 网络 / 鉴权）经 console.error 留痕，避免静默吞成空态、排查无线索。
+ * 供各处 fetchOptional* / listSourceImages 的 catch 统一调用，防止再退化成空 catch。 */
+export function logUnexpectedError(context: string, error: unknown): void {
+  if (!isNotFoundError(error)) {
+    console.error(context, error);
+  }
+}
+
 /** HTTP 状态码 → 客户端诊断 hint i18n key（不含主错误，只是补充提示）。 */
 function hintKeyForStatus(status: number): string | undefined {
   if (status === 413) return "errors.http.413";

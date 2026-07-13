@@ -47,6 +47,7 @@ from docrestore.pipeline.task_manager import (
     Task,
     TaskManager,
     TaskStatus,
+    _norm_dir,
     _read_hydration_markdown,
 )
 
@@ -986,6 +987,43 @@ class TestShutdown:
         await mgr.shutdown()
         assert bg.done()
 
+    @pytest.mark.asyncio
+    async def test_shutdown_drains_tasks_spawned_during_cancel(self) -> None:
+        """#30 U1：被 cancel 的任务在其 CancelledError 分支里经 spawn_background
+        派生的新后台 task（不在首轮快照内）也必须被 cancel + await，不能被 clear 丢弃。
+        """
+        mgr = _make_manager()
+        spawned: list[asyncio.Task[None]] = []
+        late_cancelled = asyncio.Event()
+
+        async def _late_broadcast() -> None:
+            try:
+                await asyncio.Future()  # 挂起，等待被后续 drain 轮 cancel
+            except asyncio.CancelledError:
+                late_cancelled.set()
+                raise
+
+        async def run_and_spawn_on_cancel() -> None:
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # 模拟 run_task 取消分支经 publish_progress→spawn_background 派生
+                # 新广播 task（不在 shutdown 首轮快照内）
+                spawned.append(mgr.spawn_background(_late_broadcast()))
+                raise
+
+        bg = asyncio.create_task(run_and_spawn_on_cancel(), name="runner")
+        mgr.register_running_task("t-drain", bg)
+        await asyncio.sleep(0)
+
+        await mgr.shutdown()
+
+        # 首轮 cancel runner → 其 handler 新 spawn 的 late task 被后续轮 drain 收敛
+        assert len(spawned) == 1
+        assert spawned[0].done()
+        assert late_cancelled.is_set()
+        assert mgr._background_tasks == set()  # noqa: SLF001
+
 
 class TestLoadPersistedResilience:
     """#14：单条损坏行不应中断整个历史任务装回。"""
@@ -1087,3 +1125,156 @@ async def test_get_task_async_refills_api_key_from_env(
         assert task.llm.model == "gpt-4"
     finally:
         await db.close()
+
+
+class TestDeleteTaskSharedOutputDir:
+    """delete_task/cleanup 不得 rmtree 掉被 resume 复用同 output_dir 的其它任务（#20）。
+
+    失败任务 A 被『继续』出任务 B 复用 A.output_dir；删除 A（或一键清理 failed）时若
+    只看 A 自身状态就 rmtree(output_dir)，会连根删掉 B 仍在用的工作目录。护栏：仅当
+    目录不再被任何任务引用时才真正 rmtree。
+    """
+
+    @pytest.mark.asyncio
+    async def test_delete_preserves_dir_shared_by_processing_task(
+        self, tmp_path: Path,
+    ) -> None:
+        """A(FAILED) 与 B(PROCESSING) 共享目录；删 A 保留目录与 B 的 OCR 缓存。"""
+        mgr = _make_manager()
+        shared = tmp_path / "shared-out"
+        shared.mkdir()
+        cache = shared / "result.mmd"
+        cache.write_text("B 的 OCR 缓存", encoding="utf-8")
+
+        a = Task(
+            task_id="A", status=TaskStatus.FAILED,
+            image_dir=str(tmp_path / "imgs"), output_dir=str(shared),
+            error="oops",
+        )
+        b = Task(
+            task_id="B", status=TaskStatus.PROCESSING,
+            image_dir=str(tmp_path / "imgs"), output_dir=str(shared),
+        )
+        mgr._tasks["A"] = a
+        mgr._tasks["B"] = b
+
+        err = await mgr.delete_task("A")
+
+        assert err == ""                       # A 删除成功
+        assert mgr.get_task("A") is None        # A 记录已摘除
+        assert mgr.get_task("B") is b           # B 保留
+        assert shared.exists()                  # 共享目录完好
+        assert cache.read_text(encoding="utf-8") == "B 的 OCR 缓存"
+
+    @pytest.mark.asyncio
+    async def test_delete_preserves_dir_shared_by_completed_task(
+        self, tmp_path: Path,
+    ) -> None:
+        """更坏变体：B 已 COMPLETED 且目录含用户手工编辑成品；删 A 不得销毁 B 成品。"""
+        mgr = _make_manager()
+        shared = tmp_path / "shared-out"
+        shared.mkdir()
+        edited = shared / "document.md"
+        edited.write_text("用户手工编辑的成品", encoding="utf-8")
+
+        a = Task(
+            task_id="A", status=TaskStatus.FAILED,
+            image_dir=str(tmp_path / "imgs"), output_dir=str(shared),
+            error="oops",
+        )
+        b = Task(
+            task_id="B", status=TaskStatus.COMPLETED,
+            image_dir=str(tmp_path / "imgs"), output_dir=str(shared),
+        )
+        mgr._tasks["A"] = a
+        mgr._tasks["B"] = b
+
+        err = await mgr.delete_task("A")
+
+        assert err == ""
+        assert mgr.get_task("B") is b
+        assert edited.read_text(encoding="utf-8") == "用户手工编辑的成品"
+
+    @pytest.mark.asyncio
+    async def test_rmtree_only_when_last_sharer_deleted(
+        self, tmp_path: Path,
+    ) -> None:
+        """引用计数语义：两任务共享目录，删第一个保留、删最后一个才 rmtree。"""
+        mgr = _make_manager()
+        shared = tmp_path / "shared-out"
+        shared.mkdir()
+        (shared / "doc.md").write_text("x", encoding="utf-8")
+
+        a = Task(
+            task_id="A", status=TaskStatus.FAILED,
+            image_dir=str(tmp_path / "imgs"), output_dir=str(shared),
+            error="oops",
+        )
+        b = Task(
+            task_id="B", status=TaskStatus.FAILED,
+            image_dir=str(tmp_path / "imgs"), output_dir=str(shared),
+            error="oops",
+        )
+        mgr._tasks["A"] = a
+        mgr._tasks["B"] = b
+
+        assert await mgr.delete_task("A") == ""
+        assert shared.exists()          # B 仍引用 → 保留
+        assert await mgr.delete_task("B") == ""
+        assert not shared.exists()      # 最后一个删除 → 目录清理
+
+
+class TestResumeDoubleClick:
+    """resume_task 防双击：同一 output_dir 不允许并发出两个在跑任务（#20）。"""
+
+    @pytest.mark.asyncio
+    async def test_second_resume_rejected_while_first_active(
+        self, tmp_path: Path,
+    ) -> None:
+        """A(FAILED) 续跑出 B(PENDING) 后，再次续跑 A 被拒——防两个任务并发写同目录。"""
+        mgr = _make_manager()
+        out = tmp_path / "out"
+        out.mkdir()
+        a = Task(
+            task_id="A", status=TaskStatus.FAILED,
+            image_dir=str(tmp_path / "imgs"), output_dir=str(out), error="x",
+        )
+        mgr._tasks["A"] = a
+
+        first = await mgr.resume_task("A")
+        assert isinstance(first, Task)
+        assert first.status is TaskStatus.PENDING
+
+        second = await mgr.resume_task("A")
+        assert isinstance(second, str)          # 拒绝消息而非新任务
+        assert "继续" in second
+
+        active = [
+            t for t in mgr._tasks.values()
+            if t.status in (TaskStatus.PENDING, TaskStatus.PROCESSING)
+            and _norm_dir(t.output_dir) == _norm_dir(str(out))
+        ]
+        assert len(active) == 1                 # 仅一个在跑任务复用该目录
+
+    @pytest.mark.asyncio
+    async def test_concurrent_double_click_exactly_one_wins(
+        self, tmp_path: Path,
+    ) -> None:
+        """并发双击：gather 两个 resume，恰好一个建任务、一个被拒（原子护栏）。"""
+        mgr = _make_manager()
+        out = tmp_path / "out"
+        out.mkdir()
+        a = Task(
+            task_id="A", status=TaskStatus.FAILED,
+            image_dir=str(tmp_path / "imgs"), output_dir=str(out), error="x",
+        )
+        mgr._tasks["A"] = a
+
+        r1, r2 = await asyncio.gather(
+            mgr.resume_task("A"), mgr.resume_task("A"),
+        )
+        created = [r for r in (r1, r2) if isinstance(r, Task)]
+        rejected = [r for r in (r1, r2) if isinstance(r, str)]
+        assert len(created) == 1
+        assert len(rejected) == 1
+        assert "继续" in rejected[0]

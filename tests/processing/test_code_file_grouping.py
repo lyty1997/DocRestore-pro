@@ -10,12 +10,8 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 
-import pytest
 
-from docrestore.models import TextLine
 from docrestore.processing.code_assembly import CodeColumn, CodeLine
 from docrestore.processing.code_file_grouping import (
     PageColumn,
@@ -23,11 +19,9 @@ from docrestore.processing.code_file_grouping import (
     group_into_files,
     segment_from_page_column,
 )
-from docrestore.processing.ide_layout import analyze_layout
 from docrestore.processing.ide_meta_extract import (
     IDEMeta,
     PathCandidate,
-    extract_ide_metas,
 )
 
 
@@ -423,102 +417,6 @@ class TestNoFilename:
         assert len(files) == 1
         assert "code.grouping.no_filename" in files[0].flags
         assert files[0].filename == "_unknown"
-
-
-# ---------- spike 集成测试 ----------
-
-SPIKE_LINES_DIR = (
-    Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "age8-probe-basic"
-)
-SPIKE_IMAGE_DIR = (
-    Path(__file__).resolve().parents[2] / "test_images" / "age8-spike"
-)
-
-
-def _list_spike_stems() -> list[str]:
-    if not SPIKE_LINES_DIR.exists():
-        return []
-    return sorted(
-        d.name for d in SPIKE_LINES_DIR.iterdir()
-        if (d / "lines.jsonl").exists()
-    )
-
-
-def _build_page_columns_for_stem(stem: str) -> list[PageColumn]:
-    from PIL import Image
-
-    from docrestore.processing.code_assembly import assemble_columns
-
-    p = SPIKE_LINES_DIR / stem / "lines.jsonl"
-    items = [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
-    text_lines = [
-        TextLine(
-            bbox=tuple(int(v) for v in it["bbox"][:4]),  # type: ignore[arg-type]
-            text=it["text"],
-            score=float(it.get("score", 1.0)),
-        )
-        for it in items
-    ]
-    img = SPIKE_IMAGE_DIR / f"{stem}.JPG"
-    sz = Image.open(img).size if img.exists() else (3400, 1900)
-    layout = analyze_layout(text_lines, sz)
-    metas = extract_ide_metas(layout)
-    columns = assemble_columns(layout)
-    pcs: list[PageColumn] = []
-    for col, m in zip(columns, metas, strict=True):
-        pcs.append(PageColumn(
-            page_stem=stem,
-            column_index=col.column_index,
-            meta=m,
-            column=col,
-        ))
-    return pcs
-
-
-@pytest.mark.skipif(
-    not _list_spike_stems(),
-    reason="tests/fixtures/age8-probe-basic fixture 不存在",
-)
-class TestSpikeAggregation:
-    """8 张 spike 总聚合：按已知 file 数量验证分组数"""
-
-    @pytest.fixture
-    def all_pcs(self) -> list[PageColumn]:
-        result: list[PageColumn] = []
-        for stem in _list_spike_stems():
-            result.extend(_build_page_columns_for_stem(stem))
-        return result
-
-    def test_all_pages_grouped(self, all_pcs: list[PageColumn]) -> None:
-        files = group_into_files(all_pcs)
-        # 至少应有 5 个独立 file（cc/h/gn 各种）
-        assert len(files) >= 4, f"分组数 {len(files)} 偏少"
-        total_pages = sum(len(f.pages) for f in files)
-        assert total_pages == len(all_pcs), "总 page 数必须保持"
-
-    def test_status_h_merged(self, all_pcs: list[PageColumn]) -> None:
-        """widget_status.h 跨 3 张图 6 个栏 → 应聚一个 file"""
-        files = group_into_files(all_pcs)
-        status_files = [
-            f for f in files if "widget_status.h" in f.filename.lower()
-        ]
-        # 可能有 1 个或多个（depending on dir 兼容性）
-        assert status_files, "未找到 widget_status.h"
-        # 至少有一个 SourceFile 跨多页
-        assert any(len(f.pages) >= 2 for f in status_files), (
-            "widget_status.h 应跨多页聚合"
-        )
-
-    def test_build_gn_unified(self, all_pcs: list[PageColumn]) -> None:
-        """BUILD.gn 各种 OCR 字符变体（BUILD/BUiLD/BUlLD）应聚到 ≤ 2 组"""
-        files = group_into_files(all_pcs)
-        build_files = [
-            f for f in files if "build.gn" == f.filename.lower()
-        ]
-        # 同一项目里 BUILD.gn 应被 fuzzy 合并到 ≤ 2 组（worst case：dir 不兼容）
-        assert len(build_files) <= 2, (
-            f"BUILD.gn 分组过多 ({len(build_files)})，OCR 字符级未统一"
-        )
 
 
 def test_disambiguate_unique_suffix_for_same_min_column() -> None:

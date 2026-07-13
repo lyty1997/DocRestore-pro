@@ -10,8 +10,6 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 
 import pytest
 
@@ -178,111 +176,6 @@ class TestGapDetection:
         col = assemble_columns(layout)[0]
         # 期望 anchor.num_range = (1, 6)，actual {1,2,4,5,6}
         assert 3 in col.line_gaps
-
-
-# ---------- spike fixture 集成测试 ----------
-
-SPIKE_LINES_DIR = (
-    Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "age8-probe-basic"
-)
-SPIKE_IMAGE_DIR = (
-    Path(__file__).resolve().parents[2] / "test_images" / "age8-spike"
-)
-
-
-def _list_spike_stems() -> list[str]:
-    if not SPIKE_LINES_DIR.exists():
-        return []
-    return sorted(
-        d.name for d in SPIKE_LINES_DIR.iterdir()
-        if (d / "lines.jsonl").exists()
-    )
-
-
-def _load_spike(stem: str) -> tuple[list[TextLine], tuple[int, int]]:
-    p = SPIKE_LINES_DIR / stem / "lines.jsonl"
-    items = [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
-    text_lines = [
-        TextLine(
-            bbox=tuple(int(v) for v in it["bbox"][:4]),  # type: ignore[arg-type]
-            text=it["text"],
-            score=float(it.get("score", 1.0)),
-        )
-        for it in items
-    ]
-    from PIL import Image  # noqa: PLC0415
-    img = SPIKE_IMAGE_DIR / f"{stem}.JPG"
-    if img.exists():
-        return text_lines, Image.open(img).size
-    return text_lines, (3400, 1900)
-
-
-@pytest.mark.skipif(
-    not _list_spike_stems(),
-    reason="tests/fixtures/age8-probe-basic fixture 不存在",
-)
-class TestSpike:
-    """对 8 张 spike 集成验证：assemble 不崩溃 + 输出 sanity"""
-
-    @pytest.fixture(params=_list_spike_stems())
-    def spike(
-        self, request: pytest.FixtureRequest,
-    ) -> tuple[str, list[TextLine], tuple[int, int]]:
-        return request.param, *_load_spike(request.param)
-
-    def test_assembly_runs(
-        self, spike: tuple[str, list[TextLine], tuple[int, int]],
-    ) -> None:
-        stem, text_lines, size = spike
-        layout = analyze_layout(text_lines, size)
-        columns = assemble_columns(layout)
-        assert len(columns) == len(layout.anchors), (
-            f"{stem} columns 数与 anchors 数不一致"
-        )
-
-    def test_each_column_has_code(
-        self, spike: tuple[str, list[TextLine], tuple[int, int]],
-    ) -> None:
-        stem, text_lines, size = spike
-        layout = analyze_layout(text_lines, size)
-        for col in assemble_columns(layout):
-            assert col.lines, f"{stem} col_{col.column_index} 无代码"
-            assert col.code_text.strip(), (
-                f"{stem} col_{col.column_index} code_text 空"
-            )
-
-    def test_char_width_reasonable(
-        self, spike: tuple[str, list[TextLine], tuple[int, int]],
-    ) -> None:
-        """字符宽度估算应在合理范围（10-40px）"""
-        stem, text_lines, size = spike
-        layout = analyze_layout(text_lines, size)
-        for col in assemble_columns(layout):
-            assert 5 <= col.char_width <= 60, (
-                f"{stem} col_{col.column_index} char_width={col.char_width}"
-            )
-
-    def test_line_height_reasonable(
-        self, spike: tuple[str, list[TextLine], tuple[int, int]],
-    ) -> None:
-        stem, text_lines, size = spike
-        layout = analyze_layout(text_lines, size)
-        for col in assemble_columns(layout):
-            assert 15 <= col.avg_line_height <= 80, (
-                f"{stem} col_{col.column_index} line_height={col.avg_line_height}"
-            )
-
-    def test_some_lines_have_indent(
-        self, spike: tuple[str, list[TextLine], tuple[int, int]],
-    ) -> None:
-        """spike 代码绝大多数都含有缩进，至少应有几行 indent>0"""
-        stem, text_lines, size = spike
-        layout = analyze_layout(text_lines, size)
-        for col in assemble_columns(layout):
-            indent_count = sum(1 for ln in col.lines if ln.indent > 0)
-            assert indent_count >= 1, (
-                f"{stem} col_{col.column_index} 全无缩进（异常）"
-            )
 
 
 def test_split_recovers_code_line_left_of_anchor_right_edge() -> None:

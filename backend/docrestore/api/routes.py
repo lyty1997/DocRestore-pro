@@ -528,6 +528,35 @@ def _resolve_task_mode(task: Task) -> str:
     return "doc"
 
 
+async def _ws_next_progress(
+    websocket: WebSocket,
+    q: asyncio.Queue[TaskProgress],
+) -> TaskProgress | None:
+    """并发等「下一条进度」与「客户端事件」，供 ws_task_progress 复用（#30 U3）。
+
+    - 队列先到 → 返回进度对象。
+    - 客户端主动发帧（非断连）→ 返回 None，调用方 ``continue``。
+    - 客户端断连 → ``websocket.receive()`` 抛 ``WebSocketDisconnect`` 向上传播。
+
+    另一路未完成的 future 一律 cancel + await，避免悬挂 task（并发资源安全）。
+    先完成 receive 分支时取消 ``q.get()`` 的极小 item 丢失窗口无所谓——此刻正在断连收尾。
+    """
+    recv_fut = asyncio.ensure_future(websocket.receive())
+    get_fut = asyncio.ensure_future(q.get())
+    done, pending = await asyncio.wait(
+        {recv_fut, get_fut}, return_when=asyncio.FIRST_COMPLETED,
+    )
+    for fut in pending:
+        fut.cancel()
+        with suppress(asyncio.CancelledError):
+            await fut
+
+    if recv_fut in done:
+        recv_fut.result()  # 断连 → raise WebSocketDisconnect
+        return None
+    return get_fut.result()
+
+
 @ws_router.websocket("/tasks/{task_id}/progress")
 async def ws_task_progress(
     task_id: str,
@@ -566,7 +595,12 @@ async def ws_task_progress(
             return
 
         while True:
-            progress = await q.get()
+            # 同时等「下一条进度」与「客户端事件」（#30 U3）：断连即被 receive()
+            # 抛 WebSocketDisconnect（外层 except 接住 → 退出并退订），无需等下一帧。
+            progress = await _ws_next_progress(websocket, q)
+            if progress is None:
+                # 客户端主动发帧（非断连），本端只推送、不消费 → 继续等进度
+                continue
             await websocket.send_json(dataclasses.asdict(progress))
 
             current_task = manager.get_task(task_id)
@@ -579,8 +613,14 @@ async def ws_task_progress(
     except WebSocketDisconnect:
         return
     finally:
-        with suppress(Exception):
+        # 退订失败不能静默吞（项目红线：禁止 suppress(Exception) 静默）。降到
+        # warning 让失败可见，同时不因退订异常污染正常的连接收尾（#30 U8）。
+        try:
             await manager.unsubscribe_progress(task_id, q)
+        except Exception:
+            logger.warning(
+                "WS 退订进度失败（task=%s）", task_id, exc_info=True,
+            )
 
 
 @router.get("/tasks", response_model=TaskListResponse)
@@ -1224,12 +1264,32 @@ async def update_result_markdown(
     result_index: int,
     req: UpdateMarkdownRequest,
 ) -> ActionResponse:
-    """更新指定文档的 Markdown 内容（人工精修）。"""
+    """更新指定文档的 Markdown 内容（人工精修）。
+
+    错误码契约（#30 C2）：与 GET 结果端点（``get_result_index_json``）一致地区分
+    「任务不存在(404) / 未完成(409) / 索引越界(400 INDEX)」，不再把三者一律压成
+    400 MARKDOWN_UPDATE_FAILED。后者只保留给真正的写失败——写 sink 边界越界 /
+    落盘异常（``manager.update_result_markdown`` 通过这些路径才返回非空 error）。
+    """
     manager = _get_manager()
+    task = manager.get_task(task_id)
+    if task is None:
+        raise ApiBusinessError(APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在")
+    if task.status.value != "completed":
+        raise ApiBusinessError(
+            APIErrorCode.TASK_ACTION_CONFLICT, 409, "任务未完成，无法编辑",
+        )
+    if result_index < 0 or result_index >= len(task.results):
+        raise ApiBusinessError(
+            APIErrorCode.TASK_RESULT_INDEX_OUT_OF_RANGE, 400, "结果索引越界",
+            params={"index": result_index},
+        )
+
     error = await manager.update_result_markdown(
         task_id, result_index, req.markdown,
     )
     if error is not None:
+        # task 存在/已完成/索引合法，剩下的只有写 sink 边界越界或落盘失败
         raise ApiBusinessError(
             APIErrorCode.MARKDOWN_UPDATE_FAILED, 400, error,
             params={"reason": error},
@@ -1293,7 +1353,9 @@ async def get_task_files_index(
         )
 
     try:
-        data = _json.loads(index_path.read_text(encoding="utf-8"))
+        # 同步读放线程池，避免阻塞事件循环（#30 U9）
+        raw = await asyncio.to_thread(index_path.read_text, encoding="utf-8")
+        data = _json.loads(raw)
     except (OSError, _json.JSONDecodeError) as exc:
         raise ApiBusinessError(
             APIErrorCode.FILES_INDEX_PARSE_ERROR, 500,
@@ -1350,7 +1412,10 @@ async def get_task_code_file(
         )
 
     try:
-        content = target.read_text(encoding="utf-8", errors="replace")
+        # 大源文件同步读放线程池，避免阻塞事件循环（#30 U9）
+        content = await asyncio.to_thread(
+            target.read_text, encoding="utf-8", errors="replace",
+        )
     except OSError as exc:
         raise ApiBusinessError(
             APIErrorCode.READ_FAILED, 500,
@@ -1397,7 +1462,10 @@ async def diagnose_task_code_file(
             APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
         )
 
-    language = _code_file_language_from_index(output_dir, rel)
+    # 读 files-index 判语言含同步文件 IO，放线程池避免阻塞事件循环（#30 U9）
+    language = await asyncio.to_thread(
+        _code_file_language_from_index, output_dir, rel,
+    )
     diagnostic = await asyncio.to_thread(
         diagnose_text,
         path=rel.as_posix(),

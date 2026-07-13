@@ -23,12 +23,15 @@ from pathlib import Path
 import pytest
 
 from docrestore.output.exporters.base import ExportToolUnavailable
-from docrestore.output.exporters.xlsx import (
-    XlsxExporter,
-    _build_grid,
-    _coerce_cell,
-    _parse_tables,
+# build_grid/parse_tables 的真源是 html_table，xlsx 只是私有别名再导出；从真源导入
+# 避免 mypy --strict 的 no-implicit-reexport（#28：CI 扩到 tests/ 后暴露）。
+from docrestore.output.exporters.html_table import (
+    build_grid as _build_grid,
 )
+from docrestore.output.exporters.html_table import (
+    parse_tables as _parse_tables,
+)
+from docrestore.output.exporters.xlsx import XlsxExporter, _coerce_cell
 
 
 def _openpyxl_ready() -> bool:

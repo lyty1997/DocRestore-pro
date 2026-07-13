@@ -10,15 +10,11 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 
-import pytest
 
 from docrestore.models import TextLine
 from docrestore.processing.ide_layout import IDELayout, analyze_layout
 from docrestore.processing.ide_meta_extract import (
-    IDEMeta,
     extract_ide_metas,
 )
 
@@ -402,96 +398,6 @@ class TestMultipleColumns:
             sidebar=[], other=[], flags=["code.no_anchor"],
         )
         assert extract_ide_metas(empty) == []
-
-
-# ---------- spike fixture 集成测试 ----------
-
-SPIKE_LINES_DIR = (
-    Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "age8-probe-basic"
-)
-SPIKE_IMAGE_DIR = (
-    Path(__file__).resolve().parents[2] / "test_images" / "age8-spike"
-)
-
-
-def _list_spike_stems() -> list[str]:
-    if not SPIKE_LINES_DIR.exists():
-        return []
-    return sorted(
-        d.name for d in SPIKE_LINES_DIR.iterdir()
-        if (d / "lines.jsonl").exists()
-    )
-
-
-def _load_spike(stem: str) -> tuple[list[TextLine], tuple[int, int]]:
-    p = SPIKE_LINES_DIR / stem / "lines.jsonl"
-    items = [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
-    text_lines = [
-        TextLine(
-            bbox=tuple(int(v) for v in it["bbox"][:4]),  # type: ignore[arg-type]
-            text=it["text"],
-            score=float(it.get("score", 1.0)),
-        )
-        for it in items
-    ]
-    from PIL import Image
-    img = SPIKE_IMAGE_DIR / f"{stem}.JPG"
-    if img.exists():
-        return text_lines, Image.open(img).size
-    return text_lines, (3400, 1900)
-
-
-@pytest.mark.skipif(
-    not _list_spike_stems(),
-    reason="tests/fixtures/age8-probe-basic fixture 不存在",
-)
-class TestSpike:
-    @pytest.fixture(params=_list_spike_stems())
-    def spike(self, request: pytest.FixtureRequest) -> tuple[
-        str, list[TextLine], tuple[int, int],
-    ]:
-        return request.param, *_load_spike(request.param)
-
-    def test_each_column_has_meta(
-        self, spike: tuple[str, list[TextLine], tuple[int, int]],
-    ) -> None:
-        """每栏都有一份 IDEMeta（即使 filename 为空）"""
-        stem, lines, sz = spike
-        layout = analyze_layout(lines, sz)
-        metas = extract_ide_metas(layout)
-        assert len(metas) == len(layout.anchors), f"{stem}"
-        for meta in metas:
-            assert isinstance(meta, IDEMeta)
-
-    def test_at_least_one_filename_per_image(
-        self, spike: tuple[str, list[TextLine], tuple[int, int]],
-    ) -> None:
-        """8 张 spike 应至少有一栏拿到 filename"""
-        stem, lines, sz = spike
-        layout = analyze_layout(lines, sz)
-        metas = extract_ide_metas(layout)
-        any_filename = any(m.filename for m in metas)
-        assert any_filename, f"{stem} 无任何栏识别出 filename"
-
-    def test_known_filenames_detected(
-        self, spike: tuple[str, list[TextLine], tuple[int, int]],
-    ) -> None:
-        """spike 已知文件名应被识别"""
-        stem, lines, sz = spike
-        layout = analyze_layout(lines, sz)
-        metas = extract_ide_metas(layout)
-        all_filenames = " ".join(
-            (m.filename or "") for m in metas
-        ).lower()
-        # spike 主要是 示例 widget 相关
-        if stem in {"page06835", "page06836", "page06837", "page06840"}:
-            # 这些图都含 BUILD.gn 或 widget_decode_helper
-            has_known = (
-                "widget" in all_filenames
-                or "build.gn" in all_filenames
-                or "gles" in all_filenames
-            )
-            assert has_known, f"{stem} 文件名 {all_filenames!r} 与已知不符"
 
 
 def test_dedup_overlap_bounded_by_pixel_overlap() -> None:

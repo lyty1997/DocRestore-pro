@@ -26,6 +26,7 @@ function App(): React.JSX.Element {
   const [selectedTaskId, setSelectedTaskId] = useState<string | undefined>();
   const [sidebarWidth, setSidebarWidth] = useState(220);
   const [showTokenSettings, setShowTokenSettings] = useState(false);
+  const [cancelError, setCancelError] = useState<string | undefined>();
   const { theme, toggleTheme } = useTheme();
   const { t } = useTranslation();
   const authStatus = useAuthStatus();
@@ -67,6 +68,25 @@ function App(): React.JSX.Element {
   const refreshTaskList = useCallback(() => {
     taskListRef.current?.refresh();
   }, []);
+
+  /**
+   * 取消处理中的任务（#30 C3）：原实现 `void cancelTask(id).then(...)` 无 .catch，
+   * 取消失败会产生 unhandled promise rejection，且用户以为已取消却仍在跑。这里补
+   * .catch —— 失败时透出提示并记录，不静默吞掉（不埋雷）。
+   */
+  const handleCancelTask = useCallback((): void => {
+    if (taskId === undefined) return;
+    setCancelError(undefined);
+    void cancelTask(taskId)
+      .then(() => {
+        reset();
+        refreshTaskList();
+      })
+      .catch((error_: unknown) => {
+        console.error("取消任务失败", error_);
+        setCancelError(t("taskDetail.cancelFailed"));
+      });
+  }, [taskId, reset, refreshTaskList, t]);
 
   /** 侧边栏删除任务回调：若被删的是当前选中的任务，退回新建模式 */
   const handleTaskDeleted = useCallback((tid: string) => {
@@ -133,18 +153,20 @@ function App(): React.JSX.Element {
                   mode={mode}
                 />
                 {taskId !== undefined && (
-                  <button
-                    type="button"
-                    className="cancel-btn"
-                    onClick={() => {
-                      void cancelTask(taskId).then(() => {
-                        reset();
-                        refreshTaskList();
-                      });
-                    }}
-                  >
-                    {t("taskDetail.cancelTask")}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="cancel-btn"
+                      onClick={handleCancelTask}
+                    >
+                      {t("taskDetail.cancelTask")}
+                    </button>
+                    {cancelError !== undefined && (
+                      <p className="cancel-error" role="alert">
+                        {cancelError}
+                      </p>
+                    )}
+                  </>
                 )}
               </section>
             )}

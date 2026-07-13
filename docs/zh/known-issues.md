@@ -16,6 +16,50 @@ limitations under the License.
 
 # 已知问题
 
+## #30 low 批次中按比例保留的事项（2026-07-13 评估）
+
+清理 #30（24 条 low 汇总）时，绝大多数已修复；下列 5 条经权衡后**记录接受 / 延后**
+（非漏修）——单用户自部署威胁模型下价值低、或修复属特性级改动、或有误伤合法用例的风险。
+提前暴露决策，避免日后当成「已覆盖」误判：
+
+- **服务器 stage 临时目录无 TTL / 删除端点（U7，routes.py `stage_server_source`）**：
+  产物是**符号链接目录**（占用极小，真实文件不复制），docstring 已明示「调用方自行
+  管理生命周期」，靠 `/tmp` 老化回收。新增回收循环会触碰 startup/shutdown 顺序（并发
+  规范敏感），收益不抵风险 → 延后到有真实磁盘压力时再做。
+- **POST /tasks 无幂等键（U10）**：前端已 `disabled={isProcessing}` 防双击；跨请求
+  幂等键属特性级设计（需请求指纹 / 去重存储）→ 延后到独立特性 issue。
+- **下载 zip 全量进内存无流式（U11）**：受上传大小上限约束（图片 50MB / 文档 200MB），
+  单用户场景内存可控；流式化（SpooledTemporaryFile / FileResponse + 后台清理）属规模化
+  优化 → 延后到 SaaS 多租户阶段。
+- **上传无显式像素 / 解压比守卫（U13）**：PIL 默认 `MAX_IMAGE_PIXELS`（DecompressionBomb
+  守卫）仍生效；显式收紧全局阈值有**误伤合法高 DPI 扫描件**的风险，且解压炸弹在单用户
+  威胁模型下是自伤 → 保留 PIL 默认，不加全局硬界。
+- **Bearer token 以 `?token=` 明文入 URL（U16，auth.ts `appendTokenToUrl`）**：
+  `<img>` / 下载 / WS 无法设 Header 是既有取舍；服务端访问日志已由 `log_redaction.py`
+  脱敏 `?token=`。浏览器历史 / 中间代理仍可见——彻底解决需短时签名 URL / Cookie 方案
+  （特性级）→ 延后。**部署提示：token 持有者可信是本项目威胁模型前提。**
+
+## 编辑器数学公式占位替换污染代码块（#22，已修复 2026-07-13）
+
+现象：
+- 文档含成对 `$` 的 shell/awk 代码块（`if [ "$a" = "$b" ]`、`echo $HOME$USER`）进入文档模式
+  WYSIWYG 编辑器后，代码内 `$...$` 被替换成 `<span data-math-inline data-latex="...">`。
+- 该 span 在代码块内是字面文本，保存（turndown 回写）后原样写进代码块，且 PUT 覆盖后端原
+  markdown——用户只改别处一字保存即固化污染，**不可逆**。
+
+根因：
+- `frontend/src/features/task/markdownRoundtrip.ts` 的 `mathToPlaceholders` 在 `marked.parse` 前对
+  **整份 markdown** 裸 `replaceAll` 抽公式，不排除围栏/行内代码区。
+- 与 `markdown.ts / escapeNonHtmlTags`（#27 预览侧标签转义未跳代码块）同类问题。
+
+处理策略：
+- 新增 `frontend/src/features/task/protectedRegions.ts` 的 `transformOutsideCode`：按"代码区（围栏
+  ```...``` + 行内 `...`）vs 非代码"切分，只对非代码片段做变换，代码区逐字节保留。
+- `mathToPlaceholders`（#22）与 `escapeNonHtmlTags`（#27）都改走它，单份代码区切分正则，避免漂移。
+- 注意保护范围差异：转义场景把公式区也算保护（LaTeX 的 `<`/`>` 不转义），占位场景要变换公式，故
+  工具只切"代码 vs 非代码"，公式差异各自在非代码片段里处理。
+- 回归：`tests/features/task/mathRoundtrip.test.ts` 的"代码块保护（#22）" + `protectedRegions.test.ts`。
+
 ## LLM 短段截断无法二分
 
 现象：
@@ -1225,3 +1269,112 @@ PYTHONPATH=backend /home/lyty/work/ai/env/anaconda3/envs/docrestore/bin/python -
 `PYTHONPATH=backend` 覆盖 `.pth` 里的旧路径，指回当前工作目录；用这条命令跑出的结果
 （如 1741 passed / 47 skipped）才是权威信号，`scripts/check_quality.sh` 裸 `pytest` 在本机
 的失败可忽略，不代表改动有问题。
+
+## 持久层写路径零 rollback，半开事务被下一写者连带提交（#18，已修复 2026-07-13）
+
+现象：
+- 共享单连接（#41 写锁串行化）下，所有写方法在 `execute` 与 `commit` 之间发生异常或协程被 cancel 时无任何 `rollback`（全文件零 rollback）。
+- `complete_task_with_results` 的 `UPDATE(status=completed)` 已执行、`executemany(结果)` 抛错（磁盘满 / IO 错 / 外键失败）→ 未提交的 UPDATE 残留在连接上，被随后 `update_status(另一任务)` 的 `commit()` 连带提交 → `tasks` 行呈 completed 但 `task_results` 为空的不可恢复终态，且污染跨任务事务边界。#15 的原子写只解决“两次 commit 之间崩溃”，未覆盖“语句级失败不回滚”。
+
+处理策略：
+- `database` 新增 `_write_txn` async 上下文管理器：锁内执行 → 正常收尾 `commit`；`except BaseException` 兜住普通异常与 `CancelledError` 两条路径统一 `rollback` 后重抛（取消路径尽力而为，`suppress(Exception)` 不吞二次取消）。5 个运行时写方法（insert_task / update_status / insert_results / complete_task_with_results / delete_task）全部改走它。
+- `task_manager._persist_results` 落库失败不再退化成“只写 failed 状态、不写 results”（那正是要消灭的不可恢复态）：DB 行经回滚保持非终态，重启 `_recover_interrupted` 安全恢复为 failed；日志升级为说明降级后果。
+- 回归：`tests/persistence/test_database.py::test_write_failure_rolls_back_no_cross_writer_leak`（`executemany` 抛 `OperationalError` 后断言 ①任务状态不变 ②无关写者 commit 不携带半开事务，独立连接只读已提交快照判定）。
+
+## delete_task/cleanup 误删 resume 共享的 output_dir（#20，已修复 2026-07-13）
+
+现象：
+- `delete_task`/`cleanup_tasks` 只校验被删任务自身状态就 `rmtree(output_dir)`，不检查该目录是否正被 resume 出的任务共享。
+- 失败任务 A 被『继续』出任务 B（`resume_task` 复用 `A.output_dir`）→ 删除 A（或一键清理 failed）→ 连根删掉 B 仍在用的工作目录（B 可 PROCESSING，或已 COMPLETED 且含用户手工编辑产物，B 仍显示 COMPLETED 但资产 404）。双击『继续』还会产生两个共享同一 output_dir 的并发任务互相覆写。
+
+处理策略：
+- `delete_task` 先摘除本任务记录（内存 + DB）再判断引用，最后才 rmtree——摘除在前关闭“删除中途又被 resume 复用”竞态窗口。新增 `_output_dir_referenced`（内存 + DB 全状态扫描；DB 失败 fail-safe 返回 True 保留目录），仅当目录不再被任何任务引用才 rmtree，镜像 `collect_referenced_image_dirs` 对 `image_dir` 的引用保护。
+- `resume_task` 防双击：把“in-memory active(pending/processing) 检查 + create_task”放进同一把 `self._lock` 内原子完成（活跃任务只存在于内存，重启后 `_recover_interrupted` 复原为 failed，故只需扫内存；create_task 同步不 await）。
+- 回归：`tests/pipeline/test_task_manager.py::TestDeleteTaskSharedOutputDir`（3 条：PROCESSING/COMPLETED 共享保留、引用计数删最后一个才 rmtree）+ `TestResumeDoubleClick`（顺序 + 并发 gather 各 1 条）。
+
+## 上传同名文件静默覆盖并谎报成功（#21，已修复 2026-07-13）
+
+现象：
+- 同会话上传两个同名文件（不传 paths），`_resolve_upload_target` 返回相同 target，`aiofiles.open('wb')` 无声截断覆盖第一份，但响应仍报两个 uploaded、留两条指向同一路径的记录；删除其一 unlink 共享文件，另一条记录预览 404。
+- 加重变体：同名第二份超限时，`open('wb')` 已截断第一份、`unlink` 再把它整份删掉——第一份已成功文件被连带销毁。
+
+处理策略：
+- 新增 `_dedupe_relpath`（镜像服务器 stage 路径的 `_allocate_link_name`）：`rel_path` 已占用时对**文件名**追加 `_1`/`_2` 后缀、保留目录前缀。`upload_files` 维护 `used_relpaths`（跨请求=已存文件；批内=本轮成功文件，循环串行成功即登记），逐份写盘前消解。
+- 各文件 target 消解后互不相同，超限第二份的 `unlink` 只删自己的 target，不再连带删第一份——加重变体一并修复。
+- 回归：`tests/api/test_upload.py::TestUploadSameNameConflict`（4 条：同请求两同名内容各存 / 删其一另一可预览 / 跨请求去重 / 超限第二份不毁第一份）。
+
+## 流式分段 overlap 在非 LLM 路径直达成品造成段边界重复（#19，已修复 2026-07-13）
+
+现象：
+- `StreamSegmentExtractor._compose_with_overlap` 把上一段末 N 行（默认 5）前置拼进本段文本，设计意图为"由 LLM 精修时去重"。但非 LLM 路径——refiner=None（enable_refine=False 一级开关）/ 段级精修抛异常回退原文 / 熔断 OPEN fail-fast / PII 实体检测失败 block_cloud——原样返回段文本，`_reassemble` 纯 `"\n".join` 拼接，最终 `document.md` 每个段边界重复约 N 行，无任何程序化机制移除。
+- LLM 正常路径也仅靠模型自发去重：`RefineContext.overlap_before` 恒为空字符串，系统提示从未告知模型"段首这 N 行是与上一段重复的 overlap"。
+
+处理策略：
+- `segmenter.py` 新增只读属性 `last_overlap_lines`，暴露最近一次 `try_extract`/`extract_remaining` 组合进段首的 backward overlap 行数（`_compose_with_overlap` 更新、`reset` 清零）。不改动 2-tuple 返回签名，既有约 10 处解包测试保持兼容。
+- `pipeline.py` 新增纯函数 `_split_overlap_head(text, n)`：按前 N 个换行把段首 overlap 与正文切开，不依赖 overlap 内容匹配（对脱敏后文本稳定，脱敏不增删换行）；`n<=0` 或段不足 N 行有明确退化语义（后者整段视作 overlap、正文空，避免把正文误当 overlap 漏切）。
+- `_refine_segment_with_cache` 新增 `overlap_lines` 参数：refiner=None / 精修异常回退时返回**剥除段首 overlap 的正文**，消除段边界重复；LLM 路径把段首 overlap 作为 `overlap_before` 定位串传入 `RefineContext` 告知模型去重（系统提示 prompts.py:101-103 早已支持该字段）。overlap 在 redact **之后**按行数切分——PII 与 overlap_before 一致脱敏无泄漏；缓存键仍用完整 text（含 overlap），resume 命中行为不变。流式循环 / 尾段两处调用点在提取后立即捕获 `last_overlap_lines` 传入（下一次提取会覆盖）。
+- 伴生 RateController 冷启动（enable_refine=False 时 L* 停在 1500、段更密）：修复后段边界不再重复，"段更密"变无害，故未改 warmup，留后续可选优化。
+- 回归：`tests/pipeline/test_stream_overlap_dedup.py`（13 条）——`_split_overlap_head` 边界 + refiner=None/异常回退剥除 + LLM 路径 overlap_before + 端到端真实 `StreamSegmentExtractor`+refiner=None 多段文档 reassemble 后内容行多重集 == 输入（断言从输入派生），对照旧行为断言逐行重复证明修复承载。前后对照（60 行唯一内容、target=800、overlap=5）：旧 75 行 (重复 15) → 新 60 行 (重复 0)。
+
+## 前端 vitest 测试从未被任何质量门禁执行（#23，已修复 2026-07-13）
+
+现象：
+- `frontend/package.json` 无 `test` 脚本；`check_quality.sh` 前端只跑 typecheck+lint；CI quality job 只调 check_quality.sh；pre-commit 仅 frontend-tsc/frontend-eslint。→ `frontend/tests/` 36 个 vitest 文件（287 用例）从未被自动门禁执行，类型正确的行为回归可全绿合入（曾真实发生：CodeViewer.test.tsx 因 DOM 结构变更失败，全靠手动 `npx vitest run` 才拦住）。
+
+处理策略：
+- `frontend/package.json` scripts 增 `"test": "vitest run"`。
+- `scripts/check_quality.sh` 前端环节在 typecheck+lint 后增 `npm --prefix frontend run test`（CI quality job 只调该脚本，经此自动覆盖）。
+- `.pre-commit-config.yaml` 新增 `frontend-vitest` local hook（`files: ^frontend/.*\.(ts|tsx|js|jsx)$`，前端源/测试变更触发全量 vitest）。
+- CLAUDE.md/AGENTS.md 门禁链路描述同步补 vitest。现存 287 用例全绿，无需先修。
+- 连带自然修正：deployment.md 教用户 `cd frontend && npm test` 此前必报 Missing script，现有效。
+
+## require_ocr_data 依赖测试在无 GPU 门禁环境永久 skip、零回归保护（#24，已修复 2026-07-13）
+
+现象：
+- 19 条依赖 `require_ocr_data` 的测试（WS 进度契约 3 / result_delivery 含 assets 路径穿越安全断言 2 / routes 4 / pipeline e2e 7 / integration 3）在无 GPU、且未入库 `_OCR` fixture 的门禁环境永久 skip（`ocr_data_dir` 恒 None）。裸 pytest 只汇总"47 skipped"，安全/契约/e2e 断言零执行却被 CI 全绿掩盖，产生虚假安全感。
+
+处理策略：
+- 取向：真跑这 19 条需把 `_OCR` fixture 绑定当前 `./test_images` 的 stem（违反红线"禁止写死数据集标识符"）或自带独立 fixture 数据集（较大改造，issue 明确"需用户确认取向"），故落 acceptance 第二支"醒目呈现 skip 原因与数量 + 数量告警"，fixture 数据集取向留用户决策。
+- `tests/conftest.py` 统一 skip 理由为常量 `OCR_DATA_SKIP_REASON`（单一真相源，避免统计钩子字符串漂移）；新增 session 钩子：`pytest_runtest_logreport` 去重收集该类 skip、`pytest_terminal_summary` 打醒目红色横幅（数量+理由+逐条 nodeid+"CI 全绿不代表这些路径已验证"）、`pytest_sessionfinish` 在数量 > 基线时判 session 失败。
+- 数量告警默认启用：`OCR_SKIP_BASELINE=19`（当前门禁基线），`DOCRESTORE_OCR_SKIP_MAX` 可覆盖、非法回退基线；GPU 环境真跑 count=0 不触发。新增缺 fixture 用例使 count>19 → 本地与 CI 同时转红，迫使补 fixture 或显式上调基线（可见确认），防零覆盖面无声扩大。
+- 回归：`tests/test_ocr_skip_guard.py`（7 条：上限解析 env 覆盖/非法回退/基线正整数 + skip 理由三元组提取）+ 守卫三态实证（无 env→19/19 exit0、=19→exit0、=18→exit1）。
+
+## "静默吞失败/假成功"红线违规成批修复（#25，已修复 2026-07-13，4 处）
+
+现象与处理：
+- **代码模式部分页缺行级 OCR 静默丢失**：缺 text_lines 的页（其它页正常）仅 `logger.warning`+`continue`，成品 files/ 缺整页代码而任务 COMPLETED、结果侧零信号。→ `pipeline.py` 抽 `_code_result_warnings`，`missing_line_pages` 非空追加 `PipelineWarning("code_pages_missing_lines", {count,pages})` 进 result.warnings（DB 落盘 + zh-CN/en/zh-TW i18n 软提示）。
+- **OCR 缓存命中不校验非空**：`if result_mmd.exists()` 仅判存在即复用，空 result.mmd（模糊/过暗/worker 崩溃残留）当成功页永久固化。→ `paddle_ocr.py` 缓存命中先 load 再校验 `raw_text.strip()`，空则不复用、告警后重新 OCR；新鲜 OCR 空结果也留痕告警。
+- **新任务持久化 fire-and-forget + UPDATE 不校验 rowcount**：INSERT 失败仅 logger.exception 无用户信号，UPDATE 对缺失行静默 no-op。→ `database.py` 两处 UPDATE 校验 `cursor.rowcount==0` 留痕；`_persist_new_task` INSERT 失败把失败挂到内存 `task.error`（get_task 内存态对用户可见），不改 status 避免与 run_task 抢改。
+- **前端空 catch 伪装失败为空态**：`listSourceImages().catch(()=>{})` 全静默、`getTaskLayout`/`getTaskCodeLayout` catch 吞非 404 真错误。→ `client.ts` 抽 `logUnexpectedError`（404 静默、其它 console.error），DocCodePreview 3 处 + CodeViewer 1 处统一走它。
+- 回归：`tests/pipeline/test_silent_failure_25.py`（7）+ `tests/ocr/test_paddle_ocr.py`（2 缓存）+ `frontend/tests/api/logUnexpectedError.test.ts`（4）。
+
+## 并发/资源生命周期红线成批修复（#26，已修复 2026-07-13，4 处）
+
+现象与处理：
+- **#26.1 vLLM 取消路径漏 SIGKILL 且提前脱管**：`EngineManager._stop_ppocr_server` 先 SIGTERM→`wait_for(proc.wait())`，超时才 SIGKILL；但 `_untrack_pgid(pid)` 写在 killpg **之前**，且关闭协程被 `cancel()` 时 `wait_for` 抛 `CancelledError` 未捕获会直接冒泡、跳过 SIGKILL 升级——一个无响应的 vLLM 进程组由此既脱离了 atexit/SIGHUP/PDEATHSIG 兜底名单（已 `_untrack_pgid`）、又没被 SIGKILL 收掉，独占 GPU 显存直到手动清。→ 捕获 `proc.pid` 局部量；新增 `except asyncio.CancelledError` 分支 `contextlib.suppress(ProcessLookupError, OSError)` 内 `os.killpg(pid, SIGKILL)` 后 `raise`（不吞取消）；`_untrack_pgid(pid)` + 清 `_ppocr_drain_tasks`/`_ppocr_server_proc` 全移进 `finally`（杀之后才脱管，符合并发规范"killpg → finally 清句柄"顺序）。回归 `tests/ocr/test_stop_ppocr_cancel_26.py`（2：取消路径断言 SIGKILL 在 untrack 之前 + 正常关闭 finally 仍 untrack 一次）。
+- **#26.2 上传会话过期误删 + 写盘/清理并发孤儿**：`cleanup_expired_sessions` 按 `created_at` 判 TTL——分批/慢速上传（大量图片、弱网）跨过 1h 时，仍在写盘的会话目录被整个 rmtree；且清理与 `upload_files` 无互斥，rmtree 与 `aiofiles.open('wb')` 并发→半截文件/孤儿 + 事后预览 404。→ `UploadSession` 增 `last_activity`（`upload_files` 进出、`complete_upload` 均刷新）与 `active_uploads` 活跃计数（`upload_files` 入口 +1、`finally` -1）；`cleanup_expired_sessions` 过期集合改为 `active_uploads==0 且 (now-last_activity)>TTL`——进行中会话豁免、判定跟随真实活动而非创建时刻。回归 `tests/api/test_upload.py::TestUploadLifecycleGuards26`（3：created_at 老但 last_activity 新→不清 / active_uploads>0→跳过 / active_uploads==0 且 last_activity 超 TTL→正常清），另有 3 条既有清理测试同步补 `last_activity` 语义。
+- **#26.3 task_id 碰撞双向无声串档**：`create_task` 用 `uuid.uuid4().hex[:8]`（32 位熵）作 task_id 且不校验唯一性，长期部署累积任务后碰撞不可忽略（≈1 万任务 ~1%）：碰撞时 `self._tasks[id]=task` 无声覆盖旧任务内存态，DB 主键冲突又让新任务的 `update_status`/`complete_task_with_results` 写到旧任务行——内存与 DB 双向串档、零信号。→ 抽 `_generate_task_id()`：`self._tasks` 启动即由 `load_persisted_tasks` 水合全部 DB 历史任务，是现成碰撞池，候选命中即重生成、`logger.warning` 留痕；连续 `_MAX_TASK_ID_ATTEMPTS=8` 次碰撞（几乎不可能）退到 `hex[:12]` 兜底并 `logger.error`，绝不覆盖。回归 `tests/pipeline/test_task_id_collision_26.py`（4：碰撞重生成 / 无碰撞取首候选 / 恒碰撞退 12 位 / create_task 不覆盖旧任务内存态）。
+- **#26.4 WS 旧连接事件污染新任务界面**：`useTaskRunner.connectWs` 的 open/message/close 三个 handler 原只用组件级 `isMountedRef`（仅整个组件卸载时才 false）守卫。用户取消任务 `reset()` 回 idle、或快速切换任务新建连接后，旧 WS 连接的 message 仍会 `setProgresses` 污染新任务进度、旧 close 仍会跑 REST 终态确认把 UI 拉回旧任务的"处理失败"弹框——组件没卸载，isMounted 守不住。→ 抽两个纯谓词：`isConnectionLive(isMounted, currentWs, eventWs)`（=`isMounted && currentWs===eventWs`，wsRef 已被 cleanup/reset 清空或被新连接换走则本连接作废）用于 open/message/close 三处；`isPostCloseConfirmLive(isMounted, currentWs)`（=`isMounted && currentWs===undefined`，close handler 已把 wsRef 清 undefined，若确认期间新任务 connectWs 让 wsRef 重新赋值则放弃）用于 close 后的异步 REST 确认。回归 `frontend/tests/features/task/wsConnectionGuard.test.ts`（7：两谓词的存活/卸载/连接被换走/wsRef 清空各态）。
+
+## 逻辑正确性缺陷成批修复（#27，已修复 2026-07-13，3 处）
+
+现象与处理：
+- **#27.1 熔断器告警订阅落在永不 OPEN 的裸 key breaker 上**：`pipeline.py:1355` 用原始 `llm_cfg.model` 调 `_subscribe_breaker`，注释明言"与 `_call_llm` 用同一 key"；但 `_call_llm` 的 breaker key 来自 `_build_kwargs` → `_normalize_model_id`（`llm/base.py:114-115`：api_base 非空且 model 头不在 `_LITELLM_KNOWN_PROVIDERS` 时返回 `openai/{model}`），而 `get_breaker`/`_endpoint_key` 不做任何归一，`"deepseek-v4-flash|base"` 与 `"openai/deepseek-v4-flash|base"` 是两个独立单例。`subscribe_open` 是实例级 listener、无全局广播，所有失败记录都走归一化 key 的 `_call_llm`——订阅的那个实例永不 OPEN，`llm_unavailable` 进度帧（唯一发射点）在"自定义 api_base + 非 provider/ 前缀模型名"（中转站/vLLM/DeepSeek/GLM，正是 `_normalize_model_id` 的目标场景）下永不可达，前端收不到"LLM 暂不可用已降级"提示。→ `_subscribe_breaker` 内 `get_breaker` 前复用同一个 `_normalize_model_id(model, api_base)` 归一（单一真相源，不复制归一逻辑），订阅与 `_call_llm` 落在同一 breaker 单例。回归 `tests/pipeline/test_breaker_subscribe_key_27.py`（2：订阅落在归一化 key breaker、打开它触发进度帧 + 反向对照裸 key 是另一 breaker 打开不触发；空 model 返回 no-op）。
+- **#27.2 update_result_markdown 越界任意写**：`task_manager.py:812` 的写 sink 守卫（#62）只校验 `task.output_dir` 在受信工作根内，但 823/825 行实际写入目标是 DB 水合、从未校验的 `result.output_path` 及其同目录 sidecar（`with_name(ANCHORED_DOCUMENT_FILENAME)`）。`load_persisted_tasks` 直接 `Path(r.output_path)` 塞进 `PipelineResult`，全链路无 output_path vs 工作根的校验。同一威胁模型（known-issues #34：DB 篡改/历史越界行）下，篡改某行 `output_path=/home/user/.bashrc`、`status=completed`、`tasks.output_dir` 正常在根内 → `PUT /tasks/{id}/results/{i}` → output_dir 守卫通过 → 用户提交的 markdown 被写到任意路径。`delete_task` 对同类威胁在 rmtree 前做了对真实 sink 的二次校验，此处漏掉对等防线。→ `result = task.results[result_index]` 后补 `output_dir_within_root(str(result.output_path))` 二次校验（sidecar 与 output_path 共父目录，校验 output_path 即覆盖两者），越界记 `logger.warning` 并返回错误串拒写、不触碰磁盘。回归 `tests/pipeline/test_output_path_guard_27.py`（2：越界 output_path 拒写且 evil.md/sidecar 均不落盘；对照组根内 output_path 正常写入不误伤）。
+- **#27.3 代码块内 `<...>` 被转义成实体、预览失真**：`frontend/src/features/task/markdown.ts:64` 的 `escapeNonHtmlTags` 正则只捕获并跳过数学公式区，对围栏代码块 / 行内代码无识别，代码块内 `<vector>`、`<String>` 不在 `ALLOWED_TAG_RE` 白名单会被替换为 `&lt;...&gt;`；react-markdown 按 CommonMark 规范把代码上下文里的实体当**字面文本**渲染（remark 先解析代码块、不经 rehype-raw），用户在预览看到 `#include &lt;vector&gt;`、`` `List&lt;String&gt;` ``，与实际内容不符（保存内容不受影响，仅预览失真；`architecture.md` 明确把"代码块"列为需保持的原文档结构，非刻意取舍）。→ 扩展受保护区间正则为 `/(```[\s\S]*?```|`[^`\n]*`|\$\$...\$\$|\$...\$)|<([^>]*)>/g`：把围栏代码块与行内代码排在 `<...>` 分支**之前**，扫描到代码区起始即整段吞掉、内部标签不再单独匹配；handler 对受保护区间原样返回。回归 `frontend/tests/features/task/markdown.test.ts` "跳过代码区（#27）"（5：围栏/行内代码内 `<...>` 保真、区外照常转义、块间标签照常转义、preprocessMarkdown 端到端 `<vector>` 不被转义）。
+
+## 质量门禁缺口成批修复（#28，已修复 2026-07-13，3 处）
+
+现象与处理：
+- **#28.1 18 条测试引用从未入库的机器本地数据而永久 skip（死代码 + 红线违规）**：15 条依赖 `tests/fixtures/age8-probe-basic`（该目录从未提交 git，`docs/zh/progress.md` 明载"自始至终一次没跑过"）、2 条依赖 `.gitignore` 的 output/ spike 产物、1 条依赖 `test_images/PPT`，在 CI 与本机都零执行；且 `test_code_renderer.py`、`test_code_assembly.py`、`test_ide_meta_extract.py` 等写死数据集目录名 `age8-probe-basic`/`age8-spike`、stem `page06835`、大写后缀 `f"{stem}.JPG"`，违反 CLAUDE.md 测试红线"禁止写死数据集标识符、后缀大小写须兼容"。项目此前已因同一理由删除 `test_age8_e2e.py`（217 行/7 用例，用户确认），这 18 条是那轮漏网。→ 用户决策删除：用 anchor 定位逐块删除 8 个文件里的 spike/PPT 集成测试块（中间块删后接缝规整为 2 空行、EOF 块删到文件尾），保留同文件内的合成 fixture 单测（手工构造输入、断言从输入派生），并清理连带失效的 import/常量/docstring；链路产物级覆盖由自包含合成 fixture 的 `test_code_mode_e2e.py` + 109 条真跑单测承载。回归证据：8 文件删后 109 passed / 0 skipped，全量 skip 由 47 降至 29（减 18），OCR skip 仍 19/19 基线。
+- **#28.2 CI 的 mypy --strict 只查 backend、与 pre-commit 覆盖面漂移**：`pyproject.toml` 的 `[tool.mypy] packages=["docrestore"]` 仅在命令行无文件参数时生效，`check_quality.sh` 裸跑 `mypy --strict` 实测只查 backend 98 文件；而 `.pre-commit-config.yaml` 的 mypy hook 是 `pass_filenames: true` + `files ^(backend|tests|scripts)/`，逐文件覆盖 tests/scripts。两套门禁检查集合不等——`--no-verify` 提交 / GitHub 网页编辑等 CI-only 路径可让 tests/scripts 的静态类型错误绿灯入库（CI pytest 只兜运行期错误）。→ `check_quality.sh` 改为 `mypy --strict backend tests scripts`（284 文件），并逐条消化暴露的类型错误：① `test_slide_rectify.py` 打乱点 `.astype(np.float32)` 对齐 `_order_corners` 入参；② `paddle_ocr_worker.py` 先把 `request.get("cpu_threads")` 绑到局部量再 `isinstance` 收窄后 `int()`（两次分开调用无法传递收窄）；③ `test_export_xlsx.py` 的 `_build_grid`/`_parse_tables` 从真源 `html_table` 导入而非 xlsx 的私有别名再导出，消除 `no-implicit-reexport`；④ python-pptx 装了 py.typed 但函数多半无标注，whole-project 模式报 `no-untyped-call`、逐文件模式当 Any，两模式漂移——把 pptx 单列 override `follow_imports=skip` 统一当 Any，无需散落 `type: ignore`。
+- **#28.3 pre-commit typos entry 写死机器特定绝对路径**：`.pre-commit-config.yaml` 的 typos hook `entry: /usr/local/bin/typos/typos`——该布局（`/usr/local/bin/typos` 是解压目录、二进制在其内）仅当前开发机存在；CI（`sudo install ... /usr/local/bin/typos` 装成文件）与 cargo/brew 标准安装都把 typos 放 PATH 上的单文件，该路径不存在。其他协作者 `pre-commit install` 后提交时 typos hook 报 executable not found（非 skip，直接失败阻断提交），只能 `--no-verify` 连带绕过 mypy/ruff/secret-scan/commit-msg 全部门禁；与 `check_quality.sh` 用目录探测 + `command -v` 兼容两种布局的可移植意图不一致。→ 改 `entry: typos` 走 PATH 解析（CI/cargo/brew/本机 conda 都在 PATH 上），一行修复。
+
+## 后端设计文档漂移成批更新（#29，已修复 2026-07-13，8 处）
+
+现象：`docs/zh/backend/` 的 api.md / pipeline.md / data-models.md 多处与实现背离，且漂移点集中在对外 API 契约面，会误导集成方与运维（纯文档，防护/行为本身正确）：
+- **api.md**：① OCRConfigRequest 仍列 `paddle_python`/`paddle_server_url`/`paddle_server_model_name`（已因 #32/#33 RCE/SSRF 移除、被 `_OCR_SAFE_OVERRIDE_ALLOW` 静默丢弃），文档在引导使用被安全策略禁止的字段；② CreateTaskRequest 缺 `ppt`/`crop_boxes`，PPT 模式整个入口在契约文档中不存在；③ 端点总览漏约 14 个已实现端点 + `/download?formats` + §2 文件清单漏 5 个文件；④ §6/§7 仍称错误是 MVP 非结构化 traceback，实际已是 `{code,detail,params}` + 任务 error 200 字符摘要 + debug/error.txt。
+- **pipeline.md**：⑤ §3.1/§3.2 接口签名滞后（process_tree/process_many 缺 ppt/overrides、Task 缺 code/ppt、create_task 缺 code/ppt）；⑥ §9.3 声称"任一子目录异常即 fail-fast"，实际 `return_exceptions=True` 部分失败聚合——FAILED 任务 results 可能非空，按文档写的重试/清理会漏处理已生成子文档。
+- **data-models.md**：⑦ PipelineResult.warnings 记为 `list[str]` 且缺 error 字段，实际是结构化 `list[PipelineWarning]`（code+params，#96 i18n）+ error 部分失败占位契约；⑧ LLMConfig.timeout 记默认 600s，实际 60s + `timeout_per_1k_chars_s`/`timeout_max_s` 线性放大（偏差 10 倍，误导调参）。
+
+处理：逐条对照当前代码核实后更新文档到实现，连带修 pipeline.md §8.6 同类"MVP 错误"陈述；`scripts/check_docs_links.py` + typos 通过。本质是存量清欠——"接口变更必须同步文档"的维护规则已有，后续靠评审 checklist 执行。

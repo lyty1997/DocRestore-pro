@@ -86,8 +86,13 @@ _CLEANING_UP=0
 # 第二次 Ctrl+C 直接升级到 SIGKILL（用户意图是马上退，别再等）
 _force_kill() {
     log "收到第二次中断，强杀所有子进程"
-    # shellcheck disable=SC2046
-    kill -9 $(jobs -p) 2>/dev/null || true
+    # 子进程都用 setsid 启动（各自 session/pgid leader）。必须对进程组发信号
+    # （负号 PGID），否则 kill -9 $pid 只杀会话首进程，vite 的 `sh -c → node`
+    # 孙进程会变孤儿继续占端口——与 cleanup() 的 kill -TERM "-$pid" 组杀保持一致。
+    local pid
+    for pid in $(jobs -p); do
+        kill -KILL "-${pid}" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    done
     exit 130
 }
 

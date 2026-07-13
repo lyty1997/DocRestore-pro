@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
@@ -36,6 +37,11 @@ from docrestore.pipeline.task_manager import TaskManager
 from docrestore.privacy.ner_install import NERSetupManager
 
 from .support.ocr_engine import FixtureOCREngine
+
+#: 无 OCR fixture 数据（无 GPU 生成、也未入库 _OCR 目录）时 require_ocr_data 的统一
+#: skip 理由。单一真相源：session 级统计钩子据此识别并计数（避免字符串漂移），
+#: 在门禁环境醒目呈现"这些用例零执行"，消除 CI 全绿的安全错觉（#24）。
+OCR_DATA_SKIP_REASON = "无 OCR 数据（无 GPU 或无图片）"
 
 # 测试数据根目录
 TEST_IMAGES_ROOT = Path(__file__).parent.parent / "test_images"
@@ -278,7 +284,7 @@ def require_ocr_data(
 ) -> Path:
     """依赖 ocr_data_dir，无数据时 skip"""
     if ocr_data_dir is None:
-        pytest.skip("无 OCR 数据（无 GPU 或无图片）")
+        pytest.skip(OCR_DATA_SKIP_REASON)
     return ocr_data_dir
 
 
@@ -350,3 +356,95 @@ def ws_env() -> Iterator[WsTestEnv]:
 
     asyncio.run(pipeline.shutdown())
     set_task_manager(None)
+
+
+# ── OCR fixture 数据缺失的 skip 统计与告警（#24）──────────────────────────
+#
+# 19 条依赖 require_ocr_data 的测试（WS 进度契约 / assets 路径穿越安全断言 /
+# pipeline e2e / routes / integration）在无 GPU、且未入库 _OCR fixture 的门禁环境
+# 永久 skip。裸 pytest 只汇总"47 skipped"，这些安全/契约/e2e 断言零执行却被 CI
+# 全绿掩盖。下面的钩子把这类 skip 单独计数、在终端摘要醒目呈现受影响用例，并可
+# 选地对数量设上限告警（DOCRESTORE_OCR_SKIP_MAX），防止零覆盖面在无人察觉中扩大。
+
+#: 本 session 内因缺 OCR fixture 数据被 skip 的用例 nodeid（去重）
+_ocr_skipped_nodeids: set[str] = set()
+
+#: 数量上限告警的环境变量名：设为整数 N 覆盖默认基线。
+OCR_SKIP_MAX_ENV = "DOCRESTORE_OCR_SKIP_MAX"
+
+#: 当前无 GPU 门禁环境下该类 skip 的基线数量（本地 + CI 默认启用硬告警）。
+#: 若此类 skip 数 > 基线则判定 session 失败——迫使"新增缺 OCR fixture 用例导致零
+#: 覆盖面扩大"在提交时暴露，而非悄悄合入。GPU 环境这些用例真实执行、count=0 不触发。
+#: 需新增此类用例时，补 fixture 让其可跑、或显式上调本基线（可见的确认动作）。
+OCR_SKIP_BASELINE = 19
+
+
+def _skip_reason_text(report: pytest.TestReport) -> str:
+    """从 skipped 报告提取 skip 理由（longrepr 为 (path, lineno, reason) 三元组）。"""
+    longrepr = report.longrepr
+    if isinstance(longrepr, tuple) and len(longrepr) == 3:
+        return str(longrepr[2])
+    return str(longrepr)
+
+
+def _ocr_skip_cap() -> int:
+    """OCR fixture skip 数量上限：DOCRESTORE_OCR_SKIP_MAX 覆盖，否则用基线。
+
+    环境变量非法（非整数）时回退基线，保证硬告警始终生效、不被误配悄悄关掉。
+    """
+    raw = os.environ.get(OCR_SKIP_MAX_ENV)
+    if raw is None:
+        return OCR_SKIP_BASELINE
+    try:
+        return int(raw)
+    except ValueError:
+        return OCR_SKIP_BASELINE
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    """收集因缺 OCR fixture 数据而 skip 的用例（按 nodeid 去重，#24）。"""
+    if report.skipped and OCR_DATA_SKIP_REASON in _skip_reason_text(report):
+        _ocr_skipped_nodeids.add(report.nodeid)
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    """OCR fixture skip 数超过基线上限时判定 session 失败（#24 数量告警）。"""
+    count = len(_ocr_skipped_nodeids)
+    if count > _ocr_skip_cap() and session.exitstatus == 0:
+        # 仅在原本全绿时转红，不覆盖已有失败态
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_terminal_summary(terminalreporter: object) -> None:
+    """终端摘要醒目呈现 OCR fixture skip 数、受影响用例与上限告警（#24）。"""
+    count = len(_ocr_skipped_nodeids)
+    if count == 0:
+        return
+    write_sep = getattr(terminalreporter, "write_sep", None)
+    write_line = getattr(terminalreporter, "write_line", None)
+    if not callable(write_sep) or not callable(write_line):
+        return
+    write_sep(
+        "=", f"OCR fixture 数据缺失：{count} 条测试零执行（#24）",
+        red=True, bold=True,
+    )
+    write_line(f"⚠️  skip 理由：{OCR_DATA_SKIP_REASON}")
+    write_line(
+        "    覆盖 WS 进度契约 / assets 路径穿越安全断言 / pipeline e2e / routes /"
+        " integration，",
+    )
+    write_line(
+        "    在无 GPU、未入库 _OCR fixture 的门禁环境零执行——"
+        "CI 全绿不代表这些路径已验证。",
+    )
+    for nodeid in sorted(_ocr_skipped_nodeids):
+        write_line(f"      - {nodeid}")
+    cap = _ocr_skip_cap()
+    if count > cap:
+        write_line(
+            f"❌ 超过基线上限 {cap}（{OCR_SKIP_MAX_ENV} 或 OCR_SKIP_BASELINE）："
+            "新增缺 OCR fixture 的用例，零覆盖面在扩大——"
+            "请补 fixture 让其可跑，或显式上调基线确认。",
+        )
+    else:
+        write_line(f"    数量告警：{count}/{cap}（基线内，未扩大零覆盖面）。")

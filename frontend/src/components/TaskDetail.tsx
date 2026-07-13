@@ -76,6 +76,9 @@ export function TaskDetail({
      探测 / 编辑状态，TaskDetail 只持有 results 顶层数组以便 retry 后刷新）。 */
   const [docResults, setDocResults] = useState<TaskResultResponse[]>([]);
   const [resultsLoading, setResultsLoading] = useState(false);
+  // 结果拉取的真实失败（非 404）：单独成态，避免把 500/网络/鉴权失败伪装成
+  // 「暂无可用结果」空态（#30 U14，不埋雷：失败信号必须透到用户侧）。
+  const [resultsError, setResultsError] = useState<string | undefined>();
 
   /* 确认弹窗 */
   const [confirm, setConfirm] = useState<ConfirmState | undefined>();
@@ -108,19 +111,22 @@ export function TaskDetail({
   /** 加载结果（源图 / 代码模式探测在 DocCodePreview 内完成） */
   const fetchResults = useCallback(async () => {
     setResultsLoading(true);
+    setResultsError(undefined);
     try {
       const results = await getTaskResults(taskId);
       setDocResults(results.results);
     } catch (error_: unknown) {
       // 404 = 任务未完成、暂无结果，静默；其它（500/网络/解析/鉴权）是真实失败，
-      // 不能伪装成"无结果"空态——记录便于排查，避免把拉取失败当成正常空画面。
+      // 不能伪装成"无结果"空态——记录便于排查 + 透出到 UI（resultsError），避免把
+      // 拉取失败当成正常空画面（#30 U14）。
       if (!isNotFoundError(error_)) {
         console.error("加载任务结果失败", error_);
+        setResultsError(t("taskDetail.resultsError"));
       }
     } finally {
       setResultsLoading(false);
     }
-  }, [taskId]);
+  }, [taskId, t]);
 
   useEffect(() => {
     void fetchTaskInfo();
@@ -350,8 +356,16 @@ export function TaskDetail({
         </div>
       )}
 
-      {/* 无结果提示（非加载中且无结果） */}
+      {/* 结果拉取真实失败：透出错误，不伪装成空态（#30 U14） */}
+      {!resultsLoading && resultsError !== undefined && (
+        <div className="task-detail-error" role="alert">
+          {resultsError}
+        </div>
+      )}
+
+      {/* 无结果提示（非加载中、无结果、且不是拉取失败） */}
       {!resultsLoading &&
+        resultsError === undefined &&
         docResults.length === 0 &&
         status !== "pending" &&
         status !== "processing" && (

@@ -56,6 +56,8 @@ docs/zh/
 ├── export-mode.md               # 输出导出设计（Epic D）
 ├── json-export.md               # JSON 结构化导出（#5）
 ├── ppt-layout-export.md         # PPT 版面位置导出（Epic D Phase-2b）
+├── pro-blockers-review.md       # Pro 版能力阻碍点评审
+├── pro-architecture.md          # Pro 版架构草案（Windows/移动/SaaS/开放 API）
 ├── backend/                     # 后端文档
 │   ├── README.md                # 后端架构总览
 │   ├── data-models.md           # 数据模型与配置
@@ -116,6 +118,10 @@ docs/zh/
 - [输出导出设计](export-mode.md) - Epic D：docx / PDF / xlsx / pptx
 - [JSON 结构化导出](json-export.md) - 机器可读 JSON（#5）
 - [PPT 版面位置导出](ppt-layout-export.md) - Epic D Phase-2b · 关联 #74
+
+### Pro 版规划
+- [Pro 版能力阻碍点评审](pro-blockers-review.md) - Windows/移动/SaaS/开放 API 四大目标的现状 block 点
+- [Pro 版架构草案](pro-architecture.md) - 部署形态矩阵、平台抽象层与演进路线（已确认 2026-07-11）
 
 ### PII / 隐私专题
 - [PII 脱敏统一设计](backend/pii-unification.md) - PIIGuard + 本地 NER

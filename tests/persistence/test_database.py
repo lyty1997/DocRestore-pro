@@ -528,3 +528,69 @@ async def test_concurrent_writes_remain_consistent(db: TaskDatabase) -> None:
         else:
             assert row.status == "failed"
             assert results == []
+
+
+async def test_write_failure_rolls_back_no_cross_writer_leak(
+    db: TaskDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#18：写语句失败必须回滚半开事务，不被下一个无关写者的 commit 连带提交。
+
+    复现原缺陷：complete_task_with_results 的 UPDATE(status=completed) 已执行、
+    随后 executemany(结果) 抛错（磁盘满/IO 错/外键失败）。共享单连接下若不回滚，
+    未提交的 UPDATE 残留在连接上，被随后 update_status(另一任务) 的 commit() 一并
+    提交 → T1 变成 "completed 但 task_results 为空" 的不可恢复终态。
+
+    断言修复后：
+      ① 失败后 T1 状态不变（仍 processing）、零结果 —— 回滚撤销了半开的 UPDATE；
+      ② 无关写者 update_status(T2) 的 commit 不携带 T1 的半开事务。
+    独立连接只读"已提交"快照（WAL 下看不到未提交写），据此判定是否真正落库。
+    """
+    await db.insert_task(
+        task_id="T1", status="processing", image_dir="/in", output_dir="/out/1",
+    )
+    await db.insert_task(
+        task_id="T2", status="processing", image_dir="/in", output_dir="/out/2",
+    )
+
+    db_path = db._db_path  # noqa: SLF001
+
+    async def _committed_status(task_id: str) -> str | None:
+        async with aiosqlite.connect(db_path) as reader:
+            cur = await reader.execute(
+                "SELECT status FROM tasks WHERE task_id=?", (task_id,),
+            )
+            row = await cur.fetchone()
+            return row[0] if row else None
+
+    async def _committed_result_count(task_id: str) -> int:
+        async with aiosqlite.connect(db_path) as reader:
+            cur = await reader.execute(
+                "SELECT COUNT(*) FROM task_results WHERE task_id=?", (task_id,),
+            )
+            row = await cur.fetchone()
+            return int(row[0]) if row else 0
+
+    # 让 UPDATE 成功、executemany（结果插入）失败：模拟 execute 与 commit 之间
+    # 的 IO 故障。update_status 只用 execute（不经 executemany），故 mock 无需还原。
+    async def _boom(*_args: object, **_kwargs: object) -> object:
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(db._db, "executemany", _boom)  # noqa: SLF001
+
+    with pytest.raises(sqlite3.OperationalError):
+        await db.complete_task_with_results(
+            "T1", "completed", [("/out/1/doc.md", "doc1", "d1")],
+        )
+
+    # ① 失败后 T1 未落库任何变更
+    assert await _committed_status("T1") == "processing"
+    assert await _committed_result_count("T1") == 0
+
+    # 无关写者提交（execute 路径，不受 executemany mock 影响）
+    await db.update_status("T2", "failed", error="boom")
+
+    # ② T2 的 commit 未把 T1 的半开事务连带提交
+    assert await _committed_status("T1") == "processing"
+    assert await _committed_result_count("T1") == 0
+    assert await _committed_status("T2") == "failed"

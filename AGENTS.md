@@ -62,7 +62,8 @@
 - 禁止 fire-and-forget async；必须 `await` 或 `.catch()`。
 - 事件监听器、定时器、stream、数据库连接必须在作用域结束时清理。
 - 禁止 `eval()`、`new Function()`、`innerHTML`；URL 用 `URLSearchParams`，SQL 用参数化查询。
-- 测试优先使用 `vitest`，文件名 `*.test.ts`，异步测试必须 await 断言。
+- 测试优先使用 `vitest`，文件名 `*.test.ts`，异步测试必须 await 断言；`npm --prefix frontend run test`
+  （`vitest run`）已纳入 `check_quality.sh` 前端环节、CI `quality` job 与 pre-commit `frontend-vitest` hook 全量执行。
 
 ## 前端 UI 验证
 

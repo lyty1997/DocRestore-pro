@@ -79,8 +79,18 @@ A 做 md↔html 映射所需的同一处接缝，不浪费。
 - `data-latex` 属性必须 HTML 转义（`"` `<` `&`），还原时反转义，否则含 `<`/引号的公式炸属性。
 - 公式抽取正则要先 `$$`（块级）后 `$`（行内），且 `$...$` 不跨行；与预览侧 `escapeNonHtmlTags`
   跳过公式区的口径保持一致，必要时把"公式切分"抽成 `features/task/math.ts` 公共函数两边共用。
+- **必须跳过代码区（围栏 + 行内代码）再做公式替换（#22）**：OCR 还原的 shell/awk 代码常含成对
+  `$`（如 `if [ "$a" = "$b" ]`、`echo $HOME$USER`），若对全文裸 `replaceAll` 会把代码块内的成对
+  `$` 当行内公式替换成占位 `<span data-math-inline>`；该 span 落在 `<pre><code>` 里是**字面文本**，
+  turndown 的 `mathInline` 规则只认元素节点、还原不了，保存时原样写回代码块→不可逆污染并 PUT
+  覆盖后端原文。修复：`mathToPlaceholders` 走共享的 `protectedRegions.ts / transformOutsideCode`，
+  只在代码区外替换。**与 `markdown.ts / escapeNonHtmlTags`（#27，同类"代码区不转义标签"）复用同一份
+  代码区切分逻辑**，避免两处各写一份代码区正则漂移。注意保护范围差异：转义场景把公式区也算保护
+  （LaTeX 里 `<`/`>` 不转义），占位场景要变换公式，故 `transformOutsideCode` 只切"代码 vs 非代码"，
+  公式差异各自在非代码片段里处理。
 - 测试必须有 **md → html → md 幂等** 用例：含矩阵 `\\`、下标 `_`、反斜杠命令的公式，
-  过一轮 round-trip 后 LaTeX 逐字符不变（镜像现有 `markdownRoundtrip.test.ts`）。
+  过一轮 round-trip 后 LaTeX 逐字符不变（镜像现有 `markdownRoundtrip.test.ts`）；**含成对 `$` 的
+  代码块编辑往返后代码内容逐字保留**（`mathRoundtrip.test.ts` 的"代码块保护（#22）"用例）。
 
 ## 6. 工程量与分期
 - **阶段 1（保真，~0.5 天）**：`markdownRoundtrip.ts` 两侧加公式原子保护 + turndown 规则 +
@@ -103,8 +113,10 @@ A 做 md↔html 映射所需的同一处接缝，不浪费。
 - **阶段 1（保真）✅ 已实现**：
   - `mathNodes.ts`：`MathInline`（inline atom）/ `MathBlock`（block atom），latex 存 `data-latex`。
   - `markdownRoundtrip.ts`：`mathToPlaceholders` 把 `$..$`/`$$..$$` 抽成 `data-math-*` 占位
-    （先块后行内、占位非空避开 turndown blank 丢弃）；turndown 加 `mathInline`/`mathBlock` 规则
-    只读 `data-latex` 还原。
+    （先块后行内、占位非空避开 turndown blank 丢弃、**经 `transformOutsideCode` 跳过代码区**避免
+    污染含成对 `$` 的代码块 #22）；turndown 加 `mathInline`/`mathBlock` 规则只读 `data-latex` 还原。
+  - `protectedRegions.ts`：`transformOutsideCode` —— 切"代码区（围栏 + 行内）vs 非代码"，只对
+    非代码片段做变换；#22 公式占位与 #27 标签转义共用，单份代码区正则。
   - `MarkdownWysiwygEditor.tsx` 注册两节点；`App.css` 加源码态样式。
   - `mathRoundtrip.test.ts`：string 两端 + **Tiptap 全链路**幂等（含 `\\`、下标、`\` 命令）。
 - **阶段 2（渲染 + 交互）✅ 已实现**：`mathNodes.ts` 的 `createMathNodeView(displayMode)`

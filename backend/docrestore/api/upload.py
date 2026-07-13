@@ -89,8 +89,18 @@ class UploadSession:
     file_count: int = 0
     total_bytes: int = 0
     created_at: datetime = field(default_factory=datetime.now)
+    #: 最近活动时间（上传 / 完成时刷新）。过期清理按它而非 created_at 判定，避免
+    #: 分批 / 慢速上传超 1h 时把仍在用的会话误删（#26）。
+    last_activity: datetime = field(default_factory=datetime.now)
+    #: 进行中的 upload_files 请求数（活跃计数）。>0 时清理跳过该会话，杜绝
+    #: rmtree 与写盘并发导致孤儿文件 + 事后 404（#26）。
+    active_uploads: int = 0
     completed: bool = False
     files: dict[str, UploadedFileRecord] = field(default_factory=dict)
+    #: 会话级串行锁（#30 U4）：input_kind 判定在无锁下于请求开头读一次，两个并发
+    #: 请求对同一空会话可各自确立不同类型（图片 vs PDF/PPTX 混入同一目录）。持此锁
+    #: 串行化「读 session_kind → 写文件 → 登记 files」的临界区，消解竞态。
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 # 内存管理（不持久化）
@@ -172,6 +182,29 @@ def _resolve_upload_target(
     if rel_path is None:
         rel_path = _secure_filename(filename)
     return session.upload_dir / rel_path, rel_path
+
+
+def _dedupe_relpath(rel_path: str, used: set[str]) -> str:
+    """同名冲突消解：``rel_path`` 已被占用时给文件名追加 ``_1``/``_2``… 后缀。
+
+    修复 #21：上传同名文件时原实现让两个文件解析到同一 target，第二份 ``open('wb')``
+    直接截断覆盖第一份，却仍对两份各报 uploaded、各建一条记录（两条 relative_path
+    相同）——静默丢用户内容并谎报成功；随后删其一会 unlink 共享物理文件，另一条记录
+    预览 404。镜像服务器 stage 路径的 ``_allocate_link_name``（routes.py，项目自身
+    既有防覆盖标准）。仅对末段文件名加后缀，保留目录前缀（``paths`` 保留子目录结构
+    的场景）。附带修复加重变体：消解后各文件 target 互不相同，超限第二份的 unlink
+    只删自己的 target，不再连带删掉第一份已成功文件。
+    """
+    if rel_path not in used:
+        return rel_path
+    prefix, sep, base = rel_path.rpartition("/")
+    stem, ext = Path(base).stem, Path(base).suffix
+    idx = 1
+    while True:
+        candidate = f"{prefix}{sep}{stem}_{idx}{ext}"
+        if candidate not in used:
+            return candidate
+        idx += 1
 
 
 def _cleanup_empty_parents(root: Path, path: Path) -> None:
@@ -273,59 +306,83 @@ async def upload_files(
             "会话已完成，不可继续上传",
         )
 
-    uploaded: list[str] = []
-    failed: list[str] = []
-    # 图片 / PDF / PPTX 三类互斥：首个文件确立会话类型，后续异类进 failed
-    session_kind = _session_input_kind(session)
+    # 标记进行中 + 刷新最近活动：清理循环据此跳过本会话、并按活动时间而非
+    # created_at 判定过期，杜绝 rmtree 与写盘并发 / 慢速上传超 1h 被误删（#26）。
+    session.active_uploads += 1
+    session.last_activity = datetime.now()
+    try:
+        # 会话级串行锁（#30 U4）：input_kind 判定 + 写文件 + files 登记必须原子，
+        # 防两个并发请求对同一空会话确立不同类型 / 串档。跨会话各自持锁互不阻塞。
+        async with session.lock:
+            uploaded: list[str] = []
+            failed: list[str] = []
+            # 图片 / PDF / PPTX 三类互斥：首个文件确立会话类型，后续异类进 failed
+            session_kind = _session_input_kind(session)
+            # 已占用的 relative_path 集合（跨请求已保存 + 批内已写成功），供 #21
+            # 同名冲突消解。上传循环串行，成功一份即登记，下一份据此避让。
+            used_relpaths: set[str] = {
+                record.relative_path for record in session.files.values()
+            }
 
-    for idx, file in enumerate(files):
-        filename = file.filename or "unnamed"
+            for idx, file in enumerate(files):
+                filename = file.filename or "unnamed"
 
-        # 校验扩展名
-        ext = _validate_extension(filename)
-        if ext is None:
-            failed.append(filename)
-            continue
+                # 校验扩展名
+                ext = _validate_extension(filename)
+                if ext is None:
+                    failed.append(filename)
+                    continue
 
-        kind = _input_kind(ext)
-        if session_kind is None:
-            session_kind = kind
-        elif kind != session_kind:
-            failed.append(filename)  # 混合输入拒绝（全图片 xor 全 PDF）
-            continue
+                kind = _input_kind(ext)
+                if session_kind is None:
+                    session_kind = kind
+                elif kind != session_kind:
+                    failed.append(filename)  # 混合输入拒绝（全图片 xor 全 PDF）
+                    continue
 
-        max_bytes = (
-            _MAX_FILE_SIZE_MB if kind == _IMAGE_KIND else _MAX_DOC_SIZE_MB
-        ) * 1024 * 1024
-        target, relative_path = _resolve_upload_target(
-            session, filename, paths, idx,
-        )
-        target.parent.mkdir(parents=True, exist_ok=True)  # noqa: ASYNC240
+                max_bytes = (
+                    _MAX_FILE_SIZE_MB
+                    if kind == _IMAGE_KIND
+                    else _MAX_DOC_SIZE_MB
+                ) * 1024 * 1024
+                _resolved, relative_path = _resolve_upload_target(
+                    session, filename, paths, idx,
+                )
+                # #21 同名冲突消解：避免第二个同名文件截断覆盖第一个却仍谎报成功
+                relative_path = _dedupe_relpath(relative_path, used_relpaths)
+                target = session.upload_dir / relative_path
+                target.parent.mkdir(parents=True, exist_ok=True)  # noqa: ASYNC240
 
-        result = await _save_uploaded_file(
-            file, target, filename, max_bytes=max_bytes,
-        )
-        if result is None:
-            failed.append(filename)
-        else:
-            session.file_count += 1
-            session.total_bytes += result
-            relative = str(target.relative_to(session.upload_dir))
-            file_id = f"upf_{uuid.uuid4().hex[:12]}"
-            session.files[file_id] = UploadedFileRecord(
-                file_id=file_id,
-                filename=target.name,
-                relative_path=relative_path,
-                size_bytes=result,
+                result = await _save_uploaded_file(
+                    file, target, filename, max_bytes=max_bytes,
+                )
+                if result is None:
+                    failed.append(filename)
+                else:
+                    # 登记已占用名，供批内后续同名文件避让（循环串行，成功即生效）
+                    used_relpaths.add(relative_path)
+                    session.file_count += 1
+                    session.total_bytes += result
+                    relative = str(target.relative_to(session.upload_dir))
+                    file_id = f"upf_{uuid.uuid4().hex[:12]}"
+                    session.files[file_id] = UploadedFileRecord(
+                        file_id=file_id,
+                        filename=target.name,
+                        relative_path=relative_path,
+                        size_bytes=result,
+                    )
+                    uploaded.append(relative)
+
+            session.last_activity = datetime.now()
+            return UploadFilesResponse(
+                session_id=session_id,
+                uploaded=uploaded,
+                total_uploaded=session.file_count,
+                failed=failed,
             )
-            uploaded.append(relative)
-
-    return UploadFilesResponse(
-        session_id=session_id,
-        uploaded=uploaded,
-        total_uploaded=session.file_count,
-        failed=failed,
-    )
+    finally:
+        # 无论正常 / 异常退出都要减计数，避免泄漏使会话永不被清理。
+        session.active_uploads -= 1
 
 
 @upload_router.get(
@@ -441,6 +498,9 @@ async def complete_upload(session_id: str) -> UploadCompleteResponse:
         )
 
     session.completed = True
+    # 刷新活动时间：complete 后用户常停留在参数配置页，过期计时从 complete 起算，
+    # 而非从会话创建起算，避免配置期间会话被清（#26）。
+    session.last_activity = datetime.now()
     logger.info(
         "上传完成: %s, %d 个文件, %d 字节",
         session_id, session.file_count, session.total_bytes,
@@ -467,9 +527,12 @@ async def cleanup_expired_sessions(
     import shutil
 
     now = datetime.now()
+    # 过期判定：按最近活动时间（上传/完成刷新）而非 created_at，且跳过进行中的
+    # 上传会话（active_uploads>0）——分批/慢速上传超 1h 或正在写盘时不会被误删（#26）。
     expired = [
         sid for sid, s in _sessions.items()
-        if (now - s.created_at).total_seconds() > _SESSION_TTL_SECONDS
+        if s.active_uploads == 0
+        and (now - s.last_activity).total_seconds() > _SESSION_TTL_SECONDS
     ]
     if not expired:
         return

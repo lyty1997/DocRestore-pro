@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import tempfile
 import traceback
 import uuid
@@ -51,6 +52,15 @@ if TYPE_CHECKING:
     from docrestore.persistence.database import TaskDatabase
 
 logger = logging.getLogger(__name__)
+
+#: task_id 生成碰撞重试上限（#26）：8 位 hex 熵有限，命中现有任务即重生成，
+#: 连续超过该次数才退到 12 位 id 兜底，绝不无声覆盖旧任务。
+_MAX_TASK_ID_ATTEMPTS = 8
+
+#: shutdown 后台协程 drain 的最大轮次（#30 U1）。被 cancel 的 run_task 在其
+#: CancelledError handler 里经 publish_progress→spawn_background 可能派生一轮新的
+#: 广播 task；正常一轮即收敛，多轮是防御性上界，超过则告警而非无限循环。
+_MAX_SHUTDOWN_DRAIN_ROUNDS = 5
 
 
 class TaskStatus(Enum):
@@ -93,6 +103,16 @@ class Task:
     def result(self) -> PipelineResult | None:
         """兼容属性：返回第一份结果。"""
         return self.results[0] if self.results else None
+
+
+def _norm_dir(path: str) -> str:
+    """归一化目录路径用于引用比较（纯字符串，不触碰 FS）。
+
+    resume 复用 output_dir 时子任务拿到与父任务逐字符相同的路径串，普通相等即可
+    命中；这里再用 ``os.path.normpath`` 收敛冗余分隔符/``.``/``..``，避免形态差异
+    导致共享目录护栏漏判。不做 ``resolve()``（会触发 FS/符号链接解析，且引入 IO）。
+    """
+    return os.path.normpath(path)
 
 
 def _read_text_or_empty(path: Path) -> str:
@@ -275,6 +295,29 @@ class TaskManager:
         """
         return len(self._subscribers.get(task_id, set()))
 
+    def _generate_task_id(self) -> str:
+        """生成不与现有任务碰撞的 task_id（#26）。
+
+        原实现 ``uuid.uuid4().hex[:8]`` 仅 32 位熵，长期部署累积任务后碰撞不可忽略
+        （约 1 万任务 ≈1%）：碰撞时 ``self._tasks[id]=task`` 无声覆盖旧任务内存态，DB
+        主键冲突又让新任务的 update/complete 写到旧任务行上，双向串档且无信号。
+
+        ``self._tasks`` 启动时由 ``load_persisted_tasks`` 水合全部 DB 历史任务，故它即
+        碰撞池——候选命中即重生成。连续多次碰撞（几乎不可能）则退到 12 位 id 兜底，
+        绝不无声覆盖。
+        """
+        for _ in range(_MAX_TASK_ID_ATTEMPTS):
+            candidate = uuid.uuid4().hex[:8]
+            if candidate not in self._tasks:
+                return candidate
+            logger.warning("task_id 碰撞，重新生成: %s", candidate)
+        fallback = uuid.uuid4().hex[:12]
+        logger.error(
+            "task_id 连续碰撞 %d 次，改用 12 位 id 兜底: %s",
+            _MAX_TASK_ID_ATTEMPTS, fallback,
+        )
+        return fallback
+
     def create_task(
         self,
         image_dir: str,
@@ -286,7 +329,7 @@ class TaskManager:
         ppt: PowerPointRestoreConfig | None = None,
     ) -> Task:
         """创建任务，状态为 PENDING。同步返回，DB 写入由后台完成。"""
-        task_id = uuid.uuid4().hex[:8]
+        task_id = self._generate_task_id()
         if output_dir is None:
             output_dir = str(Path(tempfile.gettempdir()) / f"docrestore_{task_id}")
         task = Task(
@@ -328,8 +371,17 @@ class TaskManager:
                 ppt=task.ppt,
                 created_at=task.created_at.isoformat(),
             )
-        except Exception:
-            logger.exception("持久化新任务失败: %s", task.task_id)
+        except Exception as exc:
+            # 新任务 INSERT 失败（DB 锁/磁盘满/主键冲突）不再仅打日志静默：把失败挂到
+            # 内存任务的 error 字段——get_task（内存态）据此对用户可见，不至于
+            # "API 报成功、任务在 DB/列表里凭空消失"（#25）。不改 status：run_task 与
+            # 本协程并发，避免抢改状态；后续 update/complete 的 UPDATE 会因缺行
+            # rowcount=0 再留痕（同 #25）。
+            logger.exception(
+                "持久化新任务失败: %s（该任务不会出现在 DB 支撑的任务列表中，"
+                "重启后丢失）", task.task_id,
+            )
+            task.error = f"任务持久化失败（创建时 DB 写入异常）：{exc}"
 
     async def subscribe_progress(
         self, task_id: str
@@ -626,7 +678,19 @@ class TaskManager:
                 task_id, status, rows, error=error,
             )
         except Exception:
-            logger.exception("持久化结果失败: %s (status=%s)", task_id, status)
+            # 落库失败：DB 层 _write_txn 已回滚半开事务（#41 修复），共享连接上不
+            # 残留半截事务、不会被后续无关写者的 commit 连带提交（不再跨任务污染）。
+            # 此处刻意不上抛也不改写终态——终态已由 _finalize 定稿、results 仍在内存
+            # 与 output_dir 磁盘可下载，本会话不受影响；DB 行经回滚保持非终态
+            # （processing），重启时 _recover_interrupted 会安全地标记为 failed（可重跑
+            # 恢复）。注意：绝不能在这里退化成「只写 failed 状态、不写 results」——那正是
+            # complete_task_with_results 要消灭的"终态但零结果"不可恢复态。降级留痕：
+            logger.exception(
+                "结果落库失败，本会话结果仅存内存/磁盘、DB 未更新"
+                "（重启后该任务将恢复为失败需重跑）: %s (status=%s)",
+                task_id,
+                status,
+            )
 
     @staticmethod
     def _summarize_failed_docs(
@@ -755,6 +819,19 @@ class TaskManager:
 
         result = task.results[result_index]
 
+        # 写 sink 二次守卫（#27，补 #62 缺口）：上面只校验了 task.output_dir，但真实
+        # 写入目标是 DB 水合而来、从未校验的 result.output_path（及其同目录 sidecar，
+        # with_name 共用父目录）。同一威胁模型下（#34：DB 篡改 / 历史越界行）越界
+        # output_path 可致任意路径文件写入——镜像 delete_task 对『真实 sink 目标』的
+        # 二次校验，越界拒写、不触碰磁盘。
+        if not output_dir_within_root(str(result.output_path)):
+            logger.warning(
+                "拒绝写入越界 result.output_path（不在工作根下，疑似历史/篡改任务）: "
+                "task=%s path=%s",
+                task_id, result.output_path,
+            )
+            return "输出路径越界（不在受信工作根下），拒绝写入"
+
         # 写回磁盘：document.md 保持前端原样（既有行为，不改归一化）；同时
         # 同步更新带 marker 的 sidecar，避免"已渲染文档有旧 sidecar、编辑后却没
         # 刷新"→ 水合读到旧内容。前端编辑器经 markdownRoundtrip 往返保留 page
@@ -792,37 +869,54 @@ class TaskManager:
         "got Future <...> attached to a different loop" 或残留运行。
         """
         running = list(self._running_tasks.values())
-        background = list(self._background_tasks)
-        if not running and not background:
+        if not running and not self._background_tasks:
             return
 
         if running:
             logger.info(
                 "TaskManager.shutdown 取消 %d 个运行中任务", len(running),
             )
-        if background:
-            logger.info(
-                "TaskManager.shutdown 取消 %d 个后台协程", len(background),
-            )
+            for bg in running:
+                bg.cancel()
+        # shutdown 期间不会再注册新的运行中任务，可安全清空
+        self._running_tasks.clear()
 
-        for bg in running:
-            bg.cancel()
-        for bg in background:
-            bg.cancel()
-
-        all_tasks = running + background
-        results = await asyncio.gather(*all_tasks, return_exceptions=True)
-        for bg, result in zip(all_tasks, results, strict=True):
-            if isinstance(result, BaseException) and not isinstance(
-                result, asyncio.CancelledError,
-            ):
+        # 后台协程用多轮 drain 直到收敛（#30 U1）：被 cancel 的 run_task 在其
+        # CancelledError handler 里经 publish_progress→spawn_background 会派生新的
+        # 广播 task（不在首轮快照内）。原实现 gather 首轮快照后直接 clear，会漏掉
+        # 这些新 task（既未 cancel 也未 await）。这里用 seen 去重 + 每轮重采集
+        # _background_tasks，bounded 轮次收尾，超限告警不静默。
+        seen: set[asyncio.Task[None]] = set()
+        pending: list[asyncio.Task[None]] = running + list(
+            self._background_tasks,
+        )
+        for _round in range(_MAX_SHUTDOWN_DRAIN_ROUNDS):
+            batch = [t for t in pending if t not in seen]
+            if not batch:
+                break
+            seen.update(batch)
+            for bg in batch:
+                bg.cancel()
+            results = await asyncio.gather(*batch, return_exceptions=True)
+            for bg, result in zip(batch, results, strict=True):
+                if isinstance(result, BaseException) and not isinstance(
+                    result, asyncio.CancelledError,
+                ):
+                    logger.warning(
+                        "shutdown 期间任务 %s 抛出非预期异常",
+                        bg.get_name(),
+                        exc_info=result,
+                    )
+            # await 期间（cancel handler 内）可能又 spawn 了新的后台 task
+            pending = list(self._background_tasks)
+        else:
+            remaining = [t for t in self._background_tasks if t not in seen]
+            if remaining:
                 logger.warning(
-                    "shutdown 期间任务 %s 抛出非预期异常",
-                    bg.get_name(),
-                    exc_info=result,
+                    "shutdown drain 达到最大轮次(%d)，仍有 %d 个后台协程未收敛",
+                    _MAX_SHUTDOWN_DRAIN_ROUNDS, len(remaining),
                 )
 
-        self._running_tasks.clear()
         self._background_tasks.clear()
 
     async def cancel_task(self, task_id: str) -> str | None:
@@ -903,24 +997,16 @@ class TaskManager:
                 "DOCRESTORE_WORK_ROOT 配置或手动清理该目录"
             )
 
-        # 清理文件（快速本地 IO，无需异步化）
         output_dir = Path(task.output_dir)
-        if output_dir.exists():  # noqa: ASYNC240
-            try:
-                shutil.rmtree(output_dir)  # noqa: ASYNC240
-            except OSError as exc:
-                # 不再 ignore_errors 静默吞：删除失败要可见（残留目录需后续/
-                # 人工处理），但不阻断内存/DB 清理，避免任务半删卡死。
-                logger.warning(
-                    "删除任务产物目录失败（可能残留）: task=%s dir=%s: %s",
-                    task_id, output_dir, exc,
-                )
 
-        # 从内存移除
+        # 先摘除本任务记录（内存 + DB），再判断目录是否仍被他人引用，最后才 rmtree。
+        # 摘除在前可关闭"删除进行中该任务又被 resume 复用其 output_dir"的竞态窗口
+        # （resume 需原任务存在，本任务已摘除后对它的 resume 直接落空）。
         self._tasks.pop(task_id, None)
 
-        # 从 DB 移除：失败不能再报成功——否则内存/文件已删、DB 行残留，
-        # 重启水合后"幽灵任务"回来。把失败作为错误返回让调用方/用户感知。
+        # 从 DB 移除：失败不能再报成功——否则内存已删、DB 行残留，重启水合后
+        # "幽灵任务"回来。把失败作为错误返回让调用方/用户感知（此时尚未 rmtree，
+        # 目录仍在，符合"记录删失败则不破坏产物"）。
         if self._db is not None:
             try:
                 await self._db.delete_task(task_id)
@@ -928,7 +1014,74 @@ class TaskManager:
                 logger.exception("从 DB 删除任务失败: %s", task_id)
                 return f"任务记录删除失败，可能在重启后重现: {exc}"
 
+        # 共享目录护栏（#20）：失败任务 A 被『继续』出任务 B 复用 A.output_dir，删除
+        # A（或一键清理 failed）绝不能 rmtree 掉 B 仍在用的工作目录——B 可能 PROCESSING，
+        # 或已 COMPLETED 且目录内含用户在共享目录里的手工编辑产物。仅当目录不再被任何
+        # 任务引用时才 rmtree；否则只删记录、保留目录。镜像 image_dir 的引用保护。
+        if await self._output_dir_referenced(task.output_dir):
+            logger.info(
+                "output_dir 仍被其它任务引用（resume 复用），跳过 rmtree 仅删记录: "
+                "task=%s dir=%s",
+                task_id, task.output_dir,
+            )
+            return ""
+
+        # 清理文件（快速本地 IO，无需异步化）
+        if output_dir.exists():  # noqa: ASYNC240
+            try:
+                shutil.rmtree(output_dir)  # noqa: ASYNC240
+            except OSError as exc:
+                # 不再 ignore_errors 静默吞：删除失败要可见（残留目录需后续/
+                # 人工处理），但不阻断清理，避免任务半删卡死。
+                logger.warning(
+                    "删除任务产物目录失败（可能残留）: task=%s dir=%s: %s",
+                    task_id, output_dir, exc,
+                )
+
         return ""
+
+    async def _output_dir_referenced(self, output_dir: str) -> bool:
+        """output_dir 是否仍被任一任务引用（内存 + DB 全状态）。
+
+        delete_task/cleanup rmtree 前的护栏（#20）：镜像 collect_referenced_image_
+        dirs 对 image_dir 的引用保护，防止删 A 连根删掉 resume 复用同目录的 B。共享
+        任务可能是任意状态（B 可 PROCESSING，也可已 COMPLETED），故内存 + DB 全状态
+        扫描。调用前应已把待删任务自身从内存 + DB 摘除，使其不计入引用。
+
+        DB 扫描失败按 fail-safe 处理：宁可漏删残留目录，也不冒险 rmtree 掉可能共享
+        的目录 → 返回 True（跳过删除、保留目录），并留 warning 让残留可见。
+        """
+        norm = _norm_dir(output_dir)
+        async with self._lock:
+            if any(
+                _norm_dir(t.output_dir) == norm
+                for t in self._tasks.values()
+            ):
+                return True
+
+        if self._db is not None:
+            for status in ("pending", "processing", "completed", "failed"):
+                page = 1
+                while True:
+                    try:
+                        result = await self._db.list_tasks(
+                            status=status, page=page, page_size=200,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "校验 output_dir 引用时 DB 查询失败，按 fail-safe 保守"
+                            "跳过 rmtree（保留目录）: dir=%s status=%s",
+                            output_dir, status,
+                        )
+                        return True
+                    if any(
+                        _norm_dir(t.output_dir) == norm for t in result.tasks
+                    ):
+                        return True
+                    if len(result.tasks) < 200:
+                        break
+                    page += 1
+        return False
 
     async def collect_referenced_image_dirs(self) -> set[str]:
         """返回所有任务（内存 + DB）引用的 image_dir 集合。
@@ -1100,15 +1253,29 @@ class TaskManager:
         # 同 retry_task：code 命中优先，互斥时不再推断 ppt。
         code = self._retry_code_config(task)
         ppt = self._retry_ppt_config(task) if code is None else None
-        return self.create_task(
-            image_dir=task.image_dir,
-            output_dir=task.output_dir,  # 关键：复用 → OCR cache 命中
-            llm=task.llm,
-            ocr=task.ocr,
-            pii=task.pii,
-            code=code,
-            ppt=ppt,
-        )
+
+        # 防双击『继续』（#20）：同一 output_dir 已有在跑（pending/processing）任务时
+        # 拒绝再次续跑，否则两个任务并发写同一目录互相覆写产物。活跃任务只存在于内存
+        # （重启后 _recover_interrupted 把 pending/processing 复原为 failed），故只需扫
+        # 内存；把「检查 + create_task」放进同一把锁内原子完成——create_task 同步不
+        # await，保证并发双击里恰好一个胜出、另一个看到已建的 pending 子任务而被拒。
+        norm = _norm_dir(task.output_dir)
+        async with self._lock:
+            if any(
+                t.status in (TaskStatus.PENDING, TaskStatus.PROCESSING)
+                and _norm_dir(t.output_dir) == norm
+                for t in self._tasks.values()
+            ):
+                return "该任务已有续跑任务在运行，请勿重复点击继续"
+            return self.create_task(
+                image_dir=task.image_dir,
+                output_dir=task.output_dir,  # 关键：复用 → OCR cache 命中
+                llm=task.llm,
+                ocr=task.ocr,
+                pii=task.pii,
+                code=code,
+                ppt=ppt,
+            )
 
     @staticmethod
     def _retry_code_config(task: Task) -> CodeRestoreConfig | None:

@@ -29,10 +29,12 @@
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import logging
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -108,14 +110,46 @@ def update_egress_policy(
     policy.lexicon = lexicon
 
 
+def _base_url_is_local(kwargs: dict[str, object]) -> bool:
+    """出云目标 ``base_url`` 是否为本机（环回 / 空）。
+
+    - 空 base_url = 走 litellm 默认路由（无法证明本地），沿用旧 local 语义仍视作
+      本地（残留风险记 known-issues）。
+    - 非空则解析 host：仅环回字面量 IP（IPv4/IPv6，含 IPv4-mapped）与 ``localhost``
+      视作本地；其余（含域名、公网 IP）一律非本地。
+    """
+    raw = kwargs.get("base_url")
+    if not isinstance(raw, str) or not raw:
+        return True
+    host = (urlsplit(raw).hostname or "").lower()
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
 def enforce_egress(kwargs: dict[str, object], provider: str) -> None:
     """出云闸口：fail-closed 拒发 + 仅实体兜底。在 ``_call_llm`` 入口（熔断前）调。
 
     ``kwargs`` 为 ``litellm.acompletion`` 入参，**原地**脱敏其 ``messages`` /
     ``prediction``（均为本次调用新建，可安全 mutate）。
+
+    provider=="local" 仅在**目标确为本机（环回/空 base_url）**时短路放行（#30 U12）：
+    provider 由请求透传、client 可控，若标称 local 却指向非环回端点（公网 / 中转站），
+    据 client 标签跳过闸口会让未脱敏内容出云——此时不放行，落到下方 block_cloud +
+    实体脱敏兜底，并告警使降级可见。
     """
-    if provider == "local":
+    if provider == "local" and _base_url_is_local(kwargs):
         return
+    if provider == "local":
+        logger.warning(
+            "provider=local 但 base_url 非环回，强制走出云闸口防 PII 绕过（#30 U12）",
+        )
     policy = _egress_policy.get()
     if policy is None:
         # 云端 provider 却没装出云策略：生产路径 process_tree 必在 leaf 协程内
