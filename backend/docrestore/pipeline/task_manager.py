@@ -339,8 +339,17 @@ class TaskManager:
                 ppt=task.ppt,
                 created_at=task.created_at.isoformat(),
             )
-        except Exception:
-            logger.exception("持久化新任务失败: %s", task.task_id)
+        except Exception as exc:
+            # 新任务 INSERT 失败（DB 锁/磁盘满/主键冲突）不再仅打日志静默：把失败挂到
+            # 内存任务的 error 字段——get_task（内存态）据此对用户可见，不至于
+            # "API 报成功、任务在 DB/列表里凭空消失"（#25）。不改 status：run_task 与
+            # 本协程并发，避免抢改状态；后续 update/complete 的 UPDATE 会因缺行
+            # rowcount=0 再留痕（同 #25）。
+            logger.exception(
+                "持久化新任务失败: %s（该任务不会出现在 DB 支撑的任务列表中，"
+                "重启后丢失）", task.task_id,
+            )
+            task.error = f"任务持久化失败（创建时 DB 写入异常）：{exc}"
 
     async def subscribe_progress(
         self, task_id: str

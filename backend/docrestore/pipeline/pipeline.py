@@ -2275,16 +2275,43 @@ class Pipeline:
         return PipelineResult(
             output_path=render_result.document_path,
             markdown="",
-            warnings=[
+            warnings=self._code_result_warnings(
+                written_files=len(render_result.written_files),
+                skipped=len(render_result.skipped),
+                missing_line_pages=missing_line_pages,
+            ),
+        )
+
+    @staticmethod
+    def _code_result_warnings(
+        *,
+        written_files: int,
+        skipped: int,
+        missing_line_pages: Sequence[str],
+    ) -> list[PipelineWarning]:
+        """代码模式 PipelineResult 的 warnings：文件汇总 + 缺行级 OCR 的页（#25）。
+
+        部分页缺行级 OCR 输出被跳过（其它页正常、all_pcs 非空）时，成品 files/ 缺整页
+        代码而任务照常 COMPLETED——把缺页透出到 result.warnings（前端软提示 + DB 落盘），
+        不再仅打服务端日志静默丢失（"缺失项要透出到结果"红线）。
+        """
+        warnings = [
+            PipelineWarning(
+                "code_files_summary",
+                {"files": written_files, "skipped": skipped},
+            ),
+        ]
+        if missing_line_pages:
+            warnings.append(
                 PipelineWarning(
-                    "code_files_summary",
+                    "code_pages_missing_lines",
                     {
-                        "files": len(render_result.written_files),
-                        "skipped": len(render_result.skipped),
+                        "count": len(missing_line_pages),
+                        "pages": ", ".join(missing_line_pages[:5]),
                     },
                 ),
-            ],
-        )
+            )
+        return warnings
 
     async def _redact_code_pii(
         self,

@@ -220,6 +220,7 @@ export const en: Record<TranslationKey, string> = {
   "taskDetail.warnings.document_truncated": "Document-level refined output appears truncated",
   "taskDetail.warnings.gap_unfilled": "Gap (after {after_image}) could not be auto-filled",
   "taskDetail.warnings.code_files_summary": "Code mode: {files} file(s), {skipped} skipped",
+  "taskDetail.warnings.code_pages_missing_lines": "Code mode: {count} page(s) skipped for missing line-level OCR ({pages}); their code is absent from the output — check the OCR of these pages",
   "taskDetail.warnings.legacy": "{text}",
   "taskDetail.loadError": "Failed to load task info",
   "taskDetail.loadingTask": "Loading task info...",

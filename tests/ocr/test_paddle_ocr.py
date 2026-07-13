@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from docrestore.ocr.base import OCR_RESULT_FILENAME
 from docrestore.ocr.paddle_ocr import PaddleOCREngine
 from docrestore.pipeline.config import OCRConfig
 
@@ -653,3 +654,107 @@ async def test_initialize_skips_blank_and_log_lines(
         assert engine.is_ready
         # 4 行 stdout 全部消费完
         assert idx["i"] == len(lines)
+
+
+@pytest.mark.asyncio
+async def test_empty_cached_result_not_reused_reocr(
+    paddle_config: OCRConfig,
+    mock_process: MockProcess,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """空 result.mmd 缓存不复用、不固化：重新 OCR 拿到非空结果（#25）。
+
+    模糊/过暗产出空 result.mmd（或 worker 崩溃留 0 字节）时，缓存命中处
+    过去仅凭 exists() 直接复用空文件，永久固化空页。修复后校验内容非空，
+    空缓存 → 重新 OCR。
+    """
+    stem = "blurred"
+    ocr_dir = tmp_path / f"{stem}_OCR"
+    ocr_dir.mkdir(parents=True)
+    # 预置空缓存（0 内容）
+    (ocr_dir / OCR_RESULT_FILENAME).write_text("", encoding="utf-8")
+
+    non_empty_text = "# 重新识别的标题\n正文内容"
+    mock_process.set_responses([
+        {"ok": True},  # initialize
+        {  # 重新 OCR 的非空结果
+            "ok": True,
+            "raw_text": non_empty_text,
+            "image_size": [1920, 1080],
+            "image_count": 0,
+            "ocr_dir": str(ocr_dir),
+            "coordinates": [],
+        },
+    ])
+
+    image_path = tmp_path / f"{stem}.jpg"
+    # 有效小图：_load_existing_ocr 会用 PIL 打开取尺寸
+    from PIL import Image
+    Image.new("RGB", (8, 8), "white").save(image_path)
+
+    original_exists = Path.exists
+
+    def mock_exists(path_self: Path) -> bool:
+        if str(path_self) == paddle_config.paddle_python:
+            return True
+        return original_exists(path_self)
+
+    with (
+        patch.object(Path, "exists", lambda p: mock_exists(p)),
+        patch(
+            "asyncio.create_subprocess_exec",
+            return_value=mock_process,
+        ),
+        caplog.at_level("WARNING"),
+    ):
+        engine = PaddleOCREngine(paddle_config)
+        await engine.initialize()
+        result = await engine.ocr(image_path, tmp_path)
+
+    # 空缓存未被复用 → 拿到重新 OCR 的非空结果（断言从 mock 输入派生）
+    assert result.raw_text == non_empty_text
+    # 留痕：空缓存不复用有告警
+    assert any("不复用空缓存" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_nonempty_cached_result_reused(
+    paddle_config: OCRConfig,
+    mock_process: MockProcess,
+    tmp_path: Path,
+) -> None:
+    """非空 result.mmd 缓存仍正常复用（不误伤有效缓存，#25）。"""
+    stem = "cached"
+    ocr_dir = tmp_path / f"{stem}_OCR"
+    ocr_dir.mkdir(parents=True)
+    cached_text = "# 已缓存的有效内容\n正文"
+    (ocr_dir / OCR_RESULT_FILENAME).write_text(cached_text, encoding="utf-8")
+
+    # 只提供 initialize 响应：若误走重新 OCR，无 ocr 响应会暴露
+    mock_process.set_responses([{"ok": True}])
+
+    image_path = tmp_path / f"{stem}.jpg"
+    # 有效小图：_load_existing_ocr 会用 PIL 打开取尺寸
+    from PIL import Image
+    Image.new("RGB", (8, 8), "white").save(image_path)
+
+    original_exists = Path.exists
+
+    def mock_exists(path_self: Path) -> bool:
+        if str(path_self) == paddle_config.paddle_python:
+            return True
+        return original_exists(path_self)
+
+    with (
+        patch.object(Path, "exists", lambda p: mock_exists(p)),
+        patch(
+            "asyncio.create_subprocess_exec",
+            return_value=mock_process,
+        ),
+    ):
+        engine = PaddleOCREngine(paddle_config)
+        await engine.initialize()
+        result = await engine.ocr(image_path, tmp_path)
+
+    assert result.raw_text == cached_text

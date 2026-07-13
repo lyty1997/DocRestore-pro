@@ -319,11 +319,19 @@ class TaskDatabase:
         """更新任务状态。"""
         now = datetime.now().isoformat()
         async with self._write_txn() as db:
-            await db.execute(
+            cursor = await db.execute(
                 "UPDATE tasks SET status=?, error=?, updated_at=? "
                 "WHERE task_id=?",
                 (status, error, now, task_id),
             )
+            if cursor.rowcount == 0:
+                # 目标行缺失（新任务 INSERT 曾失败 / task_id 串档）→ UPDATE 静默 no-op
+                # 会丢掉状态变更。不再静默：留痕告警让持久化断裂可见（#25）。
+                logger.warning(
+                    "update_status 未命中任何行：任务 %s 在 DB 中不存在"
+                    "（新任务持久化失败？），状态更新 status=%s 未落库",
+                    task_id, status,
+                )
 
     async def insert_results(
         self,
@@ -401,11 +409,21 @@ class TaskDatabase:
         now = datetime.now().isoformat()
         normalized = self._normalize_results(results)
         async with self._write_txn() as db:
-            await db.execute(
+            cursor = await db.execute(
                 "UPDATE tasks SET status=?, error=?, updated_at=? "
                 "WHERE task_id=?",
                 (status, error, now, task_id),
             )
+            if cursor.rowcount == 0:
+                # 终态 UPDATE 未命中任务行：新任务 INSERT 曾失败 → 结果 INSERT 随后
+                # 会因外键失败（PRAGMA foreign_keys=ON），此处先留痕，避免"终态与结果
+                # 静默丢失"（#25）。不 raise：让下方 INSERT 的外键错误按 _write_txn
+                # 回滚 + 重抛，交由调用方 _persist_results 记录（#18）。
+                logger.warning(
+                    "complete_task_with_results 未命中任务行：任务 %s 在 DB 中不存在"
+                    "（新任务持久化失败？），终态 status=%s 与结果将无法落库",
+                    task_id, status,
+                )
             if normalized:
                 await db.executemany(
                     """\

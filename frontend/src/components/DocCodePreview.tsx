@@ -18,8 +18,8 @@ import Markdown from "react-markdown";
 import {
   getFilesIndex,
   getTaskLayout,
-  isNotFoundError,
   listSourceImages,
+  logUnexpectedError,
   updateResultMarkdown,
 } from "../api/client";
 import type {
@@ -182,8 +182,10 @@ export function DocCodePreview({
           setAllSourceImages(res.images);
         }
       })
-      .catch(() => {
-        /* 源图加载失败不阻断主流程 */
+      .catch((error_: unknown) => {
+        // 404 = 该任务无源图（预期，空态即可）；其它（500/网络/鉴权）是真实失败，
+        // 不能静默吞成"无源图"空态——统一 404-aware 留痕，防再退化成空 catch。
+        logUnexpectedError("加载源图失败", error_);
       });
     return () => {
       cancelled = true;
@@ -200,11 +202,8 @@ export function DocCodePreview({
       })
       .catch((error_: unknown) => {
         if (!cancelled) setCodeAvailable(false);
-        // 404 = 非代码模式（预期，不显示 toggle）；其它错误是真实失败，
-        // 不能静默吞成"无代码视图"——记录便于排查后端瞬时故障。
-        if (!isNotFoundError(error_)) {
-          console.error("探测代码模式产物失败", error_);
-        }
+        // 404 = 非代码模式（预期，不显示 toggle）；其它真实失败留痕便于排查瞬时故障。
+        logUnexpectedError("探测代码模式产物失败", error_);
       });
     return () => {
       cancelled = true;
@@ -225,8 +224,11 @@ export function DocCodePreview({
       .then((res) => {
         if (!cancelled) setLayout(res);
       })
-      .catch(() => {
+      .catch((error_: unknown) => {
         if (!cancelled) setLayout(undefined);
+        // fetchOptionalLayout 已把 404（无 sidecar）映射为 undefined 走 then，
+        // 落入 catch 的必是真实失败（500/网络/鉴权），留痕不静默失效高亮。
+        logUnexpectedError("加载文档版面 sidecar 失败", error_);
       });
     return () => {
       cancelled = true;
