@@ -68,6 +68,7 @@ class Pipeline:
         pii: PIIConfig | None = None,
         ocr: OCRConfig | None = None,
         code: CodeRestoreConfig | None = None,
+        ppt: PowerPointRestoreConfig | None = None,   # PPT 还原模式（与 code 互斥）
     ) -> list[PipelineResult]: ...
 
     async def process_many(
@@ -80,7 +81,9 @@ class Pipeline:
         pii: PIIConfig | None = None,
         ocr: OCRConfig | None = None,
         code: CodeRestoreConfig | None = None,
+        ppt: PowerPointRestoreConfig | None = None,
         controller: RateController | None = None,
+        overrides: ImageOverrides | None = None,      # 图级覆盖（如按框预裁剪、排除图）
     ) -> PipelineResult: ...
 
     async def shutdown(self) -> None: ...
@@ -110,6 +113,8 @@ class Task:
     llm: LLMConfig | None = None       # 完整快照，None 即用默认
     ocr: OCRConfig | None = None
     pii: PIIConfig | None = None
+    code: CodeRestoreConfig | None = None   # 代码还原模式快照
+    ppt: PowerPointRestoreConfig | None = None  # PPT 还原模式快照（与 code 互斥）
     progress: TaskProgress | None = None
     results: list[PipelineResult] = field(default_factory=list)
     error: str | None = None
@@ -133,6 +138,8 @@ class TaskManager:
         llm: LLMConfig | None = None,
         ocr: OCRConfig | None = None,
         pii: PIIConfig | None = None,
+        code: CodeRestoreConfig | None = None,
+        ppt: PowerPointRestoreConfig | None = None,
     ) -> Task: ...
 
     async def run_task(self, task_id: str) -> None: ...
@@ -297,9 +304,9 @@ LLM 负责在精修时处理段间重叠的去重，`_reassemble()` 只做简单
 
 任务失败时已生成的 `{stem}_OCR/` 目录及各阶段 debug 产物保留在 output_dir 中，便于排查与手动恢复。
 
-### 8.6 API 错误格式（MVP）
+### 8.6 API 错误格式（结构化）
 
-开发阶段返回完整 traceback 方便调试，`Task.error` 字段保存完整错误信息；上线前再收紧为结构化错误。
+`Task.error` 已收敛为「类型名 + 截断 200 字符摘要，不含路径/堆栈」（`task_manager.py`）；完整 traceback 仅在 `config.debug=True` 时落盘到 `{output_dir}/debug/error.txt`，不进 API 响应。API 层业务错误为结构化 `{code, detail, params}`（`api/errors.py`），详见 `docs/zh/backend/api.md` §6。
 
 ## 9. 并发与资源策略
 
@@ -338,8 +345,11 @@ render 流水。实际并发度由底层锁决定：
 - **PII / dedup / reassemble / render**：纯 CPU / IO，完全并行。
 
 因此 subdir 1 进入 LLM 阶段（已释放 `gpu_lock`）时，subdir 2 的 OCR 可立即启动，
-避免"做 LLM 时 GPU 空闲"。任一子目录抛异常即 `asyncio.gather` 整体 fail-fast，
-上层 `TaskManager` 将任务标记 FAILED（与串行语义一致）。
+避免"做 LLM 时 GPU 空闲"。
+
+**部分失败聚合（非 fail-fast）**：`_process_subdirs` 用 `asyncio.gather(..., return_exceptions=True)`——单个叶子目录抛异常**不**中止其余子目录，而是转成 `PipelineResult(error=...)` 占位并记 warning，其余子目录继续跑完（仅 `CancelledError` 例外，重新 raise 以正确响应取消）。上层 `TaskManager` 聚合为**部分失败**：只要有子目录失败，任务终态为 `FAILED`，但 `results` 保留成功子文档供 UI 预览，失败子文档以 `error` 非空、`markdown` 为空的占位形式存在（`_persist_results(status="failed")` 会持久化成功部分）。
+
+> **集成方注意**：`FAILED` 任务的 `results` 可能非空——按重试/清理逻辑处理时须遍历 `results`，对 `error` 非空的失败子文档单独处理，不能假设"失败即无产物"。测试：`tests/pipeline/test_process_tree.py` 断言部分失败语义（bad 子目录 error 非空、good 子目录正常产出）。
 
 > 测试：`tests/pipeline/test_process_tree.py` 覆盖单/多子目录入口与并行分支。
 

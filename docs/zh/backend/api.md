@@ -33,9 +33,14 @@ API 层只依赖 Pipeline 层（调度/任务管理/结果模型），不直接�
 
 | 文件 | 职责 |
 |---|---|
-| `api/app.py` | FastAPI 应用创建、生命周期管理、PipelineScheduler 注入 |
-| `api/routes.py` | REST/WS 路由定义 |
+| `api/app.py` | FastAPI 应用创建、生命周期管理、PipelineScheduler 注入、异常处理器注册 |
+| `api/routes.py` | REST/WS 路由定义（业务路由 + `health_router` 存活探针 + `ws_router` 进度） |
 | `api/schemas.py` | Pydantic 请求/响应模型 |
+| `api/upload.py` | 上传会话路由（`/uploads`）与会话生命周期管理 |
+| `api/auth.py` | 设备令牌鉴权（`require_auth` / `require_auth_ws`、token 配对） |
+| `api/errors.py` | 结构化错误码 `APIErrorCode` + `ApiBusinessError` + 异常处理器（`{code, detail, params}`） |
+| `api/url_guard.py` | 出网 URL 白名单校验（SSRF 防护，#33） |
+| `api/log_redaction.py` | 日志脱敏（避免密钥/token 泄漏到日志） |
 
 ## 3. 对外接口（/api/v1）
 
@@ -57,7 +62,7 @@ def create_app(config: PipelineConfig | None = None) -> FastAPI:
 
 API 层使用 pydantic `BaseModel`（同源：请求侧 `*Request` + 响应侧 `*Response`）。以下按主题分组列出关键 schema；完整字段以 `backend/docrestore/api/schemas.py` 为准。
 
-**请求级配置覆盖**（`CreateTaskRequest` 的三个可选子对象，所有字段均可选，未填写则继承服务启动默认值）：
+**请求级配置覆盖**（`CreateTaskRequest` 的可选子对象 `llm` / `ocr` / `pii` / `code` / `ppt`，所有字段均可选，未填写则继承服务启动默认值）：
 
 ```python
 class LLMConfigRequest(BaseModel):
@@ -67,13 +72,16 @@ class LLMConfigRequest(BaseModel):
     max_chars_per_segment: int | None = None
 
 class OCRConfigRequest(BaseModel):
+    # 安全约束（#32 / #33）：基础设施字段绝不在此暴露。paddle_python /
+    # *_worker_script 可控 = 任意本地二进制执行（RCE）；paddle_server_url /
+    # paddle_server_model_name 可控 = 把页面图 POST 到攻击者/内网地址（SSRF +
+    # 数据外泄）。这些只由服务端配置注入、不接受请求级覆盖；routes 合成时另有
+    # _OCR_SAFE_OVERRIDE_ALLOW allowlist（默认拒绝）做 sink 兜底，非白名单键静默丢弃。
     model: str | None = None               # 如 "paddle-ocr/ppocr-v4" / "deepseek/ocr-2"
     gpu_id: str | None = None              # CUDA_VISIBLE_DEVICES
+    exclude_images: list[str] | None = None  # 任务级排除的输入图（相对 image_dir）
     paddle_pipeline: Literal["basic", "vl"] | None = None
-    paddle_python: str | None = None
     paddle_ocr_timeout: int | None = None
-    paddle_server_url: str | None = None
-    paddle_server_model_name: str | None = None
 
 class CustomSensitiveWord(BaseModel):
     word: str
@@ -107,6 +115,10 @@ class CreateTaskRequest(BaseModel):
     ocr: OCRConfigRequest | None = None
     pii: PIIConfigRequest | None = None
     code: CodeRestoreConfigRequest | None = None
+    ppt: PowerPointRestoreConfigRequest | None = None   # PPT 还原模式（与 code 互斥），见 ppt-mode.md
+    # 正文裁剪框（图名 → 框，原图坐标系）：提供时建任务前按框预裁剪再跑，None=走自动
+    # 检测。字段契约见 doc-content-crop.md。
+    crop_boxes: dict[str, CropBox] | None = None
 
 class ProgressResponse(BaseModel):
     stage: str; current: int; total: int; percent: float; message: str
@@ -292,7 +304,12 @@ class GPUListResponse(BaseModel):
 | `GET` | `/tasks/{id}/files/{file_path:path}` | 读取代码模式 `files/` 下已有源文件文本 |
 | `PUT` | `/tasks/{id}/files/{file_path:path}` | 保存代码模式已有源文件，并同步 `files-index.json` 行数摘要 |
 | `POST` | `/tasks/{id}/code-diagnostics` | 对代码模式源文件草稿做只读实时诊断，不保存文件 |
-| `GET` | `/tasks/{id}/download` | 下载任务结果 zip（含多文档子目录） |
+| `GET` | `/tasks/{id}/download?formats=docx,pdf` | 下载任务结果 zip（含多文档子目录）；可选 `formats` 白名单额外导出 docx/pdf 打进 zip（缺依赖 fail-closed），不带则纯 markdown |
+| `GET` | `/tasks/{id}/quality` | 读取质量报告 `.quality_report.json` |
+| `GET` | `/tasks/{id}/layout` | 文档模式版面叠加数据（前端块高亮/裁剪定位） |
+| `GET` | `/tasks/{id}/code-layout` | 代码模式版面叠加数据 |
+| `GET` | `/tasks/{id}/processed-image` | 获取预处理/矫正后的中间图 |
+| `POST` | `/tasks/{id}/crop-figure` | 对结果内插图按框二次裁剪 |
 | `GET` | `/tasks/{id}/source-images` | 列出任务输入图片文件名 |
 | `GET` | `/tasks/{id}/source-images/{filename:path}` | 获取任务输入源图片文件 |
 | `POST` | `/tasks/{id}/cancel` | 取消运行中的任务 |
@@ -309,6 +326,20 @@ class GPUListResponse(BaseModel):
 | `GET` | `/uploads/{sid}/files/{fid}` | 预览会话内单个文件 |
 | `DELETE` | `/uploads/{sid}/files/{fid}` | 删除会话内单个文件 |
 | `POST` | `/uploads/{sid}/complete` | 完成会话，返回可用于 `image_dir` 的临时目录 |
+| `POST` | `/crop/detect` | 检测输入图的正文裁剪框（供前端预览确认后回传 `crop_boxes`） |
+| `GET` | `/crop/image` | 获取裁剪预览图 |
+| `GET` | `/ocr/status` | OCR 引擎就绪状态 |
+| `POST` | `/ocr/warmup` | 预热 OCR 引擎（首图前加载模型） |
+| `GET` | `/gpus` | 列出可用 GPU |
+| `GET` | `/ner/status` | 本地 NER 后端就绪状态 |
+| `POST` | `/ner/setup` | 一键安装本地 NER 环境（触发 pip / spacy download 子进程，见 pii-local-ner.md） |
+| `GET` | `/ner/setup/status` | 查询 NER 安装进度 |
+| `GET` | `/auth/info` | 鉴权信息（是否需要 token、token 来源）；`include_in_schema=False`、`health_router` 不挂鉴权 |
+| `POST` | `/auth/token` | 配对/写入设备令牌 |
+| `DELETE` | `/auth/token` | 撤销设备令牌 |
+| `GET` | `/healthz` | 存活探针；`include_in_schema=False`、`health_router` 不挂鉴权，供启动脚本/监控探测 |
+
+> 路由分三组：业务路由（`router`，挂 `require_auth` 统一鉴权）、`ws_router`（WS，用 `require_auth_ws`）、`health_router`（`/healthz`、`/auth/info`，不挂鉴权且 `include_in_schema=False`）；上传路由在 `api/upload.py` 的 `upload_router`。完整签名与响应模型以 `routes.py` / `upload.py` 及 OpenAPI（`/docs`）为准。
 
 #### POST /api/v1/tasks — 创建任务
 
@@ -549,33 +580,34 @@ API 层不直接依赖 OCR 层、处理层、LLM 层或输出层。
 - **Zip 组装**：`_build_result_zip_bytes` 在内存中用 `ZIP_DEFLATED` 组装；空 `doc_dir` 走根目录，非空走子目录前缀。
 - **按需引擎预热**：`lifespan` 中创建完 `EngineManager` 后，用 `asyncio.create_task` 后台调用 `engine_manager.ensure()` 预热默认引擎（不阻塞服务可用性，失败仅记 warning）；`/ocr/warmup` 也走同一条路径，但允许调用方覆盖 `model/gpu_id`。`EngineManager` 暴露 `current_gpu / is_ready / is_switching` 三个只读属性供 `/ocr/status` 直接映射。
 
-## 6. 错误响应（MVP）
+## 6. 错误响应（结构化）
 
-MVP 阶段返回较完整错误信息，便于开发调试：
+错误响应已全面结构化（`api/errors.py`），不再暴露内部堆栈：
 
-- 任务失败时，`TaskResponse.error` 可能包含完整 traceback
-- 查询接口（GET `/api/v1/tasks/{task_id}`）在 `failed` 状态下返回 `error`
+- **业务错误（4xx/5xx 响应体）**：`ApiBusinessError` 序列化为 `{code, detail, params}`——`code` 是机器可读的 `APIErrorCode`（`StrEnum`，40+ 错误码，如 `NER_BACKEND_UNAVAILABLE` / `OUTPUT_DIR_REJECTED`），`detail` 是用户友好中文，`params` 携带分支所需上下文（如 `remediable` / `missing_models`）。处理器在 `app.py` 经 `add_exception_handler` 全局注册。**对外集成方应按 `code` 分支处理，而非字符串匹配 `detail`。**
+- **任务失败（`TaskResponse.error`）**：收敛为「类型名 + 截断 200 字符摘要」（`task_manager.py`：`f"{type(exc).__name__}: {str(exc)[:200]}"`），**不含路径/堆栈**。完整 traceback 仅在 `config.debug=True` 时落盘到 `{output_dir}/debug/error.txt` 供排障，不进 API 响应。
 
-示例：
+业务错误响应体示例：
+
+```json
+{
+  "code": "NER_BACKEND_UNAVAILABLE",
+  "detail": "本地 NER 后端未就绪，请先在设置里安装",
+  "params": { "remediable": true, "missing_models": ["zh_core_web_trf"] }
+}
+```
+
+任务失败查询响应示例（GET `/api/v1/tasks/{task_id}`，`failed` 状态）：
 
 ```json
 {
   "task_id": "a1b2c3d4",
   "status": "failed",
-  "progress": {
-    "stage": "ocr",
-    "current": 3,
-    "total": 26,
-    "percent": 11.5,
-    "message": "..."
-  },
-  "error": "Traceback (most recent call last):\n  ..."
+  "progress": { "stage": "ocr", "current": 3, "total": 26, "percent": 11.5, "message": "..." },
+  "error": "OCRTimeoutError: 第 3 张 OCR 超时（300s）"
 }
 ```
-
-上线前应收紧为结构化错误（错误码 + 用户友好消息），避免暴露内部堆栈。
 
 ## 7. 后续迭代
 
 - MCP Server（AI agent 集成，如 Claude Desktop / RAG agent 自主调用）
-- 结构化错误响应（错误码 + 用户友好消息，收紧 traceback 暴露）

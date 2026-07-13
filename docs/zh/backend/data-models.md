@@ -174,13 +174,27 @@ class PipelineResult:
     markdown: str                      # 最终 markdown 内容
     images: list[Region] = field(default_factory=list)
     gaps: list[Gap] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)          # 流程警告信息（截断等）
+    # 结构化软降级警告（#96）：非字符串！是 code+params 对象，前端按 code 本地化渲染。
+    warnings: list[PipelineWarning] = field(default_factory=list)
     redaction_records: list[RedactionRecord] = field(default_factory=list)  # PII 脱敏统计
     doc_title: str = ""                # 文档标题（取首个标题，extract_first_heading）
     doc_dir: str = ""                  # 相对 task.output_dir 的子目录名（单目录为 ""）
+    # 子文档级错误占位：process_tree 某 leaf 失败时非空、markdown 可能为空；空串=成功。
+    error: str = ""
+
+@dataclass
+class PipelineWarning:
+    """软降级/不完整警告（#96）：i18n code + 参数，前端按 code 翻译渲染，后端不硬编码文案。
+
+    向后兼容：DB 里旧任务的纯中文串反序列化为 code="legacy" + params={"text": 原串}。
+    """
+    code: str
+    params: dict[str, str | int] = field(default_factory=dict)  # 值仅 str/int（可 JSON + i18n 插值）
 ```
 
 `process_many()` 返回**单个** `PipelineResult`（一个目录一篇文档）。`process_tree()` 多子目录时每个叶子目录一份、聚合为 `list[PipelineResult]`，各自产物位于 `output_dir/{doc_dir}/` 下。
+
+> **消费方契约（两处易踩坑）**：① `warnings` 是 `PipelineWarning` 对象列表（`{code, params}`），**不是** `list[str]`——直接拼接/字符串匹配会拿到对象；本地化展示按 `code` 翻译、`params` 插值（对外 JSON 形态见 `json-export.md`）。② `error` 字段是 `process_tree` 部分失败语义的关键：`error` 非空、`markdown` 可能为空的失败子文档**不能**当成功文档入库/展示，前端应显示错误文本而非预览。
 
 ### 3.12 TaskProgress
 
@@ -382,7 +396,11 @@ class LLMConfig(BaseModel):
     max_chars_per_segment: int = 8000
     segment_overlap_lines: int = 5
     max_retries: int = 2
-    timeout: int = 600
+    # 基础超时（秒）。默认 60（历史曾 600，改小以快速失败 + litellm 自动重试）。
+    # 实际 timeout 按 input 字符数线性放大后 clamp 到 [60, timeout_max_s]，见 effective_timeout。
+    timeout: int = 60
+    timeout_per_1k_chars_s: float = 3.0   # 每 1000 input 字符额外给的秒数（大段 LLM 本身慢）
+    timeout_max_s: int = 180              # 单次 timeout 上限，防超长 input 把超时放到天上
     enable_final_refine: bool = True
     enable_gap_fill: bool = True
     # 截断检测启发式

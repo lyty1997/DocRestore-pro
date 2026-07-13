@@ -1,5 +1,21 @@
 # 开发进度
 
+## 2026-07-13 - #29 后端设计文档漂移成批更新并验收（8 处）
+
+逐条对照当前实现更新 3 个后端设计文档，消除与实现相反的表述（纯文档，无代码/测试改动）：
+- **api.md（4 处）**：① OCRConfigRequest 删除已因 #32/#33 移除的 `paddle_python`/`paddle_server_url`/
+  `paddle_server_model_name`，补 `exclude_images` + allowlist 安全说明；② CreateTaskRequest 补 `ppt`/
+  `crop_boxes` 两个已实现字段；③ 端点总览补 14 个漏登记端点（healthz/auth/crop/quality/layout/code-layout/
+  processed-image/crop-figure/ner·ocr·gpus）+ `/download?formats=docx,pdf` 参数 + §2 文件清单补 5 个文件；
+  ④ §6 错误响应从"MVP traceback"改为结构化 `{code,detail,params}` + 任务 error 200 字符摘要 + debug/error.txt。
+- **pipeline.md（2 处 + 1 连带）**：⑤ process_tree/process_many 补 `ppt`/`overrides`、Task 补 `code`/`ppt`、
+  create_task 补 `code`/`ppt`；⑥ §9.3 把"fail-fast"纠正为 `return_exceptions=True` 部分失败聚合语义
+  （附集成方注意：FAILED 任务 results 可能非空）；连带修 §8.6 同类"MVP 错误"陈述。
+- **data-models.md（2 处）**：⑦ PipelineResult.warnings 从 `list[str]` 改为结构化 `list[PipelineWarning]`
+  并补 `error` 字段 + 消费方契约；⑧ LLMConfig.timeout 默认 600→60 并补 `timeout_per_1k_chars_s`/`timeout_max_s`
+  线性放大机制。
+- **门禁**：`check_quality.sh` EXIT=0（含 check_docs_links + typos），文档链接与索引完整性通过。
+
 ## 2026-07-13 - #28 质量门禁缺口修复并验收（3 处）
 
 - **#28.1 删除引用未入库数据集的 18 条永久 skip 测试**：15 条依赖从未提交的 `tests/fixtures/age8-probe-basic`
