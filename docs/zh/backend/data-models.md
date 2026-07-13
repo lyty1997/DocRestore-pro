@@ -158,7 +158,8 @@ class RefinedResult:
 @dataclass
 class RedactionRecord:
     """脱敏记录（不含原始 PII 文本）"""
-    kind: str                          # "phone"|"email"|"id_card"|"bank_card"|"person_name"|"org_name"
+    kind: str                          # 正则类："credential"|"id_card"|"email"|"host"|"phone"|"bank_card"|"internal_url"
+                                       # 词表/实体类："custom_word"|"person_name"|"org_name"
     method: str                        # "regex" | "llm"
     placeholder: str                   # 替换占位符
     count: int                         # 替换次数
@@ -442,7 +443,10 @@ class PIIConfig(BaseModel):
     redact_email: bool = True
     redact_id_card: bool = True
     redact_bank_card: bool = True
-    # 实体 PII（LLM 检测）
+    redact_credential: bool = True       # 凭据/token（password=/sk-/ghp_/AKIA/JWT 等）
+    redact_host: bool = True             # user@host 连接目标（scp/ssh/rsync）
+    redact_internal_url: bool = True     # 私有内网 IP / sensitive_url_domains 的 URL
+    # 实体 PII（LLM/本地 NER 检测）
     redact_person_name: bool = True
     redact_org_name: bool = True
     # 占位符
@@ -450,13 +454,21 @@ class PIIConfig(BaseModel):
     email_placeholder: str = "[邮箱]"
     id_card_placeholder: str = "[身份证号]"
     bank_card_placeholder: str = "[银行卡号]"
+    credential_placeholder: str = "[凭据]"
+    host_placeholder: str = "[主机地址]"
+    internal_url_placeholder: str = "[内部链接]"
     person_name_placeholder: str = "[人名]"
     org_name_placeholder: str = "[机构名]"
     # 自定义敏感词（每项可选代号）
     custom_sensitive_words: list[CustomWord] = []
     custom_words_placeholder: str = "[敏感词]"
+    # 内部 URL 敏感域名后缀（如 antfin.com），host 命中即整体脱敏
+    sensitive_url_domains: list[str] = []
     # 安全策略
     block_cloud_on_detect_failure: bool = True
+    # 本地 NER（人名/机构名检测，上云前脱敏）
+    ner_backend: Literal["spacy", "none"] = "spacy"
+    ner_models: list[str] = ["zh_core_web_md", "en_core_web_md"]
 ```
 
 ### 4.8 CodeRestoreConfig
@@ -521,6 +533,9 @@ class PipelineConfig(BaseModel):
     output: OutputConfig = Field(default_factory=OutputConfig)
     pii: PIIConfig = Field(default_factory=PIIConfig)
     code: CodeRestoreConfig = Field(default_factory=CodeRestoreConfig)
+    ppt: PowerPointRestoreConfig = Field(default_factory=PowerPointRestoreConfig)   # PPTX 还原
+    content_crop: ContentCropConfig = Field(default_factory=ContentCropConfig)      # 内容裁剪
+    pdf: PdfRenderConfig = Field(default_factory=PdfRenderConfig)                   # PDF 渲染摄取
     db_path: str = "data/docrestore.db"    # SQLite 持久化路径
     debug: bool = True                     # 落盘中间产物到 output_dir/debug/
     profiling_enable: bool = False         # Pipeline 全流程埋点

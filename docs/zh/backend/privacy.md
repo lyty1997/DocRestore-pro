@@ -26,8 +26,12 @@ PII（Personally Identifiable Information）脱敏层在文档发送到云端 LL
 
 ```
 privacy/
-├── patterns.py    # 结构化 PII 正则（手机/邮箱/身份证/银行卡）
-└── redactor.py    # PIIRedactor + EntityLexicon
+├── guard.py        # PIIGuard —— 统一脱敏闸口（§3/§10 引用的核心；串起正则 + 实体检测）
+├── patterns.py     # 结构化 PII 正则（凭据/主机/内部 URL/手机/邮箱/身份证/银行卡）
+├── redactor.py     # PIIRedactor + EntityLexicon（自定义词表 / 人名 / 机构名替换）
+├── ner.py          # SpacyEntityDetector —— 本地 spaCy NER（人名/机构名，上云前脱敏）
+├── ner_install.py  # 本地 NER 模型一键安装（NERSetupManager 驱动）
+└── markup.py       # 结构跨度识别（代码/数学/链接/标签）——实体脱敏保护区单一真相源
 ```
 
 ## 3. 核心接口

@@ -1,5 +1,15 @@
 # 开发进度
 
+## 2026-07-13 - #30 low 批次清理（24 条）逐条裁决并验收
+
+- **完成内容**：核实 2026-07-11 全量评审 low 汇总的 24 条（4 确认 + 20 未验证线索），逐条取证裁决。
+  - **代码修复 16 条**：start.sh 二次 Ctrl+C 组杀（C1）；PUT results 错误码契约 404/409/400（C2）；App.tsx 取消任务 `.catch`（C3）；TaskManager.shutdown 多轮 drain 收敛 cancel 分支新 spawn 的 task（U1）；paddle_ocr 裁剪整体入线程池 + 关闭 PIL 句柄（U2）；ws_task_progress 并发 receive 感知断连（U3）+ finally 退订收窄告警不静默（U8）；upload 会话级锁消解 input_kind 竞态（U4）；app.py lifespan 启动段 try/except 回滚（U5）；pipeline refine 开关改读请求级 llm 快照（U6）；多处事件循环内同步文件 IO 入线程池（U9）；egress_gate provider=local 仅环回短路、非环回落闸防 PII 绕过（U12）；TaskDetail 结果拉取失败透出错误态（U14）；useTaskRunner startTask ocr 补 exclude_images（U15）；test_pipeline 收窄到 AuthenticationError（U20）。
+  - **文档修复 4 条**：data-models RedactionRecord.kind 枚举 + PIIConfig 缺字段 + PipelineConfig 缺 ppt/content_crop/pdf（C4/U19）；api.md retry 不复用 output_dir（U17）；privacy.md §2 模块结构补 guard/ner/ner_install/markup（U18）。
+  - **记录接受 / 延后 4 条**：stage 临时目录 TTL（U7）、幂等键（U10）、流式下载（U11）、token 明文入 URL（U16）——见 known-issues.md「#30 low 批次中按比例保留的事项」。U13（像素守卫）保留 PIL 默认。
+  - **新增/更新回归**：`test_egress_gate`（+4 U12）、`test_task_manager`（+1 U1 drain）、`test_ws_next_progress`（+3 U3）、`TaskDetailResultsError.test.tsx`（+2 U14）；`test_update_result` 改断言到新错误码（C2）。
+- **验收**：`check_quality.sh` 全绿；CI 两 job 观察转绿；证据贴回 #30 后关闭。
+- **遗留**：U7/U10/U11/U16 属特性级 / 规模化，延后到对应 epic。
+
 ## 2026-07-13 - #22 编辑器公式占位替换跳过代码块（high）修复并验收
 
 - **根因**：`markdownRoundtrip.ts / mathToPlaceholders` 在 `marked.parse` 前对**全文**裸

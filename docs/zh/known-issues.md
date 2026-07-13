@@ -16,6 +16,29 @@ limitations under the License.
 
 # 已知问题
 
+## #30 low 批次中按比例保留的事项（2026-07-13 评估）
+
+清理 #30（24 条 low 汇总）时，绝大多数已修复；下列 5 条经权衡后**记录接受 / 延后**
+（非漏修）——单用户自部署威胁模型下价值低、或修复属特性级改动、或有误伤合法用例的风险。
+提前暴露决策，避免日后当成「已覆盖」误判：
+
+- **服务器 stage 临时目录无 TTL / 删除端点（U7，routes.py `stage_server_source`）**：
+  产物是**符号链接目录**（占用极小，真实文件不复制），docstring 已明示「调用方自行
+  管理生命周期」，靠 `/tmp` 老化回收。新增回收循环会触碰 startup/shutdown 顺序（并发
+  规范敏感），收益不抵风险 → 延后到有真实磁盘压力时再做。
+- **POST /tasks 无幂等键（U10）**：前端已 `disabled={isProcessing}` 防双击；跨请求
+  幂等键属特性级设计（需请求指纹 / 去重存储）→ 延后到独立特性 issue。
+- **下载 zip 全量进内存无流式（U11）**：受上传大小上限约束（图片 50MB / 文档 200MB），
+  单用户场景内存可控；流式化（SpooledTemporaryFile / FileResponse + 后台清理）属规模化
+  优化 → 延后到 SaaS 多租户阶段。
+- **上传无显式像素 / 解压比守卫（U13）**：PIL 默认 `MAX_IMAGE_PIXELS`（DecompressionBomb
+  守卫）仍生效；显式收紧全局阈值有**误伤合法高 DPI 扫描件**的风险，且解压炸弹在单用户
+  威胁模型下是自伤 → 保留 PIL 默认，不加全局硬界。
+- **Bearer token 以 `?token=` 明文入 URL（U16，auth.ts `appendTokenToUrl`）**：
+  `<img>` / 下载 / WS 无法设 Header 是既有取舍；服务端访问日志已由 `log_redaction.py`
+  脱敏 `?token=`。浏览器历史 / 中间代理仍可见——彻底解决需短时签名 URL / Cookie 方案
+  （特性级）→ 延后。**部署提示：token 持有者可信是本项目威胁模型前提。**
+
 ## 编辑器数学公式占位替换污染代码块（#22，已修复 2026-07-13）
 
 现象：

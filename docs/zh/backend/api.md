@@ -500,7 +500,7 @@ doc-2/images/...
 #### POST /api/v1/tasks/{task_id}/cancel | /retry & DELETE /api/v1/tasks/{task_id}
 
 - `cancel`：取消运行中的任务；非运行态返回 409
-- `retry`：将失败任务的 `image_dir / output_dir / config snapshot` 复制为新任务并启动，响应 `task_id` 为新任务 ID
+- `retry`：将失败任务的 `image_dir / config snapshot`（`llm/ocr/pii/code/ppt`）复制为新任务并启动，**不复用原 `output_dir`**（`create_task` 自动生成新的，从头跑；与上表一致，续跑复用 `output_dir` 走 `resume`），响应 `task_id` 为新任务 ID
 - `DELETE`：删除任务记录与产物目录；任务仍在运行时返回 409
 
 #### POST /api/v1/tasks/cleanup — 批量清理终态任务
