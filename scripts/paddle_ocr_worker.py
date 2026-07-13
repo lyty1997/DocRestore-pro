@@ -641,6 +641,9 @@ def main() -> None:
         seq = request.get("seq")
 
         if cmd == "initialize":
+            # 先取出局部量再收窄：request.get(...) 返回 object，两次分开调用
+            # mypy 无法把 isinstance 的收窄传递给 int(...)，绑定同一变量才能收窄。
+            cpu_threads_raw = request.get("cpu_threads", 0)
             _send(worker.handle_initialize(
                 server_url=str(request.get("server_url", "")),
                 server_model_name=str(
@@ -652,8 +655,8 @@ def main() -> None:
                 ),
                 device=str(request.get("device", "")),
                 cpu_threads=(
-                    int(request.get("cpu_threads", 0))
-                    if isinstance(request.get("cpu_threads", 0), (int, float))
+                    int(cpu_threads_raw)
+                    if isinstance(cpu_threads_raw, (int, float))
                     else 0
                 ),
             ), seq=seq)

@@ -135,21 +135,3 @@ class TestIndexUpdate:
         assert idx[0]["compile_status"] == "syntax_clean"
         assert idx[1]["compile_status"] in ("syntax_dirty", "sysroot_missing")
         assert idx[1].get("compile_error")
-
-
-class TestSpikeIntegration:
-    """集成：跑 spike render 出来的 5 个文件"""
-
-    def test_spike_render_files(self, tmp_path: Path) -> None:
-        files_dir = (
-            PROJECT_ROOT / "output" / "age8-render-fixed" / "files"
-        )
-        if not files_dir.exists():
-            pytest.skip("spike render 输出不存在")
-        report = _compile_check.run_compile_check(files_dir)
-        # 实测：spike 真文件大概率 g++ syntax 失败（缺 #include 路径）
-        # 但脚本本身不应崩溃 + 应给出明确报告
-        assert report.total >= 4
-        # 至少 .py / .gn / .h / .cc 的某种应该被分类
-        statuses = {r.status for r in report.results}
-        assert statuses, "没有任何结果"

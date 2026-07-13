@@ -19,7 +19,10 @@ repos:
 
       - id: typos
         name: typos
-        entry: /usr/local/bin/typos/typos
+        # 用 PATH 解析而非机器特定绝对路径（#28）：CI/cargo/brew 都把 typos 装成
+        # PATH 上的单文件，写死 /usr/local/bin/typos/typos（本机解压目录布局）会让
+        # 其他机器 executable not found，逼开发者 --no-verify 绕过整套门禁。
+        entry: typos
         language: system
         files: ^(backend|tests|scripts|frontend|docs)/.*|^(AGENTS\.md|README\.md|README\.en\.md|pyproject\.toml)$
         pass_filenames: true

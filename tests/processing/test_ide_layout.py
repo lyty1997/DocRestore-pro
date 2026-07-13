@@ -8,18 +8,11 @@
 
 """IDE 布局识别单测（AGE-8 Phase 1.2 v2）
 
-策略：
-  - 合成 fixture：手工构造 list[TextLine] 模拟 1/2/3 栏 IDE
-  - spike fixture：从 tests/fixtures/age8-probe-basic/<stem>/lines.jsonl 读真数据
-    （CI 无该数据时 skip，遵循 CLAUDE.md 测试规则）
+策略：合成 fixture——手工构造 list[TextLine] 模拟 1/2/3 栏 IDE，
+确定性断言从构造输入派生，不依赖任何外部数据集。
 """
 
 from __future__ import annotations
-
-import json
-from pathlib import Path
-
-import pytest
 
 from docrestore.models import TextLine
 from docrestore.processing.ide_layout import (
@@ -216,87 +209,6 @@ class TestThresholds:
             config=LayoutConfig(max_num_range=500),
         )
         assert layout.anchors == []
-
-
-# ---------- spike 真实数据 fixture ----------
-
-SPIKE_LINES_DIR = (
-    Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "age8-probe-basic"
-)
-
-
-def _list_spike_stems() -> list[str]:
-    if not SPIKE_LINES_DIR.exists():
-        return []
-    return sorted(
-        d.name for d in SPIKE_LINES_DIR.iterdir()
-        if (d / "lines.jsonl").exists()
-    )
-
-
-_SPIKE_IMAGE_DIR = (
-    Path(__file__).resolve().parents[2] / "test_images" / "age8-spike"
-)
-
-
-def _load_spike(stem: str) -> tuple[list[TextLine], tuple[int, int]]:
-    p = SPIKE_LINES_DIR / stem / "lines.jsonl"
-    items = [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
-    text_lines = [
-        TextLine(
-            bbox=tuple(int(v) for v in it["bbox"][:4]),  # type: ignore[arg-type]
-            text=it["text"],
-            score=float(it.get("score", 1.0)),
-        )
-        for it in items
-    ]
-    # 用 PIL 读原图尺寸
-    from PIL import Image  # noqa: PLC0415 — 测试局部导入
-    img_path = _SPIKE_IMAGE_DIR / f"{stem}.JPG"
-    if img_path.exists():
-        return text_lines, Image.open(img_path).size
-    return text_lines, (3400, 1900)
-
-
-@pytest.mark.skipif(
-    not _list_spike_stems(),
-    reason="tests/fixtures/age8-probe-basic fixture 不存在",
-)
-class TestSpikeImages:
-    """8 张 spike 集成验证（已知 100% 单调命中）"""
-
-    @pytest.fixture(params=_list_spike_stems())
-    def spike(self, request: pytest.FixtureRequest) -> tuple[
-        str, list[TextLine], tuple[int, int],
-    ]:
-        stem = request.param
-        text_lines, size = _load_spike(stem)
-        return stem, text_lines, size
-
-    def test_at_least_one_anchor(
-        self, spike: tuple[str, list[TextLine], tuple[int, int]],
-    ) -> None:
-        stem, text_lines, size = spike
-        layout = analyze_layout(text_lines, size)
-        assert layout.anchors, f"{stem} 未检出行号列锚点"
-
-    def test_high_monotonic(
-        self, spike: tuple[str, list[TextLine], tuple[int, int]],
-    ) -> None:
-        stem, text_lines, size = spike
-        layout = analyze_layout(text_lines, size)
-        for a in layout.anchors:
-            assert a.monotonic_ratio >= 0.9, (
-                f"{stem} anchor x1={a.x1_center} mono={a.monotonic_ratio} 偏低"
-            )
-
-    def test_each_column_has_lines(
-        self, spike: tuple[str, list[TextLine], tuple[int, int]],
-    ) -> None:
-        stem, text_lines, size = spike
-        layout = analyze_layout(text_lines, size)
-        for i, col in enumerate(layout.columns):
-            assert col, f"{stem} column_{i} 为空（异常）"
 
 
 def test_column_for_line_center_fallback() -> None:

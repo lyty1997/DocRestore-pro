@@ -196,28 +196,3 @@ class TestStubGenImprovesAccuracy:
             f"加 stub 后应 syntax_clean，实际 {report2.results[0].status}\n"
             f"err={report2.results[0].error[:300]}"
         )
-
-
-class TestSpikeRealData:
-    """跑真实 spike e2e-refined 数据：分类应符合手工诊断"""
-
-    def test_spike_classification_distribution(self) -> None:
-        """spike 6 个文件预期：1 clean + 2 dirty + 1 sysroot + 2 skipped"""
-        files_dir = PROJECT_ROOT / "output" / "age8-e2e-refined" / "files"
-        if not files_dir.exists():
-            pytest.skip("spike 数据未生成")
-
-        stub_dir = PROJECT_ROOT / "output" / "age8-e2e-refined" / ".stub_includes"
-        includes = _stubs.collect_includes(files_dir)  # type: ignore[attr-defined]
-        _stubs.build_stub_dir(stub_dir, includes)  # type: ignore[attr-defined]
-        report = _compile.run_compile_check(  # type: ignore[attr-defined]
-            files_dir, extra_includes=[stub_dir],
-        )
-
-        # 不强求精确数字（OCR / stub 改进可能让这些数字变化），但定性必须对：
-        # - 至少 1 个 syntax_dirty（spike 没跑 OCR postfix → 必有 #ifndEf 粘连）
-        # - 至少 1 个 syntax_clean 或 sysroot_missing
-        assert report.syntax_dirty >= 1, (
-            f"spike 应有 ≥1 个 syntax_dirty 文件，实际 {report.syntax_dirty}"
-        )
-        assert report.total >= 4

@@ -40,7 +40,10 @@ require_tool() {
 }
 
 if require_tool mypy; then
-  run_required mypy --strict
+  # 显式传 backend tests scripts（#28）：默认 packages=["docrestore"] 只查 backend，
+  # tests/ 与 scripts/ 不在 CI 类型检查范围，与 pre-commit 逐文件覆盖 backend|tests|scripts
+  # 漂移——--no-verify / 网页编辑可让 tests/scripts 的类型错误绿灯入库。此处对齐两套门禁。
+  run_required mypy --strict backend tests scripts
 fi
 
 if require_tool ruff; then
