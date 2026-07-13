@@ -207,6 +207,37 @@ def _split_leading_comment(text: str) -> tuple[str, str]:
     return header, body
 
 
+def _split_overlap_head(
+    text: str, overlap_lines: int,
+) -> tuple[str, str]:
+    """按行数切开段首 backward overlap 与正文（#19）。
+
+    ``StreamSegmentExtractor`` 把上一段末 N 行前置拼进本段文本，供 LLM 精修时
+    去重。非 LLM 路径（refiner=None / 精修回退 / 熔断 / PII block_cloud）不会去重，
+    直接 ``_reassemble`` join 会让每个段边界重复这 N 行。此函数按 ``overlap_lines``
+    行数把段首 overlap 与正文切开：正文部分用于拼接（已剥除重复），overlap 部分
+    作为 ``overlap_before`` 定位串告知 LLM。
+
+    - overlap 组合恒为「N 行 overlap + 换行 + 正文」，故按前 N 个换行切分即可，
+      不依赖 overlap 内容匹配（对脱敏后文本也稳定：脱敏不增删换行）。
+    - ``overlap_lines <= 0``：无 overlap，返回 ``("", text)``。
+    - 段整体不足 N 行（退化：本段几乎全是 overlap）：整段视作 overlap、正文空，
+      避免把正文误判成 overlap 漏切。
+
+    返回 ``(overlap_head, body)``，``overlap_head`` 不含末尾换行。
+    """
+    if overlap_lines <= 0:
+        return "", text
+    idx = 0
+    for _ in range(overlap_lines):
+        nl = text.find("\n", idx)
+        if nl == -1:
+            # 不足 N 行：整段都是 overlap，无正文
+            return text, ""
+        idx = nl + 1
+    return text[:idx].rstrip("\n"), text[idx:]
+
+
 def _pick_cut_points(
     marker_starts: list[int],
     target_positions: list[int],
@@ -2672,6 +2703,7 @@ class Pipeline:
             remaining, _ = extractor.extract_remaining(
                 md, segmented_offset,
             )
+            tail_overlap_n = extractor.last_overlap_lines
             if remaining.strip():
                 t0 = time.perf_counter()
                 with profiler.stage(
@@ -2681,6 +2713,7 @@ class Pipeline:
                         await self._refine_segment_with_cache(
                             refiner, remaining, segment_index, 0,
                             cache, llm_cfg, quality,
+                            overlap_lines=tail_overlap_n,
                             guard=guard,
                             entity_lexicon=entity_lexicon,
                         )
@@ -2762,6 +2795,9 @@ class Pipeline:
                 )
                 break
             seg_text, new_offset = seg
+            # 立即捕获本段段首 overlap 行数（下一次 try_extract 会覆盖），
+            # 供 _refine_segment_with_cache 在非 LLM 路径剥除、LLM 路径告知模型（#19）
+            overlap_n = extractor.last_overlap_lines
             logger.info(
                 "refine 开始: seg_index=%d chars=%d",
                 segment_index, len(seg_text),
@@ -2775,6 +2811,7 @@ class Pipeline:
                     await self._refine_segment_with_cache(
                         refiner, seg_text, segment_index, 0,
                         cache, llm_cfg, quality,
+                        overlap_lines=overlap_n,
                         guard=guard, entity_lexicon=entity_lexicon,
                     )
                 )
@@ -3082,6 +3119,7 @@ class Pipeline:
         llm_cfg: LLMConfig,
         quality: QualityReport | None = None,
         *,
+        overlap_lines: int = 0,
         slide_mode: bool = False,
         guard: PIIGuard | None = None,
         entity_lexicon: EntityLexicon | None = None,
@@ -3106,9 +3144,19 @@ class Pipeline:
         `guard` + `entity_lexicon` 非空时，先把人名/机构名替换在送云端精修前
         （缓存键也用脱敏后文本，resume 一致）；`entity_lexicon=None`（早窗口/未开
         脱敏/检测失败）则跳过——结构化 PII 已由 producer 入队前正则脱敏。
+
+        `overlap_lines` 为 `StreamSegmentExtractor` 组合进段首的 backward overlap
+        行数（#19）：非 LLM 路径（refiner=None / 精修回退 / 熔断 / PII block_cloud）
+        返回时按行数剥除段首 overlap，避免 `_reassemble` join 后段边界重复；LLM
+        路径把段首 overlap 作为 `overlap_before` 定位串告知模型去重。默认 0（PPT
+        按页等非流式调用无 overlap）。
         """
         if guard is not None and entity_lexicon is not None:
             text = guard.redact_for_cloud(text, entity_lexicon)
+        # 段首 backward overlap（#19）：在 redact 之后按行数切开（redact 不增删换行，
+        # 行数稳定）。body=剥除段首 overlap 的正文，overlap_head=供 LLM 去重的定位串。
+        # 缓存键仍用完整 text（含 overlap），resume 命中行为不变。
+        overlap_head, body = _split_overlap_head(text, overlap_lines)
         if cache.enabled:
             cached = cache.get_segment(
                 model=llm_cfg.model,
@@ -3124,11 +3172,12 @@ class Pipeline:
                 return cached, False
 
         if refiner is None:
-            return RefinedResult(markdown=text), False
+            # 非 LLM 路径不去重 → 返回剥除段首 overlap 的正文，避免段边界重复。
+            return RefinedResult(markdown=body), False
         ctx = RefineContext(
             segment_index=index + 1,
             total_segments=total,
-            overlap_before="",
+            overlap_before=overlap_head,
             overlap_after="",
             is_slide=slide_mode,
         )
@@ -3146,11 +3195,12 @@ class Pipeline:
                     segment_index=index + 1,
                     truncated=False,
                     fallback_to_raw=True,
-                    output_markdown=text,
+                    output_markdown=body,
                 )
             # used_refiner=False：精修失败/熔断回退原文，未拿到真实模型输出，
             # 不能以"失败的极短耗时"喂 RateController 污染吞吐桶（#45）。
-            return RefinedResult(markdown=text), False
+            # 返回剥除段首 overlap 的正文，避免段边界重复（#19）。
+            return RefinedResult(markdown=body), False
 
         # A-2 信号 2：截断 → 递归二分重试，仍截断回退到原文。
         # 关键防护：流式 pipeline 历史 bug，截断后 LLM 输出会直接吞掉
