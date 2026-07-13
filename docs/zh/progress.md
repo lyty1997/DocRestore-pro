@@ -1,5 +1,22 @@
 # 开发进度
 
+## 2026-07-13 - #23/#24 门禁缺口修复并验收（前端 vitest 上门禁 + OCR skip 可见性）
+
+- **#23 前端 vitest 纳入门禁**：`frontend/tests` 36 文件 287 用例此前无 `test` 脚本、从未被任何
+  自动门禁执行。`package.json` 增 `test`(vitest run)；`check_quality.sh` 前端环节 + CI quality job
+  纳入 `npm run test`；`.pre-commit-config.yaml` 增 `frontend-vitest` hook；CLAUDE.md/AGENTS.md 门禁
+  链路同步。现存 287 用例全绿，无需先修。CI quality job 日志已见 vitest 全量执行且通过。commit `6476568`。
+- **#24 require_ocr_data 永久 skip 可见性**：19 条依赖 `require_ocr_data` 的测试（WS 契约/路径穿越
+  安全断言/pipeline e2e/routes/integration）在无 GPU 门禁环境永久 skip，被"47 skipped"掩盖成绿灯错觉。
+  取向：真跑需把 `_OCR` fixture 绑定当前数据集 stem（违反"禁止写死数据集标识符"红线）或自带独立
+  fixture 数据集（需用户确认），故落 acceptance 第二支——`tests/conftest.py` 统一 skip 理由为常量
+  `OCR_DATA_SKIP_REASON`，新增 session 钩子在终端摘要醒目呈现该类 skip 数量+理由+逐条 nodeid，并对
+  数量设默认基线 `OCR_SKIP_BASELINE=19`（`DOCRESTORE_OCR_SKIP_MAX` 可覆盖）硬告警：>基线即判 session
+  失败，防零覆盖面无声扩大。回归 `tests/test_ocr_skip_guard.py` 7 条 + 守卫三态实证。fixture 数据集
+  取向留用户决策。
+- **门禁**：`check_quality.sh` EXIT=0（含 vitest 全量 + OCR skip 横幅"19/19 基线内"），pytest
+  1771 passed / 47 skipped。
+
 ## 2026-07-13 - #19 流式分段 overlap 段边界重复修复并验收
 
 - **问题**：`StreamSegmentExtractor` 把上一段末 5 行前置拼进本段（供 LLM 去重），但非 LLM 路径

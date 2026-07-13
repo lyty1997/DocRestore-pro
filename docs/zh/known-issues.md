@@ -1271,3 +1271,26 @@ PYTHONPATH=backend /home/lyty/work/ai/env/anaconda3/envs/docrestore/bin/python -
 - `_refine_segment_with_cache` 新增 `overlap_lines` 参数：refiner=None / 精修异常回退时返回**剥除段首 overlap 的正文**，消除段边界重复；LLM 路径把段首 overlap 作为 `overlap_before` 定位串传入 `RefineContext` 告知模型去重（系统提示 prompts.py:101-103 早已支持该字段）。overlap 在 redact **之后**按行数切分——PII 与 overlap_before 一致脱敏无泄漏；缓存键仍用完整 text（含 overlap），resume 命中行为不变。流式循环 / 尾段两处调用点在提取后立即捕获 `last_overlap_lines` 传入（下一次提取会覆盖）。
 - 伴生 RateController 冷启动（enable_refine=False 时 L* 停在 1500、段更密）：修复后段边界不再重复，"段更密"变无害，故未改 warmup，留后续可选优化。
 - 回归：`tests/pipeline/test_stream_overlap_dedup.py`（13 条）——`_split_overlap_head` 边界 + refiner=None/异常回退剥除 + LLM 路径 overlap_before + 端到端真实 `StreamSegmentExtractor`+refiner=None 多段文档 reassemble 后内容行多重集 == 输入（断言从输入派生），对照旧行为断言逐行重复证明修复承载。前后对照（60 行唯一内容、target=800、overlap=5）：旧 75 行 (重复 15) → 新 60 行 (重复 0)。
+
+## 前端 vitest 测试从未被任何质量门禁执行（#23，已修复 2026-07-13）
+
+现象：
+- `frontend/package.json` 无 `test` 脚本；`check_quality.sh` 前端只跑 typecheck+lint；CI quality job 只调 check_quality.sh；pre-commit 仅 frontend-tsc/frontend-eslint。→ `frontend/tests/` 36 个 vitest 文件（287 用例）从未被自动门禁执行，类型正确的行为回归可全绿合入（曾真实发生：CodeViewer.test.tsx 因 DOM 结构变更失败，全靠手动 `npx vitest run` 才拦住）。
+
+处理策略：
+- `frontend/package.json` scripts 增 `"test": "vitest run"`。
+- `scripts/check_quality.sh` 前端环节在 typecheck+lint 后增 `npm --prefix frontend run test`（CI quality job 只调该脚本，经此自动覆盖）。
+- `.pre-commit-config.yaml` 新增 `frontend-vitest` local hook（`files: ^frontend/.*\.(ts|tsx|js|jsx)$`，前端源/测试变更触发全量 vitest）。
+- CLAUDE.md/AGENTS.md 门禁链路描述同步补 vitest。现存 287 用例全绿，无需先修。
+- 连带自然修正：deployment.md 教用户 `cd frontend && npm test` 此前必报 Missing script，现有效。
+
+## require_ocr_data 依赖测试在无 GPU 门禁环境永久 skip、零回归保护（#24，已修复 2026-07-13）
+
+现象：
+- 19 条依赖 `require_ocr_data` 的测试（WS 进度契约 3 / result_delivery 含 assets 路径穿越安全断言 2 / routes 4 / pipeline e2e 7 / integration 3）在无 GPU、且未入库 `_OCR` fixture 的门禁环境永久 skip（`ocr_data_dir` 恒 None）。裸 pytest 只汇总"47 skipped"，安全/契约/e2e 断言零执行却被 CI 全绿掩盖，产生虚假安全感。
+
+处理策略：
+- 取向：真跑这 19 条需把 `_OCR` fixture 绑定当前 `./test_images` 的 stem（违反红线"禁止写死数据集标识符"）或自带独立 fixture 数据集（较大改造，issue 明确"需用户确认取向"），故落 acceptance 第二支"醒目呈现 skip 原因与数量 + 数量告警"，fixture 数据集取向留用户决策。
+- `tests/conftest.py` 统一 skip 理由为常量 `OCR_DATA_SKIP_REASON`（单一真相源，避免统计钩子字符串漂移）；新增 session 钩子：`pytest_runtest_logreport` 去重收集该类 skip、`pytest_terminal_summary` 打醒目红色横幅（数量+理由+逐条 nodeid+"CI 全绿不代表这些路径已验证"）、`pytest_sessionfinish` 在数量 > 基线时判 session 失败。
+- 数量告警默认启用：`OCR_SKIP_BASELINE=19`（当前门禁基线），`DOCRESTORE_OCR_SKIP_MAX` 可覆盖、非法回退基线；GPU 环境真跑 count=0 不触发。新增缺 fixture 用例使 count>19 → 本地与 CI 同时转红，迫使补 fixture 或显式上调基线（可见确认），防零覆盖面无声扩大。
+- 回归：`tests/test_ocr_skip_guard.py`（7 条：上限解析 env 覆盖/非法回退/基线正整数 + skip 理由三元组提取）+ 守卫三态实证（无 env→19/19 exit0、=19→exit0、=18→exit1）。
