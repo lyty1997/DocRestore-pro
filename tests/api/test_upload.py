@@ -399,6 +399,10 @@ class TestCleanupExpiredSessions:
             created_at=datetime.now() - timedelta(
                 seconds=_SESSION_TTL_SECONDS + 10,
             ),
+            # 过期判定改按 last_activity（#26）：把最近活动也设到 TTL 之外才算过期
+            last_activity=datetime.now() - timedelta(
+                seconds=_SESSION_TTL_SECONDS + 10,
+            ),
         )
 
         await cleanup_expired_sessions()  # provider=None，退回纯 TTL
@@ -432,6 +436,10 @@ class TestCleanupExpiredSessions:
             session_id=sid,
             upload_dir=upload_dir,
             created_at=datetime.now() - timedelta(
+                seconds=_SESSION_TTL_SECONDS + 10,
+            ),
+            # 过期判定改按 last_activity（#26）：把最近活动也设到 TTL 之外才算过期
+            last_activity=datetime.now() - timedelta(
                 seconds=_SESSION_TTL_SECONDS + 10,
             ),
         )
@@ -471,6 +479,10 @@ class TestCleanupExpiredSessions:
             session_id=sid,
             upload_dir=upload_dir,
             created_at=datetime.now() - timedelta(
+                seconds=_SESSION_TTL_SECONDS + 10,
+            ),
+            # 过期判定改按 last_activity（#26）：把最近活动也设到 TTL 之外才算过期
+            last_activity=datetime.now() - timedelta(
                 seconds=_SESSION_TTL_SECONDS + 10,
             ),
         )
@@ -523,3 +535,124 @@ class TestCleanupExpiredSessions:
             shutil.rmtree(ref_dir, ignore_errors=True)
             shutil.rmtree(orphan_dir, ignore_errors=True)
             _sessions.clear()
+
+
+class TestUploadLifecycleGuards26:
+    """#26.2 回归：过期判定按 last_activity + 进行中会话（active_uploads>0）豁免。
+
+    修复前 cleanup 按 created_at 判定，分批/慢速上传超 1h 就被 rmtree；且写盘
+    与清理并发无互斥，会留下孤儿文件 + 事后 404。修复后：只清 active_uploads==0
+    且 last_activity 超 TTL 的会话，杜绝上述两类误删。
+    """
+
+    @pytest.mark.asyncio
+    async def test_recent_activity_preserved_despite_old_created_at(
+        self,
+    ) -> None:
+        """created_at 早已超 TTL、但 last_activity 仍新：判定按活动时间，不清。"""
+        import shutil
+        import tempfile
+        from datetime import datetime, timedelta
+        from pathlib import Path
+
+        from docrestore.api.upload import (
+            UploadSession,
+            _SESSION_TTL_SECONDS,
+            cleanup_expired_sessions,
+        )
+
+        sid = "upl_slow_batch"
+        upload_dir = Path(tempfile.mkdtemp(prefix="docrestore_test_"))
+        (upload_dir / "a.jpg").write_bytes(b"x")
+        _sessions[sid] = UploadSession(
+            session_id=sid,
+            upload_dir=upload_dir,
+            # 会话创建于很久以前（分批上传拖过 1h），但最近仍在活动
+            created_at=datetime.now() - timedelta(
+                seconds=_SESSION_TTL_SECONDS + 300,
+            ),
+            last_activity=datetime.now(),
+        )
+
+        try:
+            await cleanup_expired_sessions()
+
+            assert sid in _sessions, (
+                "last_activity 仍新的慢速上传会话不应按 created_at 被误删"
+            )
+            assert upload_dir.exists()  # noqa: ASYNC240
+        finally:
+            _sessions.pop(sid, None)
+            shutil.rmtree(upload_dir, ignore_errors=True)
+
+    @pytest.mark.asyncio
+    async def test_in_flight_upload_skips_cleanup(self) -> None:
+        """active_uploads>0（正在写盘）即便 last_activity 超 TTL 也跳过，防孤儿文件。"""
+        import shutil
+        import tempfile
+        from datetime import datetime, timedelta
+        from pathlib import Path
+
+        from docrestore.api.upload import (
+            UploadSession,
+            _SESSION_TTL_SECONDS,
+            cleanup_expired_sessions,
+        )
+
+        sid = "upl_in_flight"
+        upload_dir = Path(tempfile.mkdtemp(prefix="docrestore_test_"))
+        (upload_dir / "a.jpg").write_bytes(b"x")
+        _sessions[sid] = UploadSession(
+            session_id=sid,
+            upload_dir=upload_dir,
+            created_at=datetime.now() - timedelta(
+                seconds=_SESSION_TTL_SECONDS + 10,
+            ),
+            last_activity=datetime.now() - timedelta(
+                seconds=_SESSION_TTL_SECONDS + 10,
+            ),
+            active_uploads=1,  # 有请求正在写盘
+        )
+
+        try:
+            await cleanup_expired_sessions()
+
+            assert sid in _sessions, (
+                "active_uploads>0 的会话不应被清理（否则 rmtree 与写盘并发）"
+            )
+            assert upload_dir.exists()  # noqa: ASYNC240
+        finally:
+            _sessions.pop(sid, None)
+            shutil.rmtree(upload_dir, ignore_errors=True)
+
+    @pytest.mark.asyncio
+    async def test_idle_expired_by_last_activity_is_cleaned(self) -> None:
+        """active_uploads==0 且 last_activity 超 TTL：正常清理（不误留）。"""
+        import tempfile
+        from datetime import datetime, timedelta
+        from pathlib import Path
+
+        from docrestore.api.upload import (
+            UploadSession,
+            _SESSION_TTL_SECONDS,
+            cleanup_expired_sessions,
+        )
+
+        sid = "upl_idle_expired"
+        upload_dir = Path(tempfile.mkdtemp(prefix="docrestore_test_"))
+        (upload_dir / "a.jpg").write_bytes(b"x")
+        _sessions[sid] = UploadSession(
+            session_id=sid,
+            upload_dir=upload_dir,
+            # created_at 反而较新，验证判定只看 last_activity
+            created_at=datetime.now(),
+            last_activity=datetime.now() - timedelta(
+                seconds=_SESSION_TTL_SECONDS + 10,
+            ),
+            active_uploads=0,
+        )
+
+        await cleanup_expired_sessions()
+
+        assert sid not in _sessions
+        assert not upload_dir.exists()  # noqa: ASYNC240

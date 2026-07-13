@@ -94,6 +94,32 @@ const POLL_INTERVAL = 1000;
 /** WS 连接超时（ms） */
 const WS_CONNECT_TIMEOUT = 5000;
 
+/**
+ * per-connection 存活判定：某 WS 事件（open/message/close）来自 `eventWs`，
+ * 只有在①组件未卸载 且 ②`currentWs` 仍指向本连接时才应处理。cleanup/reset 或
+ * 新连接把 wsRef 换走后，旧连接的事件一律作废，避免污染已重置/已切换的任务状态。
+ * 不能只靠组件级 isMounted（仅卸载时 false），否则旧连接会污染新任务界面（#26）。
+ */
+export function isConnectionLive(
+  isMounted: boolean,
+  currentWs: WebSocket | undefined,
+  eventWs: WebSocket,
+): boolean {
+  return isMounted && currentWs === eventWs;
+}
+
+/**
+ * close 后 REST 终态确认的存活判定：close handler 已把 wsRef 清成 undefined；
+ * 确认期间若组件卸载、或新任务已 connectWs 让 wsRef 重新赋值（!== undefined），
+ * 则放弃，不用旧任务终态覆盖新任务界面（#26）。
+ */
+export function isPostCloseConfirmLive(
+  isMounted: boolean,
+  currentWs: WebSocket | undefined,
+): boolean {
+  return isMounted && currentWs === undefined;
+}
+
 export function useTaskRunner(): UseTaskRunnerReturn {
   const [taskId, setTaskId] = useState<string | undefined>();
   const [status, setStatus] = useState<TaskStatus>("idle");
@@ -276,7 +302,8 @@ export function useTaskRunner(): UseTaskRunnerReturn {
       }, WS_CONNECT_TIMEOUT);
 
       ws.addEventListener("open", () => {
-        if (!isMountedRef.current) return;
+        // per-connection 守卫：cleanup/reset 或新连接已把 wsRef 换走 → 本连接作废。
+        if (!isConnectionLive(isMountedRef.current, wsRef.current, ws)) return;
         if (wsTimeoutRef.current !== undefined) {
           clearTimeout(wsTimeoutRef.current);
           wsTimeoutRef.current = undefined;
@@ -285,7 +312,8 @@ export function useTaskRunner(): UseTaskRunnerReturn {
       });
 
       ws.addEventListener("message", (event: MessageEvent<unknown>) => {
-        if (!isMountedRef.current) return;
+        // per-connection 守卫：旧连接的进度帧不得 setProgresses 污染新任务界面（#26）
+        if (!isConnectionLive(isMountedRef.current, wsRef.current, ws)) return;
         try {
           const data: unknown =
             typeof event.data === "string"
@@ -306,7 +334,10 @@ export function useTaskRunner(): UseTaskRunnerReturn {
       });
 
       ws.addEventListener("close", () => {
-        if (!isMountedRef.current) return;
+        // per-connection 守卫（见 open/message）：reset/cleanup 已清 wsRef 或新连接
+        // 接管 → 本 close 属于旧连接，直接忽略；否则取消任务 reset 回 idle 后旧 WS 的
+        // close 会跑 REST 确认，把 UI 拉回"处理失败"弹框（#26）。
+        if (!isConnectionLive(isMountedRef.current, wsRef.current, ws)) return;
         setWsState("closed");
         wsRef.current = undefined;
 
@@ -314,7 +345,11 @@ export function useTaskRunner(): UseTaskRunnerReturn {
         void (async () => {
           try {
             const resp = await getTask(tid);
-            if (!isMountedRef.current) return;
+            // 确认期间组件卸载、或新任务已 connectWs 接管（wsRef 重新赋值）→ 放弃，
+            // 不用旧任务终态/结果覆盖新任务界面（#26）。
+            if (!isPostCloseConfirmLive(isMountedRef.current, wsRef.current)) {
+              return;
+            }
 
             switch (resp.status) {
               case "completed": {

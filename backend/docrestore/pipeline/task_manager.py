@@ -53,6 +53,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: task_id 生成碰撞重试上限（#26）：8 位 hex 熵有限，命中现有任务即重生成，
+#: 连续超过该次数才退到 12 位 id 兜底，绝不无声覆盖旧任务。
+_MAX_TASK_ID_ATTEMPTS = 8
+
 
 class TaskStatus(Enum):
     """任务状态"""
@@ -286,6 +290,29 @@ class TaskManager:
         """
         return len(self._subscribers.get(task_id, set()))
 
+    def _generate_task_id(self) -> str:
+        """生成不与现有任务碰撞的 task_id（#26）。
+
+        原实现 ``uuid.uuid4().hex[:8]`` 仅 32 位熵，长期部署累积任务后碰撞不可忽略
+        （约 1 万任务 ≈1%）：碰撞时 ``self._tasks[id]=task`` 无声覆盖旧任务内存态，DB
+        主键冲突又让新任务的 update/complete 写到旧任务行上，双向串档且无信号。
+
+        ``self._tasks`` 启动时由 ``load_persisted_tasks`` 水合全部 DB 历史任务，故它即
+        碰撞池——候选命中即重生成。连续多次碰撞（几乎不可能）则退到 12 位 id 兜底，
+        绝不无声覆盖。
+        """
+        for _ in range(_MAX_TASK_ID_ATTEMPTS):
+            candidate = uuid.uuid4().hex[:8]
+            if candidate not in self._tasks:
+                return candidate
+            logger.warning("task_id 碰撞，重新生成: %s", candidate)
+        fallback = uuid.uuid4().hex[:12]
+        logger.error(
+            "task_id 连续碰撞 %d 次，改用 12 位 id 兜底: %s",
+            _MAX_TASK_ID_ATTEMPTS, fallback,
+        )
+        return fallback
+
     def create_task(
         self,
         image_dir: str,
@@ -297,7 +324,7 @@ class TaskManager:
         ppt: PowerPointRestoreConfig | None = None,
     ) -> Task:
         """创建任务，状态为 PENDING。同步返回，DB 写入由后台完成。"""
-        task_id = uuid.uuid4().hex[:8]
+        task_id = self._generate_task_id()
         if output_dir is None:
             output_dir = str(Path(tempfile.gettempdir()) / f"docrestore_{task_id}")
         task = Task(

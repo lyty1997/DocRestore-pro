@@ -89,6 +89,12 @@ class UploadSession:
     file_count: int = 0
     total_bytes: int = 0
     created_at: datetime = field(default_factory=datetime.now)
+    #: 最近活动时间（上传 / 完成时刷新）。过期清理按它而非 created_at 判定，避免
+    #: 分批 / 慢速上传超 1h 时把仍在用的会话误删（#26）。
+    last_activity: datetime = field(default_factory=datetime.now)
+    #: 进行中的 upload_files 请求数（活跃计数）。>0 时清理跳过该会话，杜绝
+    #: rmtree 与写盘并发导致孤儿文件 + 事后 404（#26）。
+    active_uploads: int = 0
     completed: bool = False
     files: dict[str, UploadedFileRecord] = field(default_factory=dict)
 
@@ -296,69 +302,78 @@ async def upload_files(
             "会话已完成，不可继续上传",
         )
 
-    uploaded: list[str] = []
-    failed: list[str] = []
-    # 图片 / PDF / PPTX 三类互斥：首个文件确立会话类型，后续异类进 failed
-    session_kind = _session_input_kind(session)
-    # 已占用的 relative_path 集合（跨请求：已保存文件；批内：本轮已写成功文件），
-    # 供 #21 同名冲突消解。上传循环串行，成功一份即登记，下一份据此避让。
-    used_relpaths: set[str] = {
-        record.relative_path for record in session.files.values()
-    }
+    # 标记进行中 + 刷新最近活动：清理循环据此跳过本会话、并按活动时间而非
+    # created_at 判定过期，杜绝 rmtree 与写盘并发 / 慢速上传超 1h 被误删（#26）。
+    session.active_uploads += 1
+    session.last_activity = datetime.now()
+    try:
+        uploaded: list[str] = []
+        failed: list[str] = []
+        # 图片 / PDF / PPTX 三类互斥：首个文件确立会话类型，后续异类进 failed
+        session_kind = _session_input_kind(session)
+        # 已占用的 relative_path 集合（跨请求：已保存文件；批内：本轮已写成功文件），
+        # 供 #21 同名冲突消解。上传循环串行，成功一份即登记，下一份据此避让。
+        used_relpaths: set[str] = {
+            record.relative_path for record in session.files.values()
+        }
 
-    for idx, file in enumerate(files):
-        filename = file.filename or "unnamed"
+        for idx, file in enumerate(files):
+            filename = file.filename or "unnamed"
 
-        # 校验扩展名
-        ext = _validate_extension(filename)
-        if ext is None:
-            failed.append(filename)
-            continue
+            # 校验扩展名
+            ext = _validate_extension(filename)
+            if ext is None:
+                failed.append(filename)
+                continue
 
-        kind = _input_kind(ext)
-        if session_kind is None:
-            session_kind = kind
-        elif kind != session_kind:
-            failed.append(filename)  # 混合输入拒绝（全图片 xor 全 PDF）
-            continue
+            kind = _input_kind(ext)
+            if session_kind is None:
+                session_kind = kind
+            elif kind != session_kind:
+                failed.append(filename)  # 混合输入拒绝（全图片 xor 全 PDF）
+                continue
 
-        max_bytes = (
-            _MAX_FILE_SIZE_MB if kind == _IMAGE_KIND else _MAX_DOC_SIZE_MB
-        ) * 1024 * 1024
-        _resolved, relative_path = _resolve_upload_target(
-            session, filename, paths, idx,
-        )
-        # #21 同名冲突消解：避免第二个同名文件截断覆盖第一个却仍谎报成功
-        relative_path = _dedupe_relpath(relative_path, used_relpaths)
-        target = session.upload_dir / relative_path
-        target.parent.mkdir(parents=True, exist_ok=True)  # noqa: ASYNC240
-
-        result = await _save_uploaded_file(
-            file, target, filename, max_bytes=max_bytes,
-        )
-        if result is None:
-            failed.append(filename)
-        else:
-            # 登记已占用名，供批内后续同名文件避让（循环串行，成功即生效）
-            used_relpaths.add(relative_path)
-            session.file_count += 1
-            session.total_bytes += result
-            relative = str(target.relative_to(session.upload_dir))
-            file_id = f"upf_{uuid.uuid4().hex[:12]}"
-            session.files[file_id] = UploadedFileRecord(
-                file_id=file_id,
-                filename=target.name,
-                relative_path=relative_path,
-                size_bytes=result,
+            max_bytes = (
+                _MAX_FILE_SIZE_MB if kind == _IMAGE_KIND else _MAX_DOC_SIZE_MB
+            ) * 1024 * 1024
+            _resolved, relative_path = _resolve_upload_target(
+                session, filename, paths, idx,
             )
-            uploaded.append(relative)
+            # #21 同名冲突消解：避免第二个同名文件截断覆盖第一个却仍谎报成功
+            relative_path = _dedupe_relpath(relative_path, used_relpaths)
+            target = session.upload_dir / relative_path
+            target.parent.mkdir(parents=True, exist_ok=True)  # noqa: ASYNC240
 
-    return UploadFilesResponse(
-        session_id=session_id,
-        uploaded=uploaded,
-        total_uploaded=session.file_count,
-        failed=failed,
-    )
+            result = await _save_uploaded_file(
+                file, target, filename, max_bytes=max_bytes,
+            )
+            if result is None:
+                failed.append(filename)
+            else:
+                # 登记已占用名，供批内后续同名文件避让（循环串行，成功即生效）
+                used_relpaths.add(relative_path)
+                session.file_count += 1
+                session.total_bytes += result
+                relative = str(target.relative_to(session.upload_dir))
+                file_id = f"upf_{uuid.uuid4().hex[:12]}"
+                session.files[file_id] = UploadedFileRecord(
+                    file_id=file_id,
+                    filename=target.name,
+                    relative_path=relative_path,
+                    size_bytes=result,
+                )
+                uploaded.append(relative)
+
+        session.last_activity = datetime.now()
+        return UploadFilesResponse(
+            session_id=session_id,
+            uploaded=uploaded,
+            total_uploaded=session.file_count,
+            failed=failed,
+        )
+    finally:
+        # 无论正常 / 异常退出都要减计数，避免泄漏使会话永不被清理。
+        session.active_uploads -= 1
 
 
 @upload_router.get(
@@ -474,6 +489,9 @@ async def complete_upload(session_id: str) -> UploadCompleteResponse:
         )
 
     session.completed = True
+    # 刷新活动时间：complete 后用户常停留在参数配置页，过期计时从 complete 起算，
+    # 而非从会话创建起算，避免配置期间会话被清（#26）。
+    session.last_activity = datetime.now()
     logger.info(
         "上传完成: %s, %d 个文件, %d 字节",
         session_id, session.file_count, session.total_bytes,
@@ -500,9 +518,12 @@ async def cleanup_expired_sessions(
     import shutil
 
     now = datetime.now()
+    # 过期判定：按最近活动时间（上传/完成刷新）而非 created_at，且跳过进行中的
+    # 上传会话（active_uploads>0）——分批/慢速上传超 1h 或正在写盘时不会被误删（#26）。
     expired = [
         sid for sid, s in _sessions.items()
-        if (now - s.created_at).total_seconds() > _SESSION_TTL_SECONDS
+        if s.active_uploads == 0
+        and (now - s.last_activity).total_seconds() > _SESSION_TTL_SECONDS
     ]
     if not expired:
         return
