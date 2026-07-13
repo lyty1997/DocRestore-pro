@@ -38,6 +38,13 @@ repos:
         files: ^frontend/.*\.(ts|tsx|js|jsx)$
         pass_filenames: false
 
+      - id: frontend-vitest
+        name: frontend vitest
+        entry: npm --prefix frontend run test
+        language: system
+        files: ^frontend/.*\.(ts|tsx|js|jsx)$
+        pass_filenames: false
+
       - id: commit-msg-format
         name: commit message format
         entry: scripts/check_commit_msg.sh

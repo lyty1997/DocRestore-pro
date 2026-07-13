@@ -55,6 +55,7 @@ if [ -f frontend/package.json ]; then
   if require_tool npm; then
     run_required npm --prefix frontend run typecheck
     run_required npm --prefix frontend run lint
+    run_required npm --prefix frontend run test
   fi
 fi
 
