@@ -1,6 +1,31 @@
 # 开发进度
 
-## 2026-07-13 - #30 low 批次清理（24 条）逐条裁决并验收
+## 2026-07-14 · 中国大陆网络镜像环境配置脚本
+
+**主题**：实机在中国大陆时，`setup_backend.sh` 的 `conda create` 卡死 `repo.anaconda.com`（`HTTP 000
+CONNECTION FAILED`）。为大陆网络提供走国内镜像的一键配置脚本。
+
+**完成内容**：
+- **新增 `scripts/setup_cn.sh`**（中国大陆一键环境配置，**零全局污染**）：
+  - conda：生成临时 condarc（`CONDARC` 指向它），`default_channels` 重定向到清华/USTC 镜像（绕开
+    `repo.anaconda.com` 与 anaconda ToS）；`custom_channels.nvidia` 让 server 装 cuda-toolkit 也走镜像。
+  - pip：`export PIP_INDEX_URL`（子进程 pip 含 paddleocr 内部调用全继承）；HF：`export HF_ENDPOINT=hf-mirror`。
+  - **连通性自检**（不埋雷）：启动即 curl 探测所选镜像，`http_code=000`（超时/连不上）立即 fail-fast 提示换源。
+  - GPU 探测：无 GPU 默认跳过 VL server（flash-attn 编译需 GPU），`--force-server` 可强装。
+  - 参数：`--backend-only`/`--client-only`/`--no-server`/`--paddle=cpu|gpu|auto`/`--mirror=tuna|ustc`。
+  - 编排复用现有 `setup_backend.sh` + `setup_paddle_ocr.sh`（环境变量继承），不重复造轮子。
+- **改造 `scripts/setup_paddle_ocr.sh`**：client 支持 `PADDLE_VARIANT=cpu|gpu|auto`（默认 gpu 保持兼容），
+  cpu 版走百度官方 `.../stable/cpu/` 源；`auto` 用 `nvidia-smi` 探测。cpu_structure 纯 CPU 装 cpu 版即可。
+- **文档**：`deployment.md` §2.0 中国大陆镜像章节 + §3.2 补 `PADDLE_VARIANT`；`known-issues.md` 记网络坑与避坑
+  （别写用户全局 `~/.condarc`、paddle 走百度源、模型走 BOS）；README 加一句指引。
+
+**验收证据**：`bash -n` 两脚本通过；`--help`/非法参数 fail-fast；condarc 两源 YAML 合法；镜像 URL 拼写经 curl
+核验（清华路径对但本机 IP 被限流 403、USTC 302 可达、paddle/hf-mirror 200）；**stub 桩追踪 5 场景编排**（无GPU跳server、
+`--no-server --paddle=cpu`、有GPU装both、`--backend-only`、`--mirror=ustc`）全部符合设计，CONDARC/PIP_INDEX_URL/
+HF_ENDPOINT 正确继承子脚本、零改 `~/.condarc`；typos / check_docs_links / check_secrets 绿。
+
+**遗留**：本机不在大陆网络，镜像**实机真实可达性**须实机复测（脚本已内置连通性自检兜底）；`--mirror` 目前仅
+tuna/ustc（阿里 anaconda 路径不同构，未纳入）。本批未提交，待用户确认。
 
 - **完成内容**：核实 2026-07-11 全量评审 low 汇总的 24 条（4 确认 + 20 未验证线索），逐条取证裁决。
   - **代码修复 16 条**：start.sh 二次 Ctrl+C 组杀（C1）；PUT results 错误码契约 404/409/400（C2）；App.tsx 取消任务 `.catch`（C3）；TaskManager.shutdown 多轮 drain 收敛 cancel 分支新 spawn 的 task（U1）；paddle_ocr 裁剪整体入线程池 + 关闭 PIL 句柄（U2）；ws_task_progress 并发 receive 感知断连（U3）+ finally 退订收窄告警不静默（U8）；upload 会话级锁消解 input_kind 竞态（U4）；app.py lifespan 启动段 try/except 回滚（U5）；pipeline refine 开关改读请求级 llm 快照（U6）；多处事件循环内同步文件 IO 入线程池（U9）；egress_gate provider=local 仅环回短路、非环回落闸防 PII 绕过（U12）；TaskDetail 结果拉取失败透出错误态（U14）；useTaskRunner startTask ocr 补 exclude_images（U15）；test_pipeline 收窄到 AuthenticationError（U20）。

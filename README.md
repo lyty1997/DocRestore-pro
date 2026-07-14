@@ -35,6 +35,12 @@ bash scripts/setup_deepseek_ocr.sh    # DeepSeek-OCR-2（备用）
 cd frontend && npm install && cd ..
 ```
 
+> **中国大陆网络**：conda/pip 官方源会超时，改用国内镜像一键安装（零全局污染，
+> 详见 [docs/zh/deployment.md §2.0](docs/zh/deployment.md)）：
+> ```bash
+> bash scripts/setup_cn.sh            # 后端 + PaddleOCR，paddle 版本自动探测
+> ```
+
 四个 conda 环境各司其职（详见 [docs/zh/deployment.md](docs/zh/deployment.md)）：
 
 | 环境 | 用途 | GPU |

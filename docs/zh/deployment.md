@@ -51,6 +51,43 @@ limitations under the License.
 
 ## 2. 快速开始
 
+### 2.0 中国大陆网络：镜像加速安装（可选）
+
+大陆网络直连 `repo.anaconda.com`（conda repodata）与 `pypi.org`（pip）会超时/极慢，
+典型报错是 `CondaHTTPError: HTTP 000 CONNECTION FAILED` 或 `ReadTimeoutError`。
+用 `scripts/setup_cn.sh` 走国内镜像一键安装：
+
+```bash
+# 后端 + PaddleOCR（client 的 paddle 版本按 nvidia-smi 自动探测；无 GPU 自动跳过 VL server）
+bash scripts/setup_cn.sh
+
+# 仅后端；仅装 client（低硬件保插图 cpu_structure 只需 client）
+bash scripts/setup_cn.sh --backend-only
+bash scripts/setup_cn.sh --no-server --paddle=cpu
+
+# 换中科大镜像（默认清华 tuna）
+bash scripts/setup_cn.sh --mirror=ustc
+```
+
+镜像覆盖方式（**进程内生效，不修改用户 `~/.condarc` 与 `pip.conf`**，可逆）：
+
+| 源 | 覆盖方式 | 默认镜像（清华） |
+|----|---------|-----------------|
+| conda | 临时 condarc（`CONDARC` 指向它）重定向 `default_channels` | `mirrors.tuna.tsinghua.edu.cn/anaconda` |
+| pip | `export PIP_INDEX_URL`（子进程 pip 含 paddleocr 内部调用均继承） | `pypi.tuna.tsinghua.edu.cn/simple` |
+| PaddlePaddle | 官方源（国内可达，无需镜像） | `paddlepaddle.org.cn/packages/stable/{cpu,cu126}` |
+| HuggingFace | `export HF_ENDPOINT` | `hf-mirror.com` |
+
+脚本启动即做**连通性自检**：所选镜像不通立即 fail-fast 并提示换源（`--mirror=ustc`），
+不会拖到 `conda create` 才崩。甜点档 OCR 模型（`PP-DocLayout_plus-L` / `PP-OCRv6_medium_*`）
+走百度 BOS，国内可达，首次运行自动下载。装完直接跑：
+
+```bash
+DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu_structure ./scripts/start.sh backend
+```
+
+> 非大陆网络无需本节，直接用下面 §2.1 的原始脚本即可。
+
 ### 2.1 安装环境
 
 **步骤 1：后端环境（必需）**
@@ -156,7 +193,9 @@ bash scripts/start.sh frontend  # 前端页面：http://localhost:5173
 |------|--------|------|
 | `PPOCR_GPU_MEMORY_UTIL` | `0.85` | 显存利用率 |
 | `CUDA_VERSION` | `12.8` | CUDA 工具链版本 |
+| `PADDLE_VARIANT` | `gpu` | client 的 paddle 变体：`gpu` \| `cpu` \| `auto`（`nvidia-smi` 探测） |
 | `PADDLE_GPU_VERSION` | `3.3.0` | paddlepaddle-gpu 版本 |
+| `PADDLE_CPU_VERSION` | `3.3.0` | paddlepaddle（cpu）版本 |
 | `FLASH_ATTN_VERSION` | `2.8.2` | flash-attn 版本 |
 
 ### 3.3 DeepSeek-OCR-2 安装变量

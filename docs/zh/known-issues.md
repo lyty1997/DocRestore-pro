@@ -16,6 +16,29 @@ limitations under the License.
 
 # 已知问题
 
+## 中国大陆网络：conda/pip 官方源超时装不上依赖（2026-07-14，已提供脚本）
+
+**现象**：大陆网络跑 `setup_backend.sh` / `setup_paddle_ocr.sh` 时，`conda create` 卡在
+`repo.anaconda.com` 拉 repodata：`ReadTimeoutError` 反复重试后 `CondaHTTPError: HTTP 000
+CONNECTION FAILED`；随后 `pip install` 走 `pypi.org` 也极慢。
+
+**根因**：默认 conda channel（`defaults` → repo.anaconda.com）与默认 PyPI（pypi.org）在大陆
+被限速/不可达，与代码无关，是网络问题。
+
+**解决**：用 `scripts/setup_cn.sh` 走国内镜像（默认清华，可 `--mirror=ustc`）：
+- conda：生成**临时 condarc**（`CONDARC` 环境变量指向它），`default_channels` 重定向到
+  `mirrors.tuna.tsinghua.edu.cn/anaconda`——同时绕开 `repo.anaconda.com` 与 anaconda ToS。
+- pip：`export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`，子进程 pip（含 paddleocr
+  内部 `install_genai_server_deps` 的 pip 调用）全部继承。
+- HuggingFace：`export HF_ENDPOINT=https://hf-mirror.com`。
+- **零全局污染**：不改用户 `~/.condarc` 与 `pip.conf`，全部进程内生效、退出即清理。
+- **连通性自检**：启动即 curl 探测所选镜像，`http_code=000`（连不上/超时）立即 fail-fast 提示换源，
+  不埋雷拖到 `conda create` 才崩。
+
+**避坑**：① 别在脚本里写用户全局 `~/.condarc`（会覆盖用户既有精心配置，不可逆）——用 `CONDARC`
+临时文件替代。② `paddlepaddle` 走百度官方源 `paddlepaddle.org.cn/packages/stable/{cpu,cu126}`，
+本身国内可达，不要塞进 PyPI 镜像。③ 甜点档 OCR 模型走百度 BOS，国内可达，无需额外镜像。
+
 ## #30 low 批次中按比例保留的事项（2026-07-13 评估）
 
 清理 #30（24 条 low 汇总）时，绝大多数已修复；下列 5 条经权衡后**记录接受 / 延后**
