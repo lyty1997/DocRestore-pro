@@ -3560,7 +3560,7 @@ mypy 逐文件 hook 全绿；整包 mypy 被 numpy stub 环境问题阻断（与
   structure/vl/basic × cpu/gpu × 核数/max-side/子模块开关（`--table/--formula/--chart/--mobile/--big-layout`），
   采集 init/单页/批量耗时、峰值 RSS、GPU 触碰、从产物 markdown 派生质量指标（插图引用/HTML 表格/LaTeX/裁图）。
 - **报告** `docs/zh/cpu-ocr-illustration-spike.md`（325 行，已入 `docs/zh/README.md` 索引），覆盖 #1 全部 6 条验收。
-- **实测证据** `output/spike1/`（各 run summary.json + 逐页 markdown/裁图）。样本用 `test_input/`（屏拍/强畸变书页/arXiv 富文本 PDF）。
+- **实测证据** `output/spike1/`（各 run summary.json + 逐页 markdown/裁图）。样本用 `test_images/`（屏拍/强畸变书页/arXiv 富文本 PDF；pdf/pdf_pages/spike_sample 已 gitignore）。
 
 **关键结论**：
 - 路线 4（PaddleOCR-VL 本地纯 CPU）**判死**：纯 CPU init 崩（SiglipAttention 无条件查 GPU 算力）、补丁后 538s/页、9.5GB；本地 GPU 模式实测挂死；生产走 vllm-server。

@@ -28,7 +28,7 @@
     # 路线 3（structure），8 核
     taskset -c 0-7 "$P" scripts/bench_cpu_ocr.py \\
         --route structure --threads 8 \\
-        --images test_images/1.jpg test_images/2.jpg \\
+        --image-dir test_images/screen_photos \\
         --output output/spike1/structure_8c
     # 路线 4（vl 本地 CPU）
     taskset -c 0-7 "$P" scripts/bench_cpu_ocr.py \\
