@@ -128,9 +128,10 @@ class OCRConfig(BaseModel):
 
     # === 硬件感知 OCR 加速 profile ===
     # auto: 启动时按 GPU/CPU 能力自动调参；manual: 完全保留显式配置。
-    # gpu_server / gpu_balanced / gpu_low / cpu 可由服务端环境变量强制指定。
+    # gpu_server/gpu_balanced/gpu_low/cpu/cpu_structure 可由服务端环境变量强制指定。
     ocr_acceleration_profile: Literal[
-        "auto", "manual", "gpu_server", "gpu_balanced", "gpu_low", "cpu"
+        "auto", "manual", "gpu_server", "gpu_balanced", "gpu_low", "cpu",
+        "cpu_structure",
     ] = "auto"
     resolved_ocr_acceleration_profile: str = ""
     ocr_acceleration_reason: str = ""
@@ -168,7 +169,15 @@ class OCRConfig(BaseModel):
     #: - ``basic``：PP-OCRv5（DBNet+CRNN），AGE-8 IDE 代码场景；输出**行级**
     #:   ``rec_boxes``+text+score（填充到 ``PageOCR.text_lines``），不需要
     #:   vllm-server，纯本地推理
-    paddle_pipeline: Literal["basic", "vl"] = "vl"
+    #: - ``structure``：PP-StructureV3 CPU"甜点"配置（issue #1），版面检测 + 轻量
+    #:   OCR + 图表区域裁图，输出 markdown + ``parsing_res_list``（与 vl 同构），
+    #:   低硬件保插图；不做表格 HTML / 公式 LaTeX（关表格/公式识别）
+    paddle_pipeline: Literal["basic", "vl", "structure"] = "vl"
+    #: ``structure`` pipeline 的模型档位（issue #1 甜点：轻 OCR + 大版面）。
+    #: 换 mobile/server 或不同版面模型即可调 RAM/召回/耗时权衡。
+    paddle_structure_layout_model: str = "PP-DocLayout_plus-L"
+    paddle_structure_text_det_model: str = "PP-OCRv6_medium_det"
+    paddle_structure_text_rec_model: str = "PP-OCRv6_medium_rec"
     paddle_python: str = ""  # PaddleOCR conda 环境的 python 路径
     paddle_ocr_timeout: int = 300  # 单张 OCR 超时（秒）
     paddle_restart_interval: int = 20  # 每 N 张图片重启 worker（0 禁用）

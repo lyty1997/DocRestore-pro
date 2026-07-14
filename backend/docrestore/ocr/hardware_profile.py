@@ -36,12 +36,16 @@ OCRAccelerationProfile = Literal[
     "gpu_balanced",
     "gpu_low",
     "cpu",
+    "cpu_structure",
 ]
 
 _PROFILE_VALUES = {
     "auto", "manual", "gpu_server", "gpu_balanced", "gpu_low", "cpu",
+    "cpu_structure",
 }
-_RESOLVED_PROFILES = {"manual", "gpu_server", "gpu_balanced", "gpu_low", "cpu"}
+_RESOLVED_PROFILES = {
+    "manual", "gpu_server", "gpu_balanced", "gpu_low", "cpu", "cpu_structure",
+}
 _DEFAULT_CPU_THREAD_CAP = 16
 _LOW_MEM_PPOCR_BACKEND_CONFIG = str(
     Path(__file__).resolve().parent.parent
@@ -185,6 +189,8 @@ def resolve_ocr_acceleration_profile(
         )
     elif resolved == "cpu":
         reason = "显式请求 CPU OCR profile"
+    elif resolved == "cpu_structure":
+        reason = "显式请求 CPU structure profile（低硬件保插图，PP-StructureV3 甜点）"
     else:
         reason = "手动 profile"
 
@@ -260,6 +266,22 @@ def apply_ocr_acceleration_profile(
             "model": "paddle-ocr/ppocr-v4",
             "gpu_id": None,
             "paddle_pipeline": "basic",
+            "ocr_batch_size": 1,
+            "gpu_monitor_enable": False,
+            "paddle_server_backend_config": "",
+            "max_model_len": 2048,
+            "max_tokens": 2048,
+            "ocr_cpu_threads": resolve_ocr_cpu_threads(
+                config.ocr_cpu_threads,
+            ),
+        })
+    elif profile == "cpu_structure":
+        # 低硬件保插图：PP-StructureV3 甜点（轻 OCR + 大版面 + 关表/公式），
+        # 与 cpu 同为纯 CPU（隐藏 GPU），仅 pipeline 换成 structure（见 issue #1）。
+        update.update({
+            "model": "paddle-ocr/ppocr-v4",
+            "gpu_id": None,
+            "paddle_pipeline": "structure",
             "ocr_batch_size": 1,
             "gpu_monitor_enable": False,
             "paddle_server_backend_config": "",

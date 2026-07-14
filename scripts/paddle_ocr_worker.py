@@ -81,6 +81,9 @@ class Worker:
         pipeline_version: str = "v1.6",
         device: str = "",
         cpu_threads: int = 0,
+        structure_layout_model: str = "PP-DocLayout_plus-L",
+        structure_text_det_model: str = "PP-OCRv6_medium_det",
+        structure_text_rec_model: str = "PP-OCRv6_medium_rec",
     ) -> dict[str, object]:
         """初始化 PaddleOCR pipeline。
 
@@ -109,6 +112,35 @@ class Worker:
                 os.environ["FLAGS_use_onednn"] = "0"
                 os.environ["OMP_NUM_THREADS"] = str(thread_count)
                 os.environ["MKL_NUM_THREADS"] = str(thread_count)
+            if pipeline == "structure":
+                # PP-StructureV3 CPU"甜点"（issue #1）：版面检测 + 轻量 OCR +
+                # 图表区域裁图，关表格/公式识别。输出 markdown + parsing_res_list，
+                # 与 vl 同构，故 handle_ocr 走同一条非-basic 路径。
+                from paddleocr import PPStructureV3
+
+                struct_kwargs: dict[str, object] = {
+                    "use_table_recognition": False,
+                    "use_formula_recognition": False,
+                    "use_chart_recognition": False,
+                    "layout_detection_model_name": structure_layout_model,
+                    "text_detection_model_name": structure_text_det_model,
+                    "text_recognition_model_name": structure_text_rec_model,
+                }
+                if device:
+                    struct_kwargs["device"] = device
+                if device == "cpu":
+                    # 必须显式禁 mkldnn：paddle 3.3 的 oneDNN executor 在 PIR 下
+                    # 抛 ConvertPirAttribute2RuntimeAttribute（仅环境变量不够）。
+                    struct_kwargs["enable_mkldnn"] = False
+                    struct_kwargs["cpu_threads"] = int(
+                        os.environ["OMP_NUM_THREADS"],
+                    )
+                self._pipeline = PPStructureV3(**struct_kwargs)
+                print(
+                    "PPStructureV3 初始化完成（structure 甜点配置）",
+                    file=sys.stderr,
+                )
+                return {"ok": True}
             if pipeline == "basic":
                 # PP-OCRv5 基础 pipeline：DBNet text_det + CRNN text_rec
                 # 输出行级 rec_boxes + texts + scores（填充 PageOCR.text_lines）
@@ -658,6 +690,21 @@ def main() -> None:
                     int(cpu_threads_raw)
                     if isinstance(cpu_threads_raw, (int, float))
                     else 0
+                ),
+                structure_layout_model=str(
+                    request.get(
+                        "structure_layout_model", "PP-DocLayout_plus-L",
+                    )
+                ),
+                structure_text_det_model=str(
+                    request.get(
+                        "structure_text_det_model", "PP-OCRv6_medium_det",
+                    )
+                ),
+                structure_text_rec_model=str(
+                    request.get(
+                        "structure_text_rec_model", "PP-OCRv6_medium_rec",
+                    )
                 ),
             ), seq=seq)
         elif cmd == "ocr":
