@@ -96,6 +96,7 @@ docs/zh/
 ### 后端开发
 - [数据模型](backend/data-models.md) - 核心数据结构与配置
 - [OCR 层](backend/ocr.md) - OCR 引擎接口与实现
+- [CPU 保留插图/图表 OCR 路线调研](cpu-ocr-illustration-spike.md) - issue #1：PP-StructureV3 vs PaddleOCR-VL 实测、甜点配置与推荐
 - [处理层](backend/processing.md) - 清洗与去重算法
 - [LLM 层](backend/llm.md) - 精修接口与 prompt
 - [PII 脱敏层](backend/privacy.md) - PII 检测与脱敏总览

@@ -3548,3 +3548,28 @@ mypy 逐文件 hook 全绿；整包 mypy 被 numpy stub 环境问题阻断（与
 
 **遗留/待接入**：`redaction_summary` 待管线累加 redactor 计数；页内 bbox「几何级精确」可镜像代码模式
 `build_refined_line_map`（拆为 #5 后独立增量）。本批未提交，待用户「提交」。
+
+---
+
+## 2026-07-14 · issue #1 调研 spike：CPU 保留插图/图表 OCR 路线
+
+**主题**：验收 Epic 时确认 #1（调研 CPU 模式保留插图/图表的 OCR 路线）未做，实测两条路线后出报告并关闭。
+
+**完成内容**：
+- **基准工具** `scripts/bench_cpu_ocr.py`（独立，跑 `ppocr_client` conda 环境）：支持
+  structure/vl/basic × cpu/gpu × 核数/max-side/子模块开关（`--table/--formula/--chart/--mobile/--big-layout`），
+  采集 init/单页/批量耗时、峰值 RSS、GPU 触碰、从产物 markdown 派生质量指标（插图引用/HTML 表格/LaTeX/裁图）。
+- **报告** `docs/zh/cpu-ocr-illustration-spike.md`（325 行，已入 `docs/zh/README.md` 索引），覆盖 #1 全部 6 条验收。
+- **实测证据** `output/spike1/`（各 run summary.json + 逐页 markdown/裁图）。样本用 `test_input/`（屏拍/强畸变书页/arXiv 富文本 PDF）。
+
+**关键结论**：
+- 路线 4（PaddleOCR-VL 本地纯 CPU）**判死**：纯 CPU init 崩（SiglipAttention 无条件查 GPU 算力）、补丁后 538s/页、9.5GB；本地 GPU 模式实测挂死；生产走 vllm-server。
+- 路线 3（PP-StructureV3 CPU）可用但默认全模块 ~15GB RSS。**关键发现：内存大头是 server 版 OCR**。
+- **甜点配置 = PP-OCRv6_medium（现状已用）+ 大版面 PP-DocLayout_plus-L + 关表/公式 = 3.1GB / 71s页 / 密集插图召回 6/6**，装得进 8GB，不引入新依赖。
+- **推荐**：新增 `cpu_structure` profile（甜点）；保留 `cpu`（text-only）；完整结构化（表→HTML/公式→LaTeX）留 GPU 或 ≥32GB。
+
+**遗留**：
+- 本机为 48C/251G 服务器（非低配机），绝对耗时是乐观下界；真实低配机需实机复测（可并 #12）。
+- `cpu_structure` profile 的实现是独立 feature（本 spike 不写生产代码），待另开 issue 承接。
+- paddle 坑：oneDNN PIR 崩需构造器传 `enable_mkldnn=False`；已加 `paddle` 到 pyproject mypy override。
+- 本批未提交，待用户「提交」。
