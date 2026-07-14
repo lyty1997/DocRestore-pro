@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -114,6 +115,32 @@ def test_cpu_profile_hides_cuda_and_requests_cpu_device() -> None:
     assert init_cmd["cpu_threads"] == 8
 
 
+def test_structure_profile_passes_sweetspot_models_on_cpu() -> None:
+    """cpu_structure：init 命令走 structure pipeline + CPU 设备，透传甜点模型档。"""
+    config = OCRConfig(
+        model="paddle-ocr/ppocr-v4",
+        paddle_pipeline="structure",
+        resolved_ocr_acceleration_profile="cpu_structure",
+        ocr_cpu_threads=6,
+    )
+
+    engine = PaddleOCREngine(config)
+
+    env = engine._build_subprocess_env()
+    init_cmd = engine._build_init_cmd()
+
+    assert env["CUDA_VISIBLE_DEVICES"] == ""
+    assert init_cmd["pipeline"] == "structure"
+    assert init_cmd["device"] == "cpu"
+    assert init_cmd["cpu_threads"] == 6
+    assert init_cmd["structure_layout_model"] == "PP-DocLayout_plus-L"
+    assert init_cmd["structure_text_det_model"] == "PP-OCRv6_medium_det"
+    assert init_cmd["structure_text_rec_model"] == "PP-OCRv6_medium_rec"
+    # structure 不复用 vl 的 server 透传字段。
+    assert "server_url" not in init_cmd
+    assert "pipeline_version" not in init_cmd
+
+
 @pytest.mark.asyncio
 async def test_initialize_success(
     paddle_config: OCRConfig,
@@ -174,6 +201,64 @@ async def test_initialize_worker_error(
         engine = PaddleOCREngine(paddle_config)
         with pytest.raises(RuntimeError, match="模型加载失败"):
             await engine.initialize()
+
+
+@pytest.mark.asyncio
+async def test_structure_init_failure_degrades_to_basic_with_warning(
+    mock_process: MockProcess,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """structure 甜点档初始化失败 → 留痕告警 + 降级 basic 重试，不硬失败整单。
+
+    低配机大版面模型加载失败时，不静默吞异常、也不假装 structure 成功：
+    logger.warning 让降级可见，config 切 basic，重初始化成功。
+    """
+    config = OCRConfig(
+        model="paddle-ocr/ppocr-v4",
+        paddle_python="/fake/conda/bin/python",
+        paddle_pipeline="structure",
+        resolved_ocr_acceleration_profile="cpu_structure",
+        paddle_ocr_timeout=60,
+    )
+    # 第一次（structure）失败，降级后第二次（basic）成功。
+    mock_process.set_responses([
+        {"ok": False, "error": "大版面模型加载失败"},
+        {"ok": True},
+    ])
+
+    original_exists = Path.exists
+
+    def mock_exists(path_self: Path) -> bool:
+        if str(path_self) == config.paddle_python:
+            return True
+        return original_exists(path_self)
+
+    with (
+        patch.object(Path, "exists", lambda p: mock_exists(p)),
+        patch(
+            "asyncio.create_subprocess_exec",
+            return_value=mock_process,
+        ),
+        caplog.at_level(logging.WARNING),
+    ):
+        engine = PaddleOCREngine(config)
+        await engine.initialize()
+
+    assert engine.is_ready
+    # 降级对用户可见：告警留痕，且明确说明丢失了什么。
+    assert any(
+        "降级" in rec.message and rec.levelno == logging.WARNING
+        for rec in caplog.records
+    )
+    # config 已切到 basic text-only。
+    assert engine._config.paddle_pipeline == "basic"
+    # 两次 initialize 命令：structure 失败 + basic 成功。
+    init_cmds = [
+        json.loads(call.args[0].decode("utf-8"))
+        for call in mock_process.stdin.write.call_args_list
+        if json.loads(call.args[0].decode("utf-8")).get("cmd") == "initialize"
+    ]
+    assert [c["pipeline"] for c in init_cmds] == ["structure", "basic"]
 
 
 @pytest.mark.asyncio

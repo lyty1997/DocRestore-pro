@@ -34,6 +34,7 @@ from docrestore.models import LayoutRegion, PageOCR, Region, TextLine
 from docrestore.ocr.base import (
     OCR_DEBUG_COORDS_FILENAME,
     OCR_RESULT_FILENAME,
+    ProgressFn,
     WorkerBackedOCREngine,
 )
 from docrestore.ocr.column_filter import ColumnFilter
@@ -75,7 +76,13 @@ def _parse_image_refs(markdown: str) -> list[Region]:
 
 
 # image/chart 类版面区域：block_content 为空，按阅读序认领 raw_text 的 <img src>。
+# vl / basic 默认集：table 走 HTML（无 <img>），不算图片区域。
 _IMAGE_REGION_LABELS = frozenset({"image", "chart"})
+# structure 甜点集（issue #1）：关表格识别后 table 也被裁成 <img>，故纳入图片区域；
+# figure 与 image 同义纳入。用 pipeline 区分避免污染 vl 的图片引用认领顺序。
+_STRUCTURE_IMAGE_REGION_LABELS = frozenset(
+    {"image", "chart", "table", "figure"},
+)
 
 # 阅读序提取 raw_text 里的图片 src（markdown ![](...) 与 HTML <img src> 混排保序）。
 _IMG_REF_RE = re.compile(
@@ -112,6 +119,7 @@ def _coerce_bbox(raw: object) -> tuple[int, int, int, int] | None:
 def _build_layout_regions(
     coordinates: object,
     raw_text: str,
+    image_labels: frozenset[str] = _IMAGE_REGION_LABELS,
 ) -> list[LayoutRegion]:
     """从 worker 的 coordinates + raw_text 构造版面区域（PPT 定位导出用）。
 
@@ -138,7 +146,7 @@ def _build_layout_regions(
         label = str(item.get("label", "text"))
         content = str(item.get("text", ""))
         image_ref = ""
-        if label in _IMAGE_REGION_LABELS:
+        if label in image_labels:
             # 图片块内容为空，按阅读序认领下一张未认领的图片引用。
             if img_cursor < len(img_refs):
                 image_ref = img_refs[img_cursor]
@@ -232,9 +240,11 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         env["no_proxy"] = no_proxy
         env["NO_PROXY"] = no_proxy
 
-        # 与 ppocr-server 使用同一块 GPU；CPU profile 则显式隐藏 CUDA。
+        # 与 ppocr-server 使用同一块 GPU；CPU profile（含 cpu_structure）隐藏 CUDA。
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        if self._config.resolved_ocr_acceleration_profile == "cpu":
+        if self._config.resolved_ocr_acceleration_profile in {
+            "cpu", "cpu_structure",
+        }:
             env["CUDA_VISIBLE_DEVICES"] = ""
         else:
             # gpu_id=None 兜底：pipeline 直接调 create_engine 时没走 engine_manager
@@ -250,9 +260,22 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             "pipeline": self._config.paddle_pipeline,
         }
         # vl 模式透传 pipeline_version（v1.6 等）；server_url 仅 server 模式需要
-        if self._config.resolved_ocr_acceleration_profile == "cpu":
+        if self._config.resolved_ocr_acceleration_profile in {
+            "cpu", "cpu_structure",
+        }:
             init_cmd["device"] = "cpu"
             init_cmd["cpu_threads"] = self._config.ocr_cpu_threads
+        if self._config.paddle_pipeline == "structure":
+            # structure 甜点模型档位透传给 worker（轻 OCR + 大版面，见 issue #1）
+            init_cmd["structure_layout_model"] = (
+                self._config.paddle_structure_layout_model
+            )
+            init_cmd["structure_text_det_model"] = (
+                self._config.paddle_structure_text_det_model
+            )
+            init_cmd["structure_text_rec_model"] = (
+                self._config.paddle_structure_text_rec_model
+            )
         if self._config.paddle_pipeline == "vl":
             init_cmd["pipeline_version"] = self._config.paddle_pipeline_version
             if self._config.paddle_server_url:
@@ -261,6 +284,35 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                     self._config.paddle_server_model_name
                 )
         return init_cmd
+
+    async def initialize(
+        self, on_progress: ProgressFn | None = None,
+    ) -> None:
+        """初始化 worker；structure 甜点档初始化失败时降级到 basic text-only。
+
+        低配机可能因 PP-DocLayout_plus-L 大版面模型下载/加载失败而无法构造
+        PPStructureV3。此时不硬失败整单，而是留痕告警并回退 basic（仅正文、
+        丢插图/图表裁图），让用户至少拿到文本；降级对用户可见（logger.warning），
+        不静默吞异常、不假装 structure 成功。见 issue #32 / #1。
+        """
+        try:
+            await super().initialize(on_progress)
+            return
+        except RuntimeError:
+            if self._config.paddle_pipeline != "structure":
+                raise
+            logger.warning(
+                "PaddleOCR structure 甜点档初始化失败，降级到 basic text-only："
+                "本次将丢失插图/图表裁图，仅保留正文（issue #32）",
+                exc_info=True,
+            )
+
+        # 降级：切 basic pipeline，强制重启 worker 后重新初始化（不复用崩溃态）。
+        self._config = self._config.model_copy(
+            update={"paddle_pipeline": "basic"},
+        )
+        await self.shutdown(force=True)
+        await super().initialize(on_progress)
 
     async def _terminate_process(self) -> None:
         if self._process is None:
@@ -381,7 +433,16 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 region.cropped_path = ocr_dir / region.cropped_path
 
         # 版面区域与侧栏检测解耦：不受 column_filter 门控，非 VL 引擎自然为空。
-        layout_regions = _build_layout_regions(coordinates_raw, raw_text)
+        # 图片区域标签集按 pipeline 区分：structure 甜点下 table 也裁成 <img>，
+        # 需纳入图片区域；vl 的 table 走 HTML，沿用默认集避免认领错位（issue #1）。
+        image_labels = (
+            _STRUCTURE_IMAGE_REGION_LABELS
+            if self._config.paddle_pipeline == "structure"
+            else _IMAGE_REGION_LABELS
+        )
+        layout_regions = _build_layout_regions(
+            coordinates_raw, raw_text, image_labels,
+        )
         # 文字区域捕获期采样前景 / 背景色（§11），纯 CPU numpy 走 to_thread。
         layout_regions = await asyncio.to_thread(
             _attach_region_colors, image_path, image_size, layout_regions,

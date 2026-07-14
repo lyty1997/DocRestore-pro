@@ -157,7 +157,7 @@ class EngineManager:
 服务端启动时会在 `_auto_configure_paddle()` / `_auto_configure_deepseek()` 之后调用 `apply_ocr_acceleration_profile()`，按部署机器硬件生成最终 `OCRConfig`。这是服务端可信配置，不通过前端任务请求开放底层 vLLM / worker 参数。
 
 配置字段：
-- `ocr_acceleration_profile: "auto" | "manual" | "gpu_server" | "gpu_balanced" | "gpu_low" | "cpu" = "auto"`
+- `ocr_acceleration_profile: "auto" | "manual" | "gpu_server" | "gpu_balanced" | "gpu_low" | "cpu" | "cpu_structure" = "auto"`
 - `resolved_ocr_acceleration_profile: str` — 启动后记录实际命中的 profile
 - `ocr_acceleration_reason: str` — 记录选择依据，供日志 / 调试查看
 - `ocr_cpu_threads: int` — CPU profile 下 PaddleOCR basic 使用的线程数；0 表示自动，profile 解析后会落成实际值
@@ -169,6 +169,23 @@ class EngineManager:
 - GPU 总显存 ≥24GB、空闲 ≥18GB、CUDA compute capability ≥8：`gpu_server`，启高吞吐 batch（`ocr_batch_size=8`），放开 PaddleOCR-VL CUDA graph。
 - GPU 总显存 ≥12GB、空闲 ≥8GB：`gpu_balanced`，保留 PaddleOCR-VL 能力，但降低上下文和 batch（`ocr_batch_size=2`、`max_model_len=4096`、`max_tokens=4096`）。
 - 低于上述阈值：`gpu_low`，降级到 PaddleOCR `basic`，优先保证能跑，牺牲版面 / 裁图 / markdown 结构能力。
+
+`cpu_structure`（低硬件保插图档，issue #1 调研结论落地，见 `docs/zh/cpu-ocr-illustration-spike.md`）：
+- 显式指定（非 `auto` 命中，`auto` 无 GPU 时仍走 text-only `cpu`）。走 PaddleOCR **PP-StructureV3** 的"甜点"配置：
+  轻量 OCR `PP-OCRv6_medium`（det+rec，与 `cpu`/basic 同款）+ 大版面 `PP-DocLayout_plus-L`（高召回）+
+  **关**表格/公式识别 + 图表区域裁图。实测峰值 RSS **~3.1 GiB**（装得进 8 GiB 机器）、密集插图召回 6/6。
+- 相对 `cpu`(text-only) 的增益：**保留插图/图表**（版面检测 → 裁图 → `<img>` 引用进 Markdown，复用现有
+  sidecar 链路）。相对 GPU VL 放弃：表格 HTML 化 / 公式 LaTeX 化（那需 server OCR + table/formula 重模块，
+  ~15 GiB，与低硬件冲突，留给 GPU）。
+- 关键实现约束：PP-StructureV3 构造须传 `enable_mkldnn=False`（paddle 3.3 的 oneDNN executor 在 PIR 下抛
+  `ConvertPirAttribute2RuntimeAttribute NotImplementedError`，仅设环境变量不够）；CPU profile 隐藏 CUDA。
+- 输出与 VL 同构（`parsing_res_list` + `imgs/` + `{stem}.md`），worker 复用 vl 的 `_extract_coordinates` /
+  `_reorganize_output`；主进程 `_build_layout_regions` 的图片区域标签集按 pipeline 区分：structure 含
+  `{image, chart, table, figure}`（甜点下 table 也裁成 `<img>`），vl 仍 `{image, chart}`（table 走 HTML）。
+- 降级留痕（不埋雷）：低配机若因大版面模型下载/加载失败无法构造 `PPStructureV3`，`PaddleOCREngine.initialize`
+  **不硬失败整单**，而是 `logger.warning`（明确告知"丢插图/图表裁图，仅保留正文"）后把 `paddle_pipeline`
+  切回 `basic` 重启 worker 重初始化；降级对用户可见、不静默吞异常、不假装 structure 成功。单张推理失败仍走
+  既有 `raise RuntimeError`（fail-loud，非静默）。
 
 Pipeline 的 OCR producer 会按 `OCRConfig.ocr_batch_size` 分块调用 `engine.ocr_batch()`；只有引擎类真实实现该方法时才启用，避免测试 mock 动态属性误判。DeepSeek worker 已支持 vLLM continuous batching；PaddleOCR 当前默认 `ocr_batch()` 仍是逐张兼容路径，后续可单独把 ppocr-server HTTP 并发补上。
 

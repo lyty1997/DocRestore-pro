@@ -23,6 +23,8 @@ from __future__ import annotations
 
 from docrestore.models import LayoutRegion
 from docrestore.ocr.paddle_ocr import (
+    _IMAGE_REGION_LABELS,
+    _STRUCTURE_IMAGE_REGION_LABELS,
     _build_layout_regions,
     _coerce_bbox,
     _iter_image_refs,
@@ -163,6 +165,36 @@ def test_non_list_coordinates_returns_empty() -> None:
     """coordinates 非 list（非 VL 引擎/缺失）返回空列表。"""
     assert _build_layout_regions(None, raw_text="") == []
     assert _build_layout_regions({}, raw_text="any") == []
+
+
+def test_structure_labels_claim_table_and_figure_refs() -> None:
+    """structure 甜点集把 table/figure 也当图片区域认领 <img>；默认集不认领。
+
+    PP-StructureV3 关表格识别后 table 也被裁成 <img>，故 structure pipeline
+    需把 table/figure 纳入图片区域；vl 默认集只认 image/chart（issue #1）。
+    """
+    raw = '<img src="images/0.jpg">\n<img src="images/1.jpg">'
+    coords = [
+        {"label": "table", "bbox": [0, 0, 50, 50], "text": "被裁成图的表格"},
+        {"label": "figure", "bbox": [0, 60, 50, 110], "text": ""},
+    ]
+
+    # structure 甜点集：table/figure 认领图片引用，content 清空。
+    struct_regions = _build_layout_regions(
+        coords, raw_text=raw, image_labels=_STRUCTURE_IMAGE_REGION_LABELS,
+    )
+    assert struct_regions[0].label == "table"
+    assert struct_regions[0].image_ref == "images/0.jpg"
+    assert struct_regions[0].content == ""
+    assert struct_regions[1].label == "figure"
+    assert struct_regions[1].image_ref == "images/1.jpg"
+
+    # vl 默认集：table/figure 视为文字类，不认领图片、保留 content。
+    vl_regions = _build_layout_regions(
+        coords, raw_text=raw, image_labels=_IMAGE_REGION_LABELS,
+    )
+    assert all(r.image_ref == "" for r in vl_regions)
+    assert vl_regions[0].content == "被裁成图的表格"
 
 
 def test_default_label_when_missing() -> None:

@@ -114,6 +114,42 @@ def test_auto_profile_uses_cpu_when_no_gpu(
     assert cfg.ocr_cpu_threads == 12
 
 
+def test_cpu_structure_profile_keeps_structure_pipeline_on_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """显式 cpu_structure：纯 CPU 保插图，pipeline 换 structure 甜点档（issue #1）。"""
+    monkeypatch.setattr(
+        "docrestore.ocr.hardware_profile.os.cpu_count",
+        lambda: 8,
+    )
+    cfg, decision = apply_ocr_acceleration_profile(
+        OCRConfig(ocr_acceleration_profile="cpu_structure"),
+        gpus=[
+            GPUInfo(
+                index="0",
+                name="NVIDIA L40S",
+                memory_total_mb=46068,
+                memory_free_mb=43000,
+                compute_capability="8.9",
+            ),
+        ],
+    )
+
+    # 显式请求优先于硬件探测：即便有大 GPU，也强制走 CPU structure。
+    assert decision.resolved_profile == "cpu_structure"
+    assert cfg.resolved_ocr_acceleration_profile == "cpu_structure"
+    assert cfg.paddle_pipeline == "structure"
+    assert cfg.gpu_id is None
+    assert cfg.gpu_monitor_enable is False
+    assert cfg.ocr_batch_size == 1
+    assert cfg.paddle_server_backend_config == ""
+    assert cfg.ocr_cpu_threads == 8
+    # 甜点模型档保持默认（轻 OCR + 大版面），不被 profile 覆盖。
+    assert cfg.paddle_structure_layout_model == "PP-DocLayout_plus-L"
+    assert cfg.paddle_structure_text_det_model == "PP-OCRv6_medium_det"
+    assert cfg.paddle_structure_text_rec_model == "PP-OCRv6_medium_rec"
+
+
 def test_resolve_cpu_threads_uses_cpu_count_with_cap() -> None:
     """CPU 线程默认按逻辑核数自动，上限封顶避免无界抢占。"""
     assert resolve_ocr_cpu_threads(0, cpu_count=12) == 12

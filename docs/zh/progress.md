@@ -3573,3 +3573,36 @@ mypy 逐文件 hook 全绿；整包 mypy 被 numpy stub 环境问题阻断（与
 - `cpu_structure` profile 的实现是独立 feature（本 spike 不写生产代码），待另开 issue 承接。
 - paddle 坑：oneDNN PIR 崩需构造器传 `enable_mkldnn=False`；已加 `paddle` 到 pyproject mypy override。
 - 本批未提交，待用户「提交」。
+
+---
+
+## 2026-07-14 · issue #32 实现：新增 cpu_structure profile（承接 #1）
+
+**主题**：把 #1 调研推荐的"甜点配置"落地为生产 `cpu_structure` profile——CPU 低硬件保插图/图表。
+
+**完成内容**（8 文件，独立 commit）：
+- **profile 枚举与解析** `hardware_profile.py` + `config.py`：`OCRAccelerationProfile` /
+  `OCRConfig.ocr_acceleration_profile` / `paddle_pipeline` 均加 `cpu_structure` / `structure` 取值；
+  `apply_ocr_acceleration_profile` 新增 `cpu_structure` 分支（纯 CPU 隐藏 GPU、`paddle_pipeline=structure`、
+  甜点模型档默认 `PP-DocLayout_plus-L` + `PP-OCRv6_medium_det/rec`）。
+- **worker structure 分支** `paddle_ocr_worker.py::handle_initialize`：`pipeline="structure"` 构造
+  `PPStructureV3`（关表格/公式/图表识别、大版面 + 轻 OCR、CPU 必传 `enable_mkldnn=False`）；输出与 vl 同构，
+  `handle_ocr` 复用非-basic 路径。main() dispatch 透传 3 个 structure 模型档字段。
+- **主进程对接** `paddle_ocr.py`：`_build_layout_regions` 图片区域标签集按 pipeline 区分
+  （structure=`{image,chart,table,figure}`，vl=`{image,chart}`）；`_build_init_cmd` / `_build_subprocess_env`
+  纳入 `cpu_structure`；**降级留痕**：`initialize` 覆盖——structure 初始化失败 → `logger.warning` + 切 basic
+  重启重初始化（不硬失败整单、不静默、不假装成功），单张推理失败仍 fail-loud `raise`。
+- **单测**（5 新增，从输入派生断言、不写死数据集关键字）：profile 解析、pipeline-aware 标签集、
+  `_build_init_cmd` structure 透传、降级回退（断言告警留痕 + pipeline 序列 `[structure, basic]`）；
+  worker dispatch 回归测自动覆盖新 3 参数透传。
+
+**验收证据**（端到端走完整生产路径 `apply_ocr_acceleration_profile("cpu_structure")` → `PaddleOCREngine`
+→ structure worker → sidecar，样图 `test_images/spike_sample/s5_pdf_figures.jpg`）：
+- **集成**：Markdown 6 个 `<img>` 引用 + `{stem}_OCR/images/` 落 6 张裁图（0-5.jpg）；17 版面区域 6 个认领
+  image_ref → **插图召回 6/6**。
+- **资源**：worker 峰值 RSS **2.8 GiB**（≤4 GiB 门槛）、`CUDA_VISIBLE_DEVICES=""` 不触碰 GPU。
+- 证据 JSON 见 `output/spike1/integration_cpu_structure/evidence.json`（gitignore）；已贴 issue #32。
+
+**遗留**：
+- `bench_cpu_ocr.py` 的绝对耗时仍是 48C 服务器乐观下界，真实低配机实机复测可并 Windows OCR 选型 #12。
+- 非目标（未做）：表→HTML / 公式→LaTeX 结构化（需 server OCR + 重模块 ~15 GiB，留 GPU 或高配 `cpu_structure_full`）。
