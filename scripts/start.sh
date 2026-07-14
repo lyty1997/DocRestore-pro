@@ -225,6 +225,24 @@ wait_for_backend() {
 start_frontend() {
     log "启动前端 → http://localhost:${FRONTEND_PORT}"
 
+    # 前端需要 node/npm。若当前 PATH 无 npm（如 frontend 单模式未经 start_backend
+    # 激活，或 Node 装在 docrestore conda 环境里），激活 docrestore 让 npm/npx 上 PATH。
+    # setup_frontend.sh 把 nodejs 装进 docrestore 环境（不依赖系统级 Node/sudo）。
+    if ! command -v npm &>/dev/null && command -v conda &>/dev/null; then
+        local conda_base
+        conda_base=$(conda info --base 2>/dev/null)
+        if [[ -n "$conda_base" ]]; then
+            # shellcheck source=/dev/null
+            source "$conda_base/etc/profile.d/conda.sh"
+            conda activate docrestore 2>/dev/null || true
+        fi
+    fi
+    if ! command -v npm &>/dev/null; then
+        err "未找到 npm/node。请先运行 scripts/setup_frontend.sh 安装前端依赖"
+        err "（或 bash scripts/setup_cn.sh --with-frontend）"
+        return 0  # 不阻断：后端仍可用，仅前端页面缺失
+    fi
+
     cd "$PROJECT_ROOT/frontend"
 
     # 检查 node_modules

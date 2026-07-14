@@ -1,5 +1,31 @@
 # 开发进度
 
+## 2026-07-15 · 前端 Node/npm 安装脚本 + 实机代理坑
+
+**主题**：实机 `start.sh all` 报 `npm: command not found`（无系统 Node）；补前端环境安装。另定位实机代理坑。
+
+**实机联调定位**：
+- `cpu_structure` 实机验证**通过**（`start.sh backend` 单独跑正常，profile 生效）；之前 `all` 模式的
+  `PaddleOCR worker 意外退出`（空错误信息）是 npm 失败触发 shutdown **误杀正在初始化的 worker**，非环境问题。
+- **代理坑**：实机全局配了科学上网代理（`http_proxy=127.0.0.1:8118`），把国内镜像流量也塞进翻墙隧道 →
+  CONNECT 到清华成功但 TLS 握手超时。解法：国内镜像**不走代理**（`unset http_proxy` 直连即通，已验证）。
+
+**完成内容**：
+- **新增 `scripts/setup_frontend.sh`**：conda-forge 装 `nodejs=22`（对齐 CI）到 `docrestore` 环境（不依赖系统级
+  Node/sudo）+ `npm install` 前端依赖；`--env`/`--node` 可调。
+- **`scripts/start.sh` `start_frontend` 加固**：`npm` 缺失时自动激活 `docrestore` 环境（兼容 `frontend` 单模式）；
+  仍缺失给清晰报错指向 `setup_frontend.sh`，且 `return 0` 不阻断后端（不埋雷）。
+- **`scripts/setup_cn.sh` 扩展**：临时 condarc 加 `conda-forge` 镜像 channel；`--with-frontend` 调 setup_frontend；
+  `export npm_config_registry=npmmirror`（子进程 npm 继承）；收尾提示按是否装前端切 `start.sh all`/`backend`。
+- **文档**：deployment.md §2.0 补 `--with-frontend`/conda-forge/npm 镜像 + **代理注意**；§2.2 补 conda 版 Node 安装；
+  README CN 块补前端 + 代理提示。
+
+**验收证据**：三脚本 `bash -n` + typos 通过；`--help`/非法参数 fail-fast；**stub 桩追踪 `--with-frontend` 编排**
+（backend → paddle `--client-only` → frontend，`npm_config_registry`/CONDARC 正确继承，收尾提示切 `all`，exit=0）；
+docs-links/secrets 绿。
+
+**遗留**：实机镜像真实可达性 + 前端 Node 安装仍须实机复测（本机不在大陆网络）。本批待用户确认提交。
+
 ## 2026-07-14 · 中国大陆网络镜像环境配置脚本
 
 **主题**：实机在中国大陆时，`setup_backend.sh` 的 `conda create` 卡死 `repo.anaconda.com`（`HTTP 000
