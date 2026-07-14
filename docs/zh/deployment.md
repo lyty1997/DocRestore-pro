@@ -65,6 +65,9 @@ bash scripts/setup_cn.sh
 bash scripts/setup_cn.sh --backend-only
 bash scripts/setup_cn.sh --no-server --paddle=cpu
 
+# 额外装前端（Node.js/npm，用于 start.sh all 起页面）
+bash scripts/setup_cn.sh --no-server --paddle=cpu --with-frontend
+
 # 换中科大镜像（默认清华 tuna）
 bash scripts/setup_cn.sh --mirror=ustc
 ```
@@ -73,10 +76,14 @@ bash scripts/setup_cn.sh --mirror=ustc
 
 | 源 | 覆盖方式 | 默认镜像（清华） |
 |----|---------|-----------------|
-| conda | 临时 condarc（`CONDARC` 指向它）重定向 `default_channels` | `mirrors.tuna.tsinghua.edu.cn/anaconda` |
+| conda | 临时 condarc（`CONDARC` 指向它）重定向 `default_channels` + `conda-forge` | `mirrors.tuna.tsinghua.edu.cn/anaconda` |
 | pip | `export PIP_INDEX_URL`（子进程 pip 含 paddleocr 内部调用均继承） | `pypi.tuna.tsinghua.edu.cn/simple` |
 | PaddlePaddle | 官方源（国内可达，无需镜像） | `paddlepaddle.org.cn/packages/stable/{cpu,cu126}` |
+| npm（前端） | `export npm_config_registry`（`--with-frontend` 时） | `registry.npmmirror.com` |
 | HuggingFace | `export HF_ENDPOINT` | `hf-mirror.com` |
+
+> **代理注意**：若实机配了科学上网代理（`http_proxy`/`https_proxy`），国内镜像**不应走代理**
+> （翻墙隧道会绕远/TLS 超时）。跑安装前先 `unset http_proxy https_proxy`，或给国内镜像域名设 `no_proxy`。
 
 脚本启动即做**连通性自检**：所选镜像不通立即 fail-fast 并提示换源（`--mirror=ustc`），
 不会拖到 `conda create` 才崩。甜点档 OCR 模型（`PP-DocLayout_plus-L` / `PP-OCRv6_medium_*`）
@@ -143,9 +150,21 @@ bash scripts/setup_deepseek_ocr.sh --skip-model
 
 ### 2.2 安装前端
 
+已有系统级 Node.js（≥ 20）时直接：
+
 ```bash
 cd frontend && npm install
 ```
+
+无系统 Node（或不想装系统级 / 无 sudo）时，用 `setup_frontend.sh` 把 Node.js 装进
+`docrestore` conda 环境——`start.sh` 起前端时会激活该环境找到 `npm`/`npx`：
+
+```bash
+bash scripts/setup_frontend.sh            # conda-forge 装 nodejs=22 + npm install
+bash scripts/setup_frontend.sh --node=20  # 指定 Node 大版本
+```
+
+> 大陆网络：`bash scripts/setup_cn.sh --with-frontend` 会连同前端一并装（走 npmmirror 源）。
 
 ### 2.3 启动服务
 

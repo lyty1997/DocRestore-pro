@@ -53,6 +53,8 @@ INSTALL_BACKEND=true
 INSTALL_CLIENT=true
 INSTALL_SERVER=true      # 全链路默认含 server；无 GPU 时自动跳过（除非 --force-server）
 FORCE_SERVER=false       # 无 GPU 也强装 server（flash-attn 源码编译，通常会失败）
+INSTALL_FRONTEND=false   # 前端可选（Node/npm）；--with-frontend 开启
+NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"  # 大陆 npm 镜像
 
 # ──────────── 颜色输出 ────────────
 
@@ -78,6 +80,7 @@ show_help() {
     echo "  --client-only      仅安装 PaddleOCR client 环境（ppocr_client）"
     echo "  --no-server        安装后端 + client，不装 GPU VL server（ppocr_vlm）"
     echo "  --force-server     无 GPU 也强装 server（默认无 GPU 跳过）"
+    echo "  --with-frontend    额外装 Node.js/npm + 前端依赖（用于 start.sh all）"
     echo "  --paddle=cpu|gpu|auto  client 的 paddle 变体（默认 auto 探测）"
     echo "  --mirror=tuna|ustc     镜像源（默认 tuna 清华）"
     echo "  --help             显示帮助"
@@ -101,6 +104,9 @@ for arg in "$@"; do
             ;;
         --force-server)
             FORCE_SERVER=true
+            ;;
+        --with-frontend)
+            INSTALL_FRONTEND=true
             ;;
         --paddle=*)
             PADDLE_VARIANT="${arg#*=}"
@@ -209,6 +215,7 @@ default_channels:
 custom_channels:
   nvidia: ${CONDA_HOST}/anaconda/cloud
   pytorch: ${CONDA_HOST}/anaconda/cloud
+  conda-forge: ${CONDA_HOST}/anaconda/cloud
 EOF
     export CONDARC="$TMP_CONDARC"
     log "已生成临时 condarc: $TMP_CONDARC（CONDARC 指向它，未改 ~/.condarc）"
@@ -220,6 +227,11 @@ export_pip_mirror() {
     export HF_ENDPOINT="$HF_MIRROR"
     log "已 export PIP_INDEX_URL=$PIP_INDEX_URL"
     log "已 export HF_ENDPOINT=$HF_ENDPOINT"
+    if $INSTALL_FRONTEND; then
+        # npm 子进程继承，setup_frontend.sh 的 npm install 走国内源。
+        export npm_config_registry="$NPM_REGISTRY"
+        log "已 export npm_config_registry=$npm_config_registry"
+    fi
 }
 
 # ──────────── 主流程 ────────────
@@ -271,13 +283,24 @@ main() {
         fi
     fi
 
+    if $INSTALL_FRONTEND; then
+        log "▶ 安装前端环境（Node.js/npm，registry=${NPM_REGISTRY}）..."
+        bash "$SCRIPT_DIR/setup_frontend.sh"
+    fi
+
     echo ""
     echo -e "${CYAN}=========================================="
     echo " 中国大陆镜像安装完成！"
     echo -e "==========================================${NC}"
     echo ""
     echo "启用 cpu_structure 低硬件保插图模式（实机测试）："
-    echo "  DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu_structure ./scripts/start.sh backend"
+    if $INSTALL_FRONTEND; then
+        echo "  DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu_structure ./scripts/start.sh all"
+        echo "  （已装前端；start.sh all 会一并起前端页面）"
+    else
+        echo "  DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu_structure ./scripts/start.sh backend"
+        echo "  （如需前端页面：先 bash scripts/setup_cn.sh --with-frontend，再 start.sh all）"
+    fi
     echo ""
     echo "首次跑 OCR 会下载甜点档模型（PP-DocLayout_plus-L / PP-OCRv6_medium_*，"
     echo "走百度 BOS，国内可达）；VL server 模型走 HF_ENDPOINT=$HF_MIRROR。"

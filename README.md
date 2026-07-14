@@ -38,8 +38,10 @@ cd frontend && npm install && cd ..
 > **中国大陆网络**：conda/pip 官方源会超时，改用国内镜像一键安装（零全局污染，
 > 详见 [docs/zh/deployment.md §2.0](docs/zh/deployment.md)）：
 > ```bash
-> bash scripts/setup_cn.sh            # 后端 + PaddleOCR，paddle 版本自动探测
+> bash scripts/setup_cn.sh                  # 后端 + PaddleOCR，paddle 版本自动探测
+> bash scripts/setup_cn.sh --with-frontend  # 连同前端 Node.js/npm 一并装
 > ```
+> 若实机配了科学上网代理，安装前先 `unset http_proxy https_proxy`（国内镜像不走代理）。
 
 四个 conda 环境各司其职（详见 [docs/zh/deployment.md](docs/zh/deployment.md)）：
 
