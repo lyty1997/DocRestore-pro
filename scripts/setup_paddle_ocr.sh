@@ -26,8 +26,11 @@
 #
 # 环境变量：
 #   CUDA_VERSION           — CUDA 工具链版本（默认 12.8）
+#   PADDLE_VARIANT         — client 的 paddle 变体：gpu（默认）| cpu | auto（探测）
 #   PADDLE_GPU_VERSION     — paddlepaddle-gpu 版本（默认 3.3.0）
 #   PADDLE_GPU_WHL_INDEX   — paddlepaddle-gpu pip index
+#   PADDLE_CPU_VERSION     — paddlepaddle(cpu) 版本（默认 3.3.0）
+#   PADDLE_CPU_WHL_INDEX   — paddlepaddle(cpu) pip index
 #   FLASH_ATTN_VERSION     — flash-attn 版本（默认 2.8.2）
 #   MAX_JOBS               — flash-attn 编译并行数（默认 4）
 
@@ -44,6 +47,11 @@ cd "$PROJECT_ROOT"
 CUDA_VERSION="${CUDA_VERSION:-12.8}"
 PADDLE_GPU_VERSION="${PADDLE_GPU_VERSION:-3.3.0}"
 PADDLE_GPU_WHL_INDEX="${PADDLE_GPU_WHL_INDEX:-https://www.paddlepaddle.org.cn/packages/stable/cu126/}"
+# PaddlePaddle 变体：gpu（默认，向后兼容）| cpu | auto（按 nvidia-smi 探测）。
+# cpu_structure 低硬件档纯 CPU 跑，装 cpu 版即可（体积小、无需 CUDA），见 issue #32。
+PADDLE_VARIANT="${PADDLE_VARIANT:-gpu}"
+PADDLE_CPU_VERSION="${PADDLE_CPU_VERSION:-3.3.0}"
+PADDLE_CPU_WHL_INDEX="${PADDLE_CPU_WHL_INDEX:-https://www.paddlepaddle.org.cn/packages/stable/cpu/}"
 FLASH_ATTN_VERSION="${FLASH_ATTN_VERSION:-2.8.2}"
 MAX_JOBS="${MAX_JOBS:-4}"
 
@@ -79,7 +87,9 @@ show_help() {
     echo ""
     echo "环境变量："
     echo "  CUDA_VERSION            CUDA 工具链版本（默认 12.8）"
+    echo "  PADDLE_VARIANT          client paddle 变体：gpu(默认)|cpu|auto"
     echo "  PADDLE_GPU_VERSION      paddlepaddle-gpu 版本（默认 3.3.0）"
+    echo "  PADDLE_CPU_VERSION      paddlepaddle(cpu) 版本（默认 3.3.0）"
     echo "  FLASH_ATTN_VERSION      flash-attn 版本（默认 2.8.2）"
     echo "  MAX_JOBS                flash-attn 编译并行数（默认 4）"
 }
@@ -141,6 +151,21 @@ pip_in_env() {
     local env_name="$1"
     shift
     conda run -n "$env_name" pip install "$@"
+}
+
+# 解析 PADDLE_VARIANT=auto 为 cpu/gpu：探测到可用 NVIDIA GPU 走 gpu，否则回退 cpu。
+# 回显解析结果（cpu|gpu）到 stdout，供调用方捕获。
+resolve_paddle_variant() {
+    if [[ "$PADDLE_VARIANT" == "auto" ]]; then
+        if command -v nvidia-smi &>/dev/null \
+            && nvidia-smi -L 2>/dev/null | grep -q "GPU"; then
+            echo "gpu"
+        else
+            echo "cpu"
+        fi
+    else
+        echo "$PADDLE_VARIANT"
+    fi
 }
 
 # ──────────── Server 环境安装 ────────────
@@ -206,10 +231,19 @@ install_client() {
 
     ensure_env "$CLIENT_ENV"
 
-    log "安装 PaddlePaddle GPU ${PADDLE_GPU_VERSION}..."
-    pip_in_env "$CLIENT_ENV" \
-        "paddlepaddle-gpu==${PADDLE_GPU_VERSION}" \
-        -i "$PADDLE_GPU_WHL_INDEX"
+    local variant
+    variant="$(resolve_paddle_variant)"
+    if [[ "$variant" == "cpu" ]]; then
+        log "安装 PaddlePaddle CPU ${PADDLE_CPU_VERSION}（纯 CPU，无需 CUDA）..."
+        pip_in_env "$CLIENT_ENV" \
+            "paddlepaddle==${PADDLE_CPU_VERSION}" \
+            -i "$PADDLE_CPU_WHL_INDEX"
+    else
+        log "安装 PaddlePaddle GPU ${PADDLE_GPU_VERSION}..."
+        pip_in_env "$CLIENT_ENV" \
+            "paddlepaddle-gpu==${PADDLE_GPU_VERSION}" \
+            -i "$PADDLE_GPU_WHL_INDEX"
+    fi
 
     log "安装 paddleocr[doc-parser]..."
     pip_in_env "$CLIENT_ENV" -U "paddleocr[doc-parser]"
