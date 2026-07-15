@@ -129,8 +129,13 @@ def _detect_conda_python(env_name: str) -> str:
 
 def _build_paddle_config(
     preset: str, gpu_id: str, output_dir: Path, batch_size: int,
+    backend_config_override: str = "",
 ) -> OCRConfig:
-    """为 PaddleOCR 构造 OCRConfig。optimized 预设写 YAML 经 paddlex 透传。"""
+    """为 PaddleOCR 构造 OCRConfig。
+
+    optimized 预设写 YAML 经 paddlex 透传；``backend_config_override`` 非空时直接
+    用指定 YAML（覆盖预设），便于对任意后端配置做 A/B（如默认 vs lowmem）。
+    """
     from docrestore.pipeline.config import OCRConfig
 
     paddle_server_py = _detect_conda_python("ppocr_vlm")
@@ -143,7 +148,9 @@ def _build_paddle_config(
         raise RuntimeError(msg)
 
     backend_config_path = ""
-    if preset == "optimized":
+    if backend_config_override:
+        backend_config_path = backend_config_override
+    elif preset == "optimized":
         output_dir.mkdir(parents=True, exist_ok=True)
         yaml_path = output_dir / "paddle_backend_config.yaml"
         with yaml_path.open("w", encoding="utf-8") as f:
@@ -202,10 +209,13 @@ def _build_deepseek_config(
 
 def _build_config(
     engine: str, preset: str, gpu_id: str, output_dir: Path, batch_size: int,
+    backend_config_override: str = "",
 ) -> OCRConfig:
     """根据 engine/preset 分派到对应的构造器。"""
     if engine == "paddle-ocr":
-        return _build_paddle_config(preset, gpu_id, output_dir, batch_size)
+        return _build_paddle_config(
+            preset, gpu_id, output_dir, batch_size, backend_config_override,
+        )
     if engine == "deepseek-ocr-2":
         return _build_deepseek_config(preset, gpu_id, batch_size)
     msg = f"未知引擎: {engine}"
@@ -254,11 +264,13 @@ async def _bench(
     runs: int,
     gpu_sample_interval_ms: int,
     batch_size: int,
+    backend_config_override: str = "",
 ) -> dict[str, object]:
     """跑 benchmark 主流程：起引擎 → warmup → N 轮遍历 → 关引擎。
 
     batch_size >= 2 时一次性 ocr_batch(整个 run)，worker 内并发；
     batch_size == 1 时逐张 ocr() 走串行路径（兼容原基线）。
+    backend_config_override 非空时用指定后端 YAML（覆盖预设，供 A/B）。
     """
     from docrestore.ocr.engine_manager import EngineManager
 
@@ -266,7 +278,10 @@ async def _bench(
     await asyncio.to_thread(output_dir.mkdir, parents=True, exist_ok=True)
     await asyncio.to_thread(pages_root.mkdir, exist_ok=True)
 
-    config = _build_config(engine_name, preset, gpu_id, output_dir, batch_size)
+    config = _build_config(
+        engine_name, preset, gpu_id, output_dir, batch_size,
+        backend_config_override,
+    )
     gpu_lock = asyncio.Lock()
     manager = EngineManager(default_config=config, gpu_lock=gpu_lock)
 
@@ -277,6 +292,7 @@ async def _bench(
     metrics: dict[str, object] = {
         "engine": engine_name,
         "preset": preset,
+        "backend_config": config.paddle_server_backend_config or "(vllm default)",
         "model": config.model,
         "gpu_id": gpu_id,
         "num_images": len(images),
@@ -414,13 +430,34 @@ def main() -> None:
         "--batch-size", type=int, default=1,
         help="OCR 批大小；>=2 时走 ocr_batch（worker 并发），1 为逐张基线",
     )
+    parser.add_argument(
+        "--backend-config", default="",
+        help="paddle-ocr：显式后端 YAML 路径（覆盖预设），用于 A/B 任意配置；"
+             "相对路径按项目根解析",
+    )
+    parser.add_argument(
+        "--limit", type=int, default=0,
+        help="只取前 N 张图片（0=全部），便于快速对比",
+    )
     args = parser.parse_args()
 
     images_root = PROJECT_ROOT / args.images_root
     output_dir = PROJECT_ROOT / args.output
     subdirs = [s.strip() for s in args.subdirs.split(",") if s.strip()]
 
+    backend_config_override = ""
+    if args.backend_config:
+        bc = Path(args.backend_config)
+        if not bc.is_absolute():
+            bc = PROJECT_ROOT / bc
+        if not bc.is_file():
+            print(f"错误：--backend-config 文件不存在: {bc}", file=sys.stderr)
+            sys.exit(1)
+        backend_config_override = str(bc)
+
     images = _collect_images(images_root, subdirs)
+    if args.limit > 0:
+        images = images[: args.limit]
     if not images:
         print(
             f"错误：未找到任何图片（{images_root} / {subdirs}）",
@@ -443,6 +480,7 @@ def main() -> None:
         runs=args.runs,
         gpu_sample_interval_ms=args.gpu_sample_interval_ms,
         batch_size=args.batch_size,
+        backend_config_override=backend_config_override,
     ))
 
     print(
