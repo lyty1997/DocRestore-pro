@@ -171,7 +171,16 @@ bash scripts/setup_frontend.sh --node=20  # 指定 Node 大版本
 ```bash
 # 一键启动后端 + 前端
 bash scripts/start.sh all
+
+# 局域网/手机访问前端：vite 绑 0.0.0.0，其他设备用「实机局域网 IP」打开（不是 localhost）
+FRONTEND_HOST=0.0.0.0 bash scripts/start.sh all   # → http://<实机IP>:5173/
 ```
+
+> **局域网访问说明**：`localhost` 永远指访问设备自己；别的设备要用**实机的局域网 IP**。
+> 前端 `/api` 请求由 vite dev server 在实机本机 proxy 转发到后端（`127.0.0.1:8000`），所以
+> **后端无需改绑定**（`BACKEND_HOST` 保持 `127.0.0.1`，不直接暴露到局域网）。注意：开了
+> `FRONTEND_HOST=0.0.0.0` 后，**同网段任何设备都能经前端使用后端 API**（dev 代理不校验 token），
+> 仅建议在可信局域网内使用。
 
 OCR 引擎由 EngineManager 按需管理：首次提交任务时自动启动对应引擎（包括 PaddleOCR 的 ppocr-server），无需手动启动。前端切换引擎后，后端自动释放旧引擎 GPU 并启动新引擎。
 
@@ -199,6 +208,7 @@ bash scripts/start.sh frontend  # 前端页面：http://localhost:5173
 |------|--------|------|
 | `BACKEND_HOST` | `127.0.0.1` | 后端监听地址。默认仅本机；要让手机/局域网设备访问改 `0.0.0.0`，此时务必配 token（见 §3.5） |
 | `BACKEND_PORT` | `8000` | 后端监听端口 |
+| `FRONTEND_HOST` | `127.0.0.1` | Vite 监听地址。默认仅本机；局域网/手机访问改 `0.0.0.0`，用实机 IP 打开（`http://<实机IP>:5173`） |
 | `FRONTEND_PORT` | `5173` | 前端开发服务器端口 |
 | `PPOCR_GPU_ID` | 空（自动） | PaddleOCR server 使用的 GPU；留空时由 `gpu_detect.pick_best_gpu` 自动推荐 |
 | `PPOCR_PORT` | `8119` | PaddleOCR server 端口 |
