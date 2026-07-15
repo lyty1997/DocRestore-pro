@@ -239,7 +239,11 @@ def apply_ocr_acceleration_profile(
         update.update({
             "ocr_batch_size": 2,
             "gpu_memory_utilization": 0.60,
-            "max_model_len": 4096,
+            # max_model_len 必须与 _LOW_MEM_PPOCR_BACKEND_CONFIG(yaml) 同值且 > 6144：
+            # PaddleOCR-VL 识别端把每块生成上限 max_new_tokens 写死 4096，加上单块图像
+            # 输入 ~2048 token，vLLM 要求 prompt+max_tokens<=max_model_len，故取 8192。
+            # max_tokens 保持 < max_model_len 以留输入余量（曾同为 4096 → 400 报错）。
+            "max_model_len": 8192,
             "max_tokens": 4096,
             "vllm_enforce_eager": True,
             "vllm_swap_space_gb": 0.0,
