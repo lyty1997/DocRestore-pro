@@ -1,8 +1,15 @@
-# PaddleOCR-VL 低显存 profile（由硬件自适应 OCR 配置选择）。
-# 目标是普通 8-12GB 桌面卡尽量能启动；代价是吞吐下降、可用 KV cache 变小。
+# PaddleOCR-VL 低显存 profile（由硬件自适应 OCR 配置选择，对应 gpu_balanced≈12GB 卡）。
+# 目标是普通 12GB 桌面卡尽量能启动；代价是吞吐下降、可用 KV cache 变小。
+#
+# max_model_len 硬下限（务必 > 6144，取 8192 留余量）：PaddleOCR-VL 识别端把每个版面块
+# 的生成上限 max_new_tokens **写死为 4096**（paddlex paddleocr_vl/pipeline.py，不随服务端
+# 调整），而单块输入图像 token 上界 ≈ 1605632/(28*28) ≈ 2048。vLLM 强制
+# num_prompt_tokens + max_tokens <= max_model_len，故服务端上下文必须 > 4096 + 2048。
+# 曾误设 4096 → 任何请求都触发 400 "max_completion_tokens is too large: 4096"，server 模式
+# 整条链路无法工作。8192 留 2048 余量；0.9B 模型 8192 上下文在 12GB 卡上 VRAM 无压力。
 enforce_eager: true
 gpu_memory_utilization: 0.55
-max_model_len: 4096
+max_model_len: 8192
 swap_space: 0
 disable_mm_preprocessor_cache: true
 disable_log_stats: true

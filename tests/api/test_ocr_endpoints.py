@@ -65,7 +65,9 @@ def _make_engine_manager_mock(
         ocr_batch_size=2,
         ocr_cpu_threads=12,
         gpu_memory_utilization=0.6,
-        max_model_len=4096,
+        # 与 gpu_balanced 实际值一致：max_model_len 须 > 6144（PaddleOCR-VL 识别端
+        # 写死 4096 输出 + ~2048 图像输入），max_tokens 严格 < max_model_len。
+        max_model_len=8192,
         max_tokens=4096,
         paddle_server_backend_config="backend/docrestore/resources/ppocr_vl_backend_lowmem.yaml",
     )
@@ -150,7 +152,7 @@ class TestOcrStatus:
         assert body["ocr_batch_size"] == 2
         assert body["ocr_cpu_threads"] == 12
         assert body["gpu_memory_utilization"] == 0.6
-        assert body["max_model_len"] == 4096
+        assert body["max_model_len"] == 8192
         assert body["max_tokens"] == 4096
         assert body["paddle_server_backend_config"].endswith(
             "ppocr_vl_backend_lowmem.yaml",

@@ -16,6 +16,35 @@ limitations under the License.
 
 # 已知问题
 
+## PaddleOCR-VL server 模式：`max_completion_tokens is too large: 4096`（2026-07-15，已修）
+
+**现象**：12GB 卡（gpu_balanced，如 RTX 4070 SUPER）跑 VL OCR，任务失败：
+`Exception from the 'vlm' worker: Error code: 400 - 'max_tokens' or 'max_completion_tokens'
+is too large: 4096. This model's maximum context length is 4096 tokens and your request has
+14 input tokens (4096 > 4096 - 14)`。
+
+**根因**：vLLM 强制 `num_prompt_tokens + max_tokens <= max_model_len`。而
+- 服务端：`resources/ppocr_vl_backend_lowmem.yaml` 把 `max_model_len` 钉死 **4096**（gpu_balanced
+  经 `--backend_config` 启 genai_server 用它）；
+- 客户端：PaddleOCR-VL 识别端把每个版面块的生成上限 `max_new_tokens` **写死 4096**
+  （`paddlex/inference/pipelines/paddleocr_vl/pipeline.py` `vlm_kwargs["max_new_tokens"]=4096`，
+  经 `max_completion_tokens` 发给 vLLM，**不随服务端调整**）。
+- 二者相等 → 输出请求占满整个上下文，任何输入（哪怕 14 token）都溢出。**server 模式这条链路
+  等于从没能工作过**（潜伏 bug，之前只测过 VL 本地/CPU 模式与 gpu_server 无 yaml 分支）。
+
+**解决**：把 lowmem yaml 的 `max_model_len` 抬到 **8192**（并同步 `hardware_profile.py` 的
+gpu_balanced 配置字段与相关测试）。8192 − 4096(写死输出) = 4096 ≥ 2048(单块图像输入上界
+`1605632/(28*28)`)，留 2048 余量；0.9B 模型 8192 上下文在 12GB 卡上 VRAM 无压力。**不改客户端**
+（其 4096 是库内写死、构造器不暴露），只抬服务端上下文即可满足不变式。
+
+**不变式（防回潮）**：VL server 的 `max_model_len` 必须 `> 4096 + 单块图像输入(~2048) = 6144`；
+配置里 `max_tokens` 必须严格 `< max_model_len` 留输入余量。测试
+`tests/ocr/test_hardware_profile.py` 已加 `assert cfg.max_tokens < cfg.max_model_len` 守此不变式。
+
+**避坑**：gpu_server（≥24GB）分支 `paddle_server_backend_config=""` 不传 yaml，vLLM 用模型原生
+上下文（远大于 4096），故不受此 bug 影响；只有走 lowmem yaml 的 gpu_balanced 会命中。**生效需重启
+后端**（genai_server 子进程启动时读一次 yaml）。
+
 ## 中国大陆网络：conda/pip 官方源超时装不上依赖（2026-07-14，已提供脚本）
 
 **现象**：大陆网络跑 `setup_backend.sh` / `setup_paddle_ocr.sh` 时，`conda create` 卡在

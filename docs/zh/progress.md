@@ -1,5 +1,44 @@
 # 开发进度
 
+## 2026-07-15 · 修复 PaddleOCR-VL server 模式 400（max_completion_tokens too large）
+
+**主题**：12GB 卡（gpu_balanced，RTX 4070 SUPER）跑 VL OCR 报
+`Exception from the 'vlm' worker: 400 - 'max_completion_tokens' is too large: 4096`。
+
+**根因**：vLLM 强制 `prompt + max_tokens <= max_model_len`；lowmem yaml 把服务端 `max_model_len`
+钉死 4096，而 PaddleOCR-VL 识别端把每块生成上限 `max_new_tokens` 写死 4096（库内 `pipeline.py`，
+不随服务端变），二者相等 → 零输入余量 → 任何请求必炸。**server 模式这条链路属潜伏 bug、从没工作过**
+（之前只验过 VL 本地/CPU 与 gpu_server 无-yaml 分支）。
+
+**修复**：`resources/ppocr_vl_backend_lowmem.yaml` `max_model_len` 4096→8192（8192−4096=4096 ≥ 单块
+图像输入上界 ~2048，留 2048 余量；0.9B 模型 12GB 卡 VRAM 无压力）；同步 `hardware_profile.py`
+gpu_balanced 配置字段（`max_model_len=8192, max_tokens=4096`，且 `max_tokens < max_model_len`）；
+更新 `test_hardware_profile.py`（加 `assert max_tokens < max_model_len` 守不变式）与
+`test_ocr_endpoints.py` 回显断言。不改客户端（4096 库内写死、构造器不暴露）。
+
+**验证**：改动文件 mypy/ruff/typos 绿；`pytest tests/ocr/test_hardware_profile.py
+tests/api/test_ocr_endpoints.py` **17 passed**。已记 `known-issues.md`（含防回潮不变式）。
+**遗留**：生效需实机重启后端（genai_server 启动时读一次 yaml）；VRAM/首启 "No available memory
+for cache blocks" 需实机复跑确认（8192 上下文 + enforce_eager，预期无压力）。
+
+## 2026-07-15 · OCR bench 运行时 cpu/内存采样 + ASCII 可视化
+
+**主题**：`scripts/bench_cpu_ocr.py` 抓 cpu/mem/time 且运行时可视化，服务 `cpu_structure` 甜点档实机基准。
+
+**完成内容**：
+- **`CpuMemSampler`**：后台线程按 `--sample-interval` 秒（默认 1，0=关）周期采样本进程 cpu%
+  （`/proc/self/stat` utime+stime，含所有线程，可 >100%）/ RSS（`/proc` VmRSS），predict 阻塞时也实时
+  打印到 stderr；`threading.Event` 控停 + `join` 回收，纯 `/proc` 实现无需 psutil（遵并发规范）。
+- **ASCII 汇总图**：跑完在 stdout 渲染 cpu%峰值/均值、峰值内存条形图（参考 8GiB 机）+ cpu/rss 时间线
+  sparkline + 逐页耗时条。
+- **`summary.json` 新增字段**：`avg_cpu_percent` / `total_cpu_seconds` / `per_page_cpu_percent` /
+  `logical_cpus` / `cpu_mem_samples`（原始采样序列供后处理）。
+- **甜点档跑法**：`--route structure --mobile --big-layout --no-table --no-formula`（轻 OCR `PP-OCRv6_medium`
+  + 大版面 `PP-DocLayout_plus-L`，无额外下载），配 `--sample-interval 1` 即得实时曲线 + 收尾 ASCII 图。
+
+**验收证据**：`ruff`/`mypy --strict`/`typos`/`py_compile` 均绿（仅改 1 script）；隔离测试单核 burn→cpu≈100%、
+ASCII 渲染符合预期、`--help` 正常。PR #37 合并 main（`50a64de`），PR CI 与 main push CI 均绿。
+
 ## 2026-07-15 · 前端局域网访问（FRONTEND_HOST）
 
 **主题**：实机前端起来后局域网设备打不开 `localhost:5173`。

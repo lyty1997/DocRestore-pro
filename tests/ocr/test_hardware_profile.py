@@ -67,8 +67,12 @@ def test_auto_profile_selects_balanced_for_12gb_desktop_gpu() -> None:
     assert decision.resolved_profile == "gpu_balanced"
     assert cfg.paddle_pipeline == "vl"
     assert cfg.ocr_batch_size == 2
-    assert cfg.max_model_len == 4096
+    # 不变式：PaddleOCR-VL 识别端把每块生成上限写死 4096，单块图像输入 ~2048，
+    # vLLM 要求 prompt+max_tokens<=max_model_len，故上下文须 > 6144（取 8192），
+    # 且 max_tokens 必须严格 < max_model_len 留输入余量。曾同为 4096 → 400 报错。
+    assert cfg.max_model_len == 8192
     assert cfg.max_tokens == 4096
+    assert cfg.max_tokens < cfg.max_model_len
     assert cfg.gpu_memory_utilization == 0.60
     assert cfg.paddle_server_backend_config.endswith("lowmem.yaml")
 
