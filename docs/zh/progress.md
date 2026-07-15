@@ -1,5 +1,20 @@
 # 开发进度
 
+## 2026-07-15 · 前端局域网访问（FRONTEND_HOST）
+
+**主题**：实机前端起来后局域网设备打不开 `localhost:5173`。
+
+**根因**：① `localhost` 指访问设备自己，局域网设备须用实机 IP；② vite dev server 默认只绑 `127.0.0.1`
+（`vite.config.ts` 未设 `server.host`，`start.sh` 起 vite 无 `--host`）→ 换 IP 也连不上。
+
+**修复**：`start.sh` 加 `FRONTEND_HOST` 变量（默认 `127.0.0.1` 安全），`start_frontend` 传 `--host "$FRONTEND_HOST"`；
+设 `0.0.0.0` 时打印实机 IP 提示（`hostname -I`）。**后端无需改绑定**——前端 `/api` 由 vite 在实机本机 proxy
+转发到 `127.0.0.1:8000`，后端不直接暴露到局域网。文档：deployment §2.3 局域网说明（含安全提示：dev 代理不校验
+token，仅可信局域网用）+ §3.1 变量表。
+
+**验证**：`bash -n` + typos；docs-links/secrets 绿；仅改 `.sh`/`.md`，未动 `vite.config.ts`。用法
+`FRONTEND_HOST=0.0.0.0 ./scripts/start.sh all`。
+
 ## 2026-07-15 · 前端 Node/npm 安装脚本 + 实机代理坑
 
 **主题**：实机 `start.sh all` 报 `npm: command not found`（无系统 Node）；补前端环境安装。另定位实机代理坑。

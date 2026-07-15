@@ -24,6 +24,7 @@ DocRestore 启动脚本
     BACKEND_HOST   后端监听地址 (默认 127.0.0.1 仅本机; 手机/局域网访问改 0.0.0.0 并配 DOCRESTORE_API_TOKEN)
     BACKEND_PORT   后端监听端口 (默认 8000)
   前端:
+    FRONTEND_HOST  Vite 监听地址 (默认 127.0.0.1 仅本机; 局域网/手机访问改 0.0.0.0)
     FRONTEND_PORT  Vite dev server 端口 (默认 5173)
   OCR:
     DOCRESTORE_OCR_ACCELERATION_PROFILE
@@ -42,6 +43,7 @@ DocRestore 启动脚本
   DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu DOCRESTORE_OCR_CPU_THREADS=8 ./scripts/start.sh backend  # 强制 CPU/basic OCR，使用 8 线程
   PPOCR_GPU_ID=1 ./scripts/start.sh ppocr-server     # 绑 GPU 1 启 OCR server
   FRONTEND_PORT=3000 ./scripts/start.sh frontend     # 前端改 3000
+  FRONTEND_HOST=0.0.0.0 ./scripts/start.sh all        # 前端开局域网访问（用实机 IP 打开）
 
 退出:
   Ctrl+C 触发优雅关闭 (SIGTERM → 20s 等待 → SIGKILL 兜底)
@@ -64,6 +66,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # 默认配置（可通过环境变量覆盖）
 BACKEND_HOST="${BACKEND_HOST:-127.0.0.1}"
 BACKEND_PORT="${BACKEND_PORT:-8000}"
+FRONTEND_HOST="${FRONTEND_HOST:-127.0.0.1}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
 
 # PaddleOCR server 配置
@@ -251,8 +254,16 @@ start_frontend() {
         npm install
     fi
 
+    # 局域网访问：FRONTEND_HOST=0.0.0.0 时 vite 绑全网卡，其他设备用实机 IP 打开。
+    # 后端仍绑 127.0.0.1，前端 /api 由 vite proxy 在本机转发（后端不直接暴露到局域网）。
+    if [[ "$FRONTEND_HOST" != "127.0.0.1" && "$FRONTEND_HOST" != "localhost" ]]; then
+        local lan_ip
+        lan_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+        log "前端开局域网访问：其他设备用 http://${lan_ip:-<实机IP>}:${FRONTEND_PORT}/ 打开"
+    fi
+
     # 同理用 setsid 隔离 session，防 SSH 断开时 vite 被 SIGHUP 硬杀
-    setsid npx vite --port "$FRONTEND_PORT" </dev/null &
+    setsid npx vite --host "$FRONTEND_HOST" --port "$FRONTEND_PORT" </dev/null &
 }
 
 start_ppocr_server() {
