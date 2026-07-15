@@ -37,9 +37,15 @@
     "$P" scripts/bench_cpu_ocr.py --route vl --device gpu --images ... \\
         --output output/spike1/vl_gpu_ref
 
+运行时可视化：默认每 ``--sample-interval`` 秒（默认 1s）在 stderr 实时打印当前
+``cpu%``/``RSS``；跑完在终端画 cpu/mem/逐页耗时的 ASCII 汇总图（峰值/均值条 +
+时间线 sparkline）。``--sample-interval 0`` 关闭。cpu% 走 /proc utime+stime，
+含所有线程（可 >100%，例如 632%≈6.3 核）。
+
 产物::
 
-    output_dir/summary.json         汇总指标（init/单页/批量耗时、RSS 峰值、质量）
+    output_dir/summary.json         汇总指标（init/单页/批量耗时、RSS 峰值、
+                                    avg_cpu_percent/total_cpu_seconds、逐秒采样序列、质量）
     output_dir/pages/<stem>/        每页 markdown + 裁图 + res_*.json + quality.json
 """
 
@@ -47,8 +53,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -112,6 +120,151 @@ def peak_rss_mb() -> float:
 def current_rss_mb() -> float:
     """当前 RSS（MiB），取 /proc VmRSS。"""
     return round(read_proc_status_kb("VmRSS") / 1024, 1)
+
+
+_CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+
+def read_proc_cpu_seconds() -> float:
+    """本进程累计 CPU 秒（utime+stime，含所有线程）；读不到返回 0。
+
+    用于算 OCR 的 CPU 利用率：cpu_seconds/wall_seconds = 平均占用核数
+    （多线程下可 >1，例如 6.2 表示平均吃满 6.2 个核）。走 /proc 无需 psutil。
+    """
+    try:
+        stat = Path("/proc/self/stat").read_text(encoding="utf-8")
+    except OSError:
+        return 0.0
+    # comm 字段（进程名）可能含空格/括号，从最后一个 ')' 之后再切字段，
+    # 避免进程名里的空格错位。切出来的 fields 从 state(第3字段) 起 0-indexed，
+    # 故 utime(第14字段)=fields[11]、stime(第15字段)=fields[12]。
+    rparen = stat.rfind(")")
+    if rparen < 0:
+        return 0.0
+    fields = stat[rparen + 2:].split()
+    if len(fields) < 13:
+        return 0.0
+    try:
+        utime, stime = int(fields[11]), int(fields[12])
+    except ValueError:
+        return 0.0
+    return (utime + stime) / _CLK_TCK
+
+
+class CpuMemSampler:
+    """后台线程周期采样本进程 cpu%/RSS：实时打印 stderr + 记录序列供汇总。
+
+    OCR predict 是阻塞调用，主线程出不来，故采样放后台线程。按并发规范：
+    Event 控停、join 回收，不裸起线程。interval<=0 关闭采样（no-op）。
+    """
+
+    def __init__(self, interval: float = 1.0) -> None:
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._t0 = 0.0
+        self._last_t = 0.0
+        self._last_cpu = 0.0
+        # (相对秒, cpu%, rss_mb)
+        self.samples: list[tuple[float, float, float]] = []
+
+    def start(self) -> None:
+        """启动后台采样（interval<=0 时 no-op）。供非 with 场景显式调用。"""
+        if self._interval > 0:
+            self._t0 = self._last_t = time.perf_counter()
+            self._last_cpu = read_proc_cpu_seconds()
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        """停止采样并 join 回收线程。"""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(self._interval * 2, 2.0))
+
+    def __enter__(self) -> CpuMemSampler:
+        self.start()
+        return self
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            now = time.perf_counter()
+            cpu_now = read_proc_cpu_seconds()
+            dt = now - self._last_t
+            cpu_pct = (
+                round((cpu_now - self._last_cpu) / dt * 100, 1)
+                if dt > 0 else 0.0
+            )
+            self._last_t, self._last_cpu = now, cpu_now
+            rss = current_rss_mb()
+            t = round(now - self._t0, 1)
+            self.samples.append((t, cpu_pct, rss))
+            print(
+                f"    [t+{t}s] cpu={cpu_pct}% rss={rss}MiB",
+                file=sys.stderr, flush=True,
+            )
+
+    def __exit__(self, *exc: object) -> None:
+        del exc
+        self.stop()
+
+
+_SPARK = "▁▂▃▄▅▆▇█"
+
+
+def _bar(value: float, ref: float, width: int = 28) -> str:
+    """按 value/ref 比例画实心条（封顶 width）。"""
+    if ref <= 0:
+        return ""
+    n = min(width, max(1, round(value / ref * width)))
+    return "█" * n
+
+
+def _sparkline(values: list[float]) -> str:
+    """把序列映射成 ▁▂▃▄▅▆▇█ 迷你折线。"""
+    hi = max(values) if values else 0.0
+    if hi <= 0:
+        return _SPARK[0] * len(values)
+    return "".join(_SPARK[min(7, int(v / hi * 7))] for v in values)
+
+
+def render_ascii_summary(
+    summary: dict[str, Any],
+    samples: list[tuple[float, float, float]],
+) -> str:
+    """跑完把 cpu/mem/逐页耗时渲染成终端 ASCII 汇总图。"""
+    logical = int(summary.get("logical_cpus") or 1)
+    avg_cpu = float(summary.get("avg_cpu_percent") or 0.0)
+    peak_cpu = max((s[1] for s in samples), default=avg_cpu)
+    peak_rss = float(summary.get("peak_rss_mb") or 0.0)
+    cpu_ref = logical * 100  # 满格=吃满所有逻辑核
+    rss_ref = 8192.0  # 参考 8GiB（甜点档目标机）
+
+    lines = ["", "=== 可视化汇总（cpu/mem/time）==="]
+    lines.append(
+        f"cpu%峰值  {_bar(peak_cpu, cpu_ref)} {peak_cpu}% "
+        f"(≈{round(peak_cpu / 100, 1)}核/{logical})"
+    )
+    lines.append(f"cpu%均值  {_bar(avg_cpu, cpu_ref)} {avg_cpu}%")
+    lines.append(
+        f"峰值内存  {_bar(peak_rss, rss_ref)} "
+        f"{round(peak_rss / 1024, 2)}GiB (参考 8GiB 机)"
+    )
+    if samples:
+        lines.append(
+            f"cpu时间线 {_sparkline([s[1] for s in samples])} "
+            f"(0→{samples[-1][0]}s)"
+        )
+        lines.append(f"rss时间线 {_sparkline([s[2] for s in samples])}")
+    pages = summary.get("pages") or []
+    if pages:
+        lines.append("逐页耗时:")
+        max_t = max((float(p["predict_elapsed_s"]) for p in pages), default=0.0)
+        for p in pages:
+            t = float(p["predict_elapsed_s"])
+            name = str(p["image"])[:18]
+            lines.append(f"  {name:<18} {_bar(t, max_t, 22)} {t}s")
+    return "\n".join(lines)
 
 
 def _collect_labels(node: object, out: dict[str, int]) -> None:
@@ -319,9 +472,13 @@ def run_page(
     predict_path, native_wh, work_wh = _prepare_input(
         image_path, page_dir, max_side,
     )
+    cpu0 = read_proc_cpu_seconds()
     t0 = time.perf_counter()
     results = list(pipeline.predict(predict_path))
     elapsed = round(time.perf_counter() - t0, 3)
+    cpu_seconds = round(read_proc_cpu_seconds() - cpu0, 3)
+    # 平均占用核数 = CPU秒/墙钟秒；×100 即 top 风格 CPU%（多线程可 >100%）。
+    cpu_percent = round(cpu_seconds / elapsed * 100, 1) if elapsed > 0 else 0.0
 
     labels: dict[str, int] = {}
     label_source = _LABEL_SOURCE_NONE
@@ -351,6 +508,8 @@ def run_page(
         "native_wh": native_wh,
         "work_wh": work_wh,
         "predict_elapsed_s": elapsed,
+        "cpu_seconds": cpu_seconds,
+        "cpu_percent": cpu_percent,
         "result_count": len(results),
         "layout_labels": labels,
         "label_source": label_source,
@@ -398,6 +557,10 @@ def main() -> None:
         "--big-layout", action="store_true",
         help="与 --mobile 合用：只换轻量 OCR，保留默认大版面模型（高召回）",
     )
+    parser.add_argument(
+        "--sample-interval", type=float, default=1.0,
+        help="运行时 cpu%%/RSS 采样间隔秒（实时打印 + 跑完 ASCII 图）；0=关闭",
+    )
     args = parser.parse_args()
 
     images: list[Path] = [Path(p) for p in args.images]
@@ -416,6 +579,10 @@ def main() -> None:
 
     out_dir = Path(args.output)
     (out_dir / "pages").mkdir(parents=True, exist_ok=True)
+
+    # 运行时采样：从构造管线到跑完全程实时打印 cpu%/RSS，序列供跑完画 ASCII 图。
+    sampler = CpuMemSampler(interval=args.sample_interval)
+    sampler.start()
 
     print(f"[{args.route}/{args.device}/{args.threads}t] 构造管线…", flush=True)
     t_init = time.perf_counter()
@@ -455,6 +622,8 @@ def main() -> None:
             flush=True,
         )
 
+    sampler.stop()  # 停采样，回收后台线程
+
     per_page = [p["predict_elapsed_s"] for p in pages]
     warmed = per_page[1:] if len(per_page) > 1 else per_page
     summary: dict[str, Any] = {
@@ -478,6 +647,16 @@ def main() -> None:
         "warmed_mean_s": round(sum(warmed) / len(warmed), 3) if warmed else None,
         "batch5_s": round(sum(per_page[:5]), 3),
         "peak_rss_mb": peak_rss_mb(),
+        "per_page_cpu_percent": [p["cpu_percent"] for p in pages],
+        "total_cpu_seconds": round(sum(p["cpu_seconds"] for p in pages), 3),
+        # 全批平均占用核数（×100 即 top 风格 CPU%）：总 CPU 秒 / 总墙钟秒。
+        "avg_cpu_percent": (
+            round(
+                sum(p["cpu_seconds"] for p in pages) / sum(per_page) * 100, 1,
+            ) if sum(per_page) > 0 else 0.0
+        ),
+        "logical_cpus": os.cpu_count(),
+        "cpu_mem_samples": sampler.samples,
         "warmup": warmup_rec,
         "pages": pages,
     }
@@ -485,9 +664,14 @@ def main() -> None:
         json.dumps(summary, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    # 跑完在终端画 cpu/mem/逐页耗时的 ASCII 汇总图。
+    print(render_ascii_summary(summary, sampler.samples), flush=True)
     print(
         f"完成：init={init_elapsed}s warmed_mean={summary['warmed_mean_s']}s "
-        f"peak_rss={summary['peak_rss_mb']}MiB → {out_dir}/summary.json",
+        f"peak_rss={summary['peak_rss_mb']}MiB "
+        f"avg_cpu={summary['avg_cpu_percent']}%"
+        f"(≈{round(summary['avg_cpu_percent'] / 100, 1)}核/{summary['logical_cpus']}) "
+        f"→ {out_dir}/summary.json",
         flush=True,
     )
     if hasattr(pipeline, "close"):
