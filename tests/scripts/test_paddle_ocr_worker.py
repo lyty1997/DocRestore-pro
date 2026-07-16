@@ -74,6 +74,7 @@ def test_basic_initialize_passes_cpu_device(
     assert captured["use_doc_orientation_classify"] is False
     assert captured["use_doc_unwarping"] is False
     assert captured["use_textline_orientation"] is False
+    assert captured["text_det_box_thresh"] == 0.3
     os_environ = os.environ
     assert os_environ["CUDA_VISIBLE_DEVICES"] == ""
     assert os_environ["FLAGS_use_mkldnn"] == "0"
@@ -81,6 +82,51 @@ def test_basic_initialize_passes_cpu_device(
     assert os_environ["FLAGS_use_onednn"] == "0"
     assert os_environ["OMP_NUM_THREADS"] == "10"
     assert os_environ["MKL_NUM_THREADS"] == "10"
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_structure_initialize_passes_tuned_box_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+    device: str,
+) -> None:
+    """structure 在 CPU/GPU 上都使用联合寻优后的检测框阈值。"""
+    captured: dict[str, object] = {}
+
+    class FakePPStructureV3:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    class FakePaddleOCRModule(types.ModuleType):
+        PPStructureV3: type[FakePPStructureV3]
+
+    fake_paddleocr = FakePaddleOCRModule("paddleocr")
+    fake_paddleocr.PPStructureV3 = FakePPStructureV3
+    monkeypatch.setitem(sys.modules, "paddleocr", fake_paddleocr)
+
+    module = _load_worker_module()
+    worker = module.Worker()
+
+    response = worker.handle_initialize(
+        pipeline="structure",
+        device=device,
+        cpu_threads=6,
+        structure_layout_model="layout-sentinel",
+        structure_text_det_model="det-sentinel",
+        structure_text_rec_model="rec-sentinel",
+    )
+
+    assert response == {"ok": True}
+    assert captured["device"] == device
+    assert captured["layout_detection_model_name"] == "layout-sentinel"
+    assert captured["text_detection_model_name"] == "det-sentinel"
+    assert captured["text_recognition_model_name"] == "rec-sentinel"
+    assert captured["use_table_recognition"] is False
+    assert captured["use_formula_recognition"] is False
+    assert captured["use_chart_recognition"] is False
+    assert captured["text_det_box_thresh"] == 0.3125
+    if device == "cpu":
+        assert captured["enable_mkldnn"] is False
+        assert captured["cpu_threads"] == 6
 
 
 def test_cpu_ocr_skips_cuda_cache_cleanup(

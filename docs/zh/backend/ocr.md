@@ -179,6 +179,10 @@ class EngineManager:
   ~15 GiB，与低硬件冲突，留给 GPU）。
 - 关键实现约束：PP-StructureV3 构造须传 `enable_mkldnn=False`（paddle 3.3 的 oneDNN executor 在 PIR 下抛
   `ConvertPirAttribute2RuntimeAttribute NotImplementedError`，仅设环境变量不够）；CPU profile 隐藏 CUDA。
+- 文本检测显式使用 `text_det_box_thresh=0.3125`。该值来自同一 PP-StructureV3 配置在 CPU/GPU 上的
+  10 页联合寻优：CPU 正文召回提升、GPU 正文不回归；样本内 `.3200` 已出现真实正文丢失，因此不采用
+  更贴近断崖的 `.3175`。此参数只属于 structure 分支；`cpu` / `gpu_low` 的 basic 分支继续使用其独立的
+  `.3`，`gpu_balanced` / `gpu_server` 的 VL 分支不使用 DB `box_thresh`。
 - 输出与 VL 同构（`parsing_res_list` + `imgs/` + `{stem}.md`），worker 复用 vl 的 `_extract_coordinates` /
   `_reorganize_output`；主进程 `_build_layout_regions` 的图片区域标签集按 pipeline 区分：structure 含
   `{image, chart, table, figure}`（甜点下 table 也裁成 `<img>`），vl 仍 `{image, chart}`（table 走 HTML）。

@@ -1,5 +1,131 @@
 # 开发进度
 
+## 2026-07-16 17:40 CST · issue #40 `box_thresh` CPU/GPU 联合调优落地
+
+**落地内容**：`scripts/paddle_ocr_worker.py` 的 PP-StructureV3 structure 分支显式设置
+`text_det_box_thresh=0.3125`。参数仅作用于 `cpu_structure` 及同配置的 GPU structure 调用；没有修改
+`cpu` / `gpu_low` 的 basic `.3`，也没有向不使用 DB detector 的 `gpu_balanced` / `gpu_server` VL 路径
+注入无效参数。`unclip_ratio=1.5` 仍是上游当前默认值，不冒充本次修复变量；`2048/max` 尺度策略不随本次
+落地。
+
+**回归保护**：`tests/scripts/test_paddle_ocr_worker.py` 新增 fake `PPStructureV3` 构造参数测试，分别以
+`device=cpu` / `device=gpu` 断言两端均收到 `.3125`，同时锁住 basic 分支仍为 `.3`。同步更新
+`docs/zh/backend/ocr.md` 的 profile 事实源，并在 `docs/zh/known-issues.md` 沉淀 #40 的准确根因、修复范围和
+避坑项。
+
+**验证**：`PYTHONPATH=backend python -m pytest tests/scripts/test_paddle_ocr_worker.py
+tests/ocr/test_hardware_profile.py tests/ocr/test_paddle_ocr.py::test_cpu_profile_hides_cuda_and_requests_cpu_device
+tests/ocr/test_paddle_ocr.py::test_structure_profile_passes_sweetspot_models_on_cpu -q` 为 **14 passed**；
+`ruff check scripts/paddle_ocr_worker.py tests/scripts/test_paddle_ocr_worker.py` 与 `git diff --check` 均通过。
+
+**工程判断**：固定 `.3125` 是当前证据下的**刚刚好**方案：CPU 有实测提升、GPU 无正文回归，且距
+`.3200` 的共同丢字断崖保留 `.0075` 余量。现在开放成用户配置或做逐页动态阈值缺少稳定金标和泛化证据，
+属于过度工程；只沿用 `.3` 又放弃已验证的 CPU 收益，属于欠工程。遗留项仍是独立评估 `2048/max`，不与
+本修复耦合。
+
+## 2026-07-16 · issue #40 cpu_structure 整段丢失根因复核（只读诊断）
+
+**主题**：独立核验 issue #40 所称“文本检测多行并框”是否为书页正文整段丢失的真实根因；本次不改生产代码。
+
+**结论**：issue 对“丢失发生在 OCR、关键杠杆是 structure 文本检测阈值”的判断成立，但对大框来源的
+描述需修正。实际链路是：PP-StructureV3 默认 `box_thresh=0.6` 过滤掉低置信度逐行候选框 → layout 文本块
+没有匹配 OCR 行 → PaddleX `standardized_data()` 用**整个多行 layout bbox** 直接调用单行 text recognizer，
+并把该合成框追加回 `overall_ocr_res` → 输出 `10082392A89` 等乱码、正文表现为整段丢失。可视化中的 5 行
+大框不是 raw DB text detector 直接“黏”出的框，而是 layout fallback 后写回的框。
+
+**复现证据**（同一生产裁剪图、同一 PPStructure 实例，PaddleOCR 3.7.0 / PaddleX 3.7.2）：
+- 默认有效参数为 `limit_side_len=736, thresh=0.3, box_thresh=0.6, unclip_ratio=1.5`；第一页 Markdown
+  精确复现 **723 字符 / 最终 26 框**，含 `[0,904,2122,1314] → 10082392A89`。
+- 仅把 `box_thresh` 降为 `0.3`（`unclip_ratio=1.5` 未变）后为 **1106 字符 / 最终 51 框**，
+  `unmap_region` 介绍段和步骤 1/2 的逐行正文恢复，特定乱码消失；耗时 90.2s→95.4s。
+- 默认 raw detector 为 24 框，根本没有高 410px 的可疑大框；该框坐标与
+  `layout_det_res` 的 text block 完全相同。降阈值后 raw detector 为 47 框，缺失行候选分数约
+  0.34~0.40，解释了为何被 0.6 全部拒绝、降到 0.3 后恢复。
+
+**跨页 B/C 数据补充复核**：
+- 四页现状合计 `3048/4743=64.26% VL`；`.3 + 2048/max` 合计
+  `4337/4743=91.44% VL`，提升 +27.18pp / +1289 字，跨页收益成立。
+- 三张有完整 B 列的同页对照中，仅 `box_thresh=0.3` 已从
+  `2325/3453=67.33%` 升到 `3145/3453=91.08%`，说明阈值是主修复变量。
+- B→C（再加 `limit_side_len=2048, limit_type=max`）分别为：最差页 +114 字 / +10.4pp、
+  中间页 +2 字 / +0.2pp、好页 -18 字 / -1.6pp；增益集中在难页，不能与阈值归成同一个机制。
+- `2048/max` 对生产裁剪图实际是**下采样**：detector 输入从约 `4000×2368` 变为
+  `2048×1216`（像素 25.1%），不是提高分辨率；可能同时改善模型尺度匹配并降低 activation 成本，
+  但是否全局默认仍需更多小字 / 插图 / 正视页样本验证。
+
+**`box_thresh` CPU/GPU 联合寻优（同日续）**：
+- 冻结其他变量为 `text_det_thresh=0.3, unclip_ratio=1.5, limit=736/min`，使用生产
+  `content_crop` 后的 10 张书页；此前已分析的 4 页用于寻优，剩余 6 页预先留作 holdout。GPU 对照使用
+  与 `cpu_structure` 完全相同的 PP-StructureV3 / layout / v6-medium det+rec，仅把 `device` 改为 `gpu`。
+  生产 `gpu_balanced/gpu_server` 默认走 VL、没有 DB `box_thresh`；`cpu/gpu_low` 走 basic 且已有 `.3`，
+  均不是本参数的落地点。
+- GPU 先扫 `.20~.60`，再细扫 `.275/.2875/.300/.3125/.325`；共同拐点位于 `.30~.32`。
+  `.20/.25` 相比 `.30` 只增加低置信框和页边噪声；`.325` 已在 173312 丢真实正文。
+- 4 页寻优集上，CPU `.300→.3125` 为 **4251→4289 字、166→160 框、加权识别均分
+  0.8759→0.9021**；其中 173312 **894→929**，173237 **1106→1108**，好页 173250
+  **1087→1088**，173258 持平 1164。逐行对照原图确认，新增部分包含真实的 `info.si_code` 句尾，
+  以及恢复列表序号 `3.`，不是靠噪声灌长。相对用户给出的 4 页 VL 字数，合计
+  `89.63%→90.43%`（仅作召回信号，不冒充准确率）。
+- 同一 4 页 GPU 上，`.300` 与 `.3125` 的 4 份 Markdown **逐字节相同**（合计 4285 字 / 161 框）；
+  没有 CPU 提升、GPU 下降。6 页 holdout 上，CPU 两阈值的 6 份 Markdown 全部逐字节相同
+  （各 5208 字 / 274 框），GPU 也全部逐字节相同（各 5209 字；`.3125` 少 1 个未进入正文的低分框）。
+  因此 10 页合计 CPU **9459→9497 字、440→434 框**，GPU 正文 **9494→9494 字**，未发现质量跷跷板。
+- 上沿断崖在两设备一致：173312 的 `.3175` 仍为 CPU/GPU `929/928` 字，`.3200` 同步降至
+  `897/896` 字，原图核对为真实句尾被截断。`.3175` 虽是样本内最高安全点，但距断崖仅 `.0025`，
+  对模型版本/设备浮点波动过于贴边；选择 **`box_thresh=0.3125`** 留出 `.0075` 安全余量。
+- 10 页单次随机序运行耗时：CPU `.300→.3125` 为 `972.03s→975.32s`（+0.34%），GPU
+  `38.18s→38.07s`（-0.29%），均属单次运行噪声量级。实验产物位于 `/tmp/issue40_tune/`；
+  本轮仍未修改生产 worker。
+- 工程判断：只给 structure 分支固定 `.3125` 是**刚刚好**；把同一值强灌给 VL/basic，或现在引入
+  按页自动阈值，均缺少机制与数据支持、属于过度扩张。仓库暂无完整人工金标，因此 `.3125` 是当前
+  10 页 / 当前模型版本上的稳健最优点，不宣称跨数据域、跨版本的数学全局最优。
+
+**需修正 / 遗留**：
+- issue 候选中的 `unclip_ratio=1.5` 本就是 structure 默认值，初始受控 A/B 的真正变量是
+  `box_thresh 0.6→0.3`，联合寻优后的落地点为 `.3125`；`box_thresh` 只过滤已有 contour，
+  不负责把连通多行 contour 拆开。
+- “文字根本没送进识别”应改为“没有逐行送入，而是以错误的多行整块 crop 送入单行识别器”。
+- worker 只把 PP-StructureV3 的 detector 名称换成 `PP-OCRv6_medium_det`，仍继承 server-det 管线参数；
+  该模型自身 `inference.yml` 推荐 `.2/.45/1.4`，存在模型与管线参数错配。实测 `.45` 对本页仍不够。
+- 降低阈值解决 bulk loss，但同时会引入少量低分噪声（如标题误识别、页边数字），不能解释或解决全部
+  CPU/VL 质量差。正式修复需把“行召回、噪声过滤、分辨率联动、layout fallback 防灾”一起验收，
+  并在 fallback 改写前保留 raw detector 结果做回归证据。
+- 落地优先级应拆开：联合寻优后的 `.3125` 可作为主修复；显式 `1.5` 只用于锁定当前默认、不能宣称修复；
+  `2048/max` 作为独立的 cpu_structure 尺度策略评估。所谓“零内存代价”准确说法应是“不新增模型权重、
+  未见显著峰值 RSS 回归”；降低阈值会增加框与识别次数，字面上的零额外内存 / 时间并不成立。
+
+## 2026-07-15 · Codex bwrap loopback / CUDA 根因诊断与修复
+
+**主题**：Ubuntu 24.04 上 Codex 默认沙箱被
+`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted` 拦截；此前临时放开 bwrap 后，
+Codex 启动的本机计算又看不到 CUDA。
+
+**根因证据**：
+- 主机启用 `kernel.apparmor_restrict_unprivileged_userns=1`，但未安装 `apparmor-profiles` /
+  `apparmor-utils`，专用 `bwrap-userns-restrict` profile 不存在；`bwrap` 创建 user namespace 后转入通用
+  `unprivileged_userns` profile，而该 profile 用 `audit deny capability` 剥夺 capability。
+- 同一次最小复现对应的 kernel audit 明确拒绝 `CAP_SETPCAP` 和 `CAP_NET_ADMIN`；Codex 实际调用包含
+  `--unshare-user --unshare-net`，因此 bwrap 为新 net namespace 配置 loopback 地址时收到 `EPERM`。
+- 实际调用还包含 `--dev /dev`；bubblewrap 定义该选项为在目标挂载新的 devtmpfs，不继承宿主机
+  `/dev/nvidia0`、`/dev/nvidiactl`、`/dev/nvidia-uvm` 等节点。因此 loopback 绕过后，沙箱内 CUDA 仍不可见。
+  宿主机 `nvidia-smi` 正常识别 RTX 4070 SUPER（driver 580.95.05），设备节点和驱动库均存在，排除宿主驱动故障。
+
+**判断**：此前执行 `sysctl ...=0` 只是绕过 AppArmor userns 限制，并不会关闭 CUDA；它让 bwrap 进入
+下一阶段后，才暴露 Codex `--dev /dev` 的设备隔离。影响范围是 bwrap/Codex 沙箱子进程，不是宿主机全局。
+全局关闭 AppArmor 限制属于**欠工程**（扩大所有 unprivileged userns 的攻击面且不解决 GPU 透传）；为 bwrap
+加载专用 profile 仅解决启动问题；普通任务保留沙箱、可信 GPU worker/命令在沙箱外运行属于当前**刚刚好**的边界。
+自行维护 Codex/bwrap GPU 设备透传补丁在官方未提供设备 allowlist 前属于**过度工程**。
+
+**修复与验收**：用户安装 `apparmor-profiles` / `apparmor-utils`（AppArmor 更新至
+`4.0.1really4.0.1-0ubuntu0.24.04.7`），复制并加载专用 `bwrap-userns-restrict` profile；全局
+`kernel.apparmor_restrict_unprivileged_userns` 保持安全值 `1`。普通受限命令和宿主机直接执行
+`codex sandbox /usr/bin/true` 均通过，沙箱 profile 为 `bwrap//&unpriv_bwrap (enforce)`，loopback 地址存在，
+验收窗口无新增 bwrap AppArmor DENIED。宿主机 `nvidia-smi` 仍正常识别 RTX 4070 SUPER（driver 580.95.05，
+Default compute mode），证明修复未影响 CUDA；沙箱内 `/dev/nvidia0` 缺失符合 `--dev /dev` 的预期隔离。
+
+**遗留**：GPU worker/可信 CUDA 命令仍需在沙箱外按需运行。诊断工具曾意外把旧 GitHub PAT 带入会话输出；
+用户已撤销旧 token，随后 `gh api user` / `gh api rate_limit` 验证 keyring 凭据仍可用。后续不再输出完整环境。
+
 ## 2026-07-15 · 修复 PaddleOCR-VL server 模式 400（max_completion_tokens too large）
 
 **主题**：12GB 卡（gpu_balanced，RTX 4070 SUPER）跑 VL OCR 报

@@ -125,6 +125,9 @@ class Worker:
                     "layout_detection_model_name": structure_layout_model,
                     "text_detection_model_name": structure_text_det_model,
                     "text_recognition_model_name": structure_text_rec_model,
+                    # issue #40：默认 .6 会过滤真实低分文本行，并触发多行
+                    # layout fallback；CPU/GPU 联合寻优后取断崖前稳健点。
+                    "text_det_box_thresh": 0.3125,
                 }
                 if device:
                     struct_kwargs["device"] = device

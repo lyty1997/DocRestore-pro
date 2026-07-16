@@ -16,6 +16,26 @@ limitations under the License.
 
 # 已知问题
 
+## #40 `cpu_structure` 书页正文整段丢失（2026-07-16，已修）
+
+**现象**：`cpu_structure` 处理卷曲、紧行距书页时，部分多行正文变成短乱码（例如一串数字字母）或整段
+消失；同页的 PaddleOCR-VL 输出基本完整。
+
+**根因**：PP-StructureV3 默认 `text_det_box_thresh=0.6` 会过滤分数约 `.34~.40` 的真实逐行候选框。
+layout 文本块因而匹配不到逐行 OCR 结果，PaddleX fallback 改用整个多行 layout bbox 调单行识别器，最终
+产生乱码或丢段。可视化中的多行大框是 layout fallback 写回的框，并非 raw DB detector 直接把多行黏成
+一个 contour；`box_thresh` 的职责是过滤候选框，不是拆分 contour。
+
+**解决**：仅在 PP-StructureV3 的 structure 分支显式设置 `text_det_box_thresh=0.3125`。该值由 10 页
+生产裁剪书页的 CPU/GPU 联合寻优确定：CPU 合计正文字符数 `9459→9497`，GPU 正文逐字节不变，未发现
+质量跷跷板；`.3200` 在两种设备上都开始删除真实句尾，故没有采用仅高 `.005` 的样本内上沿 `.3175`。
+basic 分支保留自己的 `.3`，VL 分支不使用此参数。
+
+**避坑**：structure 当前默认 `text_det_unclip_ratio=1.5`，它不是本轮受控 A/B 的修复变量；
+`text_det_limit_side_len=2048, limit_type=max` 是另一项输入尺度策略，在不同页面存在收益/回归差异，未随
+本修复落地。字符数仅作召回信号，`.3125` 是当前模型版本和样本上的稳健点，不宣称跨数据域的数学全局最优。
+修改 worker 参数后需重启后端，使 OCR worker 重新初始化。
+
 ## PaddleOCR-VL server 模式：`max_completion_tokens is too large: 4096`（2026-07-15，已修）
 
 **现象**：12GB 卡（gpu_balanced，如 RTX 4070 SUPER）跑 VL OCR，任务失败：
