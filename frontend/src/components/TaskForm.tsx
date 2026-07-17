@@ -749,6 +749,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
             </label>
           </div>
           <p className="pii-desc">{t("crop.desc")}</p>
+          <p className="pii-risk-note">{t("crop.recommendation")}</p>
           <CropPanel
             imageDir={imageDir}
             enabled={cropEnabled}

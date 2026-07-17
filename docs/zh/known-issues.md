@@ -16,25 +16,32 @@ limitations under the License.
 
 # 已知问题
 
-## #40 `cpu_structure` 书页正文整段丢失（2026-07-16，已修）
+## #40 CPU 书页 OCR：检测召回、UVDoc 截边与 bbox 坐标（主要修复已落地，2026-07-17）
 
-**现象**：`cpu_structure` 处理卷曲、紧行距书页时，部分多行正文变成短乱码（例如一串数字字母）或整段
-消失；同页的 PaddleOCR-VL 输出基本完整。
+**现象**：`cpu` profile 的 text-only basic 在卷曲书页上可产生字数接近但内容错误的
+输出，且按契约不产出 structure layout；`cpu_structure` 降低默认检测阈值后能找回大部分
+逐行正文，但贴边首字、页末行和 bbox 高亮仍可出错。
 
-**根因**：PP-StructureV3 默认 `text_det_box_thresh=0.6` 会过滤分数约 `.34~.40` 的真实逐行候选框。
-layout 文本块因而匹配不到逐行 OCR 结果，PaddleX fallback 改用整个多行 layout bbox 调单行识别器，最终
-产生乱码或丢段。可视化中的多行大框是 layout fallback 写回的框，并非 raw DB detector 直接把多行黏成
-一个 contour；`box_thresh` 的职责是过滤候选框，不是拆分 contour。
+**根因**：默认 `box_thresh=.6` 会过滤真实的低分逐行框，layout 随后用多行大框调单行
+recognizer；因此可视大框主要是 fallback，不是 DB detector 直接黏行。另一个独立根因是
+UVDoc 的非线性形变：它可把贴边字符推出固定画布，且 layout bbox 属于 UVDoc 输出而不是
+去畸变前的 crop。
 
-**解决**：仅在 PP-StructureV3 的 structure 分支显式设置 `text_det_box_thresh=0.3125`。该值由 10 页
-生产裁剪书页的 CPU/GPU 联合寻优确定：CPU 合计正文字符数 `9459→9497`，GPU 正文逐字节不变，未发现
-质量跷跷板；`.3200` 在两种设备上都开始删除真实句尾，故没有采用仅高 `.005` 的样本内上沿 `.3175`。
-basic 分支保留自己的 `.3`，VL 分支不使用此参数。
+**已落地**：
 
-**避坑**：structure 当前默认 `text_det_unclip_ratio=1.5`，它不是本轮受控 A/B 的修复变量；
-`text_det_limit_side_len=2048, limit_type=max` 是另一项输入尺度策略，在不同页面存在收益/回归差异，未随
-本修复落地。字符数仅作召回信号，`.3125` 是当前模型版本和样本上的稳健点，不宣称跨数据域的数学全局最优。
-修改 worker 参数后需重启后端，使 OCR worker 重新初始化。
+- structure 的 CPU/GPU 共用 `det_thresh=.4 / box_thresh=.3 / unclip=1.1 / 3072 max`；`.325`
+  已在两端出现真实召回断崖，旧 `.3125` 不再使用。
+- worker 保存无损 UVDoc 坐标图，最终 manifest 同时绑定配置指纹和正文 SHA-256；缓存、颜色采样、
+  sidecar 和前端处理图共用同一像素空间。几何产物缺失、损坏或与正文串代时 fail-closed 丢弃 bbox。
+- 侧栏裁剪二次 OCR 固定用 PNG 并关闭第二次 UVDoc，避免 JPEG 损失和重复非线性变形。
+- resume 遇到缺失/损坏的 cropped cache 会从首遍 bbox 重放侧栏决策，需要时补跑，不退回未裁正文。
+- 内容验收改为逐页实读 + precision/recall/F1 + 幻觉、首尾行、图片块和 bbox 联合门禁，
+  禁止再以输出字数作为主指标。
+
+**仍有限制**：全局白边、全局降分辨率、server detector、水平投影切行和 DBNet 直出都已
+证伪为回归、超内存或无法恢复画布外像素。局部多视图实验能继续找回边缘文字且不回归好页，
+但当前仍含人工/oracle ROI 选择，未进入生产默认。完整数据见
+[issue #40 内容级调优实测报告](issue-40-cpu-structure-report.md)。
 
 ## PaddleOCR-VL server 模式：`max_completion_tokens is too large: 4096`（2026-07-15，已修）
 

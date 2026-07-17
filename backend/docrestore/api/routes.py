@@ -1865,8 +1865,10 @@ async def get_source_image(task_id: str, filename: str) -> FileResponse:
     return FileResponse(path=target)
 
 
-def _processed_source_variants(task: Task) -> list[tuple[str, str]]:
-    """该任务可能的处理图 ``(debug_dir, 文件名后缀标记)``，按优先级（矫正先于裁剪）。
+def _processed_source_variants(
+    task: Task,
+) -> list[tuple[str, str, str | None]]:
+    """处理图 ``(目录, 名称标记, 固定后缀)``，按 bbox 真相源优先级。
 
     OCR 前预处理把图喂 OCR、坐标随处理图（§13/§15）。PPT 矫正产 ``_after``、文档/手动
     裁剪产 ``_crop``，二者互斥（PPT 不自动裁剪，2026-06-29 回退 §14.2 矫正后串联），命中
@@ -1877,21 +1879,33 @@ def _processed_source_variants(task: Task) -> list[tuple[str, str]]:
         task.ppt.rectify_debug_dir if task.ppt is not None else ".rectified"
     )
     return [
-        (rectify_dir, "_after"),
-        (".content_crop", "_crop"),
+        (".ocr_processed", "_ocr", ".png"),
+        (rectify_dir, "_after", None),
+        (".content_crop", "_crop", None),
     ]
 
 
 def _has_processed_files(target_dir: Path, task: Task) -> bool:
     """处理图目录是否有文件 → 决定 ``LayoutPayload.processed``（须显处理图对齐）。"""
-    for dirname, _tag in _processed_source_variants(task):
-        directory = target_dir / dirname
+    output_dir = Path(task.output_dir).resolve(strict=False)
+    page_root = target_dir.resolve(strict=False)
+    if not page_root.is_relative_to(output_dir):
+        return False
+    for dirname, _tag, _suffix in _processed_source_variants(task):
+        variant = Path(dirname)
+        if variant.is_absolute() or ".." in variant.parts:
+            continue
         try:
+            directory = (target_dir / variant).resolve(strict=True)
+            if not directory.is_relative_to(page_root):
+                continue
             if directory.is_dir() and any(
-                p.is_file() for p in directory.iterdir()
+                p.resolve(strict=True).is_relative_to(page_root)
+                and p.is_file()
+                for p in directory.iterdir()
             ):
                 return True
-        except OSError:
+        except (OSError, RuntimeError):
             continue
     return False
 
@@ -1900,7 +1914,7 @@ def _find_processed_image(
     output_dir_str: str,
     doc_dir: str,
     name: str,
-    variants: list[tuple[str, str]],
+    variants: list[tuple[str, str, str | None]],
 ) -> Path | None:
     """逐 variant 目录按原图名找处理图（``{stem}{tag}{suffix}``），越界/缺失跳过。
 
@@ -1913,13 +1927,18 @@ def _find_processed_image(
     if target_dir is None:
         return None
     original = Path(name)
-    for dirname, tag in variants:
-        candidate = (
-            target_dir / dirname / f"{original.stem}{tag}{original.suffix}"
-        )
-        if not candidate.is_relative_to(output_dir):
+    for dirname, tag, fixed_suffix in variants:
+        variant = Path(dirname)
+        if variant.is_absolute() or ".." in variant.parts:
             continue
-        if not candidate.is_file():
+        suffix = fixed_suffix or original.suffix
+        try:
+            candidate = (
+                target_dir / variant / f"{original.stem}{tag}{suffix}"
+            ).resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if not candidate.is_relative_to(target_dir) or not candidate.is_file():
             continue
         if candidate.suffix.lower() not in _IMAGE_EXTS:
             continue
@@ -2111,12 +2130,13 @@ async def get_processed_image(
     name: str,
     doc_dir: str = "",
 ) -> FileResponse:
-    """提供 OCR 前**处理图**（PPT 矫正 ``_after`` / content_crop 裁剪 ``_crop``）。
+    """提供 bbox 真相图（UVDoc ``_ocr.png`` / 矫正 ``_after`` / 裁剪 ``_crop``）。
 
     预处理把图喂 OCR、bbox 随处理图坐标系，前端按原图名（pageKey）取对应处理图
     叠框对齐（§13/§15）。原图名 → 逐 variant 探
-    ``{output_dir}/{doc_dir}/{debug_dir}/{stem}{tag}{suffix}``（后缀沿用原图），
-    命中即返回；均无 → 404（前端 onError 回退原图，未处理页 bbox 本在原图系）。
+    ``{output_dir}/{doc_dir}/{debug_dir}/{stem}{tag}{suffix}``（UVDoc 固定 PNG，
+    其余处理图沿用原图后缀），命中即返回；均无 → 404（前端 onError 回退原图，
+    未处理页 bbox 本在原图系）。
     边界守卫镜像 ``get_source_image``：词法 ``is_relative_to`` 不跟随 symlink。
     """
     manager = _get_manager()

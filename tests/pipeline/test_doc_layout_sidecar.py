@@ -22,11 +22,18 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 from docrestore.models import LayoutRegion, PageOCR
 from docrestore.output.layout_sidecar import DOC_LAYOUT_FILENAME, load_doc_layout
 from docrestore.pipeline.config import LLMConfig, PIIConfig, PipelineConfig
-from docrestore.pipeline.pipeline import Pipeline
+from docrestore.pipeline.pipeline import (
+    Pipeline,
+    _publish_geometry_image,
+    _remove_published_geometry_image,
+)
 
 
 def _cfg() -> PipelineConfig:
@@ -52,6 +59,88 @@ def _make_page(
         output_dir=ocr_dir,
         layout_regions=layout_regions,
     )
+
+
+def test_publish_geometry_image_uses_original_page_key(tmp_path: Path) -> None:
+    """处理图 stem 可带 crop，但发布名必须由原始照片 page key 派生。"""
+    source = tmp_path / "processed_crop_OCR" / "coordinate_image.png"
+    source.parent.mkdir()
+    expected = b"lossless-uvdoc-png"
+    source.write_bytes(expected)
+    out = tmp_path / "out"
+
+    published = _publish_geometry_image(source, out, "original_page")
+
+    assert published == out / ".ocr_processed" / "original_page_ocr.png"
+    assert published.read_bytes() == expected
+
+
+def test_publish_geometry_image_is_atomic_on_copy_failure(
+    tmp_path: Path,
+) -> None:
+    """复制中断不能用半张新图覆盖上一份完整坐标真相图。"""
+    source = tmp_path / "source" / "coordinate_image.png"
+    source.parent.mkdir()
+    source.write_bytes(b"complete-new-image")
+    out = tmp_path / "out"
+    published_dir = out / ".ocr_processed"
+    published_dir.mkdir(parents=True)
+    target = published_dir / "page_ocr.png"
+    target.write_bytes(b"complete-old-image")
+
+    def fail_after_partial_copy(source_path: Path, target_path: Path) -> None:
+        del source_path
+        Path(target_path).write_bytes(b"partial")
+        raise OSError("模拟复制中断")
+
+    with (
+        patch(
+            "docrestore.pipeline.pipeline.shutil.copy2",
+            side_effect=fail_after_partial_copy,
+        ),
+        pytest.raises(OSError, match="模拟复制中断"),
+    ):
+        _publish_geometry_image(source, out, "page")
+
+    assert target.read_bytes() == b"complete-old-image"
+    assert not (published_dir / ".page_ocr.png.tmp").exists()
+
+
+def test_remove_published_geometry_image_clears_stale_page(
+    tmp_path: Path,
+) -> None:
+    """本轮无可信 geometry 时可按原始页键删除上一轮发布图。"""
+    out = tmp_path / "out"
+    target = out / ".ocr_processed" / "page_ocr.png"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"stale-coordinate-image")
+
+    _remove_published_geometry_image(out, "page")
+
+    assert not target.exists()
+
+
+def test_geometry_publish_and_cleanup_reject_symlink_directory(
+    tmp_path: Path,
+) -> None:
+    """发布和清理均不得跟随 `.ocr_processed` symlink 越出输出目录。"""
+    source = tmp_path / "source" / "coordinate_image.png"
+    source.parent.mkdir()
+    source.write_bytes(b"source-image")
+    out = tmp_path / "out"
+    out.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_target = outside / "page_ocr.png"
+    outside_target.write_bytes(b"outside-sentinel")
+    (out / ".ocr_processed").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(OSError, match="符号链接"):
+        _publish_geometry_image(source, out, "page")
+    with pytest.raises(OSError, match="符号链接"):
+        _remove_published_geometry_image(out, "page")
+
+    assert outside_target.read_bytes() == b"outside-sentinel"
 
 
 async def test_sidecar_written_with_block_bbox_and_text(tmp_path: Path) -> None:

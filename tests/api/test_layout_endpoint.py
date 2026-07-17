@@ -262,6 +262,81 @@ async def test_processed_image_served_content_crop(
     assert resp.status_code == 200
 
 
+def test_processed_image_prefers_uvdoc_coordinate_image(
+    tmp_path: Path,
+) -> None:
+    """同页多种处理图并存时，必须返回 bbox 实际所属的 UVDoc PNG。"""
+    out = tmp_path / "out_coordinate_image"
+    ocr_dir = out / ".ocr_processed"
+    crop_dir = out / ".content_crop"
+    ocr_dir.mkdir(parents=True)
+    crop_dir.mkdir(parents=True)
+    expected = b"uvdoc-coordinate-image"
+    (ocr_dir / "page_ocr.png").write_bytes(expected)
+    (crop_dir / "page_crop.jpg").write_bytes(_jpg_bytes())
+    resolved = routes._find_processed_image(
+        str(out),
+        "",
+        "page.jpg",
+        [
+            (".ocr_processed", "_ocr", ".png"),
+            (".content_crop", "_crop", None),
+        ],
+    )
+
+    assert resolved == (ocr_dir / "page_ocr.png").resolve()
+    assert resolved.read_bytes() == expected
+
+
+def test_processed_image_rejects_symlink_outside_output(
+    tmp_path: Path,
+) -> None:
+    """处理图目录 symlink 指向 output_dir 外时不得解析为可返回文件。"""
+    out = tmp_path / "out_symlink_guard"
+    outside = tmp_path / "outside_symlink_guard"
+    out.mkdir()
+    outside.mkdir()
+    (outside / "page_ocr.png").write_bytes(b"outside-coordinate-image")
+    (out / ".ocr_processed").symlink_to(outside, target_is_directory=True)
+
+    resolved = routes._find_processed_image(
+        str(out),
+        "",
+        "page.jpg",
+        [(".ocr_processed", "_ocr", ".png")],
+    )
+
+    assert resolved is None
+
+
+@pytest.mark.parametrize("malicious_kind", ["parent", "absolute"])
+def test_processed_image_rejects_malicious_variant_directory(
+    tmp_path: Path,
+    malicious_kind: str,
+) -> None:
+    """持久化配置中的穿越/绝对 variant 目录不得逃出任务输出目录。"""
+    out = tmp_path / "out_variant_guard"
+    outside = tmp_path / "outside_variant"
+    out.mkdir()
+    outside.mkdir()
+    outside_payload = outside / "page_after.jpg"
+    outside_payload.write_bytes(_jpg_bytes())
+    malicious_dir = (
+        "../outside_variant"
+        if malicious_kind == "parent"
+        else str(outside)
+    )
+    resolved = routes._find_processed_image(
+        str(out),
+        "",
+        "page.jpg",
+        [(malicious_dir, "_after", None)],
+    )
+
+    assert outside_payload.is_file()
+    assert resolved is None
+
+
 @pytest.mark.asyncio
 async def test_processed_image_404_when_missing(
     api_client: AsyncClient, tmp_path: Path,

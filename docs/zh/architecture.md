@@ -138,6 +138,9 @@ docrestore/
 - **统一子进程架构**：两个引擎均以 subprocess worker 运行在各自的 conda 环境中，通过 JSON Lines 协议通信，后端不直接依赖 torch/vllm
 - **EngineManager**：按需切换引擎，同一时刻只有一个引擎占用 GPU。前端选择引擎后，后端自动启动/关闭对应 worker 和 ppocr-server
 - OCR Router：统一工厂函数，根据模型标识符创建对应引擎
+- **bbox 像素空间契约**：启用 UVDoc 的 OCR 管线必须把 `doc_preprocessor_res.output_img` 作为
+  `PageOCR.geometry_image_path`；`image_size`、layout bbox、颜色采样、sidecar 和前端处理图都以该图为
+  唯一真相源。正文、坐标图和 manifest 是绑定 SHA-256/配置指纹的同一缓存单元，任一不一致即 fail-closed。
 
 ### 5.2 去重算法
 - 使用 `difflib.SequenceMatcher` 做模糊行匹配

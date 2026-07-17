@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -72,6 +73,8 @@ class Worker:
 
         self._pipeline: Any = None
         self._device = ""
+        self._pipeline_kind = "vl"
+        self._geometry_cache_fingerprint = ""
 
     def handle_initialize(
         self,
@@ -84,6 +87,12 @@ class Worker:
         structure_layout_model: str = "PP-DocLayout_plus-L",
         structure_text_det_model: str = "PP-OCRv6_medium_det",
         structure_text_rec_model: str = "PP-OCRv6_medium_rec",
+        structure_text_det_thresh: float = 0.4,
+        structure_text_det_box_thresh: float = 0.3,
+        structure_text_det_unclip_ratio: float = 1.1,
+        structure_text_det_limit_side_len: int = 3072,
+        structure_text_det_limit_type: str = "max",
+        geometry_cache_fingerprint: str = "",
     ) -> dict[str, object]:
         """初始化 PaddleOCR pipeline。
 
@@ -102,6 +111,7 @@ class Worker:
         try:
             self._pipeline_kind = pipeline
             self._device = device
+            self._geometry_cache_fingerprint = geometry_cache_fingerprint
             if device == "cpu":
                 os.environ["CUDA_VISIBLE_DEVICES"] = ""
                 # CPU profile 目标是稳定可跑，禁用 oneDNN/MKLDNN。部分
@@ -113,6 +123,16 @@ class Worker:
                 os.environ["OMP_NUM_THREADS"] = str(thread_count)
                 os.environ["MKL_NUM_THREADS"] = str(thread_count)
             if pipeline == "structure":
+                if not 0 <= structure_text_det_thresh <= 1:
+                    raise ValueError("structure text_det_thresh 必须在 [0,1]")
+                if not 0 <= structure_text_det_box_thresh <= 1:
+                    raise ValueError("structure text_det_box_thresh 必须在 [0,1]")
+                if structure_text_det_unclip_ratio <= 0:
+                    raise ValueError("structure text_det_unclip_ratio 必须大于 0")
+                if structure_text_det_limit_side_len <= 0:
+                    raise ValueError("structure detector 尺寸必须大于 0")
+                if structure_text_det_limit_type not in {"min", "max"}:
+                    raise ValueError("structure detector limit_type 非法")
                 # PP-StructureV3 CPU"甜点"（issue #1）：版面检测 + 轻量 OCR +
                 # 图表区域裁图，关表格/公式识别。输出 markdown + parsing_res_list，
                 # 与 vl 同构，故 handle_ocr 走同一条非-basic 路径。
@@ -125,9 +145,14 @@ class Worker:
                     "layout_detection_model_name": structure_layout_model,
                     "text_detection_model_name": structure_text_det_model,
                     "text_recognition_model_name": structure_text_rec_model,
-                    # issue #40：默认 .6 会过滤真实低分文本行，并触发多行
-                    # layout fallback；CPU/GPU 联合寻优后取断崖前稳健点。
-                    "text_det_box_thresh": 0.3125,
+                    # issue #40 内容级 CPU/GPU 联合矩阵：.30 位于共同稳定区
+                    # (.25~.3125)，.325 已在最差页出现真实召回断崖。
+                    "text_det_thresh": structure_text_det_thresh,
+                    "text_det_box_thresh": structure_text_det_box_thresh,
+                    "text_det_unclip_ratio": structure_text_det_unclip_ratio,
+                    # 只限制 DB detector；UVDoc/layout 保留原始输入分辨率。
+                    "text_det_limit_side_len": structure_text_det_limit_side_len,
+                    "text_det_limit_type": structure_text_det_limit_type,
                 }
                 if device:
                     struct_kwargs["device"] = device
@@ -202,6 +227,7 @@ class Worker:
         image_path: str,
         output_dir: str,
         min_image_size: int = 0,
+        use_doc_unwarping: bool | None = None,
     ) -> dict[str, object]:
         """对单张图片执行 OCR。
 
@@ -213,6 +239,9 @@ class Worker:
 
         Args:
             min_image_size: 过滤宽或高小于此值的小图标（px），0 禁用
+            use_doc_unwarping: structure/VL 单次请求的 UVDoc 开关。
+                仅用于已处于 UVDoc 坐标空间的裁剪图二次 OCR，
+                避免重复非线性去畸变。
         """
         if self._pipeline is None:
             return {"ok": False, "error": "引擎未初始化"}
@@ -228,12 +257,28 @@ class Worker:
         try:
             pipeline_kind = getattr(self, "_pipeline_kind", "vl")
 
-            # PaddleOCR(VL).predict() 返回结果迭代器
-            output = self._pipeline.predict(str(img_path))
+            # 同一 OCR 目录可能来自失败重跑或 structure→basic 降级。推理前
+            # 严格清理旧几何，失败就 fail-loud，不能继续覆盖正文后拼上旧 bbox。
+            self._remove_coordinate_artifacts(ocr_dir, fail_on_error=True)
+
+            # PaddleOCR(VL).predict() 返回结果迭代器。已是 UVDoc
+            # 输出的二次裁剪图必须显式关闭再次去畸变；basic 不接受
+            # 该参数，保持原协议。
+            if pipeline_kind != "basic" and use_doc_unwarping is not None:
+                output = self._pipeline.predict(
+                    str(img_path),
+                    use_doc_unwarping=use_doc_unwarping,
+                )
+            else:
+                output = self._pipeline.predict(str(img_path))
 
             raw_text = ""
             coordinates: list[dict[str, object]] = []
             text_lines: list[dict[str, object]] = []
+            coordinate_image_path: Path | None = None
+            coordinate_image_size: tuple[int, int] | None = None
+            geometry_result: object | None = None
+            geometry_coordinates: list[dict[str, object]] = []
 
             for res in output:
                 if pipeline_kind == "basic":
@@ -247,17 +292,29 @@ class Worker:
                 res.save_to_markdown(save_path=str(ocr_dir))
                 if hasattr(res, "text"):
                     raw_text = str(res.text)
+                candidate_coordinates: list[dict[str, object]] = []
+                coordinates_extracted = False
                 if hasattr(res, "json"):
                     try:
                         json_data = res.json
                         if "res" in json_data:
-                            coordinates = self._extract_coordinates(
+                            candidate_coordinates = self._extract_coordinates(
                                 json_data["res"]
                             )
                         else:
-                            coordinates = self._extract_coordinates(json_data)
+                            candidate_coordinates = self._extract_coordinates(
+                                json_data,
+                            )
+                        coordinates_extracted = True
                     except Exception as e:
                         print(f"坐标提取失败: {e}", file=sys.stderr)
+
+                # result.mmd 尚未完成，此处只保留引用；geometry manifest 必须在
+                # 最终 Markdown 落盘后最后提交，避免进程中断留下“新 bbox + 旧正文”。
+                geometry_result = res if coordinates_extracted else None
+                geometry_coordinates = (
+                    candidate_coordinates if coordinates_extracted else []
+                )
 
             # vl: 整理 markdown + 图片；basic: 跳过（无 markdown 产物）
             if pipeline_kind == "basic":
@@ -291,15 +348,38 @@ class Worker:
                     md_path.read_text(encoding="utf-8")
                     if md_path.exists() else raw_text
                 )
+                geometry = (
+                    self._persist_coordinate_artifacts(
+                        geometry_result,
+                        geometry_coordinates,
+                        ocr_dir,
+                        md_path,
+                    )
+                    if geometry_result is not None and md_path.is_file()
+                    else None
+                )
+                if geometry is None:
+                    self._remove_coordinate_artifacts(ocr_dir)
+                    # UVDoc 是非线性形变。缺少与正文绑定的坐标真相图时绝不能
+                    # 把 bbox 叠加到输入 crop；正文仍可返回，layout 明确降为空。
+                    coordinates = []
+                else:
+                    coordinate_image_path, coordinate_image_size = geometry
+                    coordinates = geometry_coordinates
 
-            # 获取图片尺寸
-            image_size = self._get_image_size(img_path)
+            # structure/VL 的 bbox 属于 UVDoc output_img；basic 未启用 UVDoc，
+            # 保持原协议，继续使用输入图尺寸。
+            image_size = (
+                coordinate_image_size
+                if pipeline_kind != "basic" and coordinate_image_size is not None
+                else self._get_image_size(img_path)
+            )
 
             # CPU profile 不触碰 torch/cuda；GPU/VL 路径才清理 CUDA cache。
             if self._device != "cpu":
                 self._clear_gpu_cache()
 
-            return {
+            response: dict[str, object] = {
                 "ok": True,
                 "raw_text": markdown_content,
                 "image_size": list(image_size),
@@ -308,7 +388,16 @@ class Worker:
                 "coordinates": coordinates,
                 "text_lines": text_lines,
             }
+            if pipeline_kind != "basic":
+                response["coordinate_image_path"] = (
+                    str(coordinate_image_path)
+                    if coordinate_image_path is not None
+                    else ""
+                )
+            return response
         except Exception as exc:
+            if getattr(self, "_pipeline_kind", "vl") != "basic":
+                self._remove_coordinate_artifacts(ocr_dir)
             print(
                 f"OCR 失败: {exc}", file=sys.stderr
             )
@@ -458,6 +547,99 @@ class Worker:
             })
 
         return coordinates
+
+    @staticmethod
+    def _remove_coordinate_artifacts(
+        ocr_dir: Path,
+        *,
+        fail_on_error: bool = False,
+    ) -> None:
+        """删除坐标产物；开始新一轮 OCR 时清理失败必须显式失败。"""
+        failures: list[str] = []
+        for name in (
+            "coordinate_image.png",
+            "coordinates.json",
+            ".coordinate_image.tmp.png",
+            ".coordinates.tmp.json",
+        ):
+            path = ocr_dir / name
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                print(f"清理旧坐标产物失败 {path}: {exc}", file=sys.stderr)
+                failures.append(f"{path}: {exc}")
+        if failures and fail_on_error:
+            raise OSError("无法清理旧坐标产物: " + "; ".join(failures))
+
+    def _persist_coordinate_artifacts(
+        self,
+        res: object,
+        coordinates: list[dict[str, object]],
+        ocr_dir: Path,
+        result_path: Path,
+    ) -> tuple[Path, tuple[int, int]] | None:
+        """在正文完成后事务式保存 UVDoc 坐标图和最终 commit manifest。
+
+        PaddleOCR 的 layout bbox 属于 ``doc_preprocessor_res.output_img``。
+        PNG 或 JSON 任一落盘失败时删除整组产物并返回 ``None``，调用方据此
+        丢弃 bbox，避免把非线性 UVDoc 坐标误用到输入 crop。
+        """
+        image_path = ocr_dir / "coordinate_image.png"
+        manifest_path = ocr_dir / "coordinates.json"
+        image_tmp = ocr_dir / ".coordinate_image.tmp.png"
+        manifest_tmp = ocr_dir / ".coordinates.tmp.json"
+
+        try:
+            Worker._remove_coordinate_artifacts(
+                ocr_dir,
+                fail_on_error=True,
+            )
+            if not isinstance(res, dict):
+                raise TypeError("PaddleOCR 结果不是字典")
+            preprocessor = res.get("doc_preprocessor_res")
+            if not isinstance(preprocessor, dict):
+                raise KeyError("doc_preprocessor_res 缺失")
+            image = preprocessor.get("output_img")
+            shape = getattr(image, "shape", None)
+            if not isinstance(shape, tuple) or len(shape) < 2:
+                raise ValueError("doc_preprocessor_res.output_img 无有效 shape")
+            height = int(shape[0])
+            width = int(shape[1])
+            if width <= 0 or height <= 0:
+                raise ValueError(f"UVDoc 输出尺寸无效: {width}x{height}")
+
+            import cv2
+            import numpy as np
+
+            if not isinstance(image, np.ndarray):
+                raise TypeError("doc_preprocessor_res.output_img 不是 ndarray")
+
+            if not cv2.imwrite(str(image_tmp), image):
+                raise OSError("OpenCV 写入 coordinate_image.png 失败")
+
+            manifest: dict[str, object] = {
+                "image_size": [width, height],
+                "coordinate_image": image_path.name,
+                "fingerprint": self._geometry_cache_fingerprint,
+                "result_sha256": hashlib.sha256(
+                    result_path.read_bytes(),
+                ).hexdigest(),
+                "coordinates": coordinates,
+            }
+            manifest_tmp.write_text(
+                json.dumps(manifest, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            # manifest 是最后的 commit marker；只有它存在，主进程才会复用
+            # result.mmd + coordinate_image.png 这一整组缓存。
+            image_tmp.replace(image_path)
+            manifest_tmp.replace(manifest_path)
+        except Exception as exc:
+            Worker._remove_coordinate_artifacts(ocr_dir)
+            print(f"坐标真相源保存失败: {exc}", file=sys.stderr)
+            return None
+
+        return image_path.resolve(), (width, height)
 
     @staticmethod
     def _parse_bbox(
@@ -679,6 +861,19 @@ def main() -> None:
             # 先取出局部量再收窄：request.get(...) 返回 object，两次分开调用
             # mypy 无法把 isinstance 的收窄传递给 int(...)，绑定同一变量才能收窄。
             cpu_threads_raw = request.get("cpu_threads", 0)
+            det_thresh_raw = request.get("structure_text_det_thresh", 0.4)
+            box_thresh_raw = request.get(
+                "structure_text_det_box_thresh", 0.3,
+            )
+            unclip_raw = request.get(
+                "structure_text_det_unclip_ratio", 1.1,
+            )
+            limit_len_raw = request.get(
+                "structure_text_det_limit_side_len", 3072,
+            )
+            limit_type_raw = request.get(
+                "structure_text_det_limit_type", "max",
+            )
             _send(worker.handle_initialize(
                 server_url=str(request.get("server_url", "")),
                 server_model_name=str(
@@ -709,6 +904,35 @@ def main() -> None:
                         "structure_text_rec_model", "PP-OCRv6_medium_rec",
                     )
                 ),
+                structure_text_det_thresh=(
+                    float(det_thresh_raw)
+                    if isinstance(det_thresh_raw, (int, float))
+                    else 0.4
+                ),
+                structure_text_det_box_thresh=(
+                    float(box_thresh_raw)
+                    if isinstance(box_thresh_raw, (int, float))
+                    else 0.3
+                ),
+                structure_text_det_unclip_ratio=(
+                    float(unclip_raw)
+                    if isinstance(unclip_raw, (int, float))
+                    else 1.1
+                ),
+                structure_text_det_limit_side_len=(
+                    int(limit_len_raw)
+                    if isinstance(limit_len_raw, (int, float))
+                    else 3072
+                ),
+                structure_text_det_limit_type=(
+                    limit_type_raw
+                    if isinstance(limit_type_raw, str)
+                    and limit_type_raw in {"min", "max"}
+                    else "max"
+                ),
+                geometry_cache_fingerprint=str(
+                    request.get("geometry_cache_fingerprint", "")
+                ),
             ), seq=seq)
         elif cmd == "ocr":
             min_img_raw = request.get("min_image_size", 0)
@@ -717,11 +941,16 @@ def main() -> None:
                 if isinstance(min_img_raw, (int, float))
                 else 0
             )
+            unwarping_raw = request.get("use_doc_unwarping")
+            use_doc_unwarping = (
+                unwarping_raw if isinstance(unwarping_raw, bool) else None
+            )
             _send(
                 worker.handle_ocr(
                     str(request.get("image_path", "")),
                     str(request.get("output_dir", "")),
                     min_image_size=min_img,
+                    use_doc_unwarping=use_doc_unwarping,
                 ),
                 seq=seq,
             )

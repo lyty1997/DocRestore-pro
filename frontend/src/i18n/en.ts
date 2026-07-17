@@ -62,6 +62,7 @@ export const en: Record<TranslationKey, string> = {
   // ── Content crop ──
   "crop.title": "Content crop",
   "crop.desc": "Fine-tune the content crop box per image (remove side columns / header). When off, auto-detected crop is used.",
+  "crop.recommendation": "Manual cropping to the main content is strongly recommended for photographed documents. Standard PDFs and other digital documents do not need cropping.",
   "crop.hint": "Click a thumbnail to switch image; drag the box to move, drag handles to resize.",
   "crop.detecting": "Detecting suggested crop boxes…",
   "crop.detectFailed": "Crop detection failed; falling back to auto-crop",

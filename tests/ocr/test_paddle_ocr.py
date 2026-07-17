@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -24,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from docrestore.models import LayoutRegion, PageOCR
 from docrestore.ocr.base import OCR_RESULT_FILENAME
 from docrestore.ocr.paddle_ocr import PaddleOCREngine
 from docrestore.pipeline.config import OCRConfig
@@ -136,6 +138,13 @@ def test_structure_profile_passes_sweetspot_models_on_cpu() -> None:
     assert init_cmd["structure_layout_model"] == "PP-DocLayout_plus-L"
     assert init_cmd["structure_text_det_model"] == "PP-OCRv6_medium_det"
     assert init_cmd["structure_text_rec_model"] == "PP-OCRv6_medium_rec"
+    assert init_cmd["structure_text_det_thresh"] == 0.4
+    assert init_cmd["structure_text_det_box_thresh"] == 0.3
+    assert init_cmd["structure_text_det_unclip_ratio"] == 1.1
+    assert init_cmd["structure_text_det_limit_side_len"] == 3072
+    assert init_cmd["structure_text_det_limit_type"] == "max"
+    assert isinstance(init_cmd["geometry_cache_fingerprint"], str)
+    assert len(init_cmd["geometry_cache_fingerprint"]) == 64
     # structure 不复用 vl 的 server 透传字段。
     assert "server_url" not in init_cmd
     assert "pipeline_version" not in init_cmd
@@ -156,22 +165,29 @@ async def test_initialize_success(
             return True
         return original_exists(path_self)
 
+    async def run_in_place(func: object, *args: object) -> object:
+        assert callable(func)
+        return func(*args)
+
     with (
         patch.object(Path, "exists", lambda p: mock_exists(p)),
         patch(
             "asyncio.create_subprocess_exec",
             return_value=mock_process,
         ),
+        patch("asyncio.to_thread", side_effect=run_in_place),
     ):
         engine = PaddleOCREngine(paddle_config)
         await engine.initialize()
-
-        assert engine.is_ready
-        # 验证发送了 initialize 命令
-        mock_process.stdin.write.assert_called_once()
-        call_args = mock_process.stdin.write.call_args[0][0]
-        cmd = json.loads(call_args.decode("utf-8"))
-        assert cmd["cmd"] == "initialize"
+        try:
+            assert engine.is_ready
+            # 验证发送了 initialize 命令
+            mock_process.stdin.write.assert_called_once()
+            call_args = mock_process.stdin.write.call_args[0][0]
+            cmd = json.loads(call_args.decode("utf-8"))
+            assert cmd["cmd"] == "initialize"
+        finally:
+            await engine.shutdown(force=True)
 
 
 @pytest.mark.asyncio
@@ -268,18 +284,25 @@ async def test_ocr_success(
     tmp_path: Path,
 ) -> None:
     """测试 OCR 成功。"""
+    from PIL import Image
+
+    ocr_dir = tmp_path / "test_OCR"
+    ocr_dir.mkdir()
+    coordinate_image_path = ocr_dir / "coordinate_image.png"
+    Image.new("RGB", (320, 240), "white").save(coordinate_image_path)
     mock_process.set_responses([
         {"ok": True},  # initialize
         {  # ocr
             "ok": True,
             "raw_text": "# 标题\n\n![](images/0.jpg)",
-            "image_size": [1920, 1080],
+            "image_size": [320, 240],
             "image_count": 1,
-            "ocr_dir": str(tmp_path / "test_OCR"),
+            "ocr_dir": str(ocr_dir),
+            "coordinate_image_path": str(coordinate_image_path),
             "coordinates": [
                 {"label": "paragraph_title", "bbox": [10, 20, 100, 40],
                  "text": "标题"},
-                {"label": "image", "bbox": [10, 60, 200, 300], "text": ""},
+                {"label": "image", "bbox": [10, 60, 200, 220], "text": ""},
             ],
         },
     ])
@@ -295,20 +318,36 @@ async def test_ocr_success(
             return True
         return original_exists(path_self)
 
+    async def run_in_place(func: object, *args: object) -> object:
+        assert callable(func)
+        return func(*args)
+
     with (
         patch.object(Path, "exists", lambda p: mock_exists(p)),
         patch(
             "asyncio.create_subprocess_exec",
             return_value=mock_process,
         ),
+        patch(
+            "docrestore.ocr.paddle_ocr._attach_region_colors",
+            side_effect=lambda _path, _size, regions: regions,
+        ),
+        patch("asyncio.to_thread", side_effect=run_in_place),
     ):
         engine = PaddleOCREngine(paddle_config)
         await engine.initialize()
 
-        result = await engine.ocr(image_path, tmp_path)
+        try:
+            result = await asyncio.wait_for(
+                engine.ocr(image_path, tmp_path),
+                timeout=10,
+            )
+        finally:
+            await engine.shutdown(force=True)
 
         assert result.image_path == image_path
-        assert result.image_size == (1920, 1080)
+        assert result.image_size == (320, 240)
+        assert result.geometry_image_path == coordinate_image_path.resolve()
         assert "标题" in result.raw_text
         assert len(result.regions) == 1
         assert result.regions[0].label == "image"
@@ -806,40 +845,314 @@ async def test_empty_cached_result_not_reused_reocr(
 @pytest.mark.asyncio
 async def test_nonempty_cached_result_reused(
     paddle_config: OCRConfig,
-    mock_process: MockProcess,
     tmp_path: Path,
 ) -> None:
-    """非空 result.mmd 缓存仍正常复用（不误伤有效缓存，#25）。"""
+    """basic 的非空 result.mmd 缓存仍正常复用（不误伤有效缓存，#25）。"""
+    basic_config = paddle_config.model_copy(
+        update={"paddle_pipeline": "basic"},
+    )
     stem = "cached"
     ocr_dir = tmp_path / f"{stem}_OCR"
     ocr_dir.mkdir(parents=True)
     cached_text = "# 已缓存的有效内容\n正文"
     (ocr_dir / OCR_RESULT_FILENAME).write_text(cached_text, encoding="utf-8")
-
-    # 只提供 initialize 响应：若误走重新 OCR，无 ocr 响应会暴露
-    mock_process.set_responses([{"ok": True}])
-
     image_path = tmp_path / f"{stem}.jpg"
-    # 有效小图：_load_existing_ocr 会用 PIL 打开取尺寸
+    cached_page = PageOCR(
+        image_path=image_path,
+        image_size=(8, 8),
+        raw_text=cached_text,
+        output_dir=ocr_dir,
+    )
+    engine = PaddleOCREngine(basic_config)
+
+    with patch.object(
+        engine,
+        "_load_existing_ocr",
+        new=AsyncMock(return_value=cached_page),
+    ) as load_existing:
+        result = await engine._load_reusable_cache(image_path, ocr_dir)
+
+    assert result is cached_page
+    load_existing.assert_awaited_once_with(image_path, ocr_dir)
+
+
+@pytest.mark.asyncio
+async def test_base_cache_replays_sidebar_decision_and_repairs_crop(
+    tmp_path: Path,
+) -> None:
+    """cropped cache 缺失时不得直接返回首遍缓存，必须重放侧栏决策。"""
+    config = OCRConfig(
+        paddle_pipeline="structure",
+        enable_column_filter=True,
+    )
+    engine = PaddleOCREngine(config)
+    image_path = tmp_path / "page.jpg"
+    ocr_dir = tmp_path / "page_OCR"
+    ocr_dir.mkdir()
+    (ocr_dir / OCR_RESULT_FILENAME).write_text("首遍正文", encoding="utf-8")
+    geometry_path = ocr_dir / "coordinate_image.png"
+    cached_page = PageOCR(
+        image_path=image_path,
+        image_size=(100, 200),
+        raw_text="首遍正文",
+        output_dir=ocr_dir,
+        geometry_image_path=geometry_path,
+        layout_regions=[LayoutRegion(
+            bbox=(10, 20, 90, 180),
+            label="text",
+            content="首遍正文",
+        )],
+    )
+    repaired_page = PageOCR(
+        image_path=image_path,
+        image_size=(80, 200),
+        raw_text="裁剪后正文",
+    )
+
+    with (
+        patch.object(
+            engine,
+            "_load_reusable_cache",
+            new=AsyncMock(return_value=cached_page),
+        ),
+        patch.object(
+            engine,
+            "_detect_sidebar",
+            return_value=(True, (100, 0, 900, 1000)),
+        ),
+        patch.object(
+            engine,
+            "_crop_and_reocr",
+            new=AsyncMock(return_value=repaired_page),
+        ) as crop_and_reocr,
+    ):
+        result = await engine.ocr(image_path, tmp_path)
+
+    assert result is repaired_page
+    crop_and_reocr.assert_awaited_once_with(
+        image_path,
+        geometry_path,
+        tmp_path,
+        (100, 200),
+        (100, 0, 900, 1000),
+    )
+
+
+def test_geometry_image_path_outside_ocr_dir_is_rejected(
+    tmp_path: Path,
+) -> None:
+    """worker 路径即使真实存在，越出本页 OCR 目录也不能被信任。"""
+    ocr_dir = tmp_path / "page_OCR"
+    ocr_dir.mkdir()
+    outside = tmp_path / "coordinate_image.png"
+    outside.write_bytes(b"outside")
+
+    assert PaddleOCREngine._resolve_geometry_image(outside, ocr_dir) is None
+
+
+@pytest.mark.parametrize(
+    "invalid_artifact",
+    [
+        "non_png",
+        "size_mismatch",
+        "invalid_utf8_manifest",
+        "fingerprint_mismatch",
+        "result_hash_mismatch",
+    ],
+)
+def test_invalid_coordinate_artifacts_are_cache_miss(
+    tmp_path: Path,
+    invalid_artifact: str,
+) -> None:
+    """几何图格式/尺寸/manifest 编码任一不可信都必须判 cache miss。"""
     from PIL import Image
-    Image.new("RGB", (8, 8), "white").save(image_path)
+
+    ocr_dir = tmp_path / "invalid_geometry_OCR"
+    ocr_dir.mkdir()
+    coordinate_image = ocr_dir / "coordinate_image.png"
+    manifest_path = ocr_dir / "coordinates.json"
+    result_path = ocr_dir / OCR_RESULT_FILENAME
+    result_path.write_text("缓存正文", encoding="utf-8")
+    expected_result_hash = hashlib.sha256(
+        result_path.read_bytes(),
+    ).hexdigest()
+    expected_size = (16, 12)
+    expected_fingerprint = "geometry-cache-sentinel"
+
+    if invalid_artifact == "non_png":
+        Image.new("RGB", expected_size, "white").save(
+            coordinate_image,
+            format="JPEG",
+        )
+    else:
+        Image.new("RGB", expected_size, "white").save(
+            coordinate_image,
+            format="PNG",
+        )
+
+    if invalid_artifact == "invalid_utf8_manifest":
+        manifest_path.write_bytes(
+            b'{"fingerprint":"geometry-cache-sentinel"}\xff',
+        )
+    else:
+        manifest_size = (
+            [32, 24]
+            if invalid_artifact == "size_mismatch"
+            else list(expected_size)
+        )
+        manifest_path.write_text(
+            json.dumps({
+                "image_size": manifest_size,
+                "coordinate_image": "coordinate_image.png",
+                "fingerprint": (
+                    "stale-geometry-cache"
+                    if invalid_artifact == "fingerprint_mismatch"
+                    else expected_fingerprint
+                ),
+                "result_sha256": (
+                    "0" * 64
+                    if invalid_artifact == "result_hash_mismatch"
+                    else expected_result_hash
+                ),
+                "coordinates": [],
+            }),
+            encoding="utf-8",
+        )
+
+    assert PaddleOCREngine._load_coordinate_cache_sync(
+        ocr_dir,
+        expected_fingerprint,
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_structure_cache_restores_coordinates_and_geometry(
+    paddle_config: OCRConfig,
+    mock_process: MockProcess,
+    tmp_path: Path,
+) -> None:
+    """structure 缓存命中必须同时恢复 UVDoc 尺寸、bbox 和坐标图。"""
+    from PIL import Image
+
+    config = paddle_config.model_copy(update={"paddle_pipeline": "structure"})
+    stem = "cached_structure"
+    image_path = tmp_path / f"{stem}.jpg"
+    Image.new("RGB", (8, 8), "black").save(image_path)
+    ocr_dir = tmp_path / f"{stem}_OCR"
+    ocr_dir.mkdir()
+    cached_text = "缓存正文"
+    (ocr_dir / OCR_RESULT_FILENAME).write_text(cached_text, encoding="utf-8")
+    coordinate_image = ocr_dir / "coordinate_image.png"
+    Image.new("RGB", (16, 12), "white").save(coordinate_image)
+    (ocr_dir / "coordinates.json").write_text(
+        json.dumps({
+            "image_size": [16, 12],
+            "coordinate_image": "coordinate_image.png",
+            "fingerprint": PaddleOCREngine(config)._geometry_cache_fingerprint(),
+            "result_sha256": hashlib.sha256(
+                cached_text.encode("utf-8"),
+            ).hexdigest(),
+            "coordinates": [{
+                "label": "text",
+                "bbox": [1, 2, 15, 10],
+                "text": cached_text,
+            }],
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    # 只提供 initialize；若几何缓存误判 miss，额外 OCR 会因无响应失败。
+    mock_process.set_responses([{"ok": True}])
 
     original_exists = Path.exists
 
     def mock_exists(path_self: Path) -> bool:
-        if str(path_self) == paddle_config.paddle_python:
+        if str(path_self) == config.paddle_python:
             return True
         return original_exists(path_self)
 
+    async def run_in_place(func: object, *args: object) -> object:
+        assert callable(func)
+        return func(*args)
+
+    cached_page = PageOCR(
+        image_path=image_path,
+        image_size=(8, 8),
+        raw_text=cached_text,
+        output_dir=ocr_dir,
+    )
+
     with (
         patch.object(Path, "exists", lambda p: mock_exists(p)),
+        patch("asyncio.create_subprocess_exec", return_value=mock_process),
+        patch("asyncio.to_thread", side_effect=run_in_place),
         patch(
-            "asyncio.create_subprocess_exec",
-            return_value=mock_process,
+            "docrestore.ocr.base.WorkerBackedOCREngine._load_existing_ocr",
+            new=AsyncMock(return_value=cached_page),
         ),
     ):
-        engine = PaddleOCREngine(paddle_config)
+        engine = PaddleOCREngine(config)
         await engine.initialize()
-        result = await engine.ocr(image_path, tmp_path)
+        try:
+            result = await engine.ocr(image_path, tmp_path)
+        finally:
+            await engine.shutdown(force=True)
 
     assert result.raw_text == cached_text
+    assert result.image_size == (16, 12)
+    assert result.geometry_image_path == coordinate_image.resolve()
+    assert [region.content for region in result.layout_regions] == [cached_text]
+    assert [payload["cmd"] for payload in _sent_payloads(mock_process)] == [
+        "initialize",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_column_crop_stays_png_and_disables_second_unwarping(
+    tmp_path: Path,
+) -> None:
+    """UVDoc 坐标图裁剪后必须无损保存，且不得再跑 UVDoc。"""
+    from PIL import Image
+
+    config = OCRConfig(paddle_pipeline="structure")
+    engine = PaddleOCREngine(config)
+    source = tmp_path / "coordinate_image.png"
+    Image.new("RGB", (80, 100), "white").save(source)
+    cropped_ocr_dir = tmp_path / "page_cropped_OCR"
+    cropped_ocr_dir.mkdir()
+    cropped_geometry = cropped_ocr_dir / "coordinate_image.png"
+    Image.new("RGB", (40, 100), "white").save(cropped_geometry)
+    send = AsyncMock(return_value={
+        "ok": True,
+        "raw_text": "裁剪后正文",
+        "image_size": [40, 100],
+        "coordinates": [],
+        "text_lines": [],
+        "coordinate_image_path": str(cropped_geometry),
+    })
+    engine._send_ocr_cmd = send
+
+    async def run_in_place(func: object, *args: object) -> object:
+        assert callable(func)
+        return func(*args)
+
+    with patch("asyncio.to_thread", side_effect=run_in_place):
+        result = await engine._crop_and_reocr(
+            tmp_path / "page.jpg",
+            source,
+            tmp_path,
+            (80, 100),
+            (0, 0, 500, 999),
+        )
+
+    cropped_input = tmp_path / "page_cropped.png"
+    assert cropped_input.is_file()
+    with Image.open(cropped_input) as image:
+        assert image.format == "PNG"
+        assert image.size == (40, 100)
+    send.assert_awaited_once_with(
+        cropped_input,
+        tmp_path,
+        use_doc_unwarping=False,
+    )
+    assert result.raw_text == "裁剪后正文"
+    assert result.geometry_image_path == cropped_geometry.resolve()

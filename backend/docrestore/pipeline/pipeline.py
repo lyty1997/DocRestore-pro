@@ -25,6 +25,7 @@ import contextlib
 import json
 import logging
 import re
+import shutil
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -660,6 +661,61 @@ def _has_foreign_images(image_dir: Path) -> bool:
             ):
                 return True
     return False
+
+
+def _geometry_publish_target(
+    output_dir: Path,
+    original_stem: str,
+    *,
+    create_directory: bool,
+) -> Path:
+    """构造安全发布路径；拒绝目录 symlink 与异常 page key。"""
+    if Path(original_stem).name != original_stem or original_stem in {".", ".."}:
+        raise ValueError(f"非法 OCR page stem: {original_stem}")
+    root = output_dir.resolve(strict=False)
+    target_dir = root / ".ocr_processed"
+    if target_dir.is_symlink():
+        raise OSError(".ocr_processed 不得是符号链接")
+    if create_directory:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    if target_dir.exists():
+        resolved_dir = target_dir.resolve(strict=True)
+        if not resolved_dir.is_relative_to(root):
+            raise OSError(".ocr_processed 越出输出目录")
+    return target_dir / f"{original_stem}_ocr.png"
+
+
+def _remove_published_geometry_image(
+    output_dir: Path,
+    original_stem: str,
+) -> None:
+    """清理本页旧 UVDoc 图；无法证明路径安全时拒绝跟随。"""
+    target = _geometry_publish_target(
+        output_dir, original_stem, create_directory=False,
+    )
+    target.unlink(missing_ok=True)
+
+
+def _publish_geometry_image(
+    source_path: Path,
+    output_dir: Path,
+    original_stem: str,
+) -> Path:
+    """原子发布 bbox 真相 PNG，失败不暴露半张图。"""
+    source = source_path.resolve(strict=True)
+    target = _geometry_publish_target(
+        output_dir, original_stem, create_directory=True,
+    )
+    if source == target.resolve(strict=False):
+        return target
+    temporary = target.with_name(f".{target.name}.tmp")
+    temporary.unlink(missing_ok=True)
+    try:
+        shutil.copy2(source, temporary)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
 
 
 class Pipeline:
@@ -2501,6 +2557,48 @@ class Pipeline:
         total: int,
     ) -> None:
         """清洗单页 OCR 结果，入队并上报进度。"""
+        if page.geometry_image_path is None:
+            try:
+                await asyncio.to_thread(
+                    _remove_published_geometry_image,
+                    output_dir,
+                    original_image.stem,
+                )
+            except (OSError, ValueError):
+                logger.warning(
+                    "清理旧 OCR 坐标图失败: %s",
+                    original_image.name,
+                    exc_info=True,
+                )
+        else:
+            try:
+                page.geometry_image_path = await asyncio.to_thread(
+                    _publish_geometry_image,
+                    page.geometry_image_path,
+                    output_dir,
+                    original_image.stem,
+                )
+            except (OSError, ValueError):
+                # 不能让 bbox 回退叠到另一像素空间：正文可继续，几何必须弃权。
+                logger.warning(
+                    "发布 OCR 坐标图失败，已丢弃本页 layout 避免错位: %s",
+                    original_image.name,
+                    exc_info=True,
+                )
+                page.geometry_image_path = None
+                page.layout_regions = []
+                try:
+                    await asyncio.to_thread(
+                        _remove_published_geometry_image,
+                        output_dir,
+                        original_image.stem,
+                    )
+                except (OSError, ValueError):
+                    logger.warning(
+                        "清理失败的 OCR 坐标图发布物失败: %s",
+                        original_image.name,
+                        exc_info=True,
+                    )
         if ocr_input != original_image:
             page.image_path = original_image
         raw_before_clean = page.raw_text

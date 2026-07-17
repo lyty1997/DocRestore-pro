@@ -57,6 +57,23 @@ describe("TaskForm", () => {
     cleanup();
   });
 
+  it("正文裁剪区域展示输入预处理建议", async () => {
+    const user = userEvent.setup();
+    render(
+      <LanguageProvider>
+        <TaskForm onSubmit={vi.fn()} disabled={false} />
+      </LanguageProvider>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "mock source" }));
+
+    expect(
+      screen.getByText(
+        "拍摄的文档照片强烈建议手动裁剪至正文区域；规范的 PDF 等电子文档无需裁剪。",
+      ),
+    ).not.toBeNull();
+  });
+
   it("代码模式默认 PaddleOCR 时提交 basic pipeline", async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn();

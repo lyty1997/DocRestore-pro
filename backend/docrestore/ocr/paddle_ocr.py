@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -29,6 +30,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
+from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
 
 from docrestore.models import LayoutRegion, PageOCR, Region, TextLine
 from docrestore.ocr.base import (
@@ -45,6 +47,29 @@ from docrestore.ocr.region_color import (
 from docrestore.pipeline.config import OCRConfig
 
 logger = logging.getLogger(__name__)
+
+PADDLE_COORDINATE_IMAGE_FILENAME = "coordinate_image.png"
+PADDLE_COORDINATES_FILENAME = "coordinates.json"
+_GEOMETRY_CACHE_SCHEMA_VERSION = 3
+_STRUCTURE_DETECTOR_PROFILE = {
+    "text_det_thresh": 0.4,
+    "text_det_box_thresh": 0.3,
+    "text_det_unclip_ratio": 1.1,
+    "text_det_limit_side_len": 3072,
+    "text_det_limit_type": "max",
+}
+
+
+class _CoordinateCachePayload(BaseModel):
+    """worker 落盘的 UVDoc 坐标缓存；文件输入必须先校验再使用。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    image_size: tuple[PositiveInt, PositiveInt]
+    coordinate_image: str
+    fingerprint: str
+    result_sha256: str
+    coordinates: list[dict[str, object]]
 
 
 def _parse_image_refs(markdown: str) -> list[Region]:
@@ -276,6 +301,12 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             init_cmd["structure_text_rec_model"] = (
                 self._config.paddle_structure_text_rec_model
             )
+            # detector 参数由主进程单一事实源透传；fingerprint 也哈希同一 dict，
+            # 避免 worker 参数改了而缓存版本忘记同步。
+            init_cmd.update({
+                f"structure_{key}": value
+                for key, value in _STRUCTURE_DETECTOR_PROFILE.items()
+            })
         if self._config.paddle_pipeline == "vl":
             init_cmd["pipeline_version"] = self._config.paddle_pipeline_version
             if self._config.paddle_server_url:
@@ -283,6 +314,10 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 init_cmd["server_model_name"] = (
                     self._config.paddle_server_model_name
                 )
+        if self._uses_geometry_cache():
+            init_cmd["geometry_cache_fingerprint"] = (
+                self._geometry_cache_fingerprint()
+            )
         return init_cmd
 
     async def initialize(
@@ -333,6 +368,250 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         await super()._restart_worker()
         self._ocr_count = 0
 
+    def _uses_geometry_cache(self) -> bool:
+        """structure/VL 的 bbox 属于 UVDoc 输出；basic 仍使用原图坐标。"""
+        return self._config.paddle_pipeline != "basic"
+
+    def _geometry_cache_fingerprint(self) -> str:
+        """OCR 几何契约指纹；参数/模型/裁剪策略变更即失效。"""
+        payload: dict[str, object] = {
+            "schema": _GEOMETRY_CACHE_SCHEMA_VERSION,
+            "pipeline": self._config.paddle_pipeline,
+            "pipeline_version": self._config.paddle_pipeline_version,
+            "server_model": self._config.paddle_server_model_name,
+            "structure_layout_model": (
+                self._config.paddle_structure_layout_model
+            ),
+            "structure_text_det_model": (
+                self._config.paddle_structure_text_det_model
+            ),
+            "structure_text_rec_model": (
+                self._config.paddle_structure_text_rec_model
+            ),
+            "structure_detector_profile": _STRUCTURE_DETECTOR_PROFILE,
+            "min_image_size": self._config.paddle_min_image_size,
+            "column_filter": {
+                "enabled": self._config.enable_column_filter,
+                "min_sidebar": self._config.column_filter_min_sidebar,
+                "thresholds": (
+                    self._config.column_filter_thresholds.model_dump(
+                        mode="json",
+                    )
+                ),
+            },
+        }
+        canonical = json.dumps(
+            payload,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _resolve_geometry_image(
+        raw_path: object,
+        ocr_dir: Path,
+        expected_size: tuple[int, int] | None = None,
+    ) -> Path | None:
+        """校验 geometry image 的目录、PNG 格式及实际像素尺寸。"""
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return None
+        root = ocr_dir.resolve(strict=False)
+        candidate = Path(raw_path)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        try:
+            resolved = candidate.resolve(strict=False)
+        except (OSError, RuntimeError):
+            return None
+        if not resolved.is_relative_to(root):
+            return None
+        if resolved.name != PADDLE_COORDINATE_IMAGE_FILENAME:
+            return None
+        if not resolved.is_file():
+            return None
+        try:
+            from PIL import Image  # noqa: PLC0415
+
+            with Image.open(resolved) as image:
+                actual_size = image.size
+                if image.format != "PNG":
+                    return None
+                image.verify()
+        except (OSError, ValueError):
+            return None
+        if expected_size is not None and actual_size != expected_size:
+            return None
+        return resolved
+
+    @classmethod
+    def _load_coordinate_cache_sync(
+        cls,
+        ocr_dir: Path,
+        expected_fingerprint: str,
+    ) -> tuple[
+        tuple[int, int], list[dict[str, object]], Path,
+    ] | None:
+        """读取并校验 structure/VL 几何缓存；损坏或越界一律判 cache miss。"""
+        cache_path = ocr_dir / PADDLE_COORDINATES_FILENAME
+        try:
+            payload = _CoordinateCachePayload.model_validate_json(
+                cache_path.read_text(encoding="utf-8"),
+            )
+        except (OSError, UnicodeError, ValidationError):
+            return None
+        if payload.fingerprint != expected_fingerprint:
+            return None
+        try:
+            result_sha256 = hashlib.sha256(
+                (ocr_dir / OCR_RESULT_FILENAME).read_bytes(),
+            ).hexdigest()
+        except OSError:
+            return None
+        if payload.result_sha256 != result_sha256:
+            return None
+        geometry_path = cls._resolve_geometry_image(
+            payload.coordinate_image,
+            ocr_dir,
+            (int(payload.image_size[0]), int(payload.image_size[1])),
+        )
+        if geometry_path is None:
+            return None
+        return (
+            (int(payload.image_size[0]), int(payload.image_size[1])),
+            payload.coordinates,
+            geometry_path,
+        )
+
+    async def _load_existing_ocr(
+        self,
+        image_path: Path,
+        ocr_dir: Path,
+    ) -> PageOCR:
+        """恢复正文及 structure/VL 几何；basic 沿用基类行级缓存。"""
+        page = await super()._load_existing_ocr(image_path, ocr_dir)
+        if not self._uses_geometry_cache():
+            return page
+        cached_geometry = await asyncio.to_thread(
+            self._load_coordinate_cache_sync,
+            ocr_dir,
+            self._geometry_cache_fingerprint(),
+        )
+        if cached_geometry is None:
+            return page
+        image_size, coordinates, geometry_path = cached_geometry
+        image_labels = (
+            _STRUCTURE_IMAGE_REGION_LABELS
+            if self._config.paddle_pipeline == "structure"
+            else _IMAGE_REGION_LABELS
+        )
+        page.image_size = image_size
+        page.geometry_image_path = geometry_path
+        page.regions = _parse_image_refs(page.raw_text)
+        for region in page.regions:
+            if region.cropped_path is not None:
+                region.cropped_path = ocr_dir / region.cropped_path
+        page.layout_regions = _build_layout_regions(
+            coordinates, page.raw_text, image_labels,
+        )
+        page.layout_regions = await asyncio.to_thread(
+            _attach_region_colors,
+            geometry_path,
+            image_size,
+            page.layout_regions,
+        )
+        return page
+
+    async def _load_reusable_cache(
+        self,
+        image_path: Path,
+        ocr_dir: Path,
+    ) -> PageOCR | None:
+        """只复用正文非空且几何契约完整的缓存。"""
+        result_mmd = ocr_dir / OCR_RESULT_FILENAME
+        if not result_mmd.exists():
+            return None
+        if self._uses_geometry_cache() and not (
+            (ocr_dir / PADDLE_COORDINATES_FILENAME).is_file()
+            and (ocr_dir / PADDLE_COORDINATE_IMAGE_FILENAME).is_file()
+        ):
+            logger.info("OCR 几何缓存不完整，将重新识别: %s", image_path.name)
+            return None
+        if not self._uses_geometry_cache() and (
+            (ocr_dir / PADDLE_COORDINATES_FILENAME).exists()
+            or (ocr_dir / PADDLE_COORDINATE_IMAGE_FILENAME).exists()
+        ):
+            logger.info(
+                "basic 发现上一个 structure/VL 几何缓存，"
+                "将重新识别: %s",
+                image_path.name,
+            )
+            return None
+        cached = await self._load_existing_ocr(image_path, ocr_dir)
+        if not cached.raw_text.strip():
+            logger.warning(
+                "已有 OCR 结果为空，不复用空缓存、重新 OCR: %s",
+                image_path.name,
+            )
+            return None
+        if self._uses_geometry_cache() and cached.geometry_image_path is None:
+            logger.warning(
+                "已有 OCR 几何缓存损坏，不复用错位 bbox、重新 OCR: %s",
+                image_path.name,
+            )
+            return None
+        return cached
+
+    async def _reuse_base_cache_or_recrop(
+        self,
+        cached: PageOCR,
+        image_path: Path,
+        output_dir: Path,
+    ) -> PageOCR:
+        """复用首遍缓存前重算侧栏决策；需要裁剪时补跑第二遍 OCR。
+
+        首遍 structure/VL 会先落 base cache，再判断是否需要侧栏裁剪。若第二遍
+        OCR 失败或进程被杀，resume 不能把这个 base cache 当最终结果直接返回；
+        必须用缓存 bbox 重放同一决策，直到 cropped cache 真正完整。
+        """
+        if (
+            self._column_filter is None
+            or cached.geometry_image_path is None
+            or not cached.layout_regions
+        ):
+            return cached
+        coordinates = [
+            {
+                "label": region.label,
+                "bbox": list(region.bbox),
+                "text": region.content,
+            }
+            for region in cached.layout_regions
+        ]
+        normalized = self._normalize_coordinates(
+            coordinates,
+            cached.image_size,
+        )
+        if not normalized:
+            return cached
+        has_sidebar, crop_box_norm = self._detect_sidebar(
+            normalized,
+            image_path.name,
+        )
+        if not has_sidebar or crop_box_norm is None:
+            return cached
+        restart_interval = self._config.paddle_restart_interval
+        if restart_interval > 0 and self._ocr_count >= restart_interval:
+            await self._restart_worker()
+        return await self._crop_and_reocr(
+            image_path,
+            cached.geometry_image_path,
+            output_dir,
+            cached.image_size,
+            crop_box_norm,
+        )
+
     # ── OCR 主流程 ────────────────────────────────────────
 
     async def ocr(  # noqa: C901
@@ -346,26 +625,32 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         cropped_mmd = cropped_ocr_dir / OCR_RESULT_FILENAME
         ocr_dir = output_dir / f"{image_path.stem}_OCR"
         result_mmd = ocr_dir / OCR_RESULT_FILENAME
-        # 缓存命中须校验内容非空：空 result.mmd（模糊/过暗产出空、或 worker 崩溃
-        # 留下 0 字节文件）不能当成功页复用、永久固化空页——重新 OCR，避免"空结果
-        # 冒充成功 + 失败结果写缓存"（#25）。
+        # structure/VL 的正文、坐标和 UVDoc 输出图是不可拆分的缓存单元；basic
+        # 仍只需正文（及可选 text_lines）。旧缓存缺几何时必须重跑，不能复用后
+        # 把 UVDoc bbox 叠到原 crop。
         if cropped_mmd.exists():
-            cached = await self._load_existing_ocr(image_path, cropped_ocr_dir)
-            if cached.raw_text.strip():
+            cached = await self._load_reusable_cache(
+                image_path, cropped_ocr_dir,
+            )
+            if cached is not None:
                 logger.info("跳过已有OCR结果(cropped): %s", image_path.name)
                 return cached
-            logger.warning(
-                "已有 cropped OCR 结果为空，不复用空缓存、重新 OCR: %s",
-                image_path.name,
-            )
         if result_mmd.exists():
-            cached = await self._load_existing_ocr(image_path, ocr_dir)
-            if cached.raw_text.strip():
-                logger.info("跳过已有OCR结果: %s", image_path.name)
-                return cached
-            logger.warning(
-                "已有 OCR 结果为空，不复用空缓存、重新 OCR: %s", image_path.name,
-            )
+            cached = await self._load_reusable_cache(image_path, ocr_dir)
+            if cached is not None:
+                final = await self._reuse_base_cache_or_recrop(
+                    cached,
+                    image_path,
+                    output_dir,
+                )
+                if final is cached:
+                    logger.info("跳过已有OCR结果: %s", image_path.name)
+                else:
+                    logger.info(
+                        "首遍缓存仍需侧栏裁剪，已补跑第二遍 OCR: %s",
+                        image_path.name,
+                    )
+                return final
 
         # 定期重启 worker（防止显存累积）
         restart_interval = self._config.paddle_restart_interval
@@ -401,9 +686,24 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             )
         image_size = self._parse_image_size(resp.get("image_size", [0, 0]))
         text_lines = self._parse_text_lines(resp.get("text_lines", []))
+        geometry_image_path: Path | None = None
+        if self._uses_geometry_cache():
+            geometry_image_path = await asyncio.to_thread(
+                self._resolve_geometry_image,
+                resp.get("coordinate_image_path"),
+                ocr_dir,
+                image_size,
+            )
 
         # 处理坐标并检测侧栏
         coordinates_raw = resp.get("coordinates", [])
+        if self._uses_geometry_cache() and geometry_image_path is None:
+            if isinstance(coordinates_raw, list) and coordinates_raw:
+                logger.warning(
+                    "worker 返回了 bbox 但缺少可信 UVDoc 坐标图，已丢弃 layout: %s",
+                    image_path.name,
+                )
+            coordinates_raw = []
         has_sidebar = False
         crop_box_norm = None
         if isinstance(coordinates_raw, list) and self._column_filter:
@@ -422,7 +722,11 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         # 如果检测到侧栏，裁剪重跑
         if has_sidebar and crop_box_norm:
             return await self._crop_and_reocr(
-                image_path, output_dir, image_size, crop_box_norm,
+                image_path,
+                geometry_image_path or image_path,
+                output_dir,
+                image_size,
+                crop_box_norm,
             )
 
         # 从 markdown 解析图片引用
@@ -445,7 +749,10 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         )
         # 文字区域捕获期采样前景 / 背景色（§11），纯 CPU numpy 走 to_thread。
         layout_regions = await asyncio.to_thread(
-            _attach_region_colors, image_path, image_size, layout_regions,
+            _attach_region_colors,
+            geometry_image_path or image_path,
+            image_size,
+            layout_regions,
         )
 
         return PageOCR(
@@ -457,18 +764,26 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             has_eos=True,
             text_lines=text_lines,
             layout_regions=layout_regions,
+            geometry_image_path=geometry_image_path,
         )
 
     async def _send_ocr_cmd(
-        self, image_path: Path, output_dir: Path,
+        self,
+        image_path: Path,
+        output_dir: Path,
+        *,
+        use_doc_unwarping: bool | None = None,
     ) -> dict[str, object]:
         """发送 ocr 命令。"""
-        return await self._send_command({
+        command: dict[str, object] = {
             "cmd": "ocr",
             "image_path": str(image_path),
             "output_dir": str(output_dir),
             "min_image_size": self._config.paddle_min_image_size,
-        })
+        }
+        if use_doc_unwarping is not None:
+            command["use_doc_unwarping"] = use_doc_unwarping
+        return await self._send_command(command)
 
     @staticmethod
     def _parse_image_size(
@@ -640,11 +955,12 @@ class PaddleOCREngine(WorkerBackedOCREngine):
     async def _crop_and_reocr(
         self,
         image_path: Path,
+        geometry_source_path: Path,
         output_dir: Path,
         image_size: tuple[int, int],
         crop_box_norm: tuple[int, int, int, int],
     ) -> PageOCR:
-        """裁剪图片并重新 OCR。"""
+        """在 bbox 真相图上裁剪并重跑，禁止把 UVDoc 坐标用于原 crop。"""
         from PIL import Image
 
         # 归一化坐标 → 像素坐标
@@ -655,18 +971,18 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         x2 = int(crop_box_norm[2] * width / coord_range)
         y2 = int(crop_box_norm[3] * height / coord_range)
 
-        cropped_path = (
-            output_dir / f"{image_path.stem}_cropped{image_path.suffix}"
-        )
+        # 几何真相源是无损 PNG；二次 OCR 不得按原 JPEG 后缀
+        # 重编码，否则细小字符边缘会在进识别器前丢失。
+        cropped_path = output_dir / f"{image_path.stem}_cropped.png"
 
         def _crop_to_file() -> None:
             # 整个 open→crop→save 放线程池（#30 U2）：crop() 会触发整图惰性解码
             # （多 MB JPEG），原实现在事件循环上同步执行会阻塞；且 img / cropped 两个
             # PIL 句柄均未关闭，泄漏底层文件描述符。这里用 with + close 成对释放。
-            with Image.open(image_path) as img:
+            with Image.open(geometry_source_path) as img:
                 cropped = img.crop((x1, y1, x2, y2))
                 try:
-                    cropped.save(cropped_path)
+                    cropped.save(cropped_path, format="PNG")
                 finally:
                     cropped.close()
 
@@ -676,7 +992,11 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             "裁剪图片: %s → %s", image_path.name, cropped_path.name,
         )
 
-        resp = await self._send_ocr_cmd(cropped_path, output_dir)
+        resp = await self._send_ocr_cmd(
+            cropped_path,
+            output_dir,
+            use_doc_unwarping=False,
+        )
 
         if not resp.get("ok"):
             error = resp.get("error", "未知错误")
@@ -688,17 +1008,51 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         raw_text = str(resp.get("raw_text", ""))
         # 使用裁剪后的图片名称构造 OCR 目录
         ocr_dir = output_dir / f"{cropped_path.stem}_OCR"
+        cropped_image_size = self._parse_image_size(
+            resp.get("image_size", [0, 0]),
+        )
+        geometry_image_path = (
+            await asyncio.to_thread(
+                self._resolve_geometry_image,
+                resp.get("coordinate_image_path"),
+                ocr_dir,
+                cropped_image_size,
+            )
+            if self._uses_geometry_cache()
+            else None
+        )
+        coordinates_raw = resp.get("coordinates", [])
+        if self._uses_geometry_cache() and geometry_image_path is None:
+            coordinates_raw = []
 
         regions = _parse_image_refs(raw_text)
         for region in regions:
             if region.cropped_path is not None:
                 region.cropped_path = ocr_dir / region.cropped_path
 
+        image_labels = (
+            _STRUCTURE_IMAGE_REGION_LABELS
+            if self._config.paddle_pipeline == "structure"
+            else _IMAGE_REGION_LABELS
+        )
+        layout_regions = _build_layout_regions(
+            coordinates_raw, raw_text, image_labels,
+        )
+        layout_regions = await asyncio.to_thread(
+            _attach_region_colors,
+            geometry_image_path or cropped_path,
+            cropped_image_size,
+            layout_regions,
+        )
+
         return PageOCR(
             image_path=image_path,
-            image_size=image_size,
+            image_size=cropped_image_size,
             raw_text=raw_text,
             regions=regions,
             output_dir=ocr_dir,
             has_eos=True,
+            text_lines=self._parse_text_lines(resp.get("text_lines", [])),
+            layout_regions=layout_regions,
+            geometry_image_path=geometry_image_path,
         )

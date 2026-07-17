@@ -57,6 +57,7 @@ export const zhCN = {
   // ── 文档正文裁剪（content_crop）──
   "crop.title": "正文裁剪",
   "crop.desc": "手动微调每张图的正文裁剪框（去左右栏 / 页眉）。关闭则按自动检测裁剪。",
+  "crop.recommendation": "拍摄的文档照片强烈建议手动裁剪至正文区域；规范的 PDF 等电子文档无需裁剪。",
   "crop.hint": "点击缩略图切换图片；拖动方框移动、拖四周手柄缩放，框住正文区。",
   "crop.detecting": "检测建议裁剪框中…",
   "crop.detectFailed": "裁剪框检测失败，将退回自动裁剪",

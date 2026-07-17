@@ -70,7 +70,8 @@ class PageOCR:
     """单张照片的 OCR 结果"""
 
     image_path: Path  # 原始照片路径
-    image_size: tuple[int, int]  # 原图尺寸 (width, height)
+    #: bbox 所属像素空间的尺寸 (width, height)；启用 UVDoc 时不是原图尺寸。
+    image_size: tuple[int, int]
     raw_text: str  # OCR 原始输出（含 grounding 标签）
     cleaned_text: str = ""  # 清洗后的纯文本（cleaner 填充）
     regions: list[Region] = field(default_factory=list)
@@ -82,6 +83,9 @@ class PageOCR:
     #: VL 版面区域（bbox + 类型 + 内容/裁图引用）。PPT 版面定位导出专用，
     #: 不产出版面分区的 OCR 引擎留空，导出端 fail-safe 退回竖排。
     layout_regions: list[LayoutRegion] = field(default_factory=list)
+    #: layout/text bbox 所属的实际像素图。UVDoc 为非线性形变，不能把其 bbox
+    #: 直接叠加到 ``image_path``；无几何输出的引擎留空。
+    geometry_image_path: Path | None = None
 
 
 @dataclass

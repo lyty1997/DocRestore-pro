@@ -88,8 +88,8 @@ bash scripts/start.sh --help
 | `PPOCR_GPU_ID` | 留空 | 绑定 GPU 编号；留空则不导出 `CUDA_VISIBLE_DEVICES`，由 vLLM 自动枚举 + `gpu_detect.pick_best_gpu` 按显存挑卡 |
 | `PPOCR_PORT` | `8119` | PaddleOCR `genai_server` 端口 |
 | `PPOCR_MODEL` | `PaddleOCR-VL-1.6-0.9B` | PaddleOCR 模型名 |
-| `DOCRESTORE_OCR_ACCELERATION_PROFILE` | `auto` | OCR 硬件自适应档位：`auto`/`manual`/`gpu_server`/`gpu_balanced`/`gpu_low`/`cpu` |
-| `DOCRESTORE_OCR_CPU_THREADS` | `0` | CPU profile 下 PaddleOCR basic 线程数；`0` 表示按逻辑核数自动（默认最多 16），可显式设更高 |
+| `DOCRESTORE_OCR_ACCELERATION_PROFILE` | `auto` | OCR 硬件自适应档位：`auto`/`manual`/`gpu_server`/`gpu_balanced`/`gpu_low`/`cpu`/`cpu_structure` |
+| `DOCRESTORE_OCR_CPU_THREADS` | `0` | `cpu`/`cpu_structure` 的线程数；`0` 表示按逻辑核数自动（默认最多 16），可显式设更高 |
 
 鉴权相关环境变量见下方 [访问鉴权](#访问鉴权token)。
 
@@ -99,6 +99,7 @@ bash scripts/start.sh --help
 BACKEND_PORT=8080 bash scripts/start.sh backend       # 后端改 8080
 PPOCR_GPU_ID=1 bash scripts/start.sh ppocr-server     # 绑 GPU 1 启 OCR server
 DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu DOCRESTORE_OCR_CPU_THREADS=8 bash scripts/start.sh backend  # 强制 CPU/basic OCR，使用 8 线程
+DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu_structure DOCRESTORE_OCR_CPU_THREADS=16 bash scripts/start.sh backend  # 纯 CPU 保版面/插图质量档，建议系统内存 ≥16GB
 FRONTEND_PORT=3000 bash scripts/start.sh frontend     # 前端改 3000
 ```
 
@@ -108,7 +109,12 @@ FRONTEND_PORT=3000 bash scripts/start.sh frontend     # 前端改 3000
 
 OCR 引擎由 `EngineManager` 按需管理：前端选择引擎并提交任务后，后端自动启动对应 worker（含 ppocr-server），切换引擎时自动释放旧引擎 GPU。
 
-OCR 硬件自适应默认使用 `DOCRESTORE_OCR_ACCELERATION_PROFILE=auto`：高显存服务器走 `gpu_server` 高吞吐，12GB 级桌面卡走 `gpu_balanced`，低显存 GPU 走 `gpu_low`，无 GPU / 强制 CPU 走 `cpu`。`gpu_low` 和 `cpu` 会降级到 PaddleOCR basic，优先保证能跑；如需完全保留手写 OCR 参数，设为 `manual`。修改该变量后需重启后端。
+OCR 硬件自适应默认使用 `DOCRESTORE_OCR_ACCELERATION_PROFILE=auto`：高显存服务器走 `gpu_server` 高吞吐，12GB 级桌面卡走 `gpu_balanced`，低显存 GPU 走 `gpu_low`，无 GPU / 强制 CPU 走 `cpu`。`gpu_low` 和 `cpu` 会降级到 PaddleOCR basic，优先保证能跑。纯 CPU 机器若处理拍摄质量不佳、卷曲或需保留版面/插图的文档，应显式使用 `cpu_structure`；它不运行 VL 模型，采用 PP-StructureV3，当前单 worker 实测峰值约 6.4GB，部署按 **16GB 系统内存、16 线程**验收。若需完全保留手写 OCR 参数，设为 `manual`。修改该变量后需重启后端。
+
+`cpu_structure` 与同管线的 GPU structure 共用一套内容级验证参数：
+`text_det_thresh=0.4`、`text_det_box_thresh=0.3`、`text_det_unclip_ratio=1.1`、
+`text_det_limit_side_len=3072`、`text_det_limit_type=max`。这个 3072 只限制文本 detector，
+不会把 UVDoc/layout 整页输入统一降到 3072。
 
 启动后可查询当前实际命中的档位和参数：
 

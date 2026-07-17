@@ -61,6 +61,7 @@ export const zhTW: Record<TranslationKey, string> = {
   // ── 文件正文裁剪（content_crop）──
   "crop.title": "正文裁剪",
   "crop.desc": "手動微調每張圖的正文裁剪框（去左右欄 / 頁首）。關閉則按自動偵測裁剪。",
+  "crop.recommendation": "拍攝的文件照片強烈建議手動裁剪至正文區域；規範的 PDF 等電子文件無需裁剪。",
   "crop.hint": "點擊縮圖切換圖片；拖動方框移動、拖四周手柄縮放，框住正文區。",
   "crop.detecting": "偵測建議裁剪框中…",
   "crop.detectFailed": "裁剪框偵測失敗，將退回自動裁剪",

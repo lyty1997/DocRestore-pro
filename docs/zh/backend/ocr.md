@@ -173,19 +173,44 @@ class EngineManager:
 `cpu_structure`（低硬件保插图档，issue #1 调研结论落地，见 `docs/zh/cpu-ocr-illustration-spike.md`）：
 - 显式指定（非 `auto` 命中，`auto` 无 GPU 时仍走 text-only `cpu`）。走 PaddleOCR **PP-StructureV3** 的"甜点"配置：
   轻量 OCR `PP-OCRv6_medium`（det+rec，与 `cpu`/basic 同款）+ 大版面 `PP-DocLayout_plus-L`（高召回）+
-  **关**表格/公式识别 + 图表区域裁图。实测峰值 RSS **~3.1 GiB**（装得进 8 GiB 机器）、密集插图召回 6/6。
+  **关**表格/公式识别 + 图表区域裁图。当前 3072 detector 策略下代表页
+  实测峰值 RSS **~6.4 GiB**，按 16 GiB 系统内存部署；早期 736/min 策略的
+  ~3.1 GiB / 8 GiB 结论不再是当前生产配置。密集插图召回 6/6。
 - 相对 `cpu`(text-only) 的增益：**保留插图/图表**（版面检测 → 裁图 → `<img>` 引用进 Markdown，复用现有
   sidecar 链路）。相对 GPU VL 放弃：表格 HTML 化 / 公式 LaTeX 化（那需 server OCR + table/formula 重模块，
   ~15 GiB，与低硬件冲突，留给 GPU）。
 - 关键实现约束：PP-StructureV3 构造须传 `enable_mkldnn=False`（paddle 3.3 的 oneDNN executor 在 PIR 下抛
   `ConvertPirAttribute2RuntimeAttribute NotImplementedError`，仅设环境变量不够）；CPU profile 隐藏 CUDA。
-- 文本检测显式使用 `text_det_box_thresh=0.3125`。该值来自同一 PP-StructureV3 配置在 CPU/GPU 上的
-  10 页联合寻优：CPU 正文召回提升、GPU 正文不回归；样本内 `.3200` 已出现真实正文丢失，因此不采用
-  更贴近断崖的 `.3175`。此参数只属于 structure 分支；`cpu` / `gpu_low` 的 basic 分支继续使用其独立的
-  `.3`，`gpu_balanced` / `gpu_server` 的 VL 分支不使用 DB `box_thresh`。
 - 输出与 VL 同构（`parsing_res_list` + `imgs/` + `{stem}.md`），worker 复用 vl 的 `_extract_coordinates` /
   `_reorganize_output`；主进程 `_build_layout_regions` 的图片区域标签集按 pipeline 区分：structure 含
   `{image, chart, table, figure}`（甜点下 table 也裁成 `<img>`），vl 仍 `{image, chart}`（table 走 HTML）。
+- structure 显式使用 `text_det_thresh=.4`、`box_thresh=.3`、`unclip_ratio=1.1`、
+  `limit_side_len=3072/max`。CPU/GPU 内容级细扫中 `.25~.3125` 正文相同，`.325` 已出现真实召回断崖，
+  因而取 `.3`；3072 只下采样 DB detector，不能把整页 UVDoc/layout 输入统一降到 2048（流程图页实测回归）。
+  这些参数不注入 basic 或 PaddleOCR-VL。
+- 资源目标按 **16GB 系统内存**设计：单 worker、单页串行，进程 RSS 硬验收线为 14GiB，给系统和主进程
+  预留约 2GiB；当前代表页实测峰值约 6.4GiB。`cpu_structure` 是显式质量档，`cpu` 仍是低资源
+  text-only basic 档，两者不能用同一任务结果互相归因。
+
+### UVDoc 坐标真相源
+
+PP-StructureV3 / PaddleOCR-VL 的 layout、文本检测和识别实际运行在
+`doc_preprocessor_res.output_img` 上。UVDoc 是非线性稠密形变，即使输出宽高与输入相同，其 bbox 也不能
+直接叠加到 UVDoc 前的 content crop，更不能按宽高比例反算。
+
+- worker 对 structure/VL 每页保存无损 `coordinate_image.png`，并在最终 `result.mmd` 完成后把
+  `coordinates.json` 作为最后 commit marker 落盘；manifest 绑定正文 SHA-256、配置指纹和实际
+  `image_size`，任一不匹配时不得复用可能串代的正文/layout。
+- `PageOCR.geometry_image_path` 指向 bbox 所属像素图；`PageOCR.image_size` 始终描述这个坐标空间，
+  `image_path` 仍保留原始照片作为稳定页键。区域颜色也只能从 geometry image 采样。
+- structure/VL 缓存必须同时具备正文、坐标和 geometry image；旧缓存缺任一项时重跑，不能只凭
+  `result.mmd` 复用后丢失 bbox。basic 行级 OCR 不经过这套几何缓存契约。
+- 启用侧栏过滤时，合法 cropped cache 可直接复用；cropped cache 缺失/损坏则必须从首遍缓存 bbox
+  重放侧栏决策，需要裁剪时补跑第二遍 OCR，不能静默退回未裁首遍结果。
+- pipeline 将 geometry image 发布为 `.ocr_processed/{original_stem}_ocr.png`；处理图 API 的选择顺序为
+  `.ocr_processed` → 透视矫正图 → content crop。前端仍按原图名请求，无需改协议。
+- UVDoc 输出触边只说明存在截边风险，不能靠总字数自动选择重跑结果。候选必须保留基线内部高置信正文，
+  并能证明新增内容来自风险边缘；不满足时保留基线并报告质量告警。
 - 降级留痕（不埋雷）：低配机若因大版面模型下载/加载失败无法构造 `PPStructureV3`，`PaddleOCREngine.initialize`
   **不硬失败整单**，而是 `logger.warning`（明确告知"丢插图/图表裁图，仅保留正文"）后把 `paddle_pipeline`
   切回 `basic` 重启 worker 重初始化；降级对用户可见、不静默吞异常、不假装 structure 成功。单张推理失败仍走

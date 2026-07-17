@@ -1,98 +1,51 @@
 # 开发进度
 
-## 2026-07-16 17:40 CST · issue #40 `box_thresh` CPU/GPU 联合调优落地
+## 2026-07-17 21:09 CST · 前端正文裁剪区域补充使用建议
 
-**落地内容**：`scripts/paddle_ocr_worker.py` 的 PP-StructureV3 structure 分支显式设置
-`text_det_box_thresh=0.3125`。参数仅作用于 `cpu_structure` 及同配置的 GPU structure 调用；没有修改
-`cpu` / `gpu_low` 的 basic `.3`，也没有向不使用 DB detector 的 `gpu_balanced` / `gpu_server` VL 路径
-注入无效参数。`unclip_ratio=1.5` 仍是上游当前默认值，不冒充本次修复变量；`2048/max` 尺度策略不随本次
-落地。
+在任务表单的“正文裁剪”开关下新增醒目提示：拍摄的文档照片强烈建议手动裁剪至正文区域，规范的 PDF
+等电子文档无需裁剪。简中、繁中、英文文案同步，并新增组件渲染回归测试。定向 Vitest（2 项）、
+TypeScript 类型检查和 ESLint 均通过；已在真实任务表单中完成 1440×1100 截图检查，提示位置、间距与换行正常。
 
-**回归保护**：`tests/scripts/test_paddle_ocr_worker.py` 新增 fake `PPStructureV3` 构造参数测试，分别以
-`device=cpu` / `device=gpu` 断言两端均收到 `.3125`，同时锁住 basic 分支仍为 `.3`。同步更新
-`docs/zh/backend/ocr.md` 的 profile 事实源，并在 `docs/zh/known-issues.md` 沉淀 #40 的准确根因、修复范围和
-避坑项。
+## 2026-07-17 15:32 CST · issue #40 内容级调优与 UVDoc 几何契约落地
 
-**验证**：`PYTHONPATH=backend python -m pytest tests/scripts/test_paddle_ocr_worker.py
-tests/ocr/test_hardware_profile.py tests/ocr/test_paddle_ocr.py::test_cpu_profile_hides_cuda_and_requests_cpu_device
-tests/ocr/test_paddle_ocr.py::test_structure_profile_passes_sweetspot_models_on_cpu -q` 为 **14 passed**；
-`ruff check scripts/paddle_ocr_worker.py tests/scripts/test_paddle_ocr_worker.py` 与 `git diff --check` 均通过。
+**状态**：本条取代当天较早的“候选回退、尚未修复”中间结论。此前按输出字数选出的阈值已否决；本轮
+统一以逐页实读、字符编辑距离、三字符片段 precision/recall/F1、首尾行、幻觉、图片块和 bbox 对齐验收。
 
-**工程判断**：固定 `.3125` 是当前证据下的**刚刚好**方案：CPU 有实测提升、GPU 无正文回归，且距
-`.3200` 的共同丢字断崖保留 `.0075` 余量。现在开放成用户配置或做逐页动态阈值缺少稳定金标和泛化证据，
-属于过度工程；只沿用 `.3` 又放弃已验证的 CPU 收益，属于欠工程。遗留项仍是独立评估 `2048/max`，不与
-本修复耦合。
+**根因**：issue 对“默认文本检测参数导致正文缺失”的方向判断成立，但大框来源需修正。默认
+`box_thresh=.6` 过滤真实逐行框后，PaddleX 才用多行 layout bbox 调单行 recognizer；可视大框主要是
+layout fallback，不是 DB detector 直接黏行。参数修复后的剩余首字/页尾缺失来自 UVDoc 非线性形变把
+贴边像素推出固定画布；bbox 也属于 `doc_preprocessor_res.output_img`，不能叠到去畸变前的 crop。
 
-## 2026-07-16 · issue #40 cpu_structure 整段丢失根因复核（只读诊断）
+**联合实测**：structure 的最终共同参数为
+`det_thresh=.4 / box_thresh=.3 / unclip=1.1 / limit=3072 max`。代表集 CPU 三字符片段 F1
+从 `.7934` 提升到 `.9339`，最差页从 `.6640` 提升到 `.9034`；CPU/GPU Markdown 相同，额外验证集
+平均 F1 约 `.9512/.9508`，未发现设备跷跷板。CPU 单进程峰值约 6.4GiB，低于 16GiB 部署的
+14GiB OCR 拒绝线。整条 pipeline 降采样在纯文本页和流程图页之间出现页面类型跷跷板，因此只限制
+text detector，UVDoc/layout 保留原生输入。
 
-**主题**：独立核验 issue #40 所称“文本检测多行并框”是否为书页正文整段丢失的真实根因；本次不改生产代码。
+**路线结论**：水平投影无法稳定拆开弯曲重叠行，也会漏掉“识别高分但只吐第一行”的失败；直接用
+整页 DBNet 行替换 layout fallback 在关键缺口为空或只命中相邻行，会删除正确正文，二者均拒绝。
+`PP-OCRv5_server_det` 内容无稳定收益，CPU 峰值约 24.8–34.0GiB，超过资源线。局部多视图原型在两张
+难页继续把 F1 提升到约 `.9717/.9420`，好页字节级不变，极端峰值合计估算约 11.8GiB；但风险行、
+部分 ROI 和候选分组仍含人工/oracle 信息，暂不进入生产默认。
 
-**结论**：issue 对“丢失发生在 OCR、关键杠杆是 structure 文本检测阈值”的判断成立，但对大框来源的
-描述需修正。实际链路是：PP-StructureV3 默认 `box_thresh=0.6` 过滤掉低置信度逐行候选框 → layout 文本块
-没有匹配 OCR 行 → PaddleX `standardized_data()` 用**整个多行 layout bbox** 直接调用单行 text recognizer，
-并把该合成框追加回 `overall_ocr_res` → 输出 `10082392A89` 等乱码、正文表现为整段丢失。可视化中的 5 行
-大框不是 raw DB text detector 直接“黏”出的框，而是 layout fallback 后写回的框。
+**已落地**：worker 在最终正文完成后保存无损 `coordinate_image.png`，最后提交带配置指纹和正文 SHA-256
+的 `coordinates.json`；主进程对 hash、指纹、PNG、尺寸、目录边界和 symlink fail-closed 校验。
+`PageOCR`、颜色采样、sidecar 与前端处理图统一使用 UVDoc 坐标真相源；侧栏二次 OCR 固定使用 PNG，
+显式关闭第二次 UVDoc，resume 时还会从首遍 bbox 重放裁剪决策。basic/structure 降级、失败重跑和旧缓存
+都清理或拒绝不完整几何。架构、README、部署、OCR、已知问题和本实测报告已同步到 16GB 口径。
 
-**复现证据**（同一生产裁剪图、同一 PPStructure 实例，PaddleOCR 3.7.0 / PaddleX 3.7.2）：
-- 默认有效参数为 `limit_side_len=736, thresh=0.3, box_thresh=0.6, unclip_ratio=1.5`；第一页 Markdown
-  精确复现 **723 字符 / 最终 26 框**，含 `[0,904,2122,1314] → 10082392A89`。
-- 仅把 `box_thresh` 降为 `0.3`（`unclip_ratio=1.5` 未变）后为 **1106 字符 / 最终 51 框**，
-  `unmap_region` 介绍段和步骤 1/2 的逐行正文恢复，特定乱码消失；耗时 90.2s→95.4s。
-- 默认 raw detector 为 24 框，根本没有高 410px 的可疑大框；该框坐标与
-  `layout_det_res` 的 text block 完全相同。降阈值后 raw detector 为 47 框，缺失行候选分数约
-  0.34~0.40，解释了为何被 0.6 全部拒绝、降到 0.3 后恢复。
+**验证**：新增/受影响的 worker、OCR 几何缓存、发布及 API 路径安全定向用例共 31 项通过；ruff、
+Python 编译和 `git diff --check` 通过。真实 CPU/GPU worker 均产出尺寸匹配的 PNG/manifest，正文
+字节级一致；对 UVDoc 图二次识别且关闭 unwarping 后，图像和正文也字节级一致。长命令均使用硬超时；
+最终事务 schema 的真实 CPU 冒烟约 66 秒完成并正常 shutdown，manifest/result hash 完全一致；
+开发服务的正常常驻 Paddle worker 未误杀。
+仓库部分既有异步测试同进程串跑仍会在 pytest 退出阶段无输出卡住，本轮按用例拆进程并加硬超时完成相关
+验收，因此不把未完成的全量 `check_quality.sh` 冒充通过。
 
-**跨页 B/C 数据补充复核**：
-- 四页现状合计 `3048/4743=64.26% VL`；`.3 + 2048/max` 合计
-  `4337/4743=91.44% VL`，提升 +27.18pp / +1289 字，跨页收益成立。
-- 三张有完整 B 列的同页对照中，仅 `box_thresh=0.3` 已从
-  `2325/3453=67.33%` 升到 `3145/3453=91.08%`，说明阈值是主修复变量。
-- B→C（再加 `limit_side_len=2048, limit_type=max`）分别为：最差页 +114 字 / +10.4pp、
-  中间页 +2 字 / +0.2pp、好页 -18 字 / -1.6pp；增益集中在难页，不能与阈值归成同一个机制。
-- `2048/max` 对生产裁剪图实际是**下采样**：detector 输入从约 `4000×2368` 变为
-  `2048×1216`（像素 25.1%），不是提高分辨率；可能同时改善模型尺度匹配并降低 activation 成本，
-  但是否全局默认仍需更多小字 / 插图 / 正视页样本验证。
-
-**`box_thresh` CPU/GPU 联合寻优（同日续）**：
-- 冻结其他变量为 `text_det_thresh=0.3, unclip_ratio=1.5, limit=736/min`，使用生产
-  `content_crop` 后的 10 张书页；此前已分析的 4 页用于寻优，剩余 6 页预先留作 holdout。GPU 对照使用
-  与 `cpu_structure` 完全相同的 PP-StructureV3 / layout / v6-medium det+rec，仅把 `device` 改为 `gpu`。
-  生产 `gpu_balanced/gpu_server` 默认走 VL、没有 DB `box_thresh`；`cpu/gpu_low` 走 basic 且已有 `.3`，
-  均不是本参数的落地点。
-- GPU 先扫 `.20~.60`，再细扫 `.275/.2875/.300/.3125/.325`；共同拐点位于 `.30~.32`。
-  `.20/.25` 相比 `.30` 只增加低置信框和页边噪声；`.325` 已在 173312 丢真实正文。
-- 4 页寻优集上，CPU `.300→.3125` 为 **4251→4289 字、166→160 框、加权识别均分
-  0.8759→0.9021**；其中 173312 **894→929**，173237 **1106→1108**，好页 173250
-  **1087→1088**，173258 持平 1164。逐行对照原图确认，新增部分包含真实的 `info.si_code` 句尾，
-  以及恢复列表序号 `3.`，不是靠噪声灌长。相对用户给出的 4 页 VL 字数，合计
-  `89.63%→90.43%`（仅作召回信号，不冒充准确率）。
-- 同一 4 页 GPU 上，`.300` 与 `.3125` 的 4 份 Markdown **逐字节相同**（合计 4285 字 / 161 框）；
-  没有 CPU 提升、GPU 下降。6 页 holdout 上，CPU 两阈值的 6 份 Markdown 全部逐字节相同
-  （各 5208 字 / 274 框），GPU 也全部逐字节相同（各 5209 字；`.3125` 少 1 个未进入正文的低分框）。
-  因此 10 页合计 CPU **9459→9497 字、440→434 框**，GPU 正文 **9494→9494 字**，未发现质量跷跷板。
-- 上沿断崖在两设备一致：173312 的 `.3175` 仍为 CPU/GPU `929/928` 字，`.3200` 同步降至
-  `897/896` 字，原图核对为真实句尾被截断。`.3175` 虽是样本内最高安全点，但距断崖仅 `.0025`，
-  对模型版本/设备浮点波动过于贴边；选择 **`box_thresh=0.3125`** 留出 `.0075` 安全余量。
-- 10 页单次随机序运行耗时：CPU `.300→.3125` 为 `972.03s→975.32s`（+0.34%），GPU
-  `38.18s→38.07s`（-0.29%），均属单次运行噪声量级。实验产物位于 `/tmp/issue40_tune/`；
-  本轮仍未修改生产 worker。
-- 工程判断：只给 structure 分支固定 `.3125` 是**刚刚好**；把同一值强灌给 VL/basic，或现在引入
-  按页自动阈值，均缺少机制与数据支持、属于过度扩张。仓库暂无完整人工金标，因此 `.3125` 是当前
-  10 页 / 当前模型版本上的稳健最优点，不宣称跨数据域、跨版本的数学全局最优。
-
-**需修正 / 遗留**：
-- issue 候选中的 `unclip_ratio=1.5` 本就是 structure 默认值，初始受控 A/B 的真正变量是
-  `box_thresh 0.6→0.3`，联合寻优后的落地点为 `.3125`；`box_thresh` 只过滤已有 contour，
-  不负责把连通多行 contour 拆开。
-- “文字根本没送进识别”应改为“没有逐行送入，而是以错误的多行整块 crop 送入单行识别器”。
-- worker 只把 PP-StructureV3 的 detector 名称换成 `PP-OCRv6_medium_det`，仍继承 server-det 管线参数；
-  该模型自身 `inference.yml` 推荐 `.2/.45/1.4`，存在模型与管线参数错配。实测 `.45` 对本页仍不够。
-- 降低阈值解决 bulk loss，但同时会引入少量低分噪声（如标题误识别、页边数字），不能解释或解决全部
-  CPU/VL 质量差。正式修复需把“行召回、噪声过滤、分辨率联动、layout fallback 防灾”一起验收，
-  并在 fallback 改写前保留 raw detector 结果做回归证据。
-- 落地优先级应拆开：联合寻优后的 `.3125` 可作为主修复；显式 `1.5` 只用于锁定当前默认、不能宣称修复；
-  `2048/max` 作为独立的 cpu_structure 尺度策略评估。所谓“零内存代价”准确说法应是“不新增模型权重、
-  未见显著峰值 RSS 回归”；降低阈值会增加框与识别次数，字面上的零额外内存 / 时间并不成立。
+**工程判断与遗留**：A6 参数 + UVDoc 坐标真相源与已证实根因、16GB 资源边界相称，属于刚刚好。
+把当前半人工多视图脚本直接上线属于欠工程；后续若继续，应先自动化风险触发、ROI 排序、单调行匹配、
+画布外 bbox 映射和内容接受门禁。当前工作区未提交、未 push。
 
 ## 2026-07-15 · Codex bwrap loopback / CUDA 根因诊断与修复
 
