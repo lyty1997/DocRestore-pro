@@ -61,7 +61,9 @@ class OCRConfigRequest(BaseModel):
     gpu_id: str | None = None  # GPU 选择（CUDA_VISIBLE_DEVICES）
     #: 任务级排除的输入图（相对 image_dir，与 crop_boxes key 同空间）
     exclude_images: list[str] | None = None
-    paddle_pipeline: Literal["basic", "vl"] | None = None
+    paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
+    #: 明显卷曲纸页可显式开启；DeepSeek/basic/代码/PPT 模式不支持。
+    paddle_use_doc_unwarping: bool | None = None
     paddle_ocr_timeout: int | None = None
 
 
@@ -555,6 +557,8 @@ class OCRWarmupRequest(BaseModel):
 
     model: str = "paddle-ocr/ppocr-v4"
     gpu_id: str | None = None
+    paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
+    paddle_use_doc_unwarping: bool | None = None
 
 
 class OCRStatusResponse(BaseModel):
@@ -573,7 +577,11 @@ class OCRStatusResponse(BaseModel):
     ocr_acceleration_profile: str = ""
     resolved_ocr_acceleration_profile: str = ""
     ocr_acceleration_reason: str = ""
+    #: 当前 worker 的实际 pipeline。
     paddle_pipeline: str = ""
+    #: 服务端文档任务默认 pipeline；不能用上一笔代码任务的 basic 代替。
+    default_paddle_pipeline: str = ""
+    paddle_use_doc_unwarping: bool = False
     ocr_batch_size: int = 1
     ocr_cpu_threads: int = 0
     gpu_memory_utilization: float = 0.0

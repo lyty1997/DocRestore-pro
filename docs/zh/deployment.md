@@ -392,6 +392,11 @@ DOCRESTORE_OCR_ACCELERATION_PROFILE=gpu_server bash scripts/start.sh backend
 
 注意：`gpu_low` / `cpu` 会牺牲 PaddleOCR-VL 的版面结构、公式/图表裁图和 markdown 结构能力，只适合作为“能跑”的 fallback。CPU-only 环境不能运行项目当前基于 vLLM/CUDA 的 PaddleOCR-VL server；拍摄质量不佳、卷曲或需要版面/插图时使用 `cpu_structure`，它以 PP-StructureV3 替代 VL，仍不等价于 VL 的公式/复杂表格能力。当前单 worker 代表页峰值约 6.4GB，按 16GB 系统内存留余量部署。
 
+UVDoc 曲面书页矫正由前端任务开关或请求字段 `ocr.paddle_use_doc_unwarping` 显式控制，默认
+`false`。屏幕拍摄、平整纸页、扫描件和 PDF 渲染页保持关闭；明显卷曲纸页先手动裁到单页正文，
+再视识别结果考虑开启，若首字/页末缺失则关闭重试。`basic` 不支持该开关，因此纯 CPU 需要
+`cpu_structure`。切换该值会重建 OCR worker，并使旧的 geometry cache 失效。
+
 ### 4.2 PaddleOCR 配置
 
 PaddleOCR 使用独立 conda 环境，分为 server（VLM 推理）和 client（布局分析 + 调用 server）。

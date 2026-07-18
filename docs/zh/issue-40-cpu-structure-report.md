@@ -16,7 +16,7 @@ limitations under the License.
 
 # issue #40：CPU structure 内容级调优实测报告
 
-日期：2026-07-17
+日期：2026-07-18
 
 ## 1. 结论
 
@@ -28,9 +28,11 @@ issue 描述只说对了一半：默认文本检测参数确实会过滤真实�
 
 - structure 文本检测固定为 `det_thresh=.4 / box_thresh=.3 / unclip_ratio=1.1 / 3072 max`；
 - CPU 与 GPU structure 使用完全相同的参数，不做设备特判；
-- 保存并发布 UVDoc 实际输出图，让 bbox、颜色采样和前端处理图使用同一像素空间；
+- UVDoc 默认关闭，只对明显卷曲纸页按任务显式开启；屏幕拍摄、平整纸页、扫描件和 PDF 渲染页关闭；
+- 保存并发布实际处理图，让 bbox、颜色采样和前端处理图使用同一像素空间；
 - 侧栏二次 OCR 使用无损 PNG，并显式关闭第二次 UVDoc；
-- 缓存绑定 pipeline、模型、检测参数和裁剪配置的指纹，旧缓存或跨 profile 缓存必须失效。
+- 缓存绑定 pipeline、模型、检测参数、UVDoc 策略、裁剪配置和真实 OCR 运行时版本的指纹，旧缓存或
+  跨 profile 缓存必须失效。
 
 这套基线在代表页上把 CPU 三字符片段 F1 从 `.7934` 提升到 `.9339`，最差页从 `.6640` 提升到
 `.9034`；CPU/GPU 的最终正文相同，未发现设备跷跷板。CPU 单进程峰值约 `6.4 GiB`，低于 16 GiB
@@ -38,6 +40,23 @@ issue 描述只说对了一半：默认文本检测参数确实会过滤真实�
 
 局部多视图重识别是效果最好的下一步：两张难页继续提升到 `.9717` 和 `.9420`，好页字节级不变。
 不过当前实测仍是半人工可行性原型，风险行和部分 ROI 选择含人工信息，不能直接伪装成通用生产实现。
+
+### 1.1 UVDoc 平面/曲面受控 A/B（2026-07-18）
+
+使用同一 `PP-DocLayout_plus-L + PP-OCRv6_medium_det/rec`、16 CPU 线程和 A6 检测参数，仅改变
+`use_doc_unwarping`，并逐段阅读输出：
+
+| pipeline / 输入 | UVDoc 关闭 | UVDoc 开启 | 生产选择 |
+|---|---|---|---|
+| CPU structure / 屏幕拍摄 | 9 个 bbox；保留 `README`、完整“处理流程”和 1–5 条步骤 | `README` 与“处理流程”消失，第 5 步变成无意义文本，多框贴 `x=0` | 关闭 |
+| GPU VL / 屏幕拍摄 | 19 个块；保留 `README`、完整“处理流程”和 1–5 条步骤 | `README` 消失，第 5 步变成乱码，多框贴 `x=0` | 关闭 |
+| CPU structure / 明显卷曲书页 | 首段变成无意义汉字，`search_exception_table` 等代码碎裂 | 恢复连贯的 `force_sig_info`、`SIGSEGV`、`search_exception_table`、`good_area` 正文与代码 | 开启 |
+| GPU VL / 明显卷曲双页照片 | 主文首行更准确，但混入右侧相邻页碎片 | 去掉相邻页碎片，但贴边 `force_sig_info` 被误成 `price_sig_info` | 先裁正文，再 A/B |
+
+屏幕页在 CPU/GPU 上方向一致；卷曲页则存在 pipeline 跷跷板，不能把 CPU structure 的收益外推成
+GPU VL 的必然收益。生产接口因此采用默认关闭的任务级布尔开关，而不是自动猜测或全局固定值；用户应先
+手动裁到单页正文，再根据首尾行和相邻页污染选择。真实 PaddleOCR `3.7.0` / PaddleX `3.7.2` /
+PaddlePaddle `3.3.0` 已验证 CPU structure、GPU VL 的 `false/true` 构造与推理路径；开启时才加载 UVDoc。
 
 ## 2. 验收方法
 
@@ -143,7 +162,9 @@ PaddleOCR 的 layout/text bbox 属于 `doc_preprocessor_res.output_img`。UVDoc 
 已落地的几何契约：
 
 - worker 在最终 `result.mmd` 完成后保存无损 `coordinate_image.png`，最后提交 `coordinates.json`；manifest
-  同时绑定正文 SHA-256，任一失败或正文/几何串代就判 cache miss 并丢弃 layout；
+  同时绑定正文 SHA-256 与坐标图 SHA-256，加载端重算两者；任一失败或正文/几何串代就判 cache miss
+  并丢弃 layout，不能只凭 PNG 格式与相同尺寸认定是当前页；新推理还会先清掉旧正文/临时 Markdown/
+  图片目录，本轮未生成新 Markdown 时 fail-loud，避免把旧正文与新几何重新签成一致缓存；
 - manifest 记录实际尺寸、坐标和配置指纹；模型、参数、pipeline 或侧栏裁剪配置变化会使缓存失效；
 - `PageOCR.image_size` 描述 bbox 像素空间，`geometry_image_path` 指向对应图；颜色只从该图采样；
 - pipeline 原子发布 `.ocr_processed/{page_key}_ocr.png`，API 优先返回它；发布失败时清理旧图并丢弃 bbox；
@@ -179,8 +200,8 @@ ROI 确定性排序、单调行匹配、画布外 bbox 坐标和 fail-closed 拒
 
 ## 10. 最佳解法与工程判断
 
-当前生产选择是 **A6 参数 + UVDoc 坐标真相源**。它同时修复主要行召回和 bbox 丢失/错位，CPU/GPU 同向，
-内存远低于 16 GiB 目标，改动范围与根因相称，属于刚刚好。
+当前生产选择是 **A6 参数 + 条件 UVDoc + 处理图坐标真相源**。它同时修复主要行召回、屏幕照片误矫正和
+bbox 丢失/错位；CPU/GPU 使用同一开关契约，内存满足 16 GiB 目标，改动范围与根因相称，属于刚刚好。
 
 以下方案不进入默认路径：
 

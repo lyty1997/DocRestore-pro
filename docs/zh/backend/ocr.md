@@ -134,9 +134,9 @@ class EngineManager:
         切换时序：
         1. switch_lock 防止并发切换
         2. gpu_lock 等待当前 OCR 操作完成
-        3. shutdown 旧引擎 + ppocr-server
-        4. 启动 ppocr-server（如 PaddleOCR）
-        5. 创建 + initialize 新引擎
+        3. shutdown 旧 worker
+        4. 仅当 provider / GPU / VL server 配置变化时切换 ppocr-server
+        5. 创建 + initialize 新 worker
         """
 
     async def shutdown(self) -> None:
@@ -145,6 +145,8 @@ class EngineManager:
 
 **ppocr-server 自动管理**：
 - PaddleOCR 需要先启动 ppocr genai_server。EngineManager 在切换到 PaddleOCR 时自动以子进程启动 server，切走时自动关闭。
+- worker 与 server 使用不同复用边界：仅切换 `paddle_use_doc_unwarping` 时只重建 worker，并复用同一
+  模型、GPU 和 server 配置下已就绪的 ppocr-server；不得为客户端预处理开关重复冷启动 vLLM。
 - 启动后通过 TCP 端口轮询健康检查，探测超时 `paddle_server_connect_timeout`（默认 `2.0s`），轮询间隔 `paddle_server_poll_interval`（默认 `2.0s`）；总超时 `paddle_server_startup_timeout`。
 - 关闭策略：SIGTERM → wait(`paddle_server_shutdown_timeout`，默认 `10.0s`) → SIGKILL。
 
@@ -199,8 +201,12 @@ PP-StructureV3 / PaddleOCR-VL 的 layout、文本检测和识别实际运行在
 直接叠加到 UVDoc 前的 content crop，更不能按宽高比例反算。
 
 - worker 对 structure/VL 每页保存无损 `coordinate_image.png`，并在最终 `result.mmd` 完成后把
-  `coordinates.json` 作为最后 commit marker 落盘；manifest 绑定正文 SHA-256、配置指纹和实际
-  `image_size`，任一不匹配时不得复用可能串代的正文/layout。
+  `coordinates.json` 作为最后 commit marker 落盘；manifest 绑定正文 SHA-256、坐标图 SHA-256、
+  配置指纹和实际 `image_size`，加载端必须重新计算两个文件的哈希。仅 PNG 格式和尺寸匹配仍可能是
+  同尺寸串页，不能据此复用正文/layout。每轮 worker 推理前还必须删除旧 `result.mmd`、Paddle 临时
+  Markdown 与图片目录；本轮没有实际生成新的 `{stem}.md` 时直接失败，禁止用旧正文与新 bbox 生成
+  一份哈希自洽但页面错配的 manifest。worker 在创建或遍历 `{stem}_OCR` 前必须拒绝该目录本身是
+  symlink，并校验其解析路径仍在 `output_dir` 下；目录内的 symlink 只 unlink 链接本身，绝不递归跟随。
 - `PageOCR.geometry_image_path` 指向 bbox 所属像素图；`PageOCR.image_size` 始终描述这个坐标空间，
   `image_path` 仍保留原始照片作为稳定页键。区域颜色也只能从 geometry image 采样。
 - structure/VL 缓存必须同时具备正文、坐标和 geometry image；旧缓存缺任一项时重跑，不能只凭
@@ -211,10 +217,8 @@ PP-StructureV3 / PaddleOCR-VL 的 layout、文本检测和识别实际运行在
   `.ocr_processed` → 透视矫正图 → content crop。前端仍按原图名请求，无需改协议。
 - UVDoc 输出触边只说明存在截边风险，不能靠总字数自动选择重跑结果。候选必须保留基线内部高置信正文，
   并能证明新增内容来自风险边缘；不满足时保留基线并报告质量告警。
-- 降级留痕（不埋雷）：低配机若因大版面模型下载/加载失败无法构造 `PPStructureV3`，`PaddleOCREngine.initialize`
-  **不硬失败整单**，而是 `logger.warning`（明确告知"丢插图/图表裁图，仅保留正文"）后把 `paddle_pipeline`
-  切回 `basic` 重启 worker 重初始化；降级对用户可见、不静默吞异常、不假装 structure 成功。单张推理失败仍走
-  既有 `raise RuntimeError`（fail-loud，非静默）。
+- structure/VL 初始化、运行态或几何握手失败必须直接报错并清理半初始化 worker；禁止自动切回
+  不产 bbox/插图的 basic，以免状态仍显示 structure/VL 而结果已静默降级。
 
 Pipeline 的 OCR producer 会按 `OCRConfig.ocr_batch_size` 分块调用 `engine.ocr_batch()`；只有引擎类真实实现该方法时才启用，避免测试 mock 动态属性误判。DeepSeek worker 已支持 vLLM continuous batching；PaddleOCR 当前默认 `ocr_batch()` 仍是逐张兼容路径，后续可单独把 ppocr-server HTTP 并发补上。
 
@@ -306,6 +310,12 @@ class ColumnFilter:
 2. 如果正文区域占比异常 → 裁剪图片到正文区域，重新 OCR
 
 **配置项**（OCRConfig）：
+
+- `paddle_use_doc_unwarping: bool = False` — 只对明显卷曲的纸质书页开启 UVDoc。屏幕拍摄、平整纸页、
+  扫描件和 PDF 渲染页保持关闭；`basic`、DeepSeek、代码模式和 PPT 模式不支持。该值同时进入 worker
+  构造参数、首遍 `predict()`、EngineManager 匹配维度和 geometry cache 指纹。侧栏裁剪后的二次 OCR
+  始终固定为 `false`，避免重复非线性变形。structure/VL 初始化或几何握手失败会直接报错并回收
+  worker，不再自动降成不产 bbox/插图的 basic。
 - `enable_column_filter: bool = False` — 启用坐标侧栏过滤（PaddleOCR 精度不足，默认关）
 - `column_filter_min_sidebar: int = 5` — 最少侧栏区域数才触发过滤
 - `column_filter_thresholds: ColumnFilterThresholds` — 具体阈值（见下表）

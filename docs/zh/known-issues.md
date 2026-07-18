@@ -16,7 +16,7 @@ limitations under the License.
 
 # 已知问题
 
-## #40 CPU 书页 OCR：检测召回、UVDoc 截边与 bbox 坐标（主要修复已落地，2026-07-17）
+## #40 CPU 书页 OCR：检测召回、UVDoc 截边与 bbox 坐标（主要修复已落地，2026-07-18）
 
 **现象**：`cpu` profile 的 text-only basic 在卷曲书页上可产生字数接近但内容错误的
 输出，且按契约不产出 structure layout；`cpu_structure` 降低默认检测阈值后能找回大部分
@@ -31,12 +31,31 @@ UVDoc 的非线性形变：它可把贴边字符推出固定画布，且 layout 
 
 - structure 的 CPU/GPU 共用 `det_thresh=.4 / box_thresh=.3 / unclip=1.1 / 3072 max`；`.325`
   已在两端出现真实召回断崖，旧 `.3125` 不再使用。
-- worker 保存无损 UVDoc 坐标图，最终 manifest 同时绑定配置指纹和正文 SHA-256；缓存、颜色采样、
-  sidecar 和前端处理图共用同一像素空间。几何产物缺失、损坏或与正文串代时 fail-closed 丢弃 bbox。
+- worker 保存无损 UVDoc 坐标图，最终 manifest 同时绑定配置指纹、正文 SHA-256 和坐标图 SHA-256；
+  加载端重算两个文件哈希，不能只验 PNG 格式/尺寸。缓存、颜色采样、sidecar 和前端处理图共用同一
+  像素空间；几何产物缺失、损坏或与正文/坐标图串代时 fail-closed 丢弃 bbox。新推理先清理旧正文、
+  Paddle 临时 Markdown 与图片目录；本轮未生成新 Markdown 就失败，不能给旧 `result.mmd` 配新 bbox 后
+  重新签出一份表面哈希合法的 manifest。清理前拒绝 `{stem}_OCR` 自身是 symlink 或解析到
+  `output_dir` 外；目录内链接只 unlink，不跟随删除外部目标。
 - 侧栏裁剪二次 OCR 固定用 PNG 并关闭第二次 UVDoc，避免 JPEG 损失和重复非线性变形。
 - resume 遇到缺失/损坏的 cropped cache 会从首遍 bbox 重放侧栏决策，需要时补跑，不退回未裁正文。
+- UVDoc 改为任务级显式开关且默认关闭：屏幕拍摄、平整纸页、扫描件和 PDF 渲染页保持关闭，只有明显
+  卷曲书页才开启。构造器和每次 `predict()` 都显式传同一个值，方向分类固定关闭；开关变化会重建
+  worker，并与 PaddleOCR/PaddleX/PaddlePaddle 运行时版本一起使旧几何缓存失效；仅切换开关时复用
+  模型、GPU 和 server 配置未变的 ppocr-server，避免重复 vLLM 冷启动。前端切换到 DeepSeek 时显式
+  发送 `paddle_use_doc_unwarping=false`，避免继承服务端的 Paddle 专用 `true` 默认值后被 API 拒绝。
+- structure/VL 初始化、PaddleX 运行态或几何握手失败一律 fail-loud 并清理 worker，禁止自动降成
+  不产 bbox/插图的 basic 后仍以 structure 状态继续，避免再次出现“字数接近但内容/版面错误”。
 - 内容验收改为逐页实读 + precision/recall/F1 + 幻觉、首尾行、图片块和 bbox 联合门禁，
   禁止再以输出字数作为主指标。
+
+**平面/曲面 A/B**：CPU structure 的屏幕拍摄页关闭 UVDoc 时保留 `README`、完整“处理流程”、1–5 条
+安装步骤和 9 个 bbox；开启后整段“处理流程”与 `README` 消失，第 5 步变成无意义文本，多个 bbox
+左边界塌到 `x=0`。GPU VL 同图方向一致：关闭组完整，开启组丢 `README` 并把第 5 步变成乱码。
+明显卷曲书页在 CPU structure 上相反：关闭时首段和代码段大面积乱码，开启后恢复连贯正文。GPU VL
+存在内容/几何跷跷板：关闭时主文更完整但混入右侧相邻页，开启时去掉相邻页却伤到贴边首字符。
+因此开关默认关闭；明显卷曲页应先手动裁正文，再按实际首尾行/相邻页结果决定是否开启，不能用一套固定
+UVDoc 策略覆盖所有 pipeline 和页面。
 
 **仍有限制**：全局白边、全局降分辨率、server detector、水平投影切行和 DBNet 直出都已
 证伪为回归、超内存或无法恢复画布外像素。局部多视图实验能继续找回边缘文字且不回归好页，

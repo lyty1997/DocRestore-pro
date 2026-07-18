@@ -111,10 +111,15 @@ OCR 引擎由 `EngineManager` 按需管理：前端选择引擎并提交任务�
 
 OCR 硬件自适应默认使用 `DOCRESTORE_OCR_ACCELERATION_PROFILE=auto`：高显存服务器走 `gpu_server` 高吞吐，12GB 级桌面卡走 `gpu_balanced`，低显存 GPU 走 `gpu_low`，无 GPU / 强制 CPU 走 `cpu`。`gpu_low` 和 `cpu` 会降级到 PaddleOCR basic，优先保证能跑。纯 CPU 机器若处理拍摄质量不佳、卷曲或需保留版面/插图的文档，应显式使用 `cpu_structure`；它不运行 VL 模型，采用 PP-StructureV3，当前单 worker 实测峰值约 6.4GB，部署按 **16GB 系统内存、16 线程**验收。若需完全保留手写 OCR 参数，设为 `manual`。修改该变量后需重启后端。
 
+前端“曲面书页畸变矫正”默认关闭。屏幕拍摄、平整纸页、扫描件和规范 PDF 等电子文档都应保持
+关闭；手机/相机拍摄且纸页明显卷曲时才考虑开启。请先手动裁到单页正文；若开启后出现首字/页末缺失，
+应关闭后重试。该开关使用 UVDoc 非线性重映射，误用于平面内容可能拉伸或裁掉页边文字。
+`cpu`/`gpu_low` 的 basic OCR 不支持此开关；纯 CPU 需要先使用 `cpu_structure`（建议系统内存 ≥16GB）。
+
 `cpu_structure` 与同管线的 GPU structure 共用一套内容级验证参数：
 `text_det_thresh=0.4`、`text_det_box_thresh=0.3`、`text_det_unclip_ratio=1.1`、
 `text_det_limit_side_len=3072`、`text_det_limit_type=max`。这个 3072 只限制文本 detector，
-不会把 UVDoc/layout 整页输入统一降到 3072。
+不会把 layout 或显式开启后的 UVDoc 整页输入统一降到 3072。
 
 启动后可查询当前实际命中的档位和参数：
 
@@ -123,7 +128,7 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   http://127.0.0.1:8000/api/v1/ocr/status | jq
 ```
 
-重点看 `resolved_ocr_acceleration_profile`、`ocr_acceleration_reason`、`paddle_pipeline`、`ocr_batch_size`、`ocr_cpu_threads`、`gpu_memory_utilization`、`max_model_len`。详细说明见 [docs/zh/deployment.md](docs/zh/deployment.md#4-ocr-引擎配置)。
+重点看 `resolved_ocr_acceleration_profile`、`ocr_acceleration_reason`、`paddle_pipeline`、`paddle_use_doc_unwarping`、`ocr_batch_size`、`ocr_cpu_threads`、`gpu_memory_utilization`、`max_model_len`。详细说明见 [docs/zh/deployment.md](docs/zh/deployment.md#4-ocr-引擎配置)。
 
 > 若系统设置了 `http_proxy`，访问 localhost 需先 `export no_proxy="localhost,127.0.0.1"`。
 

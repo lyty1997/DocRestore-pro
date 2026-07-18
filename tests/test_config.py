@@ -42,6 +42,7 @@ class TestOCRConfig:
         assert cfg.resolved_ocr_acceleration_profile == ""
         assert cfg.ocr_acceleration_reason == ""
         assert cfg.ocr_cpu_threads == 0
+        assert cfg.paddle_use_doc_unwarping is False
         assert cfg.base_size == 1024
         assert cfg.crop_size == 768
         assert cfg.max_crops == 6
@@ -53,9 +54,14 @@ class TestOCRConfig:
 
     def test_override(self) -> None:
         """覆盖默认值"""
-        cfg = OCRConfig(max_model_len=4096, max_crops=4)
+        cfg = OCRConfig(
+            max_model_len=4096,
+            max_crops=4,
+            paddle_use_doc_unwarping=True,
+        )
         assert cfg.max_model_len == 4096
         assert cfg.max_crops == 4
+        assert cfg.paddle_use_doc_unwarping is True
 
 
 class TestDedupConfig:

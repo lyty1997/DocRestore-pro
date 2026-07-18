@@ -285,10 +285,15 @@ class EngineManager:
         # （vl 需要 ppocr-server / basic 直接本地推理，行为完全不同；且
         # basic 输出 text_lines 给 AGE-8 代码模式，vl 不输出）
         self._current_pipeline: str = ""
+        # 首遍 UVDoc 策略改变时必须重建 worker，不能复用旧 predict 默认值。
+        self._current_use_doc_unwarping: bool | None = None
         # #96：请求 VL 但退回本地推理时的降级原因码（空=未降级）。透到
         # /ocr/status + 任务 warnings，让"我请求 VL 却悄悄跑本地"对用户可见。
         self._degraded_reason: str = ""
         self._ppocr_server_proc: asyncio.subprocess.Process | None = None
+        # 已就绪托管 server 的配置快照。保存实际 GPU/URL，供后续按进程启动
+        # 身份判定复用，并把原 server URL 传给重建后的 PaddleOCR-VL worker。
+        self._ppocr_server_config: OCRConfig | None = None
         # ppocr-server 的 stdout/stderr drain task（防 pipe buffer 写满）
         self._ppocr_drain_tasks: list[asyncio.Task[None]] = []
         self._switch_lock = asyncio.Lock()
@@ -312,6 +317,11 @@ class EngineManager:
     def current_config(self) -> OCRConfig:
         """当前生效 OCR 配置；引擎未初始化时返回启动默认配置。"""
         return self._current_config or self._default_config
+
+    @property
+    def default_config(self) -> OCRConfig:
+        """服务端任务默认 OCR 配置，不受上一笔任务的临时覆盖影响。"""
+        return self._default_config
 
     @property
     def is_ready(self) -> bool:
@@ -347,8 +357,8 @@ class EngineManager:
         切换时序：
         1. switch_lock 防止并发切换
         2. gpu_lock 等待当前 OCR 操作完成
-        3. shutdown 旧引擎 + ppocr-server
-        4. 创建新配置 + 启动 ppocr-server（如需要）
+        3. shutdown 旧引擎；server 进程身份不变时保留 ppocr-server
+        4. 创建新配置 + 按需复用或启动 ppocr-server
         5. 创建 + initialize 新引擎
         """
         config = ocr or self._default_config
@@ -365,49 +375,60 @@ class EngineManager:
         else:
             target_gpu = config.gpu_id
         target_model = config.model
+        target_pipeline = config.paddle_pipeline
+        target_use_doc_unwarping = config.paddle_use_doc_unwarping
         logger.debug(
-            "ensure() model=%s, gpu=%s (override=%s)",
-            target_model, target_gpu, ocr is not None,
+            "ensure() model=%s, gpu=%s, pipeline=%s, UVDoc=%s "
+            "(override=%s)",
+            target_model, target_gpu, target_pipeline,
+            target_use_doc_unwarping, ocr is not None,
         )
 
         def _progress(msg: str) -> None:
             if on_progress is not None:
                 on_progress(msg)
 
-        target_pipeline = config.paddle_pipeline
-
         # 快速路径：引擎已匹配且当前无切换进行中。加 is_switching 守卫堵 TOCTOU
         # （#40）：切换中 _current_* 仍指旧值，异配并发请求若走快速路径会拿到正被
         # _shutdown_current 拆除的旧引擎；切换中一律落 _switch_lock 双检兜底。
         if not self.is_switching and self._is_matched(
             target_model, target_gpu, target_pipeline,
+            target_use_doc_unwarping,
         ):
             return self._engine  # type: ignore[return-value]
 
         async with self._switch_lock:
             # 双重检查（另一个协程可能刚完成切换）
-            if self._is_matched(target_model, target_gpu, target_pipeline):
+            if self._is_matched(
+                target_model, target_gpu, target_pipeline,
+                target_use_doc_unwarping,
+            ):
                 return self._engine  # type: ignore[return-value]
 
-            self._log_switch_reason(target_model, target_gpu, target_pipeline)
+            self._log_switch_reason(
+                target_model, target_gpu, target_pipeline,
+                target_use_doc_unwarping,
+            )
 
             # 获取 gpu_lock，等待当前 OCR 操作完成后再切换
             async with self._gpu_lock:
+                reuse_ppocr_server = self._can_reuse_ppocr_server(config)
+                config = self._config_for_reused_ppocr_server(
+                    config,
+                    reuse_ppocr_server=reuse_ppocr_server,
+                )
                 try:
                     if self._current_model:
                         _progress("正在释放旧引擎资源...")
-                    await self._shutdown_current()
+                    await self._shutdown_current(
+                        preserve_ppocr_server=reuse_ppocr_server,
+                    )
 
-                    provider, _ = _parse_model(target_model)
-
-                    # PaddleOCR-VL 需要 ppocr-server（vllm 推理）；
-                    # basic pipeline (PP-OCRv5) 纯本地，跳过 server 启动节省 GPU。
-                    if (
-                        provider == "paddle-ocr"
-                        and config.paddle_pipeline == "vl"
-                    ):
-                        _progress("正在启动 OCR 推理服务...")
-                        await self._start_ppocr_server(config, _progress)
+                    await self._prepare_ppocr_server(
+                        config,
+                        _progress,
+                        reuse_ppocr_server=reuse_ppocr_server,
+                    )
 
                     # 创建并初始化引擎（Protocol 统一支持 on_progress）
                     _progress("正在初始化 OCR 引擎...")
@@ -418,15 +439,23 @@ class EngineManager:
                     self._current_gpu = target_gpu
                     self._current_gpu_name = _lookup_gpu_name(target_gpu)
                     self._current_pipeline = target_pipeline
+                    self._current_use_doc_unwarping = (
+                        target_use_doc_unwarping
+                    )
                     self._current_config = config
                 except BaseException:
                     # 任何异常（含 CancelledError）都清理半成品状态
                     logger.info("引擎切换失败，清理资源...")
-                    await self._shutdown_current()
+                    await self._shutdown_current(
+                        preserve_ppocr_server=reuse_ppocr_server,
+                    )
                     raise
 
             _progress("OCR 引擎就绪")
-            logger.info("OCR 引擎切换完成: %s", target_model)
+            logger.info(
+                "OCR 引擎切换完成: %s (pipeline=%s, UVDoc=%s)",
+                target_model, target_pipeline, target_use_doc_unwarping,
+            )
             return self._engine
 
     async def shutdown(self) -> None:
@@ -436,9 +465,13 @@ class EngineManager:
         logger.info("EngineManager 已关闭")
 
     def _is_matched(
-        self, target_model: str, target_gpu: str, target_pipeline: str,
+        self,
+        target_model: str,
+        target_gpu: str,
+        target_pipeline: str,
+        target_use_doc_unwarping: bool,
     ) -> bool:
-        """当前引擎的 model + gpu + pipeline 是否匹配目标。
+        """当前引擎的 model + gpu + pipeline + UVDoc 是否匹配目标。
 
         ``paddle_pipeline`` 是关键维度：vl 需要 ppocr-server 推理输出
         ``raw_text``；basic 纯本地推理输出 ``text_lines`` 给 AGE-8 代码
@@ -449,12 +482,18 @@ class EngineManager:
             and self._current_model == target_model
             and self._current_gpu == target_gpu
             and self._current_pipeline == target_pipeline
+            and self._current_use_doc_unwarping
+            == target_use_doc_unwarping
         )
 
     def _log_switch_reason(
-        self, target_model: str, target_gpu: str, target_pipeline: str,
+        self,
+        target_model: str,
+        target_gpu: str,
+        target_pipeline: str,
+        target_use_doc_unwarping: bool,
     ) -> None:
-        """记录引擎切换原因（模型 / GPU / pipeline 变化）。"""
+        """记录引擎切换原因（模型 / GPU / pipeline / UVDoc 变化）。"""
         parts: list[str] = []
         if self._current_model != target_model:
             parts.append(
@@ -468,14 +507,99 @@ class EngineManager:
             parts.append(
                 f"pipeline {self._current_pipeline or '(无)'} → {target_pipeline}"
             )
+        if self._current_use_doc_unwarping != target_use_doc_unwarping:
+            before = (
+                "(无)" if self._current_use_doc_unwarping is None
+                else str(self._current_use_doc_unwarping)
+            )
+            parts.append(
+                f"UVDoc {before} → {target_use_doc_unwarping}"
+            )
         logger.info("切换 OCR 引擎: %s", ", ".join(parts))
 
-    async def _shutdown_current(self) -> None:
-        """关闭当前引擎和 ppocr-server。
+    @staticmethod
+    def _resolve_ppocr_server_gpu(config: OCRConfig) -> str:
+        """按 ppocr-server 启动规则把 GPU 配置落地为物理索引。"""
+        return config.gpu_id or pick_best_gpu() or "0"
+
+    @classmethod
+    def _ppocr_server_process_identity(
+        cls,
+        config: OCRConfig,
+    ) -> tuple[str, str, int, str, str]:
+        """返回真正影响 ppocr-server argv/env 的配置签名。"""
+        return (
+            cls._resolve_ppocr_server_gpu(config),
+            config.paddle_server_python,
+            config.paddle_server_port,
+            config.paddle_server_model_name,
+            config.paddle_server_backend_config,
+        )
+
+    def _can_reuse_ppocr_server(self, target_config: OCRConfig) -> bool:
+        """进程身份不变时，判断已就绪托管 server 能否跨 worker 复用。"""
+        proc = self._ppocr_server_proc
+        server_config = self._ppocr_server_config
+        if (
+            proc is None
+            or proc.returncode is not None
+            or server_config is None
+        ):
+            return False
+        provider, _ = _parse_model(target_config.model)
+        if provider != "paddle-ocr" or target_config.paddle_pipeline != "vl":
+            return False
+
+        return self._ppocr_server_process_identity(
+            server_config,
+        ) == self._ppocr_server_process_identity(target_config)
+
+    def _config_for_reused_ppocr_server(
+        self,
+        config: OCRConfig,
+        *,
+        reuse_ppocr_server: bool,
+    ) -> OCRConfig:
+        """复用 server 时把首次启动落地的实际 URL 传给新 worker。"""
+        server_config = self._ppocr_server_config
+        if (
+            not reuse_ppocr_server
+            or config.paddle_server_url
+            or server_config is None
+        ):
+            return config
+        return config.model_copy(update={
+            "paddle_server_url": server_config.paddle_server_url,
+        })
+
+    async def _prepare_ppocr_server(
+        self,
+        config: OCRConfig,
+        on_progress: ProgressFn,
+        *,
+        reuse_ppocr_server: bool,
+    ) -> None:
+        """为 Paddle VL 准备 server；其它 provider/pipeline 直接跳过。"""
+        provider, _ = _parse_model(config.model)
+        if provider != "paddle-ocr" or config.paddle_pipeline != "vl":
+            return
+        if reuse_ppocr_server:
+            on_progress("复用已就绪 OCR 推理服务...")
+            logger.info("ppocr-server 进程配置未变化，复用已就绪服务")
+            return
+        on_progress("正在启动 OCR 推理服务...")
+        await self._start_ppocr_server(config, on_progress)
+
+    async def _shutdown_current(
+        self,
+        *,
+        preserve_ppocr_server: bool = False,
+    ) -> None:
+        """关闭当前引擎；按切换类型决定是否同时关闭 ppocr-server。
 
         try/finally 保证 _stop_ppocr_server 无论 engine.shutdown 成功/失败/
-        被 cancel 都会被调用 — ppocr-server 是独立 session leader，
-        不清理会遗留孤儿进程（含 vLLM EngineCore 子进程）。
+        被 cancel 都会被调用；唯一例外是 VL worker 切换且 server 进程身份
+        未变化，此时保留独立 server，避免重复冷启动。
         """
         try:
             if self._engine is not None:
@@ -487,14 +611,17 @@ class EngineManager:
                     self._engine = None
         finally:
             try:
-                await self._stop_ppocr_server()
+                if not preserve_ppocr_server:
+                    await self._stop_ppocr_server()
             finally:
                 self._current_model = ""
                 self._current_gpu = ""
                 self._current_gpu_name = ""
                 self._current_config = None
                 self._current_pipeline = ""
-                self._degraded_reason = ""  # 切换/关停清降级（#96）
+                self._current_use_doc_unwarping = None
+                if not preserve_ppocr_server:
+                    self._degraded_reason = ""  # 切换/关停清降级（#96）
 
     async def _start_ppocr_server(
         self,
@@ -531,7 +658,7 @@ class EngineManager:
 
         port = config.paddle_server_port
         # config.gpu_id 通常由 ensure() 入口落地；直接调用时兜底自动探测
-        gpu_id = config.gpu_id or pick_best_gpu() or "0"
+        gpu_id = self._resolve_ppocr_server_gpu(config)
         model_name = config.paddle_server_model_name
         backend_config_path = config.paddle_server_backend_config
 
@@ -627,6 +754,10 @@ class EngineManager:
                     name="ppocr-server-stderr-drain",
                 ),
             )
+        self._ppocr_server_config = config.model_copy(
+            update={"gpu_id": gpu_id},
+            deep=True,
+        )
 
     async def _stop_ppocr_server(self) -> None:
         """关闭 ppocr-server 整个进程组（含 vLLM EngineCore 子进程）。
@@ -636,6 +767,7 @@ class EngineManager:
         通过 start_new_session=True + os.killpg() 清理整个进程树。
         """
         if self._ppocr_server_proc is None:
+            self._ppocr_server_config = None
             return
 
         proc = self._ppocr_server_proc
@@ -690,6 +822,7 @@ class EngineManager:
             _untrack_pgid(pid)
             self._ppocr_drain_tasks = []
             self._ppocr_server_proc = None
+            self._ppocr_server_config = None
 
         logger.info("ppocr-server 进程组已关闭")
 

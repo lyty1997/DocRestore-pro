@@ -95,6 +95,13 @@ export const en: Record<TranslationKey, string> = {
   "taskForm.engineError": "Load Failed",
   "taskForm.engineDegraded":
     "PaddleOCR-VL was requested but will fall back to local inference (paddle_server_python unset or invalid); OCR results won't match VL mode — please check the config",
+  "taskForm.docUnwarpingTitle": "Curved-page correction",
+  "taskForm.docUnwarpingDesc":
+    "Use only for camera photos with visibly curved book pages. Keep it off for photographed screens, standard PDFs, scans, and flat pages.",
+  "taskForm.docUnwarpingRisk":
+    "Nonlinear correction may crop text near page edges. Turn it off and retry if leading characters or bottom lines go missing.",
+  "taskForm.docUnwarpingUnsupported":
+    "The current OCR profile does not support curved-page correction. Use GPU VL or cpu_structure.",
   "taskForm.gpuAuto": "Auto (recommended)",
   "taskForm.gpuAutoWithHint": "Auto ({hint})",
   "taskForm.llmConfigExpanded": "▾ LLM Refinement Settings",
@@ -436,6 +443,8 @@ export const en: Record<TranslationKey, string> = {
   // ── API business errors ──
   "errors.api.mode_conflict":
     "Mode conflict: Document / Code / PPT are mutually exclusive",
+  "errors.api.ocr_option_unsupported":
+    "The current OCR configuration does not support curved-page correction. Use GPU VL or cpu_structure.",
   "errors.api.llm_api_base_rejected":
     "LLM api_base rejected by security policy: must be a public http(s) " +
     "address or in the server allowlist (private/internal/link-local " +

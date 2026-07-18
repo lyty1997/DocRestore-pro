@@ -449,6 +449,15 @@ def _ocr_config_for_mode(
 ) -> OCRConfig | None:
     """按处理模式选有效 OCR 配置：代码模式强制 basic、PPT 模式强制 vl，
     文档模式（或都不启用）原样返回请求级 ``ocr``。code/ppt 互斥由 API 层保证。"""
+    base = ocr if ocr is not None else default_ocr
+    if (
+        (code_enabled or ppt_enabled)
+        and base.paddle_use_doc_unwarping
+    ):
+        mode_name = "代码" if code_enabled else "PPT"
+        raise ValueError(
+            f"{mode_name}模式不支持 paddle_use_doc_unwarping",
+        )
     if code_enabled:
         return _ocr_config_for_code_mode(ocr, default_ocr)
     if ppt_enabled:

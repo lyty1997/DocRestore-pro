@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -29,6 +28,23 @@ from docrestore.models import LayoutRegion, PageOCR
 from docrestore.ocr.base import OCR_RESULT_FILENAME
 from docrestore.ocr.paddle_ocr import PaddleOCREngine
 from docrestore.pipeline.config import OCRConfig
+
+_TEST_GEOMETRY_FINGERPRINT = "a" * 64
+_TEST_RUNTIME_VERSIONS = {
+    "paddleocr": "3.7.0",
+    "paddlex": "3.7.2",
+    "paddlepaddle": "3.3.0",
+}
+
+
+def _geometry_init_response(**extra: object) -> dict[str, object]:
+    """构造带完整几何版本握手的 worker 初始化响应。"""
+    return {
+        "ok": True,
+        "geometry_cache_fingerprint": _TEST_GEOMETRY_FINGERPRINT,
+        "runtime_versions": _TEST_RUNTIME_VERSIONS,
+        **extra,
+    }
 
 
 @pytest.fixture
@@ -88,13 +104,44 @@ def mock_process() -> MockProcess:
     # 模拟 stdout.readline() 返回 JSON 响应
     async def readline() -> bytes:
         if proc._responses:
-            resp = proc._responses.pop(0)
+            resp = dict(proc._responses.pop(0))
+            if proc.stdin.write.call_args_list:
+                request = json.loads(
+                    proc.stdin.write.call_args_list[-1].args[0].decode(
+                        "utf-8",
+                    ),
+                )
+                if (
+                    request.get("cmd") == "initialize"
+                    and request.get("pipeline") != "basic"
+                    and resp.get("ok")
+                    and "geometry_cache_fingerprint" not in resp
+                ):
+                    resp["geometry_cache_fingerprint"] = (
+                        _TEST_GEOMETRY_FINGERPRINT
+                    )
+                    resp["runtime_versions"] = _TEST_RUNTIME_VERSIONS
             line = json.dumps(resp) + "\n"
             return line.encode("utf-8")
         return b""
 
     proc.stdout.readline = readline
     return proc
+
+
+@pytest.fixture(autouse=True)
+def inline_asyncio_to_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本文件不验证线程调度，统一内联同步辅助函数以确保事件循环可退出。"""
+
+    async def run_in_place(
+        func: object,
+        *args: object,
+        **kwargs: object,
+    ) -> object:
+        assert callable(func)
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", run_in_place)
 
 
 def test_cpu_profile_hides_cuda_and_requests_cpu_device() -> None:
@@ -115,6 +162,7 @@ def test_cpu_profile_hides_cuda_and_requests_cpu_device() -> None:
     assert init_cmd["pipeline"] == "basic"
     assert init_cmd["device"] == "cpu"
     assert init_cmd["cpu_threads"] == 8
+    assert init_cmd["paddle_use_doc_unwarping"] is False
 
 
 def test_structure_profile_passes_sweetspot_models_on_cpu() -> None:
@@ -145,6 +193,7 @@ def test_structure_profile_passes_sweetspot_models_on_cpu() -> None:
     assert init_cmd["structure_text_det_limit_type"] == "max"
     assert isinstance(init_cmd["geometry_cache_fingerprint"], str)
     assert len(init_cmd["geometry_cache_fingerprint"]) == 64
+    assert init_cmd["paddle_use_doc_unwarping"] is False
     # structure 不复用 vl 的 server 透传字段。
     assert "server_url" not in init_cmd
     assert "pipeline_version" not in init_cmd
@@ -207,28 +256,31 @@ async def test_initialize_worker_error(
             return True
         return original_exists(path_self)
 
+    async def run_in_place(func: object, *args: object) -> object:
+        assert callable(func)
+        return func(*args)
+
     with (
         patch.object(Path, "exists", lambda p: mock_exists(p)),
         patch(
             "asyncio.create_subprocess_exec",
             return_value=mock_process,
         ),
+        patch("asyncio.to_thread", side_effect=run_in_place),
     ):
         engine = PaddleOCREngine(paddle_config)
         with pytest.raises(RuntimeError, match="模型加载失败"):
             await engine.initialize()
 
+    assert mock_process._terminated is True
+    assert engine.is_ready is False
+
 
 @pytest.mark.asyncio
-async def test_structure_init_failure_degrades_to_basic_with_warning(
+async def test_structure_init_failure_fails_loud_without_basic_fallback(
     mock_process: MockProcess,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """structure 甜点档初始化失败 → 留痕告警 + 降级 basic 重试，不硬失败整单。
-
-    低配机大版面模型加载失败时，不静默吞异常、也不假装 structure 成功：
-    logger.warning 让降级可见，config 切 basic，重初始化成功。
-    """
+    """structure 初始化失败必须暴露，不能伪装成无 bbox 的 basic 成功。"""
     config = OCRConfig(
         model="paddle-ocr/ppocr-v4",
         paddle_python="/fake/conda/bin/python",
@@ -236,10 +288,8 @@ async def test_structure_init_failure_degrades_to_basic_with_warning(
         resolved_ocr_acceleration_profile="cpu_structure",
         paddle_ocr_timeout=60,
     )
-    # 第一次（structure）失败，降级后第二次（basic）成功。
     mock_process.set_responses([
         {"ok": False, "error": "大版面模型加载失败"},
-        {"ok": True},
     ])
 
     original_exists = Path.exists
@@ -249,32 +299,168 @@ async def test_structure_init_failure_degrades_to_basic_with_warning(
             return True
         return original_exists(path_self)
 
+    async def run_in_place(func: object, *args: object) -> object:
+        assert callable(func)
+        return func(*args)
+
     with (
         patch.object(Path, "exists", lambda p: mock_exists(p)),
         patch(
             "asyncio.create_subprocess_exec",
             return_value=mock_process,
         ),
-        caplog.at_level(logging.WARNING),
+        patch("asyncio.to_thread", side_effect=run_in_place),
     ):
         engine = PaddleOCREngine(config)
-        await engine.initialize()
+        with pytest.raises(RuntimeError, match="大版面模型加载失败"):
+            await engine.initialize()
 
-    assert engine.is_ready
-    # 降级对用户可见：告警留痕，且明确说明丢失了什么。
-    assert any(
-        "降级" in rec.message and rec.levelno == logging.WARNING
-        for rec in caplog.records
-    )
-    # config 已切到 basic text-only。
-    assert engine._config.paddle_pipeline == "basic"
-    # 两次 initialize 命令：structure 失败 + basic 成功。
+    assert engine.is_ready is False
+    assert engine._config.paddle_pipeline == "structure"
+    assert mock_process._terminated is True
     init_cmds = [
         json.loads(call.args[0].decode("utf-8"))
         for call in mock_process.stdin.write.call_args_list
         if json.loads(call.args[0].decode("utf-8")).get("cmd") == "initialize"
     ]
-    assert [c["pipeline"] for c in init_cmds] == ["structure", "basic"]
+    assert [c["pipeline"] for c in init_cmds] == ["structure"]
+
+
+@pytest.mark.asyncio
+async def test_structure_invalid_geometry_handshake_fails_loud(
+    mock_process: MockProcess,
+) -> None:
+    """几何握手漂移不得触发 basic fallback 或留下半初始化 worker。"""
+    config = OCRConfig(
+        paddle_python="/fake/conda/bin/python",
+        paddle_pipeline="structure",
+    )
+    mock_process.set_responses([{
+        "ok": True,
+        "geometry_cache_fingerprint": "invalid",
+        "runtime_versions": _TEST_RUNTIME_VERSIONS,
+    }])
+
+    with (
+        patch.object(Path, "exists", return_value=True),
+        patch("asyncio.create_subprocess_exec", return_value=mock_process),
+    ):
+        engine = PaddleOCREngine(config)
+        with pytest.raises(RuntimeError, match="几何缓存运行时指纹握手"):
+            await engine.initialize()
+
+    init_cmds = [
+        payload for payload in _sent_payloads(mock_process)
+        if payload["cmd"] == "initialize"
+    ]
+    assert len(init_cmds) == 1
+    assert init_cmds[0]["pipeline"] == "structure"
+    assert mock_process._terminated is True
+    assert engine.is_ready is False
+
+
+@pytest.mark.asyncio
+async def test_structure_unwarping_init_failure_does_not_degrade(
+    mock_process: MockProcess,
+) -> None:
+    """显式要求 UVDoc 时 structure 初始化失败不得悄悄降为 basic。"""
+    config = OCRConfig(
+        paddle_python="/fake/conda/bin/python",
+        paddle_pipeline="structure",
+        paddle_use_doc_unwarping=True,
+    )
+    mock_process.set_responses([
+        {"ok": False, "error": "UVDoc 模型加载失败"},
+    ])
+
+    async def run_in_place(func: object, *args: object) -> object:
+        assert callable(func)
+        return func(*args)
+
+    with (
+        patch.object(Path, "exists", return_value=True),
+        patch("asyncio.create_subprocess_exec", return_value=mock_process),
+        patch("asyncio.to_thread", side_effect=run_in_place),
+    ):
+        engine = PaddleOCREngine(config)
+        with pytest.raises(RuntimeError, match="UVDoc 模型加载失败"):
+            await engine.initialize()
+
+    init_cmds = [
+        payload for payload in _sent_payloads(mock_process)
+        if payload["cmd"] == "initialize"
+    ]
+    assert len(init_cmds) == 1
+    assert init_cmds[0]["pipeline"] == "structure"
+    assert init_cmds[0]["paddle_use_doc_unwarping"] is True
+    assert mock_process._terminated is True
+    assert engine.is_ready is False
+
+
+@pytest.mark.asyncio
+async def test_basic_unwarping_fails_before_worker_start() -> None:
+    """basic + 去畸变是非法组合，不能启动子进程后再猜测降级。"""
+    engine = PaddleOCREngine(OCRConfig(
+        paddle_pipeline="basic",
+        paddle_use_doc_unwarping=True,
+    ))
+
+    with patch("asyncio.create_subprocess_exec") as create_process:
+        with pytest.raises(RuntimeError, match="basic pipeline"):
+            await engine.initialize()
+
+    create_process.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_geometry_handshake_uses_raw_config_fingerprint_on_restart() -> None:
+    """重启继续发送原始配置指纹，不能把最终指纹再哈希一遍。"""
+    engine = PaddleOCREngine(OCRConfig(paddle_pipeline="structure"))
+    raw_fingerprint = engine._geometry_config_fingerprint()
+    responses = [
+        {
+            "ok": True,
+            "geometry_cache_fingerprint": _TEST_GEOMETRY_FINGERPRINT,
+            "runtime_versions": _TEST_RUNTIME_VERSIONS,
+        },
+        {
+            "ok": True,
+            "geometry_cache_fingerprint": _TEST_GEOMETRY_FINGERPRINT,
+            "runtime_versions": _TEST_RUNTIME_VERSIONS,
+        },
+    ]
+    with patch.object(
+        engine,
+        "_send_command",
+        AsyncMock(side_effect=responses),
+    ):
+        first_cmd = engine._build_init_cmd()
+        await engine._send_init_command(first_cmd, None)
+        first_final = engine._geometry_cache_fingerprint()
+        second_cmd = engine._build_init_cmd()
+        await engine._send_init_command(second_cmd, None)
+
+    assert first_cmd["geometry_cache_fingerprint"] == raw_fingerprint
+    assert second_cmd["geometry_cache_fingerprint"] == raw_fingerprint
+    assert first_final == _TEST_GEOMETRY_FINGERPRINT
+    assert engine._geometry_cache_fingerprint() == first_final
+
+
+def test_geometry_config_fingerprint_contains_unwarping_policy() -> None:
+    """首遍 UVDoc 策略变化必须使几何缓存失效。"""
+    disabled = PaddleOCREngine(OCRConfig(
+        paddle_pipeline="structure",
+        paddle_use_doc_unwarping=False,
+    ))
+    enabled = PaddleOCREngine(OCRConfig(
+        paddle_pipeline="structure",
+        paddle_use_doc_unwarping=True,
+    ))
+
+    assert (
+        disabled._geometry_config_fingerprint()
+        != enabled._geometry_config_fingerprint()
+    )
 
 
 @pytest.mark.asyncio
@@ -362,6 +548,11 @@ async def test_ocr_success(
         assert image_region.content == ""
         # 图片区域按阅读序认领 raw_text 的图片引用
         assert image_region.image_ref == "images/0.jpg"
+        ocr_payloads = [
+            payload for payload in _sent_payloads(mock_process)
+            if payload["cmd"] == "ocr"
+        ]
+        assert ocr_payloads[0]["use_doc_unwarping"] is False
 
 
 @pytest.mark.asyncio
@@ -418,7 +609,9 @@ async def test_shutdown_fast_when_worker_unresponsive(
         call_count["n"] += 1
         if call_count["n"] == 1:
             # 第一次是 initialize 的响应
-            return (json.dumps({"ok": True}) + "\n").encode("utf-8")
+            return (
+                json.dumps(_geometry_init_response()) + "\n"
+            ).encode("utf-8")
         # 后续（shutdown 命令的响应）永远挂起
         await asyncio.Future()
         return b""  # 不会到达
@@ -603,7 +796,7 @@ async def test_send_command_drops_stale_response(
 ) -> None:
     """响应 seq 落后于期望时应被丢弃，继续读下一条直到 seq 对齐。"""
     responses = [
-        json.dumps({"ok": True, "seq": 1}).encode() + b"\n",  # initialize
+        json.dumps(_geometry_init_response(seq=1)).encode() + b"\n",
         # OCR 命令对应 seq=2；先混入一条旧残留 seq=1、再给出 seq=2 真响应
         json.dumps({"ok": True, "stale": True, "seq": 1}).encode() + b"\n",
         json.dumps({
@@ -642,7 +835,7 @@ async def test_cancel_records_pending_seq_and_resync_drains(
     """_send_command 被 cancel 时记下 pending_seq；下次 _resync_if_needed
     读到匹配 seq 的残留响应即完成同步，不触发 _restart_worker。"""
     # initialize 正常；cancel 发生后 worker 仍会把请求响应写出
-    init_resp = json.dumps({"ok": True, "seq": 1}).encode() + b"\n"
+    init_resp = json.dumps(_geometry_init_response(seq=1)).encode() + b"\n"
     # cancel 期间模拟 readline 抛 CancelledError
     # resync 时模拟 worker 先写出一条更早的残留再写出 pending seq=2
     resync_resps = [
@@ -746,7 +939,8 @@ async def test_initialize_skips_blank_and_log_lines(
                                                       # 直接触发条件）
         b"INFO 04-27 09:00 vllm.engine: warming up\n",  # vLLM 日志混入
         b"\n",                                        # 又一个空行
-        b'{"ok": true}\n',                            # 合法响应
+        (json.dumps(_geometry_init_response()) + "\n").encode("utf-8"),
+                                                      # 合法握手响应
     ]
     idx = {"i": 0}
 
@@ -775,9 +969,12 @@ async def test_initialize_skips_blank_and_log_lines(
     ):
         engine = PaddleOCREngine(paddle_config)
         await engine.initialize()
-        assert engine.is_ready
-        # 4 行 stdout 全部消费完
-        assert idx["i"] == len(lines)
+        try:
+            assert engine.is_ready
+            # 4 行 stdout 全部消费完
+            assert idx["i"] == len(lines)
+        finally:
+            await engine.shutdown(force=True)
 
 
 @pytest.mark.asyncio
@@ -824,22 +1021,43 @@ async def test_empty_cached_result_not_reused_reocr(
             return True
         return original_exists(path_self)
 
+    # 此用例只验证正文缓存语义；structure/VL 另有几何缓存完整性用例覆盖。
+    basic_config = paddle_config.model_copy(
+        update={"paddle_pipeline": "basic"},
+    )
+    empty_cached_page = PageOCR(
+        image_path=image_path,
+        image_size=(8, 8),
+        raw_text="",
+        output_dir=ocr_dir,
+    )
+    load_existing = AsyncMock(return_value=empty_cached_page)
+
     with (
         patch.object(Path, "exists", lambda p: mock_exists(p)),
         patch(
             "asyncio.create_subprocess_exec",
             return_value=mock_process,
         ),
+        patch.object(
+            PaddleOCREngine,
+            "_load_existing_ocr",
+            load_existing,
+        ),
         caplog.at_level("WARNING"),
     ):
-        engine = PaddleOCREngine(paddle_config)
+        engine = PaddleOCREngine(basic_config)
         await engine.initialize()
-        result = await engine.ocr(image_path, tmp_path)
+        try:
+            result = await engine.ocr(image_path, tmp_path)
+        finally:
+            await engine.shutdown(force=True)
 
     # 空缓存未被复用 → 拿到重新 OCR 的非空结果（断言从 mock 输入派生）
     assert result.raw_text == non_empty_text
     # 留痕：空缓存不复用有告警
     assert any("不复用空缓存" in r.message for r in caplog.records)
+    load_existing.assert_awaited_once_with(image_path, ocr_dir)
 
 
 @pytest.mark.asyncio
@@ -958,13 +1176,17 @@ def test_geometry_image_path_outside_ocr_dir_is_rejected(
         "invalid_utf8_manifest",
         "fingerprint_mismatch",
         "result_hash_mismatch",
+        "coordinate_image_hash_missing",
+        "coordinate_image_hash_invalid",
+        "coordinate_image_hash_mismatch",
+        "coordinate_image_replaced",
     ],
 )
 def test_invalid_coordinate_artifacts_are_cache_miss(
     tmp_path: Path,
     invalid_artifact: str,
 ) -> None:
-    """几何图格式/尺寸/manifest 编码任一不可信都必须判 cache miss。"""
+    """几何图格式、尺寸、内容摘要任一不可信都必须判 cache miss。"""
     from PIL import Image
 
     ocr_dir = tmp_path / "invalid_geometry_OCR"
@@ -989,6 +1211,9 @@ def test_invalid_coordinate_artifacts_are_cache_miss(
             coordinate_image,
             format="PNG",
         )
+    expected_coordinate_image_hash = hashlib.sha256(
+        coordinate_image.read_bytes(),
+    ).hexdigest()
 
     if invalid_artifact == "invalid_utf8_manifest":
         manifest_path.write_bytes(
@@ -1000,24 +1225,42 @@ def test_invalid_coordinate_artifacts_are_cache_miss(
             if invalid_artifact == "size_mismatch"
             else list(expected_size)
         )
-        manifest_path.write_text(
-            json.dumps({
-                "image_size": manifest_size,
-                "coordinate_image": "coordinate_image.png",
-                "fingerprint": (
-                    "stale-geometry-cache"
-                    if invalid_artifact == "fingerprint_mismatch"
-                    else expected_fingerprint
-                ),
-                "result_sha256": (
+        manifest: dict[str, object] = {
+            "image_size": manifest_size,
+            "coordinate_image": "coordinate_image.png",
+            "coordinate_image_sha256": (
+                "not-a-sha256"
+                if invalid_artifact == "coordinate_image_hash_invalid"
+                else (
                     "0" * 64
-                    if invalid_artifact == "result_hash_mismatch"
-                    else expected_result_hash
-                ),
-                "coordinates": [],
-            }),
-            encoding="utf-8",
-        )
+                    if invalid_artifact == "coordinate_image_hash_mismatch"
+                    else expected_coordinate_image_hash
+                )
+            ),
+            "fingerprint": (
+                "stale-geometry-cache"
+                if invalid_artifact == "fingerprint_mismatch"
+                else expected_fingerprint
+            ),
+            "result_sha256": (
+                "0" * 64
+                if invalid_artifact == "result_hash_mismatch"
+                else expected_result_hash
+            ),
+            "coordinates": [],
+        }
+        if invalid_artifact == "coordinate_image_hash_missing":
+            manifest.pop("coordinate_image_sha256")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        if invalid_artifact == "coordinate_image_replaced":
+            # 保持路径、格式和像素尺寸完全一致，只替换 PNG 内容。
+            Image.new("RGB", expected_size, "black").save(
+                coordinate_image,
+                format="PNG",
+            )
+            assert hashlib.sha256(
+                coordinate_image.read_bytes(),
+            ).hexdigest() != expected_coordinate_image_hash
 
     assert PaddleOCREngine._load_coordinate_cache_sync(
         ocr_dir,
@@ -1048,7 +1291,10 @@ async def test_structure_cache_restores_coordinates_and_geometry(
         json.dumps({
             "image_size": [16, 12],
             "coordinate_image": "coordinate_image.png",
-            "fingerprint": PaddleOCREngine(config)._geometry_cache_fingerprint(),
+            "coordinate_image_sha256": hashlib.sha256(
+                coordinate_image.read_bytes(),
+            ).hexdigest(),
+            "fingerprint": _TEST_GEOMETRY_FINGERPRINT,
             "result_sha256": hashlib.sha256(
                 cached_text.encode("utf-8"),
             ).hexdigest(),
@@ -1129,13 +1375,14 @@ async def test_column_crop_stays_png_and_disables_second_unwarping(
         "text_lines": [],
         "coordinate_image_path": str(cropped_geometry),
     })
-    engine._send_ocr_cmd = send
-
     async def run_in_place(func: object, *args: object) -> object:
         assert callable(func)
         return func(*args)
 
-    with patch("asyncio.to_thread", side_effect=run_in_place):
+    with (
+        patch.object(engine, "_send_ocr_cmd", send),
+        patch("asyncio.to_thread", side_effect=run_in_place),
+    ):
         result = await engine._crop_and_reocr(
             tmp_path / "page.jpg",
             source,

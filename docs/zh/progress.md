@@ -1,5 +1,70 @@
 # 开发进度
 
+## 2026-07-18 16:17 CST · UVDoc review 三项生命周期与缓存一致性修复
+
+针对屏幕照片 UVDoc 显式开关补丁的 review，修复三处生产边界问题。第一，EngineManager 将 PaddleOCR-VL
+worker 与 ppocr-server 的复用边界拆开：UVDoc 或其它 worker-only 参数变化时只关闭并重建 worker；
+已就绪 server 按真实进程身份（resolved GPU、Python、端口、模型、backend config）复用，不再重复冷启动
+vLLM。provider、pipeline 或 server 身份变化仍完整停启；新 worker 初始化失败只清理半成品并保留可重试的
+server，应用 shutdown 仍统一回收整个进程组。空 `paddle_server_url` 在首次启动落地后会传给复用的新 worker。
+
+第二，TaskForm 切换到 DeepSeek 时显式提交 `paddle_use_doc_unwarping=false`，避免服务端默认值为 `true` 时
+`exclude_none` 合并继续继承 Paddle 专用配置、最终因非法组合返回 400；开关虽隐藏，请求语义仍完整。
+第三，几何缓存 schema 升至 5，manifest 新增必填 `coordinate_image_sha256`。worker 对 OpenCV 实际编码的
+PNG 字节取摘要，并保持 manifest 最后提交；加载端重算正文与坐标图两份 SHA-256。同尺寸、格式合法但来自
+另一页的 PNG、缺失/非法摘要及哈希阶段写盘故障均 fail-closed，不再发布错位 bbox 或颜色采样结果。
+
+最终只读审查进一步发现：若旧 `result.mmd` 尚在，而本轮 `save_to_markdown()` 没写出 `{stem}.md`，仅校验
+哈希仍可能把“旧正文 + 新几何”重新签成表面自洽的 manifest。现已补齐同轮事务边界：每轮推理前同时
+fail-loud 清理旧正文、`text_lines.jsonl`、全部 Paddle 临时 Markdown、`imgs/images` 和几何产物；symlink
+只 unlink、不递归跟随。structure/VL 只接受本轮新建的非 symlink 普通 `{stem}.md`，不再回退内存
+`res.text` 或旧结果；所有 pipeline 的失败路径都会清理正文与几何半成品。fresh 空 Markdown 仍按合法
+空页返回，保持既有“本次可交付、下次不复用空缓存”的语义。清理前新增独立目录安全阶段：拒绝
+`{stem}_OCR` 自身是 symlink，mkdir 前后都验证解析路径位于物理 `output_dir` 根内；校验失败直接返回且
+绝不进入清理，避免删除链接目标。合法的 `output_dir` 软链仍以其真实目录为根正常工作。
+
+验证：EngineManager、Paddle 主进程与 worker 联合定点 pytest 98 项通过，TaskForm Vitest 8 项通过；
+按 UI 规范重新生成并查看 `screenshots/current.png`，开关说明、风险提示和整体布局正常。完整
+最终 `scripts/check_quality.sh` 在非沙箱环境通过：mypy strict 286 个文件、ruff、typos、TypeScript
+typecheck、secret scan、文档链接检查均通过；前端 40 个文件 326 项、Python 1881 项通过，29 项按既有
+fixture/环境条件跳过（19 项 OCR fixture 零执行基线未扩大），仅保留 2 条既有 Fast Refresh warning 与
+1 条依赖弃用 warning。worker 定点 25 项通过，其中新增同轮事务与目录边界回归 8 项。受限沙箱内 pytest
+曾在首个 API 文件后停止输出，确认不是计算进度后中止，并在正常主机环境完成最终重跑；
+`git diff --check` 通过。最终只读复核未发现剩余 P1/P2，本批修复与验证已完成。
+
+## 2026-07-18 03:14 CST · 屏幕照片 UVDoc 误矫正修复与曲面书页显式开关
+
+**根因与内容证据**：PaddleX 3.7.2 的 layout parsing 在顶层预处理字段缺失时会沿用开启态，导致
+`cpu_structure` 虽未显式请求，仍对屏幕照片运行 UVDoc。使用同一 medium structure 模型与 A6 检测参数
+做受控 A/B：屏拍页关闭后保留 `README`、完整“处理流程”、1–5 条安装步骤和 9 个 bbox；开启后
+`README`/“处理流程”整段消失，第 5 步变成无意义文本，多框贴 `x=0`。反向在明显卷曲书页上，关闭时
+首段与代码块大面积乱码，开启后恢复 `force_sig_info`、`SIGSEGV`、`search_exception_table`、`good_area`
+等连贯内容。结论是按输入几何显式分流，而不是靠字数或一刀切参数。
+
+**生产实现**：新增任务字段 `paddle_use_doc_unwarping=false` 和前端“曲面书页畸变矫正”开关；屏幕拍摄、
+平整纸页、扫描件和 PDF 渲染页默认关闭，明显卷曲纸页手动开启。DeepSeek、basic、代码/PPT 模式 fail-fast
+返回 `OCR_OPTION_UNSUPPORTED`。structure 的 PaddleX 顶层配置、structure/VL 构造器和每次 `predict()`
+均显式固定方向分类为 false，并透传同一 UVDoc 值；开关变化参与 EngineManager 匹配。预热同时携带
+pipeline 与 UVDoc，防止状态/预热配置串用。
+
+**失败与能力边界**：structure/VL 初始化、PaddleX 实际运行态或几何握手不一致时会回收半初始化 worker
+并 fail-loud，禁止自动降成不产 bbox/插图的 basic 后伪装成功。HTTP 建任务/预热、OCR 工厂和 Pipeline
+模式入口都拒绝 DeepSeek/basic/代码/PPT 与 UVDoc 的非法组合。状态 API 分开返回“当前 worker pipeline”
+和“服务端文档默认 pipeline”，前端不会再因上一笔代码任务留下 basic 而错误锁死文档曲面开关。
+
+**缓存与运行态**：几何 schema 升级；配置指纹纳入首遍/二遍预处理策略，worker 再混入真实
+PaddleOCR/PaddleX/PaddlePaddle 版本并握手，缺失或非法握手 fail-loud。侧栏二次 OCR 继续固定关闭 UVDoc。
+真实运行态验证覆盖 CPU structure 和 GPU VL 的 false/true 构造：关闭时不加载 UVDoc，开启时加载，
+版本为 PaddleOCR 3.7.0 / PaddleX 3.7.2 / PaddlePaddle 3.3.0。
+
+**验证**：前端定向 Vitest 24 项、`tsc -b` 和最终 1440×1800 截图通过；Python 受影响路径 82 项、
+状态/Manager 49 项、mypy strict 286 个文件和 ruff 通过。完整 `scripts/check_quality.sh` 复跑通过：
+前端 40 个文件 326 项、Python 1854 项通过，29 项因仓库既有 fixture/环境条件跳过（零覆盖基线未扩大），
+另有 2 条既有 Fast Refresh warning。屏幕页关闭 UVDoc 在 CPU structure 与 GPU VL 上都更完整。卷曲
+双页照片出现已记录的 pipeline 跷跷板：CPU structure 开启后从大面积乱码恢复；GPU VL 关闭时主文
+首行更准但混入右页，开启时去掉右页却损伤贴边首字符，因此生产文案要求先裁正文、再 A/B，而不承诺
+卷曲页一律开启。本批尚未提交、未 push。
+
 ## 2026-07-17 21:09 CST · 前端正文裁剪区域补充使用建议
 
 在任务表单的“正文裁剪”开关下新增醒目提示：拍摄的文档照片强烈建议手动裁剪至正文区域，规范的 PDF

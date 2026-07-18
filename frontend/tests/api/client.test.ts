@@ -7,10 +7,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { clearApiToken, saveApiToken } from "../../src/api/auth";
 import {
   getAuthInfo,
+  getOcrStatus,
   getProcessedImageUrl,
   getTaskCodeLayout,
   getTaskLayout,
   getUploadFileUrl,
+  warmupOcrEngine,
 } from "../../src/api/client";
 
 afterEach(() => {
@@ -174,5 +176,48 @@ describe("getAuthInfo", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(getAuthInfo()).rejects.toThrow();
+  });
+});
+
+describe("OCR engine APIs", () => {
+  it("旧版 status 缺曲面矫正字段时按关闭且未知 pipeline 解析", async () => {
+    const payload = {
+      current_model: "paddle-ocr/ppocr-v4",
+      current_gpu: "0",
+      is_ready: true,
+      is_switching: false,
+    };
+    const fetchMock = vi.fn(() => Response.json(payload, { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await getOcrStatus();
+    expect(result.paddle_pipeline).toBe("");
+    expect(result.default_paddle_pipeline).toBe("");
+    expect(result.paddle_use_doc_unwarping).toBe(false);
+  });
+
+  it("预热请求显式携带曲面矫正开关", async () => {
+    const fetchMock = vi.fn(
+      (_input: RequestInfo | URL, _init?: RequestInit) =>
+        Response.json({ status: "ready", message: "" }, { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await warmupOcrEngine(
+      "paddle-ocr/ppocr-v4",
+      "1",
+      true,
+      "structure",
+    );
+
+    const requestInit = fetchMock.mock.calls[0]?.[1];
+    expect(requestInit?.body).toBe(
+      JSON.stringify({
+        model: "paddle-ocr/ppocr-v4",
+        paddle_use_doc_unwarping: true,
+        gpu_id: "1",
+        paddle_pipeline: "structure",
+      }),
+    );
   });
 });

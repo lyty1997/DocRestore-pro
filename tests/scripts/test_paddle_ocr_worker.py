@@ -22,12 +22,26 @@ import json
 import os
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
 import numpy as np
+
+
+class _FakePaddleXInferenceModule(types.ModuleType):
+    """带类型声明的 PaddleX inference 假模块。"""
+
+    load_pipeline_config: Callable[[str], dict[str, object]]
+
+
+class _FakePaddleXModule(types.ModuleType):
+    """带类型声明的 PaddleX 顶层假模块。"""
+
+    __version__: str
+    inference: _FakePaddleXInferenceModule
 
 
 def _load_worker_module() -> ModuleType:
@@ -42,6 +56,26 @@ def _load_worker_module() -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _install_fake_paddlex(
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline_config: dict[str, object],
+) -> None:
+    """安装只暴露 load_pipeline_config 的最小 PaddleX 假模块。"""
+    def load_pipeline_config(name: str) -> dict[str, object]:
+        return {
+            **pipeline_config,
+            "pipeline_name": name,
+        }
+
+    fake_paddlex = _FakePaddleXModule("paddlex")
+    fake_paddlex.__version__ = "3.7.2"
+    fake_inference = _FakePaddleXInferenceModule("paddlex.inference")
+    fake_inference.load_pipeline_config = load_pipeline_config
+    fake_paddlex.inference = fake_inference
+    monkeypatch.setitem(sys.modules, "paddlex", fake_paddlex)
+    monkeypatch.setitem(sys.modules, "paddlex.inference", fake_inference)
 
 
 def test_basic_initialize_passes_cpu_device(
@@ -98,6 +132,13 @@ def test_structure_initialize_uses_same_content_tuned_detector_on_both_devices(
     class FakePPStructureV3:
         def __init__(self, **kwargs: object) -> None:
             captured.update(kwargs)
+            enabled = bool(kwargs["use_doc_unwarping"])
+            self.paddlex_pipeline = types.SimpleNamespace(
+                use_doc_preprocessor=enabled,
+                doc_preprocessor_pipeline=types.SimpleNamespace(
+                    use_doc_unwarping=enabled,
+                ),
+            )
 
     class FakePaddleOCRModule(types.ModuleType):
         PPStructureV3: type[FakePPStructureV3]
@@ -105,6 +146,7 @@ def test_structure_initialize_uses_same_content_tuned_detector_on_both_devices(
     fake_paddleocr = FakePaddleOCRModule("paddleocr")
     fake_paddleocr.PPStructureV3 = FakePPStructureV3
     monkeypatch.setitem(sys.modules, "paddleocr", fake_paddleocr)
+    _install_fake_paddlex(monkeypatch, {"preserved": "value"})
 
     module = _load_worker_module()
     worker = module.Worker()
@@ -121,9 +163,185 @@ def test_structure_initialize_uses_same_content_tuned_detector_on_both_devices(
     assert captured["text_det_unclip_ratio"] == 1.1
     assert captured["text_det_limit_side_len"] == 3072
     assert captured["text_det_limit_type"] == "max"
+    assert captured["use_doc_orientation_classify"] is False
+    assert captured["use_doc_unwarping"] is False
+    paddlex_config = captured["paddlex_config"]
+    assert isinstance(paddlex_config, dict)
+    assert paddlex_config["preserved"] == "value"
+    assert paddlex_config["use_doc_preprocessor"] is False
+    assert paddlex_config["use_doc_orientation_classify"] is False
+    assert paddlex_config["use_doc_unwarping"] is False
     if device == "cpu":
         assert captured["enable_mkldnn"] is False
         assert captured["cpu_threads"] == 6
+
+
+def test_structure_unwarping_enables_only_uvdoc_in_flat_paddlex_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """structure 开启去畸变时仍固定关闭方向分类，并真正加载 UVDoc。"""
+    captured: dict[str, object] = {}
+
+    class FakePPStructureV3:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+            enabled = bool(kwargs["use_doc_unwarping"])
+            self.paddlex_pipeline = types.SimpleNamespace(
+                use_doc_preprocessor=enabled,
+                doc_preprocessor_pipeline=types.SimpleNamespace(
+                    use_doc_unwarping=enabled,
+                ),
+            )
+
+    class FakePaddleOCRModule(types.ModuleType):
+        PPStructureV3: type[FakePPStructureV3]
+
+    fake_paddleocr = FakePaddleOCRModule("paddleocr")
+    fake_paddleocr.PPStructureV3 = FakePPStructureV3
+    monkeypatch.setitem(sys.modules, "paddleocr", fake_paddleocr)
+    _install_fake_paddlex(monkeypatch, {})
+
+    module = _load_worker_module()
+    response = module.Worker().handle_initialize(
+        pipeline="structure",
+        paddle_use_doc_unwarping=True,
+    )
+
+    assert response == {"ok": True}
+    assert captured["use_doc_orientation_classify"] is False
+    assert captured["use_doc_unwarping"] is True
+    paddlex_config = captured["paddlex_config"]
+    assert isinstance(paddlex_config, dict)
+    assert paddlex_config["use_doc_preprocessor"] is True
+    assert paddlex_config["use_doc_orientation_classify"] is False
+    assert paddlex_config["use_doc_unwarping"] is True
+
+
+def test_vl_initialize_explicitly_controls_doc_preprocessor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VL 构造期必须显式固定方向分类，并透传统一去畸变开关。"""
+    captured: dict[str, object] = {}
+
+    class FakePaddleOCRVL:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+            enabled = bool(kwargs["use_doc_unwarping"])
+            self.paddlex_pipeline = types.SimpleNamespace(
+                use_doc_preprocessor=enabled,
+                doc_preprocessor_pipeline=types.SimpleNamespace(
+                    use_doc_unwarping=enabled,
+                ),
+            )
+
+    class FakePaddleOCRModule(types.ModuleType):
+        PaddleOCRVL: type[FakePaddleOCRVL]
+
+    fake_paddleocr = FakePaddleOCRModule("paddleocr")
+    fake_paddleocr.PaddleOCRVL = FakePaddleOCRVL
+    monkeypatch.setitem(sys.modules, "paddleocr", fake_paddleocr)
+
+    module = _load_worker_module()
+    response = module.Worker().handle_initialize(
+        pipeline="vl",
+        server_url="http://127.0.0.1:8000/v1",
+        server_model_name="vl-model",
+        paddle_use_doc_unwarping=True,
+    )
+
+    assert response == {"ok": True}
+    assert captured["use_doc_orientation_classify"] is False
+    assert captured["use_doc_unwarping"] is True
+    assert captured["vl_rec_backend"] == "vllm-server"
+
+
+@pytest.mark.parametrize(
+    ("actual_preprocessor", "actual_unwarping"),
+    [(False, False), (True, False)],
+)
+def test_structure_runtime_mismatch_closes_pipeline_and_fails_loud(
+    monkeypatch: pytest.MonkeyPatch,
+    actual_preprocessor: bool,
+    actual_unwarping: bool,
+) -> None:
+    """PaddleX 忽略配置或默认漂移时不得保留半初始化 pipeline。"""
+    closed = {"value": False}
+
+    class FakePPStructureV3:
+        def __init__(self, **kwargs: object) -> None:
+            del kwargs
+            self.paddlex_pipeline = types.SimpleNamespace(
+                use_doc_preprocessor=actual_preprocessor,
+                doc_preprocessor_pipeline=types.SimpleNamespace(
+                    use_doc_unwarping=actual_unwarping,
+                ),
+            )
+
+        def close(self) -> None:
+            closed["value"] = True
+
+    class FakePaddleOCRModule(types.ModuleType):
+        PPStructureV3: type[FakePPStructureV3]
+
+    fake_paddleocr = FakePaddleOCRModule("paddleocr")
+    fake_paddleocr.PPStructureV3 = FakePPStructureV3
+    monkeypatch.setitem(sys.modules, "paddleocr", fake_paddleocr)
+    _install_fake_paddlex(monkeypatch, {})
+    module = _load_worker_module()
+    worker = module.Worker()
+
+    response = worker.handle_initialize(
+        pipeline="structure",
+        paddle_use_doc_unwarping=True,
+    )
+
+    assert response["ok"] is False
+    assert "运行态" in str(response["error"])
+    assert closed["value"] is True
+    assert worker._pipeline is None
+
+
+def test_basic_initialize_rejects_doc_unwarping() -> None:
+    """basic 没有对应几何契约，开启去畸变必须 fail-loud。"""
+    module = _load_worker_module()
+
+    response = module.Worker().handle_initialize(
+        pipeline="basic",
+        paddle_use_doc_unwarping=True,
+    )
+
+    assert response["ok"] is False
+    assert "basic pipeline" in str(response["error"])
+
+
+def test_geometry_fingerprint_handshake_includes_runtime_versions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """worker 最终指纹必须混入三项真实运行时版本。"""
+    module = _load_worker_module()
+    versions = {
+        "paddleocr": "3.7.0",
+        "paddlex": "3.7.2",
+        "paddlepaddle": "3.3.0",
+    }
+    monkeypatch.setattr(module, "_runtime_ocr_versions", lambda: versions)
+    worker = module.Worker()
+
+    response = worker._initialize_success(
+        "config-fingerprint",
+        use_doc_unwarping=False,
+    )
+
+    expected = module._finalize_geometry_cache_fingerprint(
+        "config-fingerprint",
+        versions,
+    )
+    assert response == {
+        "ok": True,
+        "geometry_cache_fingerprint": expected,
+        "runtime_versions": versions,
+    }
+    assert worker._geometry_cache_fingerprint == expected
 
 
 def test_cpu_ocr_skips_cuda_cache_cleanup(
@@ -153,14 +371,164 @@ def test_cpu_ocr_skips_cuda_cache_cleanup(
 
     image_path = tmp_path / "page.jpg"
     image_path.write_bytes(b"fake")
+    ocr_dir = tmp_path / "page_OCR"
+    ocr_dir.mkdir()
+    (ocr_dir / "result.mmd").write_text("旧 structure 正文", encoding="utf-8")
+    (ocr_dir / "page.md").write_text("旧 Paddle 临时正文", encoding="utf-8")
+    (ocr_dir / "text_lines.jsonl").write_text("旧行缓存", encoding="utf-8")
+    (ocr_dir / "imgs").mkdir()
+    (ocr_dir / "images").mkdir()
+    (ocr_dir / "coordinate_image.png").write_bytes(b"stale")
+    (ocr_dir / "coordinates.json").write_text("{}", encoding="utf-8")
 
     response: dict[str, Any] = worker.handle_ocr(str(image_path), str(tmp_path))
 
     assert response["ok"] is True
+    assert response["raw_text"] == ""
     assert called["clear"] is False
     assert "coordinate_image_path" not in response
-    assert not (tmp_path / "page_OCR" / "coordinate_image.png").exists()
-    assert not (tmp_path / "page_OCR" / "coordinates.json").exists()
+    assert (ocr_dir / "result.mmd").read_text(encoding="utf-8") == ""
+    assert (ocr_dir / "text_lines.jsonl").read_text(encoding="utf-8") == ""
+    assert not (ocr_dir / "page.md").exists()
+    assert not (ocr_dir / "imgs").exists()
+    assert not (ocr_dir / "images").exists()
+    assert not (ocr_dir / "coordinate_image.png").exists()
+    assert not (ocr_dir / "coordinates.json").exists()
+
+
+def test_basic_sidecar_write_failure_removes_new_result(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """basic 正文写完但行级 sidecar 失败时不得留下半成品缓存。"""
+    module = _load_worker_module()
+    worker = module.Worker()
+    worker._device = "cpu"
+    worker._pipeline_kind = "basic"
+
+    class FakePipeline:
+        def predict(self, image_path: str) -> list[object]:
+            del image_path
+            return [types.SimpleNamespace(json={"res": {}})]
+
+    worker._pipeline = FakePipeline()
+    monkeypatch.setattr(
+        worker,
+        "_extract_text_lines",
+        lambda result: [{"text": "本轮 basic 正文"}],
+    )
+    image_path = tmp_path / "page.jpg"
+    image_path.write_bytes(b"fake")
+    original_write_text = Path.write_text
+
+    def fail_text_lines_write(
+        path: Path,
+        data: str,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> int:
+        if path.name == "text_lines.jsonl":
+            raise OSError("模拟 basic sidecar 写盘失败")
+        return original_write_text(
+            path,
+            data,
+            encoding=encoding,
+            errors=errors,
+            newline=newline,
+        )
+
+    monkeypatch.setattr(Path, "write_text", fail_text_lines_write)
+
+    response: dict[str, Any] = worker.handle_ocr(
+        str(image_path),
+        str(tmp_path),
+    )
+
+    ocr_dir = tmp_path / "page_OCR"
+    assert response["ok"] is False
+    assert "sidecar 写盘失败" in str(response["error"])
+    assert not (ocr_dir / "result.mmd").exists()
+    assert not (ocr_dir / "text_lines.jsonl").exists()
+
+
+def test_ocr_directory_symlink_is_rejected_without_touching_target(
+    tmp_path: Path,
+) -> None:
+    """page_OCR 指向输出根外时，不能推理或清理链接目标。"""
+    module = _load_worker_module()
+    worker = module.Worker()
+    worker._pipeline_kind = "basic"
+    predict_called = False
+
+    class FakePipeline:
+        def predict(self, image_path: str) -> list[object]:
+            nonlocal predict_called
+            del image_path
+            predict_called = True
+            return []
+
+    worker._pipeline = FakePipeline()
+    image_path = tmp_path / "page.jpg"
+    image_path.write_bytes(b"fake")
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_images = outside_dir / "images"
+    outside_images.mkdir(parents=True)
+    outside_result = outside_dir / "result.mmd"
+    outside_result.write_bytes(b"outside-result")
+    outside_image = outside_images / "sentinel.jpg"
+    outside_image.write_bytes(b"outside-image")
+    (output_dir / "page_OCR").symlink_to(
+        outside_dir,
+        target_is_directory=True,
+    )
+
+    response: dict[str, Any] = worker.handle_ocr(
+        str(image_path),
+        str(output_dir),
+    )
+
+    assert response["ok"] is False
+    assert "不能是符号链接" in str(response["error"])
+    assert predict_called is False
+    assert outside_result.read_bytes() == b"outside-result"
+    assert outside_image.read_bytes() == b"outside-image"
+    assert (output_dir / "page_OCR").is_symlink()
+
+
+def test_symlink_output_root_is_allowed_when_child_stays_inside(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """合法 output_dir 软链以解析后的物理目录为可信根。"""
+    module = _load_worker_module()
+    worker = module.Worker()
+    worker._device = "cpu"
+    worker._pipeline_kind = "basic"
+
+    class FakePipeline:
+        def predict(self, image_path: str) -> list[object]:
+            del image_path
+            return []
+
+    worker._pipeline = FakePipeline()
+    monkeypatch.setattr(worker, "_get_image_size", lambda path: (10, 20))
+    image_path = tmp_path / "page.jpg"
+    image_path.write_bytes(b"fake")
+    real_output_dir = tmp_path / "real_output"
+    real_output_dir.mkdir()
+    output_link = tmp_path / "output_link"
+    output_link.symlink_to(real_output_dir, target_is_directory=True)
+
+    response: dict[str, Any] = worker.handle_ocr(
+        str(image_path),
+        str(output_link),
+    )
+
+    assert response["ok"] is True
+    assert (real_output_dir / "page_OCR" / "result.mmd").is_file()
 
 
 @pytest.mark.parametrize("pipeline_kind", ["structure", "vl"])
@@ -240,12 +608,18 @@ def test_layout_pipeline_persists_uvdoc_coordinate_artifacts(
     assert response["image_size"] == [11, 7]
     assert response["coordinates"] == [coordinate]
     assert response["coordinate_image_path"] == str(saved_image.resolve())
-    assert predict_args == {"use_doc_unwarping": False}
+    assert predict_args == {
+        "use_doc_orientation_classify": False,
+        "use_doc_unwarping": False,
+    }
     assert saved_image.exists()
     assert manifest_path.exists()
     assert json.loads(manifest_path.read_text(encoding="utf-8")) == {
         "image_size": [11, 7],
         "coordinate_image": "coordinate_image.png",
+        "coordinate_image_sha256": hashlib.sha256(
+            saved_image.read_bytes(),
+        ).hexdigest(),
         "fingerprint": "test-fingerprint",
         "result_sha256": hashlib.sha256(
             "坐标真相源".encode(),
@@ -260,9 +634,184 @@ def test_layout_pipeline_persists_uvdoc_coordinate_artifacts(
     assert np.array_equal(restored, coordinate_image)
 
 
+@pytest.mark.parametrize("pipeline_kind", ["structure", "vl"])
+def test_layout_pipeline_rejects_missing_fresh_markdown(
+    tmp_path: Path,
+    pipeline_kind: str,
+) -> None:
+    """本轮未生成 Markdown 时不能返回 raw_text 或给旧正文重签几何。"""
+    module = _load_worker_module()
+    worker = module.Worker()
+    worker._device = "cpu"
+    worker._pipeline_kind = pipeline_kind
+    worker._geometry_cache_fingerprint = "test-fingerprint"
+
+    class FakeResult(dict[str, object]):
+        text = "本轮仅存在于内存的正文"
+
+        @property
+        def json(self) -> dict[str, object]:
+            return {
+                "res": {
+                    "parsing_res_list": [{
+                        "block_label": "text",
+                        "block_bbox": [1, 2, 9, 6],
+                        "block_content": self.text,
+                    }],
+                },
+            }
+
+        def save_to_markdown(self, save_path: str) -> None:
+            # 模拟 Paddle 返回对象但没有实际写出本轮 Markdown。
+            del save_path
+
+    class FakePipeline:
+        def predict(
+            self,
+            image_path: str,
+            **kwargs: object,
+        ) -> list[FakeResult]:
+            del image_path, kwargs
+            return [FakeResult({
+                "doc_preprocessor_res": {
+                    "output_img": np.zeros((7, 11, 3), dtype=np.uint8),
+                },
+            })]
+
+    worker._pipeline = FakePipeline()
+    image_path = tmp_path / "page.jpg"
+    image_path.write_bytes(b"fake")
+    ocr_dir = tmp_path / "page_OCR"
+    ocr_dir.mkdir()
+    (ocr_dir / "result.mmd").write_text("绝不能返回的旧正文", encoding="utf-8")
+    (ocr_dir / "page.md").write_text("绝不能复用的旧临时正文", encoding="utf-8")
+    (ocr_dir / "orphan.md").write_text("另一份 Paddle 残留", encoding="utf-8")
+    (ocr_dir / "text_lines.jsonl").write_text("旧 basic 行缓存", encoding="utf-8")
+    (ocr_dir / "imgs").mkdir()
+    outside_images = tmp_path / "outside_images"
+    outside_images.mkdir()
+    outside_sentinel = outside_images / "keep.jpg"
+    outside_sentinel.write_bytes(b"outside")
+    (ocr_dir / "images").symlink_to(outside_images, target_is_directory=True)
+    (ocr_dir / "coordinate_image.png").write_bytes(b"stale")
+    (ocr_dir / "coordinates.json").write_text("{}", encoding="utf-8")
+
+    response: dict[str, Any] = worker.handle_ocr(
+        str(image_path),
+        str(tmp_path),
+    )
+
+    assert response["ok"] is False
+    assert "本轮未生成普通 Markdown" in str(response["error"])
+    assert "raw_text" not in response
+    assert "coordinates" not in response
+    assert not (ocr_dir / "result.mmd").exists()
+    assert not (ocr_dir / "page.md").exists()
+    assert not (ocr_dir / "orphan.md").exists()
+    assert not (ocr_dir / "text_lines.jsonl").exists()
+    assert not (ocr_dir / "imgs").exists()
+    assert not (ocr_dir / "images").exists()
+    assert not (ocr_dir / "coordinate_image.png").exists()
+    assert not (ocr_dir / "coordinates.json").exists()
+    assert outside_sentinel.read_bytes() == b"outside"
+
+
+@pytest.mark.parametrize("pipeline_kind", ["structure", "vl"])
+def test_layout_pipeline_accepts_fresh_empty_markdown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    pipeline_kind: str,
+) -> None:
+    """本轮明确写出的空 Markdown 是合法空页，不能与缺文件混为一谈。"""
+    module = _load_worker_module()
+    worker = module.Worker()
+    worker._device = "cpu"
+    worker._pipeline_kind = pipeline_kind
+
+    class FakeResult:
+        def save_to_markdown(self, save_path: str) -> None:
+            Path(save_path, "page.md").write_text("", encoding="utf-8")
+
+    class FakePipeline:
+        def predict(
+            self,
+            image_path: str,
+            **kwargs: object,
+        ) -> list[FakeResult]:
+            del image_path, kwargs
+            return [FakeResult()]
+
+    worker._pipeline = FakePipeline()
+    monkeypatch.setattr(worker, "_get_image_size", lambda path: (10, 20))
+    image_path = tmp_path / "page.jpg"
+    image_path.write_bytes(b"fake")
+
+    response: dict[str, Any] = worker.handle_ocr(
+        str(image_path),
+        str(tmp_path),
+    )
+
+    result_path = tmp_path / "page_OCR" / "result.mmd"
+    assert response["ok"] is True
+    assert response["raw_text"] == ""
+    assert response["coordinates"] == []
+    assert result_path.is_file()
+    assert result_path.read_text(encoding="utf-8") == ""
+
+
+def _install_coordinate_artifact_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_stage: str,
+) -> None:
+    """在指定事务阶段注入坐标产物写盘故障。"""
+    import cv2
+
+    if failure_stage == "image":
+        monkeypatch.setattr(cv2, "imwrite", lambda path, image: False)
+        return
+    if failure_stage == "image_hash":
+        def fail_file_digest(file_obj: object, digest: str) -> None:
+            del file_obj, digest
+            raise OSError("模拟 coordinate_image.png 摘要读取失败")
+
+        monkeypatch.setattr(hashlib, "file_digest", fail_file_digest)
+        return
+    if failure_stage == "manifest":
+        original_write_text = Path.write_text
+
+        def fail_manifest_write(
+            path: Path,
+            data: str,
+            encoding: str | None = None,
+            errors: str | None = None,
+            newline: str | None = None,
+        ) -> int:
+            if path.name == ".coordinates.tmp.json":
+                raise OSError("模拟 coordinates.json 写盘失败")
+            return original_write_text(
+                path,
+                data,
+                encoding=encoding,
+                errors=errors,
+                newline=newline,
+            )
+
+        monkeypatch.setattr(Path, "write_text", fail_manifest_write)
+        return
+
+    original_replace = Path.replace
+
+    def fail_manifest_commit(path: Path, target: Path) -> Path:
+        if path.name == ".coordinates.tmp.json":
+            raise OSError("模拟 manifest 最终提交中断")
+        return original_replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", fail_manifest_commit)
+
+
 @pytest.mark.parametrize(
     "failure_stage",
-    ["image", "manifest", "manifest_commit"],
+    ["image", "image_hash", "manifest", "manifest_commit"],
 )
 def test_layout_pipeline_drops_coordinates_when_artifact_save_fails(
     monkeypatch: pytest.MonkeyPatch,
@@ -297,8 +846,16 @@ def test_layout_pipeline_drops_coordinates_when_artifact_save_fails(
             )
 
     class FakePipeline:
-        def predict(self, image_path: str) -> list[FakeResult]:
+        def predict(
+            self,
+            image_path: str,
+            **kwargs: object,
+        ) -> list[FakeResult]:
             del image_path
+            assert kwargs == {
+                "use_doc_orientation_classify": False,
+                "use_doc_unwarping": False,
+            }
             return [FakeResult({
                 "doc_preprocessor_res": {
                     "output_img": np.zeros((7, 11, 3), dtype=np.uint8),
@@ -314,40 +871,7 @@ def test_layout_pipeline_drops_coordinates_when_artifact_save_fails(
     (ocr_dir / "coordinate_image.png").write_bytes(b"stale")
     (ocr_dir / "coordinates.json").write_text("{}", encoding="utf-8")
 
-    import cv2
-
-    if failure_stage == "image":
-        monkeypatch.setattr(cv2, "imwrite", lambda path, image: False)
-    elif failure_stage == "manifest":
-        original_write_text = Path.write_text
-
-        def fail_manifest_write(
-            path: Path,
-            data: str,
-            encoding: str | None = None,
-            errors: str | None = None,
-            newline: str | None = None,
-        ) -> int:
-            if path.name == ".coordinates.tmp.json":
-                raise OSError("模拟 coordinates.json 写盘失败")
-            return original_write_text(
-                path,
-                data,
-                encoding=encoding,
-                errors=errors,
-                newline=newline,
-            )
-
-        monkeypatch.setattr(Path, "write_text", fail_manifest_write)
-    else:
-        original_replace = Path.replace
-
-        def fail_manifest_commit(path: Path, target: Path) -> Path:
-            if path.name == ".coordinates.tmp.json":
-                raise OSError("模拟 manifest 最终提交中断")
-            return original_replace(path, target)
-
-        monkeypatch.setattr(Path, "replace", fail_manifest_commit)
+    _install_coordinate_artifact_failure(monkeypatch, failure_stage)
 
     response: dict[str, Any] = worker.handle_ocr(
         str(image_path),
@@ -373,9 +897,14 @@ def test_stale_geometry_cleanup_failure_stops_before_inference(
     predict_called = False
 
     class FakePipeline:
-        def predict(self, image_path: str) -> list[object]:
+        def predict(
+            self,
+            image_path: str,
+            **kwargs: object,
+        ) -> list[object]:
             nonlocal predict_called
             del image_path
+            del kwargs
             predict_called = True
             return []
 
@@ -394,3 +923,54 @@ def test_stale_geometry_cleanup_failure_stops_before_inference(
     assert "无法清理旧坐标产物" in str(response["error"])
     assert predict_called is False
     assert stale_path.is_dir()
+
+
+def test_stale_content_cleanup_failure_stops_before_inference(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """旧正文删不掉时必须 fail-loud，不能用本轮推理给它重新签名。"""
+    module = _load_worker_module()
+    worker = module.Worker()
+    worker._pipeline_kind = "structure"
+    predict_called = False
+
+    class FakePipeline:
+        def predict(
+            self,
+            image_path: str,
+            **kwargs: object,
+        ) -> list[object]:
+            nonlocal predict_called
+            del image_path, kwargs
+            predict_called = True
+            return []
+
+    worker._pipeline = FakePipeline()
+    image_path = tmp_path / "page.jpg"
+    image_path.write_bytes(b"fake")
+    ocr_dir = tmp_path / "page_OCR"
+    ocr_dir.mkdir()
+    stale_result = ocr_dir / "result.mmd"
+    stale_result.write_text("无法删除的旧正文", encoding="utf-8")
+    original_unlink = Path.unlink
+
+    def fail_stale_result_unlink(
+        path: Path,
+        missing_ok: bool = False,
+    ) -> None:
+        if path == stale_result:
+            raise OSError("模拟旧正文清理失败")
+        original_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", fail_stale_result_unlink)
+
+    response: dict[str, Any] = worker.handle_ocr(
+        str(image_path),
+        str(tmp_path),
+    )
+
+    assert response["ok"] is False
+    assert "无法清理旧正文产物" in str(response["error"])
+    assert predict_called is False
+    assert stale_result.read_text(encoding="utf-8") == "无法删除的旧正文"

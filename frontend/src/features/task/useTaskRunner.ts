@@ -82,6 +82,8 @@ interface UseTaskRunnerReturn {
     ocr?: {
       model?: string | undefined;
       gpu_id?: string | undefined;
+      paddle_pipeline?: "basic" | "vl" | "structure" | undefined;
+      paddle_use_doc_unwarping?: boolean | undefined;
       // 与实现签名（startTask）及调用链（TaskForm OCRConfig → createTask）对齐：
       // 任务级排除的输入图（相对 image_dir），不带会造成对外契约与实现漂移。
       exclude_images?: readonly string[] | undefined;
@@ -422,6 +424,8 @@ export function useTaskRunner(): UseTaskRunnerReturn {
       ocr?: {
         model?: string | undefined;
         gpu_id?: string | undefined;
+        paddle_pipeline?: "basic" | "vl" | "structure" | undefined;
+        paddle_use_doc_unwarping?: boolean | undefined;
         exclude_images?: readonly string[] | undefined;
       },
       code?: { enable: boolean },

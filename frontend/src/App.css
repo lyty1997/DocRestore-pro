@@ -3265,6 +3265,16 @@ body {
   padding-top: 0.75rem;
 }
 
+.ocr-unwarping-option {
+  border-top: 1px solid var(--color-border);
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+}
+
+.ocr-unwarping-option .pii-risk-note {
+  margin-bottom: 0;
+}
+
 .ocr-engine-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(10rem, 1fr);

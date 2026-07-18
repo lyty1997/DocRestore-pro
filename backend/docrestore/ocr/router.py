@@ -61,11 +61,23 @@ def create_engine(model: str, config: OCRConfig) -> OCREngine:
         OCR 引擎实例
 
     Raises:
-        ValueError: 不支持的 provider
+        ValueError: provider 不支持，或 Paddle 专用选项与实际引擎不兼容
     """
     provider, _model_name = _parse_model(model)
 
+    if config.paddle_use_doc_unwarping and provider != "paddle-ocr":
+        raise ValueError(
+            "paddle_use_doc_unwarping 仅适用于 PaddleOCR vl/structure",
+        )
+
     if provider == "paddle-ocr":
+        if (
+            config.paddle_use_doc_unwarping
+            and config.paddle_pipeline == "basic"
+        ):
+            raise ValueError(
+                "PaddleOCR basic pipeline 不支持 paddle_use_doc_unwarping",
+            )
         from docrestore.ocr.paddle_ocr import PaddleOCREngine
         return PaddleOCREngine(config)
 

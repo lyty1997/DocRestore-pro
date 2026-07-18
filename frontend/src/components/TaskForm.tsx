@@ -22,10 +22,13 @@ import { SourcePicker } from "./SourcePicker";
 
 /** OCR 引擎状态 */
 type EngineStatus = "idle" | "warming" | "ready" | "error";
+type PaddlePipeline = "basic" | "vl" | "structure";
 
 interface OcrWarmupTarget {
   model: string;
   gpuId: string;
+  paddlePipeline: PaddlePipeline | "";
+  paddleUseDocUnwarping: boolean;
 }
 
 /** localStorage 持久化的 LLM 配置 */
@@ -121,7 +124,9 @@ type ProcessingMode = "doc" | "code" | "ppt";
 export interface OCRConfig {
   model: string;
   gpu_id?: string | undefined;
-  paddle_pipeline?: "basic" | "vl" | undefined;
+  paddle_pipeline?: "basic" | "vl" | "structure" | undefined;
+  /** PaddleOCR 曲面书页 UVDoc 矫正；任务级显式传值，避免依赖服务端默认。 */
+  paddle_use_doc_unwarping?: boolean | undefined;
   /** 任务级排除的输入图（裁剪面板删除的图，相对 image_dir） */
   exclude_images?: readonly string[] | undefined;
 }
@@ -142,6 +147,11 @@ function isOcrEngineValue(value: string): value is OcrEngineValue {
 const GPU_AUTO_VALUE = "";
 
 const DEFAULT_OCR_MODEL = "paddle-ocr/ppocr-v4";
+
+/** 是否为支持任务级 UVDoc 开关的 PaddleOCR 引擎。 */
+function isPaddleOcrModel(model: string): boolean {
+  return model.startsWith("paddle-ocr/");
+}
 
 /** 拼 "0 - RTX 4070 SUPER (12 GB)" 标签；缺信息时退化为 "GPU 0" */
 function formatGpuLabel(
@@ -196,6 +206,10 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
   /* OCR 引擎选择 + 预热状态 */
   const [ocrModel, setOcrModel] = useState<string>(DEFAULT_OCR_MODEL);
+  /** 曲面书页 UVDoc 矫正默认关；仅文档模式 + PaddleOCR 可开启。 */
+  const [paddleUseDocUnwarping, setPaddleUseDocUnwarping] = useState(false);
+  /** 服务端文档任务默认 pipeline；明确为 basic 时禁用 UVDoc 开关。 */
+  const [paddlePipeline, setPaddlePipeline] = useState<PaddlePipeline | "">("");
   /** "" = 自动（后端 pick_best_gpu）；其余为显式物理索引 */
   const [gpuId, setGpuId] = useState<string>(GPU_AUTO_VALUE);
   const [gpus, setGpus] = useState<readonly GpuInfo[]>([]);
@@ -208,6 +222,8 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   const selectedWarmupTargetRef = useRef<OcrWarmupTarget>({
     model: DEFAULT_OCR_MODEL,
     gpuId: GPU_AUTO_VALUE,
+    paddlePipeline: "",
+    paddleUseDocUnwarping: false,
   });
 
   const stopWarmupPolling = useCallback((): void => {
@@ -223,7 +239,10 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
   const isCurrentWarmupTarget = useCallback((target: OcrWarmupTarget): boolean => {
     const current = selectedWarmupTargetRef.current;
-    return current.model === target.model && current.gpuId === target.gpuId;
+    return current.model === target.model &&
+      current.gpuId === target.gpuId &&
+      current.paddlePipeline === target.paddlePipeline &&
+      current.paddleUseDocUnwarping === target.paddleUseDocUnwarping;
   }, []);
 
   /* 挂载时拉取 GPU 列表；后端未就绪时退避重试，就绪后自动恢复，无需重启前端。
@@ -248,6 +267,13 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   /* 手动裁剪面板：文档（叠在自动裁剪上）+ 代码（纯手动，§14.1）模式可用；
      PPT 走自动矫正+裁剪、不开手动面板。 */
   const cropAllowed = mode === "doc" || mode === "code";
+  const paddleSelected = isPaddleOcrModel(ocrModel);
+  const docUnwarpingUnsupported = paddlePipeline === "basic";
+  const effectivePaddleUseDocUnwarping =
+    mode === "doc" &&
+    paddleSelected &&
+    !docUnwarpingUnsupported &&
+    paddleUseDocUnwarping;
   /* 统一 LLM 精修开关：对所有模式生效（文档分段 / 代码 / PPT 按页）。
      默认开，保持文档/代码模式既有行为；关闭时所有模式只输出 OCR 清洗结果。 */
   const [refineEnabled, setRefineEnabled] = useState(true);
@@ -404,8 +430,27 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   }, [startNerSetupPolling, t]);
 
   useEffect(() => {
-    selectedWarmupTargetRef.current = { model: ocrModel, gpuId };
-  }, [ocrModel, gpuId]);
+    selectedWarmupTargetRef.current = {
+      model: ocrModel,
+      gpuId,
+      // 后端状态轮询会刷新文档默认 pipeline；那不是用户改目标，不能把正在
+      // 等待的 structure/vl 目标中途改写后误停轮询。
+      paddlePipeline: selectedWarmupTargetRef.current.paddlePipeline,
+      paddleUseDocUnwarping: effectivePaddleUseDocUnwarping,
+    };
+  }, [effectivePaddleUseDocUnwarping, gpuId, ocrModel]);
+
+  /* basic 不提供 UVDoc；状态从后端明确后立即清掉不可执行的旧勾选。 */
+  useEffect(() => {
+    if (!docUnwarpingUnsupported || !paddleUseDocUnwarping) return;
+    stopWarmupPolling();
+    setPaddleUseDocUnwarping(false);
+    setEngineStatus("idle");
+  }, [
+    docUnwarpingUnsupported,
+    paddleUseDocUnwarping,
+    stopWarmupPolling,
+  ]);
 
   /* 挂载时查询默认引擎预热状态；后端未就绪时退避重试，就绪后自动恢复。
      仅挂载时查询，闭包捕获初始 ocrModel/gpuId（默认引擎），符合原意。 */
@@ -415,9 +460,16 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
         const s = await getOcrStatus();
         if (isCancelled()) return;
         setDegradedReason(s.degraded_reason);  // #96：透出 VL 退本地等降级
+        setPaddlePipeline(s.default_paddle_pipeline);
         /* gpuId=""（自动）时，只要模型匹配就认为是已就绪 */
         const gpuMatches = gpuId === GPU_AUTO_VALUE || s.current_gpu === gpuId;
-        if (s.current_model === ocrModel && gpuMatches) {
+        if (
+          s.current_model === ocrModel &&
+          gpuMatches &&
+          (s.default_paddle_pipeline === "" ||
+            s.paddle_pipeline === s.default_paddle_pipeline) &&
+          !s.paddle_use_doc_unwarping
+        ) {
           setEngineStatus(
             s.is_ready ? "ready" : (s.is_switching ? "warming" : "idle"),
           );
@@ -455,9 +507,20 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
   /** 轮询引擎状态直到就绪或超时 */
   const pollEngineReady = useCallback(
-    (targetModel: string, targetGpu: string, retryWhenIdle: boolean): void => {
+    (
+      targetModel: string,
+      targetGpu: string,
+      targetPaddlePipeline: PaddlePipeline | "",
+      targetPaddleUseDocUnwarping: boolean,
+      retryWhenIdle: boolean,
+    ): void => {
       stopWarmupPolling();
-      const target: OcrWarmupTarget = { model: targetModel, gpuId: targetGpu };
+      const target: OcrWarmupTarget = {
+        model: targetModel,
+        gpuId: targetGpu,
+        paddlePipeline: targetPaddlePipeline,
+        paddleUseDocUnwarping: targetPaddleUseDocUnwarping,
+      };
       let retryingWarmup = false;
       let shouldRetryWarmup = retryWhenIdle;
       const id = setInterval(() => {
@@ -469,11 +532,15 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
           try {
             const s = await getOcrStatus();
             setDegradedReason(s.degraded_reason);  // #96
+            setPaddlePipeline(s.default_paddle_pipeline);
             const gpuMatches =
               targetGpu === GPU_AUTO_VALUE || s.current_gpu === targetGpu;
             if (
               s.current_model === targetModel &&
               gpuMatches &&
+              (targetPaddlePipeline === "" ||
+                s.paddle_pipeline === targetPaddlePipeline) &&
+              s.paddle_use_doc_unwarping === targetPaddleUseDocUnwarping &&
               s.is_ready
             ) {
               setEngineStatus("ready");
@@ -483,7 +550,12 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
             if (shouldRetryWarmup && !s.is_switching && !retryingWarmup) {
               retryingWarmup = true;
               try {
-                const resp = await warmupOcrEngine(targetModel, targetGpu);
+                const resp = await warmupOcrEngine(
+                  targetModel,
+                  targetGpu,
+                  targetPaddleUseDocUnwarping,
+                  targetPaddlePipeline,
+                );
                 shouldRetryWarmup = resp.status === "switching";
               } finally {
                 retryingWarmup = false;
@@ -510,38 +582,84 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
   /** 预加载引擎：调 warmup API 并启动轮询 */
   const handleWarmup = useCallback((): void => {
-    const target: OcrWarmupTarget = { model: ocrModel, gpuId };
+    const target: OcrWarmupTarget = {
+      model: ocrModel,
+      gpuId,
+      paddlePipeline,
+      paddleUseDocUnwarping: effectivePaddleUseDocUnwarping,
+    };
     selectedWarmupTargetRef.current = target;
     setEngineStatus("warming");
     void (async (): Promise<void> => {
       try {
-        const resp = await warmupOcrEngine(ocrModel, gpuId);
+        const resp = await warmupOcrEngine(
+          ocrModel,
+          gpuId,
+          effectivePaddleUseDocUnwarping,
+          paddlePipeline,
+        );
         if (!isCurrentWarmupTarget(target)) return;
         if (resp.status === "ready") {
           setEngineStatus("ready");
           return;
         }
         /* accepted 或 switching → 开始轮询 */
-        pollEngineReady(ocrModel, gpuId, resp.status === "switching");
+        pollEngineReady(
+          ocrModel,
+          gpuId,
+          paddlePipeline,
+          effectivePaddleUseDocUnwarping,
+          resp.status === "switching",
+        );
       } catch {
         if (isCurrentWarmupTarget(target)) setEngineStatus("error");
       }
     })().catch((): void => {
       /* 异常已在预加载流程内处理；这里兜底满足 Promise 消费约束。 */
     });
-  }, [ocrModel, gpuId, isCurrentWarmupTarget, pollEngineReady]);
+  }, [
+    effectivePaddleUseDocUnwarping,
+    gpuId,
+    isCurrentWarmupTarget,
+    ocrModel,
+    paddlePipeline,
+    pollEngineReady,
+  ]);
 
   const handleOcrModelChange = (value: string): void => {
     stopWarmupPolling();
-    selectedWarmupTargetRef.current = { model: value, gpuId };
+    const nextUseDocUnwarping =
+      mode === "doc" &&
+      isPaddleOcrModel(value) &&
+      !docUnwarpingUnsupported &&
+      paddleUseDocUnwarping;
+    selectedWarmupTargetRef.current = {
+      model: value,
+      gpuId,
+      paddlePipeline,
+      paddleUseDocUnwarping: nextUseDocUnwarping,
+    };
+    if (!isPaddleOcrModel(value)) setPaddleUseDocUnwarping(false);
     setOcrModel(value);
     setEngineStatus("idle");
   };
 
   const handleGpuIdChange = (value: string): void => {
     stopWarmupPolling();
-    selectedWarmupTargetRef.current = { model: ocrModel, gpuId: value };
+    selectedWarmupTargetRef.current = {
+      model: ocrModel,
+      gpuId: value,
+      paddlePipeline,
+      paddleUseDocUnwarping: effectivePaddleUseDocUnwarping,
+    };
     setGpuId(value);
+    setEngineStatus("idle");
+  };
+
+  const handleModeChange = (nextMode: ProcessingMode): void => {
+    stopWarmupPolling();
+    if (nextMode !== "doc") setPaddleUseDocUnwarping(false);
+    setMode(nextMode);
     setEngineStatus("idle");
   };
 
@@ -588,22 +706,25 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
           }
         : undefined;
 
-    /* OCR 引擎配置：模型 / GPU 有显式值，或裁剪面板有排除图才传；
-       gpuId="" 表示自动（不覆盖） */
+    /* OCR 任务始终显式传 UVDoc true/false，避免 UI 关闭态依赖服务端默认；
+       DeepSeek 固定传 false，防止配置合并继承服务端的 Paddle true 后被拒绝。
+       gpuId="" 表示自动（不覆盖）。 */
     const codeNeedsPaddleBasic =
-      mode === "code" && ocrModel.startsWith("paddle-ocr/");
+      mode === "code" && paddleSelected;
     const excludeActive =
       cropAllowed && cropEnabled && cropExcluded.length > 0;
     const hasOcrOverride =
       ocrModel !== DEFAULT_OCR_MODEL ||
       gpuId !== GPU_AUTO_VALUE ||
       codeNeedsPaddleBasic ||
-      excludeActive;
+      excludeActive ||
+      paddleSelected;
     const ocr: OCRConfig | undefined = hasOcrOverride
       ? {
           model: ocrModel,
           gpu_id: gpuId === GPU_AUTO_VALUE ? undefined : gpuId,
           paddle_pipeline: codeNeedsPaddleBasic ? "basic" : undefined,
+          paddle_use_doc_unwarping: effectivePaddleUseDocUnwarping,
           exclude_images: excludeActive ? cropExcluded : undefined,
         }
       : undefined;
@@ -653,7 +774,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
               name="processing-mode"
               checked={mode === "doc"}
               onChange={() => {
-                setMode("doc");
+                handleModeChange("doc");
               }}
               disabled={disabled}
             />
@@ -673,7 +794,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
               name="processing-mode"
               checked={mode === "code"}
               onChange={() => {
-                setMode("code");
+                handleModeChange("code");
               }}
               disabled={disabled}
             />
@@ -693,7 +814,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
               name="processing-mode"
               checked={mode === "ppt"}
               onChange={() => {
-                setMode("ppt");
+                handleModeChange("ppt");
               }}
               disabled={disabled}
             />
@@ -860,6 +981,51 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
           <p className="ocr-engine-degraded" role="alert">
             ⚠ {t("taskForm.engineDegraded")}
           </p>
+        )}
+        {mode === "doc" && paddleSelected && (
+          <div className="ocr-unwarping-option">
+            <div className="pii-header">
+              <span className="pii-title">
+                {t("taskForm.docUnwarpingTitle")}
+              </span>
+              <label
+                className="toggle-switch"
+                htmlFor="paddle-doc-unwarping-toggle"
+              >
+                <input
+                  id="paddle-doc-unwarping-toggle"
+                  type="checkbox"
+                  checked={paddleUseDocUnwarping}
+                  aria-describedby={
+                    "paddle-doc-unwarping-desc paddle-doc-unwarping-risk"
+                  }
+                  onChange={(event) => {
+                    stopWarmupPolling();
+                    setPaddleUseDocUnwarping(event.target.checked);
+                    setEngineStatus("idle");
+                  }}
+                  disabled={disabled || docUnwarpingUnsupported}
+                />
+                <span className="toggle-slider" />
+                <span className="toggle-label">
+                  {paddleUseDocUnwarping
+                    ? t("common.enabled")
+                    : t("common.disabled")}
+                </span>
+              </label>
+            </div>
+            <p id="paddle-doc-unwarping-desc" className="pii-desc">
+              {t("taskForm.docUnwarpingDesc")}
+            </p>
+            <p id="paddle-doc-unwarping-risk" className="pii-risk-note">
+              {t("taskForm.docUnwarpingRisk")}
+            </p>
+            {docUnwarpingUnsupported && (
+              <p className="ocr-engine-degraded" role="status">
+                {t("taskForm.docUnwarpingUnsupported")}
+              </p>
+            )}
+          </div>
         )}
       </div>
 

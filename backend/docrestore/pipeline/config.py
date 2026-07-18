@@ -173,6 +173,9 @@ class OCRConfig(BaseModel):
     #:   OCR + 图表区域裁图，输出 markdown + ``parsing_res_list``（与 vl 同构），
     #:   低硬件保插图；不做表格 HTML / 公式 LaTeX（关表格/公式识别）
     paddle_pipeline: Literal["basic", "vl", "structure"] = "vl"
+    #: 是否对明显卷曲的纸页启用 UVDoc 非线性去畸变。屏幕照片、平整纸页、
+    #: 扫描件与 PDF 渲染页默认关闭；仅 PaddleOCR vl/structure 文档模式支持。
+    paddle_use_doc_unwarping: bool = False
     #: ``structure`` pipeline 的模型档位（issue #1 甜点：轻 OCR + 大版面）。
     #: 换 mobile/server 或不同版面模型即可调 RAM/召回/耗时权衡。
     paddle_structure_layout_model: str = "PP-DocLayout_plus-L"

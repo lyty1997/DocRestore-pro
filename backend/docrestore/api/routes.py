@@ -90,6 +90,7 @@ from docrestore.api.schemas import (
     UpdateMarkdownRequest,
 )
 from docrestore.ocr.gpu_detect import list_gpus, pick_best_gpu
+from docrestore.ocr.router import _parse_model
 from docrestore.models import TaskProgress
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
@@ -851,6 +852,7 @@ _OCR_SAFE_OVERRIDE_ALLOW = frozenset({
     "gpu_id",
     "exclude_images",
     "paddle_pipeline",
+    "paddle_use_doc_unwarping",
     "paddle_ocr_timeout",
 })
 
@@ -881,6 +883,46 @@ def _resolve_ocr_config(
             update={"crop_boxes": crop_boxes},
         )
     return ocr_cfg
+
+
+def _guard_paddle_doc_unwarping(
+    ocr: OCRConfig,
+    *,
+    code: CodeRestoreConfig | None = None,
+    ppt: PowerPointRestoreConfig | None = None,
+) -> None:
+    """拒绝 UVDoc 与 provider、pipeline 或任务模式不兼容的组合。"""
+    if not ocr.paddle_use_doc_unwarping:
+        return
+
+    provider, _ = _parse_model(ocr.model)
+    context: str | None = None
+    detail: str | None = None
+    if provider != "paddle-ocr":
+        context = "ocr_model"
+        detail = f"OCR 模型 {ocr.model}"
+    elif code is not None and code.enable:
+        context = "code_mode"
+        detail = "代码模式"
+    elif ppt is not None and ppt.enable:
+        context = "ppt_mode"
+        detail = "PPT 模式"
+    elif ocr.paddle_pipeline == "basic":
+        context = "paddle_basic"
+        detail = "PaddleOCR basic pipeline"
+
+    if context is None or detail is None:
+        return
+    raise ApiBusinessError(
+        APIErrorCode.OCR_OPTION_UNSUPPORTED,
+        400,
+        f"{detail} 不支持 paddle_use_doc_unwarping；"
+        "该选项仅适用于 PaddleOCR vl/structure 文档模式",
+        params={
+            "option": "paddle_use_doc_unwarping",
+            "context": context,
+        },
+    )
 
 
 def _resolve_output_dir(req: CreateTaskRequest) -> str | None:
@@ -1072,6 +1114,12 @@ async def create_task(
             APIErrorCode.MODE_CONFLICT, 400,
             "代码模式与 PPT 模式不能同时启用",
         )
+
+    _guard_paddle_doc_unwarping(
+        ocr_cfg if ocr_cfg is not None else defaults.ocr,
+        code=code_cfg if code_cfg is not None else defaults.code,
+        ppt=ppt_cfg if ppt_cfg is not None else defaults.ppt,
+    )
 
     # output_dir 边界守卫（#34）：越界 400 不建任务，否则该目录会在任务删除时
     # 被 rmtree（任意目录递归删除）。详见 _resolve_output_dir。
@@ -2598,6 +2646,8 @@ async def get_ocr_status(request: Request) -> OCRStatusResponse:
         ),
         ocr_acceleration_reason=ocr_config.ocr_acceleration_reason,
         paddle_pipeline=ocr_config.paddle_pipeline,
+        default_paddle_pipeline=em.default_config.paddle_pipeline,
+        paddle_use_doc_unwarping=ocr_config.paddle_use_doc_unwarping,
         ocr_batch_size=ocr_config.ocr_batch_size,
         ocr_cpu_threads=ocr_config.ocr_cpu_threads,
         gpu_memory_utilization=ocr_config.gpu_memory_utilization,
@@ -2696,11 +2746,31 @@ async def warmup_ocr_engine(
     # gpu_id=None 先落地成推荐值，便于 is_ready 匹配和日志可读
     target_gpu = req.gpu_id or pick_best_gpu() or "0"
 
+    # 用服务端默认值补齐未传字段，再校验最终生效配置。无效组合必须在
+    # ready/switching 快速返回前 fail-fast，不能因当前状态掩盖错误请求。
+    manager = _get_manager()
+    update: dict[str, object] = {
+        "model": req.model,
+        "gpu_id": target_gpu,
+    }
+    if req.paddle_pipeline is not None:
+        update["paddle_pipeline"] = req.paddle_pipeline
+    if req.paddle_use_doc_unwarping is not None:
+        update["paddle_use_doc_unwarping"] = (
+            req.paddle_use_doc_unwarping
+        )
+    warmup_config = manager.pipeline.config.ocr.model_copy(update=update)
+    _guard_paddle_doc_unwarping(warmup_config)
+
     # 已匹配且就绪 → 直接返回
     if (
         em.is_ready
         and em.current_model == req.model
         and em.current_gpu == target_gpu
+        and em.current_config.paddle_pipeline
+        == warmup_config.paddle_pipeline
+        and em.current_config.paddle_use_doc_unwarping
+        == warmup_config.paddle_use_doc_unwarping
     ):
         return {"status": "ready", "message": "引擎已就绪"}
 
@@ -2708,19 +2778,14 @@ async def warmup_ocr_engine(
     if em.is_switching:
         return {"status": "switching", "message": "引擎正在切换中"}
 
-    # 构造完整配置并发起后台预热
-    manager = _get_manager()
-    warmup_config = manager.pipeline.config.ocr.model_copy(
-        update={"model": req.model, "gpu_id": target_gpu},
-    )
-
     async def _do_warmup() -> None:
         """后台执行引擎预热。"""
         try:
             await em.ensure(warmup_config)
             logger.info(
-                "OCR 引擎预热完成: %s (GPU %s)",
-                req.model, target_gpu,
+                "OCR 引擎预热完成: %s (GPU %s, pipeline=%s, UVDoc=%s)",
+                req.model, target_gpu, warmup_config.paddle_pipeline,
+                warmup_config.paddle_use_doc_unwarping,
             )
         except asyncio.CancelledError:
             # 应用 shutdown 时 TaskManager 会 cancel 所有后台任务

@@ -28,14 +28,46 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Protocol, cast
 
 # 禁用 PaddleOCR 的模型源连接检查，加速启动
 os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
+
+
+class _PipelineConfigLoader(Protocol):
+    """PaddleX pipeline 配置加载函数的最小类型契约。"""
+
+    def __call__(self, pipeline_name: str, /) -> object:
+        """加载指定 pipeline 的原始配置。"""
+
+
+def _load_paddlex_pipeline_config(pipeline_name: str) -> dict[str, object]:
+    """动态加载 PaddleX 配置，并在进入业务逻辑前校验其类型。"""
+    inference_module = importlib.import_module("paddlex.inference")
+    loader_candidate = getattr(
+        inference_module,
+        "load_pipeline_config",
+        None,
+    )
+    if not callable(loader_candidate):
+        raise RuntimeError("PaddleX 未提供 load_pipeline_config")
+    loader = cast(_PipelineConfigLoader, loader_candidate)
+    raw_config = loader(pipeline_name)
+    if not isinstance(raw_config, dict):
+        raise TypeError(f"{pipeline_name} pipeline 配置必须是 dict")
+    untyped_config = cast(dict[object, object], raw_config)
+    config: dict[str, object] = {}
+    for key, value in untyped_config.items():
+        if not isinstance(key, str):
+            raise TypeError(f"{pipeline_name} pipeline 配置键必须是 str")
+        config[key] = value
+    return config
 
 
 def _resolve_cpu_threads(requested_threads: int) -> int:
@@ -64,6 +96,39 @@ def _recv() -> dict[str, object] | None:
     return json.loads(line)  # type: ignore[no-any-return]
 
 
+def _runtime_ocr_versions() -> dict[str, str]:
+    """读取真正执行推理的 OCR 运行时版本，供几何缓存握手使用。"""
+    versions: dict[str, str] = {}
+    for label, module_name in (
+        ("paddleocr", "paddleocr"),
+        ("paddlex", "paddlex"),
+        ("paddlepaddle", "paddle"),
+    ):
+        module = importlib.import_module(module_name)
+        version = getattr(module, "__version__", None)
+        if version is None or not str(version).strip():
+            raise RuntimeError(f"无法读取 {label} 运行时版本")
+        versions[label] = str(version)
+    return versions
+
+
+def _finalize_geometry_cache_fingerprint(
+    config_fingerprint: str,
+    runtime_versions: dict[str, str],
+) -> str:
+    """把配置指纹与运行时版本合成为最终几何缓存指纹。"""
+    canonical = json.dumps(
+        {
+            "config_fingerprint": config_fingerprint,
+            "runtime_versions": runtime_versions,
+        },
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 class Worker:
     """PaddleOCR worker 主类。"""
 
@@ -75,6 +140,73 @@ class Worker:
         self._device = ""
         self._pipeline_kind = "vl"
         self._geometry_cache_fingerprint = ""
+        self._doc_unwarping_enabled = False
+
+    def _initialize_success(
+        self,
+        config_fingerprint: str,
+        *,
+        use_doc_unwarping: bool,
+    ) -> dict[str, object]:
+        """提交初始化状态，并完成配置/运行时版本指纹握手。"""
+        self._doc_unwarping_enabled = use_doc_unwarping
+        if not config_fingerprint:
+            self._geometry_cache_fingerprint = ""
+            return {"ok": True}
+        runtime_versions = _runtime_ocr_versions()
+        final_fingerprint = _finalize_geometry_cache_fingerprint(
+            config_fingerprint,
+            runtime_versions,
+        )
+        self._geometry_cache_fingerprint = final_fingerprint
+        return {
+            "ok": True,
+            "geometry_cache_fingerprint": final_fingerprint,
+            "runtime_versions": runtime_versions,
+        }
+
+    def _reject_inconsistent_doc_preprocessor(self, message: str) -> None:
+        """关闭并清空初始化不一致的 pipeline，然后 fail-loud。"""
+        pipeline = self._pipeline
+        try:
+            close = getattr(pipeline, "close", None)
+            if callable(close):
+                close()
+        finally:
+            self._pipeline = None
+        raise RuntimeError(message)
+
+    def _validate_doc_preprocessor_runtime(
+        self,
+        expected_unwarping: bool,
+    ) -> None:
+        """核对 PaddleX 实际构造出的预处理运行态，防默认值漂移。"""
+        paddlex_pipeline = getattr(self._pipeline, "paddlex_pipeline", None)
+        actual_preprocessor = getattr(
+            paddlex_pipeline,
+            "use_doc_preprocessor",
+            None,
+        )
+        if actual_preprocessor is not expected_unwarping:
+            self._reject_inconsistent_doc_preprocessor(
+                "PaddleX 文档预处理运行态与 paddle_use_doc_unwarping 不一致",
+            )
+        if not expected_unwarping:
+            return
+        doc_preprocessor = getattr(
+            paddlex_pipeline,
+            "doc_preprocessor_pipeline",
+            None,
+        )
+        actual_unwarping = getattr(
+            doc_preprocessor,
+            "use_doc_unwarping",
+            None,
+        )
+        if actual_unwarping is not True:
+            self._reject_inconsistent_doc_preprocessor(
+                "PaddleX 已启用文档预处理但 UVDoc 运行态未启用",
+            )
 
     def handle_initialize(
         self,
@@ -92,6 +224,7 @@ class Worker:
         structure_text_det_unclip_ratio: float = 1.1,
         structure_text_det_limit_side_len: int = 3072,
         structure_text_det_limit_type: str = "max",
+        paddle_use_doc_unwarping: bool = False,
         geometry_cache_fingerprint: str = "",
     ) -> dict[str, object]:
         """初始化 PaddleOCR pipeline。
@@ -111,7 +244,10 @@ class Worker:
         try:
             self._pipeline_kind = pipeline
             self._device = device
-            self._geometry_cache_fingerprint = geometry_cache_fingerprint
+            self._geometry_cache_fingerprint = ""
+            self._doc_unwarping_enabled = False
+            if pipeline == "basic" and paddle_use_doc_unwarping:
+                raise ValueError("basic pipeline 不支持文档去畸变")
             if device == "cpu":
                 os.environ["CUDA_VISIBLE_DEVICES"] = ""
                 # CPU profile 目标是稳定可跑，禁用 oneDNN/MKLDNN。部分
@@ -137,8 +273,23 @@ class Worker:
                 # 图表区域裁图，关表格/公式识别。输出 markdown + parsing_res_list，
                 # 与 vl 同构，故 handle_ocr 走同一条非-basic 路径。
                 from paddleocr import PPStructureV3
+                paddlex_config = _load_paddlex_pipeline_config(
+                    "PP-StructureV3",
+                )
+                # PaddleX LayoutParsingPipelineV2 会读取这三个顶层字段并用
+                # 缺省 True 做 OR。必须全部显式写入，才能真正关闭 UVDoc。
+                paddlex_config["use_doc_preprocessor"] = (
+                    paddle_use_doc_unwarping
+                )
+                paddlex_config["use_doc_orientation_classify"] = False
+                paddlex_config["use_doc_unwarping"] = (
+                    paddle_use_doc_unwarping
+                )
 
                 struct_kwargs: dict[str, object] = {
+                    "paddlex_config": paddlex_config,
+                    "use_doc_orientation_classify": False,
+                    "use_doc_unwarping": paddle_use_doc_unwarping,
                     "use_table_recognition": False,
                     "use_formula_recognition": False,
                     "use_chart_recognition": False,
@@ -164,11 +315,17 @@ class Worker:
                         os.environ["OMP_NUM_THREADS"],
                     )
                 self._pipeline = PPStructureV3(**struct_kwargs)
+                self._validate_doc_preprocessor_runtime(
+                    paddle_use_doc_unwarping,
+                )
                 print(
                     "PPStructureV3 初始化完成（structure 甜点配置）",
                     file=sys.stderr,
                 )
-                return {"ok": True}
+                return self._initialize_success(
+                    geometry_cache_fingerprint,
+                    use_doc_unwarping=paddle_use_doc_unwarping,
+                )
             if pipeline == "basic":
                 # PP-OCRv5 基础 pipeline：DBNet text_det + CRNN text_rec
                 # 输出行级 rec_boxes + texts + scores（填充 PageOCR.text_lines）
@@ -195,13 +352,18 @@ class Worker:
                     "PaddleOCR(basic) 初始化完成",
                     file=sys.stderr,
                 )
-                return {"ok": True}
+                return self._initialize_success(
+                    geometry_cache_fingerprint,
+                    use_doc_unwarping=False,
+                )
 
             from paddleocr import PaddleOCRVL
 
             if server_url:
                 self._pipeline = PaddleOCRVL(
                     pipeline_version=pipeline_version,
+                    use_doc_orientation_classify=False,
+                    use_doc_unwarping=paddle_use_doc_unwarping,
                     vl_rec_backend="vllm-server",
                     vl_rec_server_url=server_url,
                     vl_rec_api_model_name=server_model_name,
@@ -213,12 +375,20 @@ class Worker:
             else:
                 self._pipeline = PaddleOCRVL(
                     pipeline_version=pipeline_version,
+                    use_doc_orientation_classify=False,
+                    use_doc_unwarping=paddle_use_doc_unwarping,
                 )
                 print(
                     "PaddleOCRVL 初始化完成（本地模式）",
                     file=sys.stderr,
                 )
-            return {"ok": True}
+            self._validate_doc_preprocessor_runtime(
+                paddle_use_doc_unwarping,
+            )
+            return self._initialize_success(
+                geometry_cache_fingerprint,
+                use_doc_unwarping=paddle_use_doc_unwarping,
+            )
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -250,24 +420,38 @@ class Worker:
         out_dir = Path(output_dir)
         stem = img_path.stem
 
-        # 目标目录：{output_dir}/{stem}_OCR/
-        ocr_dir = out_dir / f"{stem}_OCR"
-        ocr_dir.mkdir(parents=True, exist_ok=True)
+        # 目录安全校验必须与后续业务异常清理隔离。若候选目录本身是指向
+        # 外部的 symlink，校验失败后绝不能再调用清理函数触碰其目标。
+        try:
+            ocr_dir = self._prepare_ocr_directory(out_dir, stem)
+        except Exception as exc:
+            print(f"OCR 输出目录安全校验失败: {exc}", file=sys.stderr)
+            return {"ok": False, "error": str(exc)}
 
         try:
             pipeline_kind = getattr(self, "_pipeline_kind", "vl")
 
-            # 同一 OCR 目录可能来自失败重跑或 structure→basic 降级。推理前
-            # 严格清理旧几何，失败就 fail-loud，不能继续覆盖正文后拼上旧 bbox。
-            self._remove_coordinate_artifacts(ocr_dir, fail_on_error=True)
+            # 同一 OCR 目录可能来自失败重跑或 structure/basic/VL 切换。
+            # 推理前必须清空上一轮正文、Paddle 临时产物和几何 commit；任一
+            # 清理失败都停止推理，不能让新 bbox/新识别结果绑定旧正文。
+            self._remove_previous_ocr_artifacts(ocr_dir)
 
-            # PaddleOCR(VL).predict() 返回结果迭代器。已是 UVDoc
-            # 输出的二次裁剪图必须显式关闭再次去畸变；basic 不接受
-            # 该参数，保持原协议。
-            if pipeline_kind != "basic" and use_doc_unwarping is not None:
+            # 非 basic 每次推理都显式传方向分类与去畸变开关，禁止 PaddleX
+            # 默认值悄悄改变坐标空间。二次裁剪图由主进程显式传 False。
+            if pipeline_kind != "basic":
+                effective_unwarping = (
+                    self._doc_unwarping_enabled
+                    if use_doc_unwarping is None
+                    else use_doc_unwarping
+                )
+                if effective_unwarping and not self._doc_unwarping_enabled:
+                    raise RuntimeError(
+                        "当前 pipeline 初始化时未加载文档去畸变模型",
+                    )
                 output = self._pipeline.predict(
                     str(img_path),
-                    use_doc_unwarping=use_doc_unwarping,
+                    use_doc_orientation_classify=False,
+                    use_doc_unwarping=effective_unwarping,
                 )
             else:
                 output = self._pipeline.predict(str(img_path))
@@ -290,8 +474,6 @@ class Worker:
 
                 # vl 分支：写 markdown + 提取 layout 块级 coords（保留旧路径）
                 res.save_to_markdown(save_path=str(ocr_dir))
-                if hasattr(res, "text"):
-                    raw_text = str(res.text)
                 candidate_coordinates: list[dict[str, object]] = []
                 coordinates_extracted = False
                 if hasattr(res, "json"):
@@ -344,10 +526,9 @@ class Worker:
                 md_path, image_count = self._reorganize_output(
                     ocr_dir, stem, min_image_size,
                 )
-                markdown_content = (
-                    md_path.read_text(encoding="utf-8")
-                    if md_path.exists() else raw_text
-                )
+                # _reorganize_output 已证明这是本轮 save_to_markdown 新建并
+                # 提交的普通文件；禁止退回 res.text 或复用旧 result.mmd。
+                markdown_content = md_path.read_text(encoding="utf-8")
                 geometry = (
                     self._persist_coordinate_artifacts(
                         geometry_result,
@@ -396,12 +577,42 @@ class Worker:
                 )
             return response
         except Exception as exc:
-            if getattr(self, "_pipeline_kind", "vl") != "basic":
-                self._remove_coordinate_artifacts(ocr_dir)
+            # 失败响应不得留下可被主进程误判为缓存命中的半成品。
+            self._remove_content_artifacts(ocr_dir)
+            self._remove_coordinate_artifacts(ocr_dir)
             print(
                 f"OCR 失败: {exc}", file=sys.stderr
             )
             return {"ok": False, "error": str(exc)}
+
+    @staticmethod
+    def _prepare_ocr_directory(out_dir: Path, stem: str) -> Path:
+        """验证并创建受控 OCR 目录，允许输出根自身是合法 symlink。"""
+        absolute_out_dir = Path(os.path.abspath(out_dir))
+        # output_dir 可能合法指向挂载/软链目录，因此以其解析结果为可信根；
+        # 后续所有 page OCR 目录必须始终落在这个物理根之下。
+        output_root = absolute_out_dir.resolve(strict=False)
+        absolute_out_dir.mkdir(parents=True, exist_ok=True)
+        if not absolute_out_dir.is_dir():
+            raise OSError("output_dir 不是普通目录")
+        actual_output_root = absolute_out_dir.resolve(strict=True)
+        if actual_output_root != output_root:
+            raise OSError("output_dir 在创建期间发生路径漂移")
+
+        ocr_dir = absolute_out_dir / f"{stem}_OCR"
+        if ocr_dir.is_symlink():
+            raise OSError(f"OCR 输出目录不能是符号链接: {ocr_dir}")
+        candidate = ocr_dir.resolve(strict=False)
+        if not candidate.is_relative_to(actual_output_root):
+            raise OSError("OCR 输出目录越出 output_dir")
+
+        ocr_dir.mkdir(parents=False, exist_ok=True)
+        if ocr_dir.is_symlink() or not ocr_dir.is_dir():
+            raise OSError("OCR 输出目录不是普通目录")
+        resolved_ocr_dir = ocr_dir.resolve(strict=True)
+        if not resolved_ocr_dir.is_relative_to(actual_output_root):
+            raise OSError("OCR 输出目录创建后越出 output_dir")
+        return ocr_dir
 
     def handle_shutdown(self) -> dict[str, object]:
         """关闭 pipeline。"""
@@ -571,6 +782,57 @@ class Worker:
         if failures and fail_on_error:
             raise OSError("无法清理旧坐标产物: " + "; ".join(failures))
 
+    @staticmethod
+    def _remove_content_artifacts(
+        ocr_dir: Path,
+        *,
+        fail_on_error: bool = False,
+    ) -> None:
+        """清理旧正文及 Paddle 临时 Markdown/图片，且不跟随符号链接。"""
+        failures: list[str] = []
+        try:
+            entries = list(ocr_dir.iterdir())
+        except OSError as exc:
+            entries = []
+            failures.append(f"{ocr_dir}: {exc}")
+
+        managed_names = {
+            "result.mmd",
+            "text_lines.jsonl",
+            "imgs",
+            "images",
+        }
+        for path in entries:
+            if path.name not in managed_names and path.suffix.lower() != ".md":
+                continue
+            try:
+                # is_symlink 必须先判断；shutil.rmtree 不得递归进入目录链接。
+                if path.is_symlink() or not path.is_dir():
+                    path.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(path)
+            except OSError as exc:
+                print(f"清理旧正文产物失败 {path}: {exc}", file=sys.stderr)
+                failures.append(f"{path}: {exc}")
+
+        if failures and fail_on_error:
+            raise OSError("无法清理旧正文产物: " + "; ".join(failures))
+
+    @staticmethod
+    def _remove_previous_ocr_artifacts(ocr_dir: Path) -> None:
+        """推理前尽力清理正文和几何两组旧产物，任一失败均 fail-loud。"""
+        failures: list[str] = []
+        for cleanup in (
+            Worker._remove_content_artifacts,
+            Worker._remove_coordinate_artifacts,
+        ):
+            try:
+                cleanup(ocr_dir, fail_on_error=True)
+            except OSError as exc:
+                failures.append(str(exc))
+        if failures:
+            raise OSError("无法清理旧 OCR 产物: " + "; ".join(failures))
+
     def _persist_coordinate_artifacts(
         self,
         res: object,
@@ -616,10 +878,20 @@ class Worker:
 
             if not cv2.imwrite(str(image_tmp), image):
                 raise OSError("OpenCV 写入 coordinate_image.png 失败")
+            # 必须对编码器实际写出的 PNG 字节取摘要，而不是对 ndarray
+            # 取摘要；临时文件随后只做原子 rename，最终文件字节保持不变。
+            with image_tmp.open("rb") as coordinate_image_file:
+                coordinate_image_sha256 = hashlib.file_digest(
+                    coordinate_image_file,
+                    "sha256",
+                ).hexdigest()
 
+            if result_path.is_symlink() or not result_path.is_file():
+                raise OSError("本轮 result.mmd 不是普通文件，拒绝签署几何 manifest")
             manifest: dict[str, object] = {
                 "image_size": [width, height],
                 "coordinate_image": image_path.name,
+                "coordinate_image_sha256": coordinate_image_sha256,
                 "fingerprint": self._geometry_cache_fingerprint,
                 "result_sha256": hashlib.sha256(
                     result_path.read_bytes(),
@@ -684,16 +956,23 @@ class Worker:
         # 重命名 markdown 文件
         src_md = ocr_dir / f"{stem}.md"
         dst_md = ocr_dir / "result.mmd"
-        if src_md.exists() and src_md != dst_md:
-            src_md.rename(dst_md)
+        if src_md.is_symlink() or not src_md.is_file():
+            raise FileNotFoundError(
+                f"PaddleOCR 本轮未生成普通 Markdown 文件: {src_md.name}",
+            )
+        src_md.replace(dst_md)
 
         # 重命名图片目录 imgs/ → images/
         src_imgs = ocr_dir / "imgs"
         dst_imgs = ocr_dir / "images"
         image_count = 0
 
-        if src_imgs.exists():
-            if dst_imgs.exists():
+        if src_imgs.exists() or src_imgs.is_symlink():
+            if src_imgs.is_symlink() or not src_imgs.is_dir():
+                raise OSError("PaddleOCR imgs 产物不是普通目录")
+            if dst_imgs.exists() or dst_imgs.is_symlink():
+                if dst_imgs.is_symlink() or not dst_imgs.is_dir():
+                    raise OSError("PaddleOCR images 产物不是普通目录")
                 shutil.rmtree(dst_imgs)
             src_imgs.rename(dst_imgs)
 
@@ -718,7 +997,14 @@ class Worker:
             md_text = dst_md.read_text(encoding="utf-8")
             md_text = md_text.replace("imgs/", "images/")
             dst_md.write_text(md_text, encoding="utf-8")
+            if dst_imgs.is_symlink() or (
+                dst_imgs.exists() and not dst_imgs.is_dir()
+            ):
+                raise OSError("PaddleOCR images 产物不是普通目录")
             dst_imgs.mkdir(exist_ok=True)
+
+        if dst_md.is_symlink() or not dst_md.is_file():
+            raise OSError("本轮 result.mmd 不是普通文件")
 
         return dst_md, image_count
 
@@ -732,11 +1018,16 @@ class Worker:
         Returns:
             (保留的图片列表, 被移除的原始文件名集合, 旧名→新名映射)
         """
-        all_img_files = sorted(
-            p
-            for p in images_dir.iterdir()
-            if p.suffix.lower() in (".jpg", ".jpeg", ".png")
-        )
+        all_img_files: list[Path] = []
+        for path in images_dir.iterdir():
+            if path.is_symlink():
+                raise OSError(f"PaddleOCR 图片产物不能是符号链接: {path.name}")
+            if path.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+                continue
+            if not path.is_file():
+                raise OSError(f"PaddleOCR 图片产物不是普通文件: {path.name}")
+            all_img_files.append(path)
+        all_img_files.sort()
         img_files: list[Path] = []
         removed_names: set[str] = set()
         for img_file in all_img_files:
@@ -874,6 +1165,9 @@ def main() -> None:
             limit_type_raw = request.get(
                 "structure_text_det_limit_type", "max",
             )
+            doc_unwarping_raw = request.get(
+                "paddle_use_doc_unwarping", False,
+            )
             _send(worker.handle_initialize(
                 server_url=str(request.get("server_url", "")),
                 server_model_name=str(
@@ -929,6 +1223,11 @@ def main() -> None:
                     if isinstance(limit_type_raw, str)
                     and limit_type_raw in {"min", "max"}
                     else "max"
+                ),
+                paddle_use_doc_unwarping=(
+                    doc_unwarping_raw
+                    if isinstance(doc_unwarping_raw, bool)
+                    else False
                 ),
                 geometry_cache_fingerprint=str(
                     request.get("geometry_cache_fingerprint", "")

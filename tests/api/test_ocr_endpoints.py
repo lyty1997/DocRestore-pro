@@ -30,6 +30,11 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from docrestore.api.errors import (
+    APIErrorCode,
+    ApiBusinessError,
+    api_business_error_handler,
+)
 from docrestore.api.routes import router, set_task_manager
 from docrestore.ocr.gpu_detect import GPUInfo
 from docrestore.pipeline.config import OCRConfig, PipelineConfig
@@ -59,6 +64,7 @@ def _make_engine_manager_mock(
     em.is_ready = is_ready
     em.is_switching = is_switching
     em.degraded_reason = degraded_reason
+    em.default_config = OCRConfig()
     em.current_config = ocr_config or OCRConfig(
         resolved_ocr_acceleration_profile="gpu_balanced",
         ocr_acceleration_reason="测试硬件 profile",
@@ -90,6 +96,10 @@ async def _make_app(engine_manager: MagicMock | None) -> tuple[FastAPI, Pipeline
     set_task_manager(manager)
 
     app = FastAPI()
+    app.add_exception_handler(
+        ApiBusinessError,
+        api_business_error_handler,  # type: ignore[arg-type]
+    )
     app.include_router(router, prefix=API_PREFIX)
     if engine_manager is not None:
         app.state.engine_manager = engine_manager
@@ -119,6 +129,21 @@ async def ocr_client_without_em() -> AsyncIterator[AsyncClient]:
     set_task_manager(None)
 
 
+@pytest.fixture
+def inline_asyncio_to_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """在线程行为不属于断言目标时，避免受限环境的 executor 退出卡顿。"""
+
+    async def run_in_place(
+        func: object,
+        *args: object,
+        **kwargs: object,
+    ) -> object:
+        assert callable(func)
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", run_in_place)
+
+
 class TestOcrStatus:
     """GET /ocr/status"""
 
@@ -134,6 +159,10 @@ class TestOcrStatus:
         em.current_gpu_name = "NVIDIA GeForce RTX 4070 SUPER"
         em.is_ready = False
         em.is_switching = True
+        em.current_config = em.current_config.model_copy(update={
+            "paddle_pipeline": "structure",
+            "paddle_use_doc_unwarping": True,
+        })
 
         resp = await client.get(f"{API_PREFIX}/ocr/status")
 
@@ -148,7 +177,9 @@ class TestOcrStatus:
         assert body["ocr_acceleration_profile"] == "auto"
         assert body["resolved_ocr_acceleration_profile"] == "gpu_balanced"
         assert body["ocr_acceleration_reason"] == "测试硬件 profile"
-        assert body["paddle_pipeline"] == "vl"
+        assert body["paddle_pipeline"] == "structure"
+        assert body["default_paddle_pipeline"] == "vl"
+        assert body["paddle_use_doc_unwarping"] is True
         assert body["ocr_batch_size"] == 2
         assert body["ocr_cpu_threads"] == 12
         assert body["gpu_memory_utilization"] == 0.6
@@ -260,6 +291,115 @@ class TestOcrWarmup:
         assert called_config.gpu_id == "0"
 
     @pytest.mark.asyncio
+    async def test_pipeline_mismatch_triggers_background_ensure(
+        self,
+        ocr_client_with_em: tuple[AsyncClient, MagicMock],
+    ) -> None:
+        """model/GPU 相同但 pipeline 不同也不能误报 ready。"""
+        client, em = ocr_client_with_em
+        em.current_model = "paddle-ocr/ppocr-v4"
+        em.current_gpu = "0"
+        em.is_ready = True
+
+        resp = await client.post(
+            f"{API_PREFIX}/ocr/warmup",
+            json={
+                "model": "paddle-ocr/ppocr-v4",
+                "gpu_id": "0",
+                "paddle_pipeline": "structure",
+            },
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "accepted"
+        for _ in range(20):
+            if em.ensure.await_count >= 1:
+                break
+            await asyncio.sleep(0.01)
+        called_config = em.ensure.await_args.args[0]
+        assert called_config.paddle_pipeline == "structure"
+        assert called_config.paddle_use_doc_unwarping is False
+
+    @pytest.mark.asyncio
+    async def test_doc_unwarping_mismatch_triggers_background_ensure(
+        self,
+        ocr_client_with_em: tuple[AsyncClient, MagicMock],
+    ) -> None:
+        """仅 UVDoc 开关不同也必须预热新 worker，不能误报 ready。"""
+        client, em = ocr_client_with_em
+        em.current_model = "paddle-ocr/ppocr-v4"
+        em.current_gpu = "0"
+        em.is_ready = True
+        em.current_config = em.current_config.model_copy(
+            update={"paddle_pipeline": "structure"},
+        )
+
+        resp = await client.post(
+            f"{API_PREFIX}/ocr/warmup",
+            json={
+                "model": "paddle-ocr/ppocr-v4",
+                "gpu_id": "0",
+                "paddle_pipeline": "structure",
+                "paddle_use_doc_unwarping": True,
+            },
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "accepted"
+        for _ in range(20):
+            if em.ensure.await_count >= 1:
+                break
+            await asyncio.sleep(0.01)
+        called_config = em.ensure.await_args.args[0]
+        assert called_config.paddle_pipeline == "structure"
+        assert called_config.paddle_use_doc_unwarping is True
+
+    @pytest.mark.parametrize(
+        ("payload", "context"),
+        [
+            pytest.param(
+                {
+                    "model": "deepseek/ocr-2",
+                    "gpu_id": "0",
+                    "paddle_use_doc_unwarping": True,
+                },
+                "ocr_model",
+                id="deepseek",
+            ),
+            pytest.param(
+                {
+                    "model": "paddle-ocr/ppocr-v4",
+                    "gpu_id": "0",
+                    "paddle_pipeline": "basic",
+                    "paddle_use_doc_unwarping": True,
+                },
+                "paddle_basic",
+                id="basic",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_unsupported_doc_unwarping_fails_fast(
+        self,
+        ocr_client_with_em: tuple[AsyncClient, MagicMock],
+        payload: dict[str, object],
+        context: str,
+    ) -> None:
+        """DeepSeek/basic + UVDoc 在 warmup 前返回结构化 400。"""
+        client, em = ocr_client_with_em
+
+        resp = await client.post(f"{API_PREFIX}/ocr/warmup", json=payload)
+
+        assert resp.status_code == 400
+        body = resp.json()
+        assert body["code"] == APIErrorCode.OCR_OPTION_UNSUPPORTED
+        assert body["params"] == {
+            "option": "paddle_use_doc_unwarping",
+            "context": context,
+        }
+        em.ensure.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_warmup_without_gpu_id_uses_pick_best(
         self,
         ocr_client_with_em: tuple[AsyncClient, MagicMock],
@@ -292,6 +432,91 @@ class TestOcrWarmup:
         assert called_config.gpu_id == "3"
 
 
+class TestCreateTaskDocUnwarping:
+    """POST /tasks 对不支持 UVDoc 的 provider/pipeline/模式 fail-fast。"""
+
+    @pytest.mark.parametrize(
+        ("request_body", "context"),
+        [
+            pytest.param(
+                {
+                    "ocr": {
+                        "model": "deepseek/ocr-2",
+                        "paddle_use_doc_unwarping": True,
+                    },
+                },
+                "ocr_model",
+                id="deepseek",
+            ),
+            pytest.param(
+                {
+                    "ocr": {
+                        "paddle_pipeline": "basic",
+                        "paddle_use_doc_unwarping": True,
+                    },
+                },
+                "paddle_basic",
+                id="basic",
+            ),
+            pytest.param(
+                {
+                    "ocr": {
+                        "paddle_pipeline": "basic",
+                        "paddle_use_doc_unwarping": True,
+                    },
+                    "code": {"enable": True},
+                },
+                "code_mode",
+                id="code",
+            ),
+            pytest.param(
+                {
+                    "ocr": {
+                        "paddle_pipeline": "basic",
+                        "paddle_use_doc_unwarping": True,
+                    },
+                    "ppt": {"enable": True},
+                },
+                "ppt_mode",
+                id="ppt",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_unsupported_combination_returns_business_error(
+        self,
+        ocr_client_with_em: tuple[AsyncClient, MagicMock],
+        request_body: dict[str, object],
+        context: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """无效组合不创建后台任务，并返回 OCR_OPTION_UNSUPPORTED。"""
+        client, _ = ocr_client_with_em
+        payload = {"image_dir": "missing-input", **request_body}
+
+        async def run_in_place(
+            func: object,
+            *args: object,
+            **kwargs: object,
+        ) -> object:
+            assert callable(func)
+            return func(*args, **kwargs)
+
+        # CI 的受限环境中默认 executor 线程会在 pytest 退出阶段滞留；该用例
+        # 只验证 guard 顺序，不需要真实线程，内联执行避免把环境噪声误判成挂起。
+        monkeypatch.setattr(asyncio, "to_thread", run_in_place)
+
+        resp = await client.post(f"{API_PREFIX}/tasks", json=payload)
+
+        assert resp.status_code == 400
+        body = resp.json()
+        assert body["code"] == APIErrorCode.OCR_OPTION_UNSUPPORTED
+        assert body["params"] == {
+            "option": "paddle_use_doc_unwarping",
+            "context": context,
+        }
+
+
 class TestGpuListing:
     """GET /gpus 枚举可用 GPU + 推荐索引"""
 
@@ -299,6 +524,7 @@ class TestGpuListing:
     async def test_returns_gpus_and_recommended(
         self,
         ocr_client_with_em: tuple[AsyncClient, MagicMock],
+        inline_asyncio_to_thread: None,
     ) -> None:
         """list_gpus / pick_best_gpu 结果透传到响应体。"""
         client, _em = ocr_client_with_em
@@ -333,6 +559,7 @@ class TestGpuListing:
     async def test_empty_gpus(
         self,
         ocr_client_with_em: tuple[AsyncClient, MagicMock],
+        inline_asyncio_to_thread: None,
     ) -> None:
         """探测为空 → gpus 空数组 + recommended null，不报错。"""
         client, _em = ocr_client_with_em

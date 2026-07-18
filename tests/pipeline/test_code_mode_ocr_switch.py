@@ -9,9 +9,12 @@
 
 from __future__ import annotations
 
+import pytest
+
 from docrestore.pipeline.config import OCRConfig
 from docrestore.pipeline.pipeline import (
     _ocr_config_for_code_mode,
+    _ocr_config_for_mode,
     _ocr_config_for_ppt_mode,
 )
 
@@ -62,3 +65,24 @@ def test_ppt_already_vl_passes_through_unchanged() -> None:
     assert (
         _ocr_config_for_ppt_mode(vl, OCRConfig(paddle_pipeline="basic")) is vl
     )
+
+
+@pytest.mark.parametrize(
+    ("code_enabled", "ppt_enabled", "mode_name"),
+    [(True, False, "代码"), (False, True, "PPT")],
+)
+def test_non_document_mode_rejects_doc_unwarping(
+    code_enabled: bool,
+    ppt_enabled: bool,
+    mode_name: str,
+) -> None:
+    """绕过 HTTP 直接跑 Pipeline 时，代码/PPT 也不得静默接受 UVDoc。"""
+    config = OCRConfig(paddle_use_doc_unwarping=True)
+
+    with pytest.raises(ValueError, match=rf"{mode_name}模式不支持"):
+        _ocr_config_for_mode(
+            code_enabled=code_enabled,
+            ppt_enabled=ppt_enabled,
+            ocr=config,
+            default_ocr=OCRConfig(),
+        )

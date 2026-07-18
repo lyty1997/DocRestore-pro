@@ -30,7 +30,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
 
 from docrestore.models import LayoutRegion, PageOCR, Region, TextLine
 from docrestore.ocr.base import (
@@ -50,7 +50,14 @@ logger = logging.getLogger(__name__)
 
 PADDLE_COORDINATE_IMAGE_FILENAME = "coordinate_image.png"
 PADDLE_COORDINATES_FILENAME = "coordinates.json"
-_GEOMETRY_CACHE_SCHEMA_VERSION = 3
+_GEOMETRY_CACHE_SCHEMA_VERSION = 5
+_GEOMETRY_RUNTIME_VERSION_KEYS = frozenset({
+    "paddleocr",
+    "paddlex",
+    "paddlepaddle",
+})
+_SHA256_PATTERN = r"^[0-9a-f]{64}$"
+_SHA256_RE = re.compile(_SHA256_PATTERN)
 _STRUCTURE_DETECTOR_PROFILE = {
     "text_det_thresh": 0.4,
     "text_det_box_thresh": 0.3,
@@ -67,6 +74,7 @@ class _CoordinateCachePayload(BaseModel):
 
     image_size: tuple[PositiveInt, PositiveInt]
     coordinate_image: str
+    coordinate_image_sha256: str = Field(pattern=_SHA256_PATTERN)
     fingerprint: str
     result_sha256: str
     coordinates: list[dict[str, object]]
@@ -235,6 +243,9 @@ class PaddleOCREngine(WorkerBackedOCREngine):
     def __init__(self, config: OCRConfig) -> None:
         super().__init__(config)
         self._ocr_count = 0  # 已处理图片计数（重启阈值依据）
+        # 配置指纹由主进程生成；最终指纹还要由 worker 混入真实运行时版本。
+        # 两者分开保存，worker 重启时始终发送配置指纹，避免重复哈希。
+        self._geometry_runtime_fingerprint: str | None = None
         self._column_filter = ColumnFilter(
             min_sidebar_count=config.column_filter_min_sidebar,
             thresholds=config.column_filter_thresholds,
@@ -283,6 +294,9 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         init_cmd: dict[str, object] = {
             "cmd": "initialize",
             "pipeline": self._config.paddle_pipeline,
+            "paddle_use_doc_unwarping": (
+                self._config.paddle_use_doc_unwarping
+            ),
         }
         # vl 模式透传 pipeline_version（v1.6 等）；server_url 仅 server 模式需要
         if self._config.resolved_ocr_acceleration_profile in {
@@ -316,38 +330,66 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 )
         if self._uses_geometry_cache():
             init_cmd["geometry_cache_fingerprint"] = (
-                self._geometry_cache_fingerprint()
+                self._geometry_config_fingerprint()
             )
         return init_cmd
+
+    async def _send_init_command(
+        self,
+        init_cmd: dict[str, object],
+        on_progress: ProgressFn | None,
+    ) -> dict[str, object]:
+        """初始化并接收 worker 生成的运行时几何指纹。"""
+        self._geometry_runtime_fingerprint = None
+        resp = await super()._send_init_command(init_cmd, on_progress)
+        if not resp.get("ok") or not self._uses_geometry_cache():
+            return resp
+
+        fingerprint = resp.get("geometry_cache_fingerprint")
+        versions = resp.get("runtime_versions")
+        valid_versions = (
+            isinstance(versions, dict)
+            and _GEOMETRY_RUNTIME_VERSION_KEYS.issubset(versions)
+            and all(
+                isinstance(versions[key], str) and bool(versions[key].strip())
+                for key in _GEOMETRY_RUNTIME_VERSION_KEYS
+            )
+        )
+        if (
+            not isinstance(fingerprint, str)
+            or _SHA256_RE.fullmatch(fingerprint) is None
+            or not valid_versions
+        ):
+            return {
+                "ok": False,
+                "error": "worker 未返回有效的几何缓存运行时指纹握手",
+            }
+        self._geometry_runtime_fingerprint = fingerprint
+        return resp
 
     async def initialize(
         self, on_progress: ProgressFn | None = None,
     ) -> None:
-        """初始化 worker；structure 甜点档初始化失败时降级到 basic text-only。
+        """初始化 worker；任何初始化/几何契约失败都清理半成品并 fail-loud。
 
-        低配机可能因 PP-DocLayout_plus-L 大版面模型下载/加载失败而无法构造
-        PPStructureV3。此时不硬失败整单，而是留痕告警并回退 basic（仅正文、
-        丢插图/图表裁图），让用户至少拿到文本；降级对用户可见（logger.warning），
-        不静默吞异常、不假装 structure 成功。见 issue #32 / #1。
+        structure 不能自动退为 basic：basic 不产出版面 bbox/插图，若把模型加载、
+        PaddleX 运行态漂移或几何握手失败伪装成成功，会重现“字数接近但内容和
+        bbox 都错误”的问题。资源不足应明确失败，由用户切换 profile 后重试。
         """
+        if (
+            self._config.paddle_pipeline == "basic"
+            and self._config.paddle_use_doc_unwarping
+        ):
+            raise RuntimeError("basic pipeline 不支持文档去畸变")
+
         try:
             await super().initialize(on_progress)
-            return
         except RuntimeError:
-            if self._config.paddle_pipeline != "structure":
-                raise
-            logger.warning(
-                "PaddleOCR structure 甜点档初始化失败，降级到 basic text-only："
-                "本次将丢失插图/图表裁图，仅保留正文（issue #32）",
-                exc_info=True,
-            )
-
-        # 降级：切 basic pipeline，强制重启 worker 后重新初始化（不复用崩溃态）。
-        self._config = self._config.model_copy(
-            update={"paddle_pipeline": "basic"},
-        )
-        await self.shutdown(force=True)
-        await super().initialize(on_progress)
+            # 基类在 initialize 响应失败时会抛错，但不会替子类回收已启动的
+            # worker。这里必须先关闭半初始化进程；否则直接使用引擎（未经过
+            # EngineManager）时会泄漏子进程/stdio drain task。
+            await self.shutdown(force=True)
+            raise
 
     async def _terminate_process(self) -> None:
         if self._process is None:
@@ -369,11 +411,11 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         self._ocr_count = 0
 
     def _uses_geometry_cache(self) -> bool:
-        """structure/VL 的 bbox 属于 UVDoc 输出；basic 仍使用原图坐标。"""
+        """structure/VL 的 bbox 属于处理图坐标；basic 仍使用原图坐标。"""
         return self._config.paddle_pipeline != "basic"
 
-    def _geometry_cache_fingerprint(self) -> str:
-        """OCR 几何契约指纹；参数/模型/裁剪策略变更即失效。"""
+    def _geometry_config_fingerprint(self) -> str:
+        """主进程几何配置指纹；每次 worker 初始化都发送同一个原始值。"""
         payload: dict[str, object] = {
             "schema": _GEOMETRY_CACHE_SCHEMA_VERSION,
             "pipeline": self._config.paddle_pipeline,
@@ -390,6 +432,14 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             ),
             "structure_detector_profile": _STRUCTURE_DETECTOR_PROFILE,
             "min_image_size": self._config.paddle_min_image_size,
+            "doc_preprocessing": {
+                "first_pass_use_doc_orientation_classify": False,
+                "first_pass_use_doc_unwarping": (
+                    self._config.paddle_use_doc_unwarping
+                ),
+                "cropped_reocr_use_doc_orientation_classify": False,
+                "cropped_reocr_use_doc_unwarping": False,
+            },
             "column_filter": {
                 "enabled": self._config.enable_column_filter,
                 "min_sidebar": self._config.column_filter_min_sidebar,
@@ -407,6 +457,12 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             separators=(",", ":"),
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _geometry_cache_fingerprint(self) -> str:
+        """返回 worker 握手后的最终指纹；未初始化时禁止猜测。"""
+        if self._geometry_runtime_fingerprint is None:
+            raise RuntimeError("几何缓存运行时指纹握手尚未完成")
+        return self._geometry_runtime_fingerprint
 
     @staticmethod
     def _resolve_geometry_image(
@@ -477,6 +533,16 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             (int(payload.image_size[0]), int(payload.image_size[1])),
         )
         if geometry_path is None:
+            return None
+        try:
+            with geometry_path.open("rb") as coordinate_image_file:
+                coordinate_image_sha256 = hashlib.file_digest(
+                    coordinate_image_file,
+                    "sha256",
+                ).hexdigest()
+        except OSError:
+            return None
+        if payload.coordinate_image_sha256 != coordinate_image_sha256:
             return None
         return (
             (int(payload.image_size[0]), int(payload.image_size[1])),
@@ -581,7 +647,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             or not cached.layout_regions
         ):
             return cached
-        coordinates = [
+        coordinates: list[dict[str, object]] = [
             {
                 "label": region.label,
                 "bbox": list(region.bbox),
@@ -659,14 +725,24 @@ class PaddleOCREngine(WorkerBackedOCREngine):
 
         # 执行 OCR，超时时重启并重试一次
         try:
-            resp = await self._send_ocr_cmd(image_path, output_dir)
+            resp = await self._send_ocr_cmd(
+                image_path,
+                output_dir,
+                use_doc_unwarping=self._config.paddle_use_doc_unwarping,
+            )
         except RuntimeError as e:
             if "响应超时" in str(e):
                 logger.warning(
                     "OCR 超时，重启 worker 并重试: %s", image_path.name,
                 )
                 await self._restart_worker()
-                resp = await self._send_ocr_cmd(image_path, output_dir)
+                resp = await self._send_ocr_cmd(
+                    image_path,
+                    output_dir,
+                    use_doc_unwarping=(
+                        self._config.paddle_use_doc_unwarping
+                    ),
+                )
             else:
                 raise
 

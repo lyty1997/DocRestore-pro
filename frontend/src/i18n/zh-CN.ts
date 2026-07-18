@@ -87,6 +87,13 @@ export const zhCN = {
   "taskForm.engineError": "加载失败",
   "taskForm.engineDegraded":
     "已请求 PaddleOCR-VL 但将退回本地推理（paddle_server_python 未配置或路径无效），OCR 结果与 VL 模式不符，请检查配置",
+  "taskForm.docUnwarpingTitle": "曲面书页畸变矫正",
+  "taskForm.docUnwarpingDesc":
+    "仅用于手机或相机拍摄、书页明显弯曲的照片。屏幕拍摄、规范 PDF、扫描件和平整页面请保持关闭。",
+  "taskForm.docUnwarpingRisk":
+    "非线性矫正可能裁掉贴近页边的文字；若出现首字或页末缺失，请关闭后重试。",
+  "taskForm.docUnwarpingUnsupported":
+    "当前 OCR 档位不支持曲面矫正，请使用 GPU VL 或 cpu_structure。",
   "taskForm.gpuAuto": "自动选择（推荐）",
   "taskForm.gpuAutoWithHint": "自动（{hint}）",
   "taskForm.llmConfigExpanded": "▾ LLM 精修配置",
@@ -415,6 +422,8 @@ export const zhCN = {
 
   // ── API 业务错误（与后端 APIErrorCode 一一对应，code 小写后查 errors.api.<code>）──
   "errors.api.mode_conflict": "模式冲突：文档 / 代码 / PPT 三选一互斥",
+  "errors.api.ocr_option_unsupported":
+    "当前 OCR 配置不支持曲面书页畸变矫正，请使用 GPU VL 或 cpu_structure。",
   "errors.api.llm_api_base_rejected":
     "LLM 中转地址（api_base）被安全策略拒绝：必须是公网 http(s) 地址，" +
     "或在服务端白名单内（禁止私网 / 内网 / 链路本地地址）",

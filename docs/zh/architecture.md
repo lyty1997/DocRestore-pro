@@ -138,9 +138,22 @@ docrestore/
 - **统一子进程架构**：两个引擎均以 subprocess worker 运行在各自的 conda 环境中，通过 JSON Lines 协议通信，后端不直接依赖 torch/vllm
 - **EngineManager**：按需切换引擎，同一时刻只有一个引擎占用 GPU。前端选择引擎后，后端自动启动/关闭对应 worker 和 ppocr-server
 - OCR Router：统一工厂函数，根据模型标识符创建对应引擎
+- **文档去畸变策略**：PaddleOCR 的 UVDoc 是面向卷曲纸页的神经网络非线性重映射，不是屏幕照片的
+  通用透视校正。任务字段 `paddle_use_doc_unwarping` 默认 `false`；屏幕拍摄、平整纸页、扫描件和
+  PDF 渲染页保持关闭；明显卷曲书页先裁到单页正文，再由用户按首尾行/相邻页结果考虑显式开启。
+  构造 worker 与每次 `predict()` 都必须传同一布尔值，不依赖 Paddle/PaddleX 默认参数；文档方向分类
+  固定关闭。该值是 EngineManager worker 复用和 geometry cache 指纹的一部分，变化时必须重建
+  worker 并使旧几何缓存失效；仅切换该值时，VL 使用的模型、GPU 与 server 配置没有变化，必须保留
+  已就绪的 ppocr-server，避免无意义的 vLLM 冷启动。structure/VL 的初始化、运行态或几何握手失败
+  必须 fail-loud，禁止自动退为不产版面 bbox/插图的 basic 后伪装成功。客户端切换到非 Paddle
+  provider 时必须显式清除该 Paddle 专用值，不能继承服务端的 `true` 默认值。
 - **bbox 像素空间契约**：启用 UVDoc 的 OCR 管线必须把 `doc_preprocessor_res.output_img` 作为
   `PageOCR.geometry_image_path`；`image_size`、layout bbox、颜色采样、sidecar 和前端处理图都以该图为
-  唯一真相源。正文、坐标图和 manifest 是绑定 SHA-256/配置指纹的同一缓存单元，任一不一致即 fail-closed。
+  唯一真相源。正文、坐标图和 manifest 是绑定正文 SHA-256、坐标图 SHA-256 与配置指纹的同一缓存
+  单元，任一不一致即 fail-closed；PNG 格式和尺寸相同不能证明它属于当前页面。新一轮推理必须先隔离
+  旧正文与图片产物，只有本轮实际生成新的 Markdown 后才能提交 manifest，禁止给旧 `result.mmd` 重新签名。
+  清理前必须拒绝 OCR 目录自身的 symlink，并确认解析路径仍位于请求的 `output_dir` 内，不能沿目录链接
+  删除输出根之外的同名文件。
 
 ### 5.2 去重算法
 - 使用 `difflib.SequenceMatcher` 做模糊行匹配

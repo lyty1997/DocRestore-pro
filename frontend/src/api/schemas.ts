@@ -231,6 +231,16 @@ export const OcrStatusResponseSchema = z.object({
    * vl_no_server_python / vl_server_python_missing。旧后端缺字段时回退为 ""。
    */
   degraded_reason: z.string().default(""),
+  /** 当前 Paddle pipeline；旧后端缺字段时按未知处理，不误禁用 UI。 */
+  paddle_pipeline: z
+    .union([z.enum(["basic", "vl", "structure"]), z.literal("")])
+    .default(""),
+  /** 服务端文档任务默认 pipeline；与上一笔任务的当前 worker 状态分离。 */
+  default_paddle_pipeline: z
+    .union([z.enum(["basic", "vl", "structure"]), z.literal("")])
+    .default(""),
+  /** 当前引擎的曲面书页 UVDoc 配置；旧后端缺字段时按默认关闭。 */
+  paddle_use_doc_unwarping: z.boolean().default(false),
 });
 export type OcrStatusResponse = z.infer<typeof OcrStatusResponseSchema>;
 

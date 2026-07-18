@@ -96,7 +96,9 @@ interface CreateTaskBody {
   ocr?: {
     model?: string | undefined;
     gpu_id?: string | undefined;
-    paddle_pipeline?: "basic" | "vl" | undefined;
+    paddle_pipeline?: "basic" | "vl" | "structure" | undefined;
+    /** PaddleOCR 曲面书页 UVDoc 矫正；Paddle 任务显式传 true/false。 */
+    paddle_use_doc_unwarping?: boolean | undefined;
     /** 任务级排除的输入图（相对 image_dir，与 crop_boxes key 同空间） */
     exclude_images?: readonly string[] | undefined;
   } | undefined;
@@ -784,9 +786,17 @@ export async function getOcrStatus(): Promise<OcrStatusResponse> {
 export async function warmupOcrEngine(
   model: string,
   gpuId: string,
+  paddleUseDocUnwarping: boolean,
+  paddlePipeline: "basic" | "vl" | "structure" | "",
 ): Promise<OcrWarmupResponse> {
-  const body: { model: string; gpu_id?: string } = { model };
+  const body: {
+    model: string;
+    gpu_id?: string;
+    paddle_pipeline?: "basic" | "vl" | "structure";
+    paddle_use_doc_unwarping: boolean;
+  } = { model, paddle_use_doc_unwarping: paddleUseDocUnwarping };
   if (gpuId !== "") body.gpu_id = gpuId;
+  if (paddlePipeline !== "") body.paddle_pipeline = paddlePipeline;
   const response = await fetch(`${API_BASE}/ocr/warmup`, {
     method: "POST",
     headers: apiHeaders({ "Content-Type": "application/json" }),

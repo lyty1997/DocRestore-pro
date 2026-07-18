@@ -80,7 +80,8 @@ class OCRConfigRequest(BaseModel):
     model: str | None = None               # 如 "paddle-ocr/ppocr-v4" / "deepseek/ocr-2"
     gpu_id: str | None = None              # CUDA_VISIBLE_DEVICES
     exclude_images: list[str] | None = None  # 任务级排除的输入图（相对 image_dir）
-    paddle_pipeline: Literal["basic", "vl"] | None = None
+    paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
+    paddle_use_doc_unwarping: bool | None = None  # 默认 false；仅明显卷曲纸页开启
     paddle_ocr_timeout: int | None = None
 
 class CustomSensitiveWord(BaseModel):
@@ -265,6 +266,8 @@ class UploadCompleteResponse(BaseModel):
 class OCRWarmupRequest(BaseModel):
     model: str = "paddle-ocr/ppocr-v4"
     gpu_id: str | None = None   # 为 None 时后端 pick_best_gpu 自动选
+    paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
+    paddle_use_doc_unwarping: bool | None = None
 
 class OCRStatusResponse(BaseModel):
     current_model: str
@@ -272,6 +275,9 @@ class OCRStatusResponse(BaseModel):
     current_gpu_name: str = "" # 可读型号，便于前端显示
     is_ready: bool       # _engine.is_ready
     is_switching: bool   # _switch_lock.locked()
+    paddle_pipeline: str = ""          # 当前 worker 实际 pipeline
+    default_paddle_pipeline: str = ""  # 服务端文档任务默认 pipeline
+    paddle_use_doc_unwarping: bool = False
 
 class GPUInfoResponse(BaseModel):
     index: str
@@ -542,7 +548,7 @@ doc-2/images/...
 
 #### GET /api/v1/ocr/status — 查询当前 OCR 引擎状态
 
-- 返回 `OCRStatusResponse { current_model, current_gpu, current_gpu_name, is_ready, is_switching }`，字段直接来自 `EngineManager` 同名属性；`current_gpu_name` 供前端展示可读型号
+- 返回值包含 `current_model/current_gpu/current_gpu_name/is_ready/is_switching/paddle_pipeline/default_paddle_pipeline/paddle_use_doc_unwarping`；`paddle_pipeline` 是当前 worker 实际值，`default_paddle_pipeline` 是下一笔文档任务的服务端默认值，不能把上一笔代码任务留下的 basic 当成文档能力
 - `app.state.engine_manager` 未挂载时返回 500（注入引擎或未启动 lifespan 的测试场景）
 
 #### GET /api/v1/gpus — 枚举可用 GPU + 推荐索引
@@ -553,12 +559,15 @@ doc-2/images/...
 
 #### POST /api/v1/ocr/warmup — 触发引擎预热
 
-- 请求 `OCRWarmupRequest { model, gpu_id }`；`gpu_id` 省略或传 `null` 时路由调 `pick_best_gpu()` 落地为具体物理索引再传给 `ensure()`
+- 请求可带 `model/gpu_id/paddle_pipeline/paddle_use_doc_unwarping`；`gpu_id` 省略或传 `null` 时路由调 `pick_best_gpu()` 落地为具体物理索引再传给 `ensure()`
 - 响应 `{ status, message }`：
-  - `ready`：当前引擎已就绪且 model/gpu_id 都匹配，立即返回
+  - `ready`：当前引擎已就绪且 model/gpu_id/pipeline/UVDoc 都匹配，立即返回
   - `switching`：`EngineManager._switch_lock` 被持有（其它请求触发的切换正在进行中）
-  - `accepted`：用 `manager.pipeline.config.ocr.model_copy(update={...})` 合成完整 `OCRConfig`，`asyncio.create_task` 后台调用 `engine_manager.ensure(config)`，立即返回
+  - `accepted`：用 `manager.pipeline.config.ocr.model_copy(update={...})` 合成完整 `OCRConfig`，再由 `TaskManager.spawn_background` 受管地调用 `engine_manager.ensure(config)`，立即返回；shutdown 会 cancel + gather
 - 后台预热失败仅 `logger.warning`，不会写回 API 响应；前端通过轮询 `/ocr/status` 自行判断终态
+- warmup 的 `paddle_use_doc_unwarping=true` 只接受 PaddleOCR `vl/structure`，DeepSeek / `basic` 返回
+  `400 OCR_OPTION_UNSUPPORTED`；warmup 请求不含任务模式。创建任务时，代码模式和 PPT 模式也会返回同一
+  结构化错误。内部直接调用 OCR 工厂或 Pipeline 时则抛 `ValueError`，同样不会静默忽略
 
 ## 4. 依赖的接口
 
