@@ -78,6 +78,81 @@ def _install_fake_paddlex(
     monkeypatch.setitem(sys.modules, "paddlex.inference", fake_inference)
 
 
+def test_extract_quality_evidence_projects_structure_line_fields() -> None:
+    """候选择优证据保留逐行数组，忽略 layout 等无关大字段。"""
+    module = _load_worker_module()
+    result: dict[str, object] = {
+        "res": {
+            "width": 1200,
+            "height": 1600,
+            "overall_ocr_res": {
+                "rec_boxes": [[10, 20, 110, 50]],
+                "rec_polys": [[[10, 20], [110, 20], [110, 50], [10, 50]]],
+                "rec_texts": ["正文"],
+                "rec_scores": [0.97],
+                "dt_polys": [["不应复制"]],
+            },
+            "layout_det_res": {"large": "不应复制"},
+        },
+    }
+
+    evidence = module._extract_quality_evidence(result)
+
+    assert evidence == {
+        "width": 1200,
+        "height": 1600,
+        "overall_ocr_res": {
+            "rec_boxes": [[10, 20, 110, 50]],
+            "rec_polys": [[[10, 20], [110, 20], [110, 50], [10, 50]]],
+            "rec_texts": ["正文"],
+            "rec_scores": [0.97],
+        },
+    }
+
+
+def test_extract_quality_evidence_does_not_hide_malformed_arrays() -> None:
+    """数组存在但错位时原样交给严格选择器，不能静默删坏行。"""
+    module = _load_worker_module()
+    malformed: dict[str, object] = {
+        "width": 100,
+        "height": 200,
+        "overall_ocr_res": {
+            "rec_boxes": [[0, 0, 10, 10]],
+            "rec_polys": [],
+            "rec_texts": ["正文"],
+            "rec_scores": [float("nan")],
+        },
+    }
+
+    evidence = module._extract_quality_evidence(malformed)
+
+    assert isinstance(evidence, dict)
+    overall = evidence["overall_ocr_res"]
+    assert isinstance(overall, dict)
+    assert overall["rec_polys"] == []
+    scores = overall["rec_scores"]
+    assert isinstance(scores, list)
+    assert len(scores) == 1
+    assert np.isnan(scores[0])
+
+
+def test_extract_quality_evidence_marks_missing_required_field_unavailable() -> None:
+    """缺字段不能伪造成空证据。"""
+    module = _load_worker_module()
+
+    evidence = module._extract_quality_evidence({
+        "width": 100,
+        "height": 200,
+        "overall_ocr_res": {
+            "rec_boxes": [],
+            "rec_polys": [],
+            "rec_texts": [],
+        },
+    })
+
+    assert evidence is None
+
+
 def test_basic_initialize_passes_cpu_device(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -560,6 +635,16 @@ def test_layout_pipeline_persists_uvdoc_coordinate_artifacts(
         def json(self) -> dict[str, object]:
             return {
                 "res": {
+                    "width": 11,
+                    "height": 7,
+                    "overall_ocr_res": {
+                        "rec_boxes": [[1, 1, 9, 3]],
+                        "rec_polys": [
+                            [[1, 1], [9, 1], [9, 3], [1, 3]],
+                        ],
+                        "rec_texts": ["坐标真相源"],
+                        "rec_scores": [0.98],
+                    },
                     "parsing_res_list": [{
                         "block_label": "text",
                         "block_bbox": [1, 2, 9, 6],
@@ -577,6 +662,8 @@ def test_layout_pipeline_persists_uvdoc_coordinate_artifacts(
     predict_args: dict[str, object] = {}
 
     class FakePipeline:
+        result_count = 1
+
         def predict(
             self,
             image_path: str,
@@ -584,13 +671,17 @@ def test_layout_pipeline_persists_uvdoc_coordinate_artifacts(
         ) -> list[FakeResult]:
             del image_path
             predict_args.update(kwargs)
-            return [FakeResult({
-                "doc_preprocessor_res": {
-                    "output_img": coordinate_image,
-                },
-            })]
+            return [
+                FakeResult({
+                    "doc_preprocessor_res": {
+                        "output_img": coordinate_image,
+                    },
+                })
+                for _ in range(self.result_count)
+            ]
 
-    worker._pipeline = FakePipeline()
+    fake_pipeline = FakePipeline()
+    worker._pipeline = fake_pipeline
     monkeypatch.setattr(worker, "_get_image_size", lambda path: (99, 88))
     image_path = tmp_path / "page.jpg"
     image_path.write_bytes(b"fake")
@@ -608,6 +699,8 @@ def test_layout_pipeline_persists_uvdoc_coordinate_artifacts(
     assert response["image_size"] == [11, 7]
     assert response["coordinates"] == [coordinate]
     assert response["coordinate_image_path"] == str(saved_image.resolve())
+    assert "quality_evidence" not in response
+    assert "quality_evidence_error" not in response
     assert predict_args == {
         "use_doc_orientation_classify": False,
         "use_doc_unwarping": False,
@@ -632,6 +725,38 @@ def test_layout_pipeline_persists_uvdoc_coordinate_artifacts(
     restored = cv2.imread(str(saved_image), cv2.IMREAD_UNCHANGED)
     assert restored is not None
     assert np.array_equal(restored, coordinate_image)
+
+    evidence_response: dict[str, Any] = worker.handle_ocr(
+        str(image_path),
+        str(tmp_path),
+        use_doc_unwarping=False,
+        include_quality_evidence=True,
+    )
+    assert evidence_response["ok"] is True
+    assert evidence_response["quality_evidence"] == {
+        "width": 11,
+        "height": 7,
+        "overall_ocr_res": {
+            "rec_boxes": [[1, 1, 9, 3]],
+            "rec_polys": [[[1, 1], [9, 1], [9, 3], [1, 3]]],
+            "rec_texts": ["坐标真相源"],
+            "rec_scores": [0.98],
+        },
+    }
+    assert evidence_response["quality_evidence_error"] == ""
+
+    fake_pipeline.result_count = 2
+    multi_result_response: dict[str, Any] = worker.handle_ocr(
+        str(image_path),
+        str(tmp_path),
+        use_doc_unwarping=False,
+        include_quality_evidence=True,
+    )
+    assert multi_result_response["ok"] is True
+    assert multi_result_response["quality_evidence"] == {}
+    assert multi_result_response["quality_evidence_error"] == (
+        "单张 OCR 输入未恰好返回一份逐行质量证据"
+    )
 
 
 @pytest.mark.parametrize("pipeline_kind", ["structure", "vl"])

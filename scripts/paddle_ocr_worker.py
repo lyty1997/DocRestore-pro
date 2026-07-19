@@ -112,6 +112,36 @@ def _runtime_ocr_versions() -> dict[str, str]:
     return versions
 
 
+def _extract_quality_evidence(
+    json_data: dict[str, object],
+) -> dict[str, object] | None:
+    """提取 UVDoc 候选择优所需的 structure/VL 逐行证据。
+
+    Paddle 把页面尺寸放在结果顶层，把文字框、多边形、正文和识别置信度
+    放在 ``overall_ocr_res``。这里只做字段投影，不吞掉数组错位或非法数值；
+    主进程选择器会用 Pydantic 严格校验，证据缺字段时则明确返回不可用。
+    """
+    payload = json_data.get("res", json_data)
+    if not isinstance(payload, dict):
+        return None
+    width = payload.get("width")
+    height = payload.get("height")
+    overall = payload.get("overall_ocr_res")
+    if width is None or height is None or not isinstance(overall, dict):
+        return None
+    required = ("rec_boxes", "rec_polys", "rec_texts", "rec_scores")
+    if any(key not in overall for key in required):
+        return None
+    return {
+        "width": width,
+        "height": height,
+        "overall_ocr_res": {
+            key: overall[key]
+            for key in required
+        },
+    }
+
+
 def _finalize_geometry_cache_fingerprint(
     config_fingerprint: str,
     runtime_versions: dict[str, str],
@@ -398,6 +428,7 @@ class Worker:
         output_dir: str,
         min_image_size: int = 0,
         use_doc_unwarping: bool | None = None,
+        include_quality_evidence: bool = False,
     ) -> dict[str, object]:
         """对单张图片执行 OCR。
 
@@ -412,6 +443,8 @@ class Worker:
             use_doc_unwarping: structure/VL 单次请求的 UVDoc 开关。
                 仅用于已处于 UVDoc 坐标空间的裁剪图二次 OCR，
                 避免重复非线性去畸变。
+            include_quality_evidence: 是否返回离线 A/B 所需逐行证据。
+                默认关闭，避免正常任务承担额外序列化与 IPC 开销。
         """
         if self._pipeline is None:
             return {"ok": False, "error": "引擎未初始化"}
@@ -463,6 +496,9 @@ class Worker:
             coordinate_image_size: tuple[int, int] | None = None
             geometry_result: object | None = None
             geometry_coordinates: list[dict[str, object]] = []
+            quality_evidence: dict[str, object] | None = None
+            quality_result_count = 0
+            quality_evidence_error = "Paddle 结果缺少逐行质量证据"
 
             for res in output:
                 if pipeline_kind == "basic":
@@ -473,15 +509,21 @@ class Worker:
                     continue
 
                 # vl 分支：写 markdown + 提取 layout 块级 coords（保留旧路径）
+                quality_result_count += 1
                 res.save_to_markdown(save_path=str(ocr_dir))
                 candidate_coordinates: list[dict[str, object]] = []
                 coordinates_extracted = False
+                json_data: dict[str, object] | None = None
                 if hasattr(res, "json"):
                     try:
-                        json_data = res.json
-                        if "res" in json_data:
+                        raw_json_data = res.json
+                        if not isinstance(raw_json_data, dict):
+                            raise TypeError("Paddle JSON 结果不是对象")
+                        json_data = raw_json_data
+                        nested_result = json_data.get("res")
+                        if isinstance(nested_result, dict):
                             candidate_coordinates = self._extract_coordinates(
-                                json_data["res"]
+                                nested_result,
                             )
                         else:
                             candidate_coordinates = self._extract_coordinates(
@@ -490,6 +532,11 @@ class Worker:
                         coordinates_extracted = True
                     except Exception as e:
                         print(f"坐标提取失败: {e}", file=sys.stderr)
+                if include_quality_evidence and json_data is not None:
+                    extracted_evidence = _extract_quality_evidence(json_data)
+                    if extracted_evidence is not None:
+                        quality_evidence = extracted_evidence
+                        quality_evidence_error = ""
 
                 # result.mmd 尚未完成，此处只保留引用；geometry manifest 必须在
                 # 最终 Markdown 落盘后最后提交，避免进程中断留下“新 bbox + 旧正文”。
@@ -575,6 +622,16 @@ class Worker:
                     if coordinate_image_path is not None
                     else ""
                 )
+                if include_quality_evidence:
+                    if quality_result_count != 1:
+                        # 单张输入必须恰好返回一个结果；否则逐行证据与最终
+                        # 合并 Markdown 无法建立一一对应关系。
+                        quality_evidence = None
+                        quality_evidence_error = (
+                            "单张 OCR 输入未恰好返回一份逐行质量证据"
+                        )
+                    response["quality_evidence"] = quality_evidence or {}
+                    response["quality_evidence_error"] = quality_evidence_error
             return response
         except Exception as exc:
             # 失败响应不得留下可被主进程误判为缓存命中的半成品。
@@ -1244,12 +1301,20 @@ def main() -> None:
             use_doc_unwarping = (
                 unwarping_raw if isinstance(unwarping_raw, bool) else None
             )
+            include_quality_evidence_raw = request.get(
+                "include_quality_evidence", False,
+            )
             _send(
                 worker.handle_ocr(
                     str(request.get("image_path", "")),
                     str(request.get("output_dir", "")),
                     min_image_size=min_img,
                     use_doc_unwarping=use_doc_unwarping,
+                    include_quality_evidence=(
+                        include_quality_evidence_raw
+                        if isinstance(include_quality_evidence_raw, bool)
+                        else False
+                    ),
                 ),
                 seq=seq,
             )
