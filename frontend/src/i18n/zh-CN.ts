@@ -89,9 +89,7 @@ export const zhCN = {
     "已请求 PaddleOCR-VL 但将退回本地推理（paddle_server_python 未配置或路径无效），OCR 结果与 VL 模式不符，请检查配置",
   "taskForm.docUnwarpingTitle": "曲面书页畸变矫正",
   "taskForm.docUnwarpingDesc":
-    "仅用于手机或相机拍摄、书页明显弯曲的照片。屏幕拍摄、规范 PDF、扫描件和平整页面请保持关闭。",
-  "taskForm.docUnwarpingRisk":
-    "非线性矫正可能裁掉贴近页边的文字；若出现首字或页末缺失，请关闭后重试。",
+    "仅卷曲书页开启；屏幕/PDF/扫描/平整页请关闭，页边缺字时关闭重试。",
   "taskForm.docUnwarpingUnsupported":
     "当前 OCR 档位不支持曲面矫正，请使用 GPU VL 或 cpu_structure。",
   "taskForm.gpuAuto": "自动选择（推荐）",

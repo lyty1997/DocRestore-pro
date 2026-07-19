@@ -128,13 +128,34 @@ describe("TaskForm", () => {
       </LanguageProvider>,
     );
 
-    expect(screen.getByText("曲面书页畸变矫正")).not.toBeNull();
+    const unwarpingTitle = screen.getByText("曲面书页畸变矫正");
+    const unwarpingDesc = screen.getByText(
+      "仅卷曲书页开启；屏幕/PDF/扫描/平整页请关闭，页边缺字时关闭重试。",
+    );
+    const unwarpingOption = unwarpingTitle.closest(
+      ".source-unwarping-option",
+    );
+    expect(unwarpingOption).not.toBeNull();
+    expect(unwarpingOption?.contains(unwarpingDesc)).toBe(true);
+    expect(unwarpingOption?.querySelector(".toggle-slider")).not.toBeNull();
+    const sourceLabel = screen.getByText("图片来源");
+    const sourceGroup = sourceLabel.closest(".form-group");
+    expect(sourceGroup).not.toBeNull();
     expect(
-      screen.getByText(
-        "仅用于手机或相机拍摄、书页明显弯曲的照片。屏幕拍摄、规范 PDF、扫描件和平整页面请保持关闭。",
+      sourceGroup?.querySelector("#paddle-doc-unwarping-toggle"),
+    ).toBe(getDocUnwarpingToggle());
+    expect(
+      document.querySelector(
+        ".ocr-engine-section #paddle-doc-unwarping-toggle",
       ),
-    ).not.toBeNull();
+    ).toBeNull();
     expect(getDocUnwarpingToggle().checked).toBe(false);
+    expect(getDocUnwarpingToggle().getAttribute("aria-labelledby")).toBe(
+      "paddle-doc-unwarping-title",
+    );
+    expect(getDocUnwarpingToggle().getAttribute("aria-describedby")).toBe(
+      "paddle-doc-unwarping-desc",
+    );
 
     await user.click(screen.getByRole("button", { name: "mock source" }));
     await user.click(screen.getByRole("button", { name: "开始处理" }));

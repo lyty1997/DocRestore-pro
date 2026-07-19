@@ -834,7 +834,60 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
       {/* 统一来源选择：本地上传 / 服务器浏览 */}
       <div className="form-group">
-        <label>{t("taskForm.sourceLabel")}</label>
+        <div className="source-heading-row">
+          <span className="source-heading-label">
+            {t("taskForm.sourceLabel")}
+          </span>
+          {mode === "doc" && paddleSelected && (
+            <div className="source-unwarping-option">
+              <div className="source-unwarping-title-row">
+                <span
+                  id="paddle-doc-unwarping-title"
+                  className="source-unwarping-title"
+                >
+                  {t("taskForm.docUnwarpingTitle")}
+                </span>
+                <label
+                  className="toggle-switch"
+                  htmlFor="paddle-doc-unwarping-toggle"
+                >
+                  <input
+                    id="paddle-doc-unwarping-toggle"
+                    type="checkbox"
+                    checked={paddleUseDocUnwarping}
+                    aria-labelledby="paddle-doc-unwarping-title"
+                    aria-describedby="paddle-doc-unwarping-desc"
+                    onChange={(event) => {
+                      stopWarmupPolling();
+                      setPaddleUseDocUnwarping(event.target.checked);
+                      setEngineStatus("idle");
+                    }}
+                    disabled={disabled || docUnwarpingUnsupported}
+                  />
+                  <span className="toggle-slider" />
+                  <span className="toggle-label">
+                    {paddleUseDocUnwarping
+                      ? t("common.enabled")
+                      : t("common.disabled")}
+                  </span>
+                </label>
+              </div>
+              <p
+                id="paddle-doc-unwarping-desc"
+                className={
+                  docUnwarpingUnsupported
+                    ? "source-unwarping-desc source-unwarping-desc--unsupported"
+                    : "source-unwarping-desc"
+                }
+                role={docUnwarpingUnsupported ? "status" : undefined}
+              >
+                {docUnwarpingUnsupported
+                  ? t("taskForm.docUnwarpingUnsupported")
+                  : t("taskForm.docUnwarpingDesc")}
+              </p>
+            </div>
+          )}
+        </div>
         <SourcePicker
           onComplete={handleSourceComplete}
           disabled={disabled}
@@ -981,51 +1034,6 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
           <p className="ocr-engine-degraded" role="alert">
             ⚠ {t("taskForm.engineDegraded")}
           </p>
-        )}
-        {mode === "doc" && paddleSelected && (
-          <div className="ocr-unwarping-option">
-            <div className="pii-header">
-              <span className="pii-title">
-                {t("taskForm.docUnwarpingTitle")}
-              </span>
-              <label
-                className="toggle-switch"
-                htmlFor="paddle-doc-unwarping-toggle"
-              >
-                <input
-                  id="paddle-doc-unwarping-toggle"
-                  type="checkbox"
-                  checked={paddleUseDocUnwarping}
-                  aria-describedby={
-                    "paddle-doc-unwarping-desc paddle-doc-unwarping-risk"
-                  }
-                  onChange={(event) => {
-                    stopWarmupPolling();
-                    setPaddleUseDocUnwarping(event.target.checked);
-                    setEngineStatus("idle");
-                  }}
-                  disabled={disabled || docUnwarpingUnsupported}
-                />
-                <span className="toggle-slider" />
-                <span className="toggle-label">
-                  {paddleUseDocUnwarping
-                    ? t("common.enabled")
-                    : t("common.disabled")}
-                </span>
-              </label>
-            </div>
-            <p id="paddle-doc-unwarping-desc" className="pii-desc">
-              {t("taskForm.docUnwarpingDesc")}
-            </p>
-            <p id="paddle-doc-unwarping-risk" className="pii-risk-note">
-              {t("taskForm.docUnwarpingRisk")}
-            </p>
-            {docUnwarpingUnsupported && (
-              <p className="ocr-engine-degraded" role="status">
-                {t("taskForm.docUnwarpingUnsupported")}
-              </p>
-            )}
-          </div>
         )}
       </div>
 

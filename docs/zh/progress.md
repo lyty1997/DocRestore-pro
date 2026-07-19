@@ -1,5 +1,30 @@
 # 开发进度
 
+## 2026-07-19 16:21 CST · 曲面矫正入口与全站滑块视觉调整
+
+将任务表单原先位于 OCR 区域、单独占栏的“曲面书页畸变矫正”移到“图片来源”标题右侧，并使用与正文
+裁剪、LLM 精修、脱敏功能一致的 checkbox 滑块。适用范围与缺字恢复说明嵌入同一个右侧纵向块，直接位于
+曲面矫正标题下方，不再从“图片来源”左侧单独起行，也不恢复独立分隔栏或告警框。不支持 UVDoc 的 OCR
+档位仍会禁用滑块，并在同一说明位置解释可用档位；简体中文、繁体中文和英文短文案同步。
+
+全站四处 `.toggle-slider` 改用独立主题色变量，不再复用浅色主题的暗黄主色。深色保留清晰的亮蓝开启态
+和蓝灰关闭态；浅色经实图二次调整为低饱和青墨蓝开启态和暖石灰关闭态，既呼应 Logo 青蓝，又融入米白
+纸张与棕金主色。滑块圆点统一为近白色，并分别提供 hover、focus、disabled 与主题化轨道描边。原先
+`display:none` 的 checkbox 改为 1px visually-hidden，补上可见焦点环；同时提高 toggle label 选择器
+优先级，确保统一的 inline-flex 间距实际生效。
+
+本次只调整入口布局与展示密度，文档模式 + PaddleOCR 的显示条件、默认关闭、切换后重置预热状态、
+预热参数和任务提交字段均未改变，也没有接入自动判断。相比保留独立配置栏会继续挤占主流程空间，
+改全局主色又会无关影响按钮、标签页和进度条，因此局部修改 TaskForm 并增加 switch 专用颜色变量属于
+刚刚好。
+
+验证：TaskForm 定向 Vitest `8 passed`；前端全量 Vitest 40 个文件 `326 passed`；TypeScript typecheck、
+ESLint 和 `git diff --check` 通过（ESLint 仅保留 `MarkdownWysiwygEditor.tsx` 2 条既有 Fast Refresh
+warning）。按 UI 规范启动 Vite，生成并实看深色桌面 `screenshots/current.png`（1440×1800）、浅色
+桌面 `screenshots/current-light.png`（1440×1800）和窄屏 `screenshots/current-narrow.png`
+（768×1000）：说明紧贴曲面矫正标题，开/关颜色清晰且不再呈暗黄，来源选择器无重叠，OCR 区不再出现
+独立曲面矫正栏。
+
 ## 2026-07-19 05:51 CST · UVDoc 无感自动选择离线实测：有效但暂不接生产
 
 按“不给用户增加负担”的方向实现了独立 UVDoc off/on 评估器：复用 production CPU structure A6 与

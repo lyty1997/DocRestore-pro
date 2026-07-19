@@ -97,9 +97,7 @@ export const en: Record<TranslationKey, string> = {
     "PaddleOCR-VL was requested but will fall back to local inference (paddle_server_python unset or invalid); OCR results won't match VL mode — please check the config",
   "taskForm.docUnwarpingTitle": "Curved-page correction",
   "taskForm.docUnwarpingDesc":
-    "Use only for camera photos with visibly curved book pages. Keep it off for photographed screens, standard PDFs, scans, and flat pages.",
-  "taskForm.docUnwarpingRisk":
-    "Nonlinear correction may crop text near page edges. Turn it off and retry if leading characters or bottom lines go missing.",
+    "For curved book pages only; keep off for screens, PDFs, scans, and flat pages, and retry off if edge text is lost.",
   "taskForm.docUnwarpingUnsupported":
     "The current OCR profile does not support curved-page correction. Use GPU VL or cpu_structure.",
   "taskForm.gpuAuto": "Auto (recommended)",

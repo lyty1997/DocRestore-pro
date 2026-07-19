@@ -93,9 +93,7 @@ export const zhTW: Record<TranslationKey, string> = {
     "已請求 PaddleOCR-VL 但將退回本地推理（paddle_server_python 未設定或路徑無效），OCR 結果與 VL 模式不符，請檢查設定",
   "taskForm.docUnwarpingTitle": "曲面書頁畸變校正",
   "taskForm.docUnwarpingDesc":
-    "僅用於手機或相機拍攝、書頁明顯彎曲的照片。螢幕拍攝、規範 PDF、掃描檔和平整頁面請保持關閉。",
-  "taskForm.docUnwarpingRisk":
-    "非線性校正可能裁掉貼近頁邊的文字；若出現首字或頁末缺失，請關閉後重試。",
+    "僅彎曲書頁開啟；螢幕/PDF/掃描/平整頁請關閉，頁邊缺字時關閉重試。",
   "taskForm.docUnwarpingUnsupported":
     "目前 OCR 檔位不支援曲面校正，請使用 GPU VL 或 cpu_structure。",
   "taskForm.gpuAuto": "自動選擇（推薦）",
