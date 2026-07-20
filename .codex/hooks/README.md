@@ -1,6 +1,9 @@
 # Codex 检查替代说明
 
-Claude Code 的 `PreToolUse` / `PostToolUse` hook 不能按原事件机制直接迁移到 Codex。本目录记录等价约束和手动检查命令；实际编码时按 `AGENTS.md` 执行。
+Claude Code 的 `PreToolUse` / `PostToolUse` hook 不能按原事件机制直接迁移到 Codex。本目录只记录等价的
+检查入口；实际规则按 [`AGENTS.md`](../../AGENTS.md) →
+[`codex-rules/global-AGENTS.md`](../../codex-rules/global-AGENTS.md) →
+[`codex-rules/topics.md`](../../codex-rules/topics.md) 加载。
 
 ## 统一入口
 
@@ -10,7 +13,7 @@ Claude Code 的 `PreToolUse` / `PostToolUse` hook 不能按原事件机制直接
 bash scripts/check_quality.sh
 ```
 
-Git 提交门禁：
+Git 提交前全量复查：
 
 ```bash
 pre-commit run --all-files
@@ -20,33 +23,9 @@ pre-commit run --all-files
 
 ```bash
 pre-commit install
+pre-commit install --hook-type commit-msg
 ```
 
-## 编辑前约束
-
-- 使用 `apply_patch` 编辑文件。
-- 替换文本前必须从文件中读取原文，避免中文标点、空格或不可见字符不匹配。
-- 禁止连续两次用完全相同参数重试失败工具调用；失败后先分析原因，再换参数或换方法。
-
-## Python 检查
-
-```bash
-mypy --strict path/to/file.py
-ruff check path/to/file.py
-typos path/to/file.py
-pytest --tb=short
-```
-
-## TypeScript / JavaScript 检查
-
-```bash
-npx tsc --noEmit
-npx eslint path/to/file.ts
-typos path/to/file.ts
-```
-
-## 必须修复的情况
-
-- `mypy`、`ruff`、`tsc`、`eslint`、`typos` 失败。
-- 检查工具缺失但该检查对当前改动是必需的。
-- 检查超时且无法证明改动安全。
+`pre-commit run --all-files` 不会替代 `commit-msg` 阶段。提交、push 与 CI 验收细则见
+[`codex-rules/rules/git-workflow.md`](../../codex-rules/rules/git-workflow.md)；按语言和文档类型选择的
+检查见 [`codex-rules/rules/quality-gates.md`](../../codex-rules/rules/quality-gates.md)。

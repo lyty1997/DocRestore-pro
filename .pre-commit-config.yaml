@@ -24,7 +24,7 @@ repos:
         # 其他机器 executable not found，逼开发者 --no-verify 绕过整套门禁。
         entry: typos
         language: system
-        files: ^(backend|tests|scripts|frontend|docs)/.*|^(AGENTS\.md|README\.md|README\.en\.md|pyproject\.toml)$
+        files: ^(backend|tests|scripts|frontend|docs|codex-rules)/.*|^(\.codex/hooks/README\.md|AGENTS\.md|CLAUDE\.md|README\.md|README\.en\.md|pyproject\.toml)$
         pass_filenames: true
 
       - id: frontend-tsc
@@ -64,5 +64,5 @@ repos:
         name: docs links and index
         entry: python3 scripts/check_docs_links.py
         language: system
-        files: ^docs/.*\.md$
+        files: ^(docs|codex-rules)/.*\.md$|^(\.codex/hooks/README\.md|AGENTS\.md|CLAUDE\.md|README\.md|README\.en\.md)$
         pass_filenames: false
