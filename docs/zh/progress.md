@@ -1,5 +1,51 @@
 # 开发进度
 
+## 2026-07-19 23:36 CST · doc-unwarping 评估器修复 + 裁剪面板手动按钮位置
+
+对 `dev` 分支未合并改动跑 xhigh 代码评审（workflow-backed），确认并修复两处正确性 bug：
+`scripts/evaluate_doc_unwarping.py` 坐标图软降级被当致命错误（`_candidate_paths` 见空坐标路径
+硬抛）、以及 `main()` 逐页循环无隔离导致单页失败丢整轮聚合。前者改为软降级返回 `None` + `[degrade]`
+留痕、`CandidateRun.coordinate_image` 可空；后者加逐页 `try/except` + `PageFailure`/`failed_pages`
+汇总 + 报告“失败页”表，聚合结果始终写盘。新增 4 项脚本用例覆盖（pytest 通过）。
+
+同轮确认的清理（行为不变，已核实指标不变）：删 `_MetricGains` 三个死字段、基线锚点只算一次线程
+传递、`_prepare_candidate_input` 复用 `rgb` 省一份全分辨率拷贝、`_sha256_file` 改用
+`hashlib.file_digest`。评审报告 #3（非四边形 polygon 倾斜）与 #4（曲面矫正风险提示删除）按用户决定不动。
+
+前端：开启正文裁剪后未检测到正文框（`box=null`）的图没有自动框选，把手动裁剪按钮从下方 stage 提示
+上移到顶部导航行、紧邻“删除此图”（`CropPanel.tsx`，复用既有 `addManualBox` 与 `crop.addBox` 文案，
+无新 key/CSS）；新增 `CropPanel.test.tsx` 三项用例 + `tests/setup.ts` 补 `scrollIntoView` 桩，前端
+全量 329 用例通过。
+
+**遗留**：`tests/ocr/test_deepseek_engine.py` 3 项因本机未配置 DeepSeek-OCR-2 python 路径失败（环境
+缺配置，与本次改动无关）。工作区另有用户进行中的 `codex-rules/` 规则重组未提交，本次未触碰。
+
+## 2026-07-19 22:09 CST · 分层固化项目规则与 Git 工作流
+
+参考项目的“根入口 + 加载索引 + 专项规则”结构，在仓库新增 `codex-rules/`：
+`global-AGENTS.md` 规定加载顺序和优先级，`topics.md` 按任务路由，`rules/` 分别承载 Codex 工作流、
+质量门禁、Python / 资源安全、TypeScript / UI、Markdown / PlantUML、测试数据和 Git 工作流。
+`AGENTS.md` 现只保留项目边界、事实源和入口，`CLAUDE.md` 与 `.codex/hooks/README.md` 改为兼容导航，
+避免三处复制同一规范。
+
+用户提供的 Git 规范完整落在 `codex-rules/rules/git-workflow.md`，包括工作区保护、默认 `codex/` 分支、
+显式 commit / push 授权、提交正文、敏感边界、`git commit -F` 和 CI 的 `completed + success` 验收闭环。
+既有 `docs/zh/known-issues.md` 继续作为唯一问题台账，未复制第二份。
+
+为使新规则参与日常质量门禁，`typos`、密钥扫描和 Markdown 链接 pre-commit 触发范围，以及完整质量门禁的
+拼写扫描范围均覆盖 `codex-rules/` 与全部规则入口（`AGENTS.md`、`CLAUDE.md`、hook 说明）。未改动
+`commit-msg` 的主题校验逻辑或 CI workflow；正文要求和 CI 观察仍由 Git 专项规则约束。工程判断：按现有
+职责拆为七份专项规则，既避免 `AGENTS.md` 继续膨胀，也不照搬参考项目的交易专用规则，属于刚刚好。遗留：无。
+
+验证：`git diff --check`、`pre-commit validate-config`、`bash -n scripts/check_quality.sh`、
+`python3 -m py_compile scripts/check_secrets.py`、规则链接检查和密钥扫描均通过；本次文件的
+`pre-commit run --files ...` 中 mypy、ruff、typos、密钥扫描和文档链接检查均通过。完整
+`bash scripts/check_quality.sh` 的 mypy、ruff、typos、前端 typecheck / lint / Vitest（40 文件、326 项）、
+密钥和链接检查通过，但裸 `pytest` 从工作区外的旧路径
+`/home/lyty/work/personal_projects/test/DocRestore/backend` 导入 `docrestore`，收集阶段报 14 个既有 ImportError。
+全量 `pre-commit run --all-files` 另受既有 OCR 模块 3 个 mypy 错误及把现有 PNG 作为文本扫描的 typos 误报
+阻断；两者均不由本次规则改动引入。
+
 ## 2026-07-19 16:21 CST · 曲面矫正入口与全站滑块视觉调整
 
 将任务表单原先位于 OCR 区域、单独占栏的“曲面书页畸变矫正”移到“图片来源”标题右侧，并使用与正文

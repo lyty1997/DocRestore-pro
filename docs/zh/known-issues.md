@@ -16,6 +16,37 @@ limitations under the License.
 
 # 已知问题
 
+## UVDoc 离线评估器：坐标图软降级被当致命错误 + 单页失败丢整轮聚合（2026-07-19，已修复）
+
+**现象**（xhigh 代码评审发现，`scripts/evaluate_doc_unwarping.py`）：
+- **坐标图软降级被硬失败**：worker 无法提交与正文绑定的坐标真相图时会软降级——仍返回
+  `ok=True`、正文与逐行质量证据完整，只是 `coordinate_image_path=""`、`coordinates=[]`
+  （worker `handle_ocr` 的 `geometry is None` 分支）。但评估器 `_candidate_paths` 见空坐标
+  路径即抛 `RuntimeError("worker 未返回可信坐标图")`，把一个“降级但成功”的页面当成致命错误。
+- **单页失败丢整轮聚合**：`main()` 逐页循环无 try/except，且 `summary.json`/`report.md` 只在
+  循环后写。任一页抛错（坏图、软降级、content_crop 失败等）都会中断整轮，已处理页的聚合结果
+  连同后续页一起丢失，只剩各页 `decision.json`。两个 bug 会叠加——软降级正是中断触发源之一。
+
+**根因**：坐标图只是审计用可视化，不参与择优决策（决策只吃 `quality_evidence`），却被当成候选
+必需产物做硬校验；批处理评测缺少“单页隔离 + 部分成功仍出聚合”的容错。
+
+**处理**：
+- `_candidate_paths` 返回类型改为 `tuple[Path, Path, Path | None]`：OCR 目录/正文缺失仍抛错，
+  坐标图为空则视为软降级返回 `None`；`_run_candidate` 打印 `[degrade]` 告警留痕，
+  `CandidateRun.coordinate_image` 改为 `Path | None`。降级在 stderr 与 `summary.json`（坐标图为
+  null）双处可见，不静默吞。
+- `main()` 逐页循环包 `try/except Exception`（`scripts/**` 已忽略 BLE001；批处理隔离且失败透到
+  stderr + summary + report，非静默吞异常；`KeyboardInterrupt` 不属 `Exception`，Ctrl+C 仍生效）：
+  失败页记入新增 `PageFailure`，计入 `EvaluationSummary.failed_pages/failed_page_count`，报告新增
+  “失败页”表格；聚合结果无论有无失败页都写盘。
+- 证据：`tests/scripts/test_evaluate_doc_unwarping.py` 新增软降级返回 `None`、缺 OCR 目录仍抛错、
+  `main()` 单页失败隔离后仍写出 summary/report 并透出失败页等用例，`pytest` 通过。
+
+**同轮评审确认的清理（行为不变）**：`_MetricGains` 删除只写不读且命名误导的
+`high_confidence_ratio/tilt_ratio/edge_ratio` 三个死字段；`select_doc_unwarping_candidate` 把基线
+锚点文本/trigram 由每对 A/B 重复算 3 次收敛为算一次并按参数线程传递；`_prepare_candidate_input`
+直接粘贴已解码的 `rgb` 省掉一份全分辨率拷贝；`_sha256_file` 改用 `hashlib.file_digest`。
+
 ## #40 CPU 书页 OCR：检测召回、UVDoc 截边与 bbox 坐标（主要修复已落地，2026-07-18）
 
 **现象**：`cpu` profile 的 text-only basic 在卷曲书页上可产生字数接近但内容错误的
