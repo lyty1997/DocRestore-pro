@@ -106,7 +106,8 @@ class CandidateRun(BaseModel):
     elapsed_seconds: float
     output_dir: Path
     result_markdown: Path
-    coordinate_image: Path
+    # UVDoc 几何软降级时坐标图缺失（正文与逐行证据仍完整），此处允许为空。
+    coordinate_image: Path | None
     raw_text_sha256: str
     evidence_file: Path
 
@@ -126,6 +127,16 @@ class PageEvaluation(BaseModel):
     decision: DocUnwarpingDecision
 
 
+class PageFailure(BaseModel):
+    """单页评估失败记录：隔离后继续处理其余页，并透出到汇总与报告。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    index: int
+    input_path: Path
+    error: str
+
+
 class EvaluationSummary(BaseModel):
     """整轮实测结果。"""
 
@@ -140,8 +151,10 @@ class EvaluationSummary(BaseModel):
     candidate_padding_ratio: float
     page_count: int
     candidate_selected_count: int
+    failed_page_count: int
     peak_rss_mib: float
     pages: list[PageEvaluation]
+    failed_pages: list[PageFailure]
 
 
 def _parse_args() -> EvaluationArguments:
@@ -174,12 +187,9 @@ def _parse_args() -> EvaluationArguments:
 
 
 def _sha256_file(path: Path) -> str:
-    """流式计算普通文件 SHA-256。"""
-    digest = hashlib.sha256()
+    """流式计算普通文件 SHA-256（复用 stdlib 分块摘要，不再手写读循环）。"""
     with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _sha256_text(text: str) -> str:
@@ -240,18 +250,29 @@ def _quality_evidence(response: dict[str, object]) -> dict[str, object]:
     return evidence
 
 
-def _candidate_paths(response: dict[str, object]) -> tuple[Path, Path, Path]:
+def _candidate_paths(
+    response: dict[str, object],
+) -> tuple[Path, Path, Path | None]:
+    """解析候选输出目录、正文与（可选）坐标图。
+
+    坐标图只是审计用可视化，不参与择优决策。worker 无法提交与正文绑定的
+    坐标真相图时会软降级为 ``coordinate_image_path=""``（仍 ``ok=True``、正文
+    与逐行证据完整），此处据此返回坐标图 ``None`` 而非按致命错误中断整轮评测。
+    OCR 输出目录与正文缺失才是真错误，仍然抛出。
+    """
     raw_output_dir = response.get("ocr_dir")
     raw_coordinate_image = response.get("coordinate_image_path")
     if not isinstance(raw_output_dir, str) or not raw_output_dir:
         raise RuntimeError("worker 未返回 OCR 输出目录")
-    if not isinstance(raw_coordinate_image, str) or not raw_coordinate_image:
-        raise RuntimeError("worker 未返回可信坐标图")
     output_dir = Path(raw_output_dir).resolve(strict=True)
     result_markdown = (output_dir / "result.mmd").resolve(strict=True)
+    if not result_markdown.is_file():
+        raise RuntimeError("候选正文不是普通文件")
+    if not isinstance(raw_coordinate_image, str) or not raw_coordinate_image:
+        return output_dir, result_markdown, None
     coordinate_image = Path(raw_coordinate_image).resolve(strict=True)
-    if not result_markdown.is_file() or not coordinate_image.is_file():
-        raise RuntimeError("候选正文或坐标图不是普通文件")
+    if not coordinate_image.is_file():
+        raise RuntimeError("候选坐标图不是普通文件")
     if not coordinate_image.is_relative_to(output_dir):
         raise RuntimeError("候选坐标图越出 OCR 输出目录")
     return output_dir, result_markdown, coordinate_image
@@ -276,6 +297,14 @@ def _run_candidate(
     _require_worker_success(response, f"{mode} OCR")
     evidence = _quality_evidence(response)
     output_dir, result_markdown, coordinate_image = _candidate_paths(response)
+    if coordinate_image is None:
+        # 坐标图软降级留痕：正文与逐行证据仍参与择优，仅缺失审计可视化。
+        print(
+            f"[degrade] {mode} 坐标图缺失（UVDoc 几何未提交），"
+            f"仅用正文与逐行证据继续: {image_path.name}",
+            file=sys.stderr,
+            flush=True,
+        )
     raw_text = response.get("raw_text")
     if not isinstance(raw_text, str):
         raise RuntimeError("worker 未返回 OCR 正文")
@@ -357,7 +386,9 @@ def _prepare_candidate_input(
         (width + 2 * pad_x, height + 2 * pad_y),
         color=background,
     )
-    padded.paste(Image.fromarray(image), (pad_x, pad_y))
+    # rgb 是 source.convert("RGB") 的独立副本，border 采样只读不改；直接
+    # 粘贴即可，无需再 Image.fromarray(image) 复制一份全分辨率图。
+    padded.paste(rgb, (pad_x, pad_y))
     candidate_dir = page_root / "preprocess"
     candidate_dir.mkdir(parents=True, exist_ok=True)
     padded_path = candidate_dir / f"{image_path.stem}_uvdoc_padded.png"
@@ -456,6 +487,7 @@ def _render_report(summary: EvaluationSummary) -> str:
         f"- evaluator: `{summary.evaluator_version}`",
         f"- pages: `{summary.page_count}`",
         f"- candidate selected: `{summary.candidate_selected_count}`",
+        f"- failed pages: `{summary.failed_page_count}`",
         f"- content crop: `{'enabled' if summary.content_crop_enabled else 'disabled'}`",
         f"- candidate padding ratio: `{summary.candidate_padding_ratio:.3f}`",
         "- edge metric comparison: "
@@ -492,6 +524,19 @@ def _render_report(summary: EvaluationSummary) -> str:
         "说明：候选未被选择不等于 UVDoc 没有视觉变化，只表示自动规则没有足够证据安全采用。",
         "",
     ])
+    if summary.failed_pages:
+        lines.extend([
+            f"## 失败页（已隔离，未计入 A/B 统计，共 {summary.failed_page_count} 页）",
+            "",
+            "| # | input | error |",
+            "|---:|---|---|",
+        ])
+        for failure in summary.failed_pages:
+            lines.append(
+                f"| {failure.index} | `{failure.input_path.name}` | "
+                f"{failure.error} |"
+            )
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -501,6 +546,7 @@ def main() -> None:
     started_at = datetime.now(UTC)
     worker = Worker()
     pages: list[PageEvaluation] = []
+    failures: list[PageFailure] = []
     runtime_versions: dict[str, str] = {}
     try:
         print("初始化 production CPU structure + UVDoc…", flush=True)
@@ -514,14 +560,31 @@ def main() -> None:
         _require_worker_success(initialized, "worker 初始化")
         runtime_versions = _runtime_versions(initialized)
         for index, image_path in enumerate(args.images, start=1):
-            pages.append(_evaluate_page(
-                worker,
-                image_path,
-                args.output_dir,
-                index,
-                content_crop_enabled=args.content_crop,
-                candidate_padding_ratio=args.candidate_padding_ratio,
-            ))
+            # 单页隔离：一页坏图/软降级抛错时记录并继续，避免整轮聚合结果
+            # （summary.json / report.md）随一页失败一起丢失。批处理评测里
+            # 宽 except 是合理隔离，且失败会透到 stderr、summary 与 report，
+            # 不是静默吞异常。KeyboardInterrupt 不属 Exception，Ctrl+C 仍生效。
+            try:
+                pages.append(_evaluate_page(
+                    worker,
+                    image_path,
+                    args.output_dir,
+                    index,
+                    content_crop_enabled=args.content_crop,
+                    candidate_padding_ratio=args.candidate_padding_ratio,
+                ))
+            except Exception as exc:
+                message = f"{type(exc).__name__}: {exc}"
+                print(
+                    f"[{index}] 评估失败，隔离并跳过该页: {message}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                failures.append(PageFailure(
+                    index=index,
+                    input_path=image_path,
+                    error=message,
+                ))
     finally:
         shutdown = _response_dict(worker.handle_shutdown())
         if shutdown.get("ok") is not True:
@@ -539,8 +602,10 @@ def main() -> None:
         candidate_selected_count=sum(
             page.decision.use_candidate for page in pages
         ),
+        failed_page_count=len(failures),
         peak_rss_mib=_peak_rss_mib(),
         pages=pages,
+        failed_pages=failures,
     )
     _write_json(
         args.output_dir / "summary.json",
@@ -550,6 +615,7 @@ def main() -> None:
     report_path.write_text(_render_report(summary), encoding="utf-8")
     print(
         f"完成：candidate={summary.candidate_selected_count}/{summary.page_count} "
+        f"failed={summary.failed_page_count} "
         f"peak_rss={summary.peak_rss_mib:.1f} MiB → {report_path}",
         flush=True,
     )

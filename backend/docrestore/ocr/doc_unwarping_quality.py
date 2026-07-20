@@ -192,15 +192,24 @@ def select_doc_unwarping_candidate(
     """
     baseline_result = StructureOCRResult.model_validate(baseline)
     candidate_result = StructureOCRResult.model_validate(candidate)
-    baseline_metrics = calculate_doc_unwarping_metrics(baseline_result)
+    # 基线内部锚点原文及其 trigram 只提取一次，供质量指标、trigram 召回、
+    # 顺序召回三处复用，避免对 baseline 重复做 NFKC 归一化与 polygon 顶点扫描。
+    baseline_anchor_texts = _internal_high_confidence_texts(baseline_result)
+    baseline_anchor_trigrams = _all_trigrams(baseline_anchor_texts)
+    baseline_metrics = calculate_doc_unwarping_metrics(
+        baseline_result,
+        precomputed_anchor_trigrams=baseline_anchor_trigrams,
+    )
     candidate_metrics = calculate_doc_unwarping_metrics(candidate_result)
     trigram_recall = _baseline_internal_trigram_recall(
         baseline_result,
         candidate_result,
+        baseline_ngrams=baseline_anchor_trigrams,
     )
     ordered_recall = _baseline_internal_ordered_recall(
         baseline_result,
         candidate_result,
+        baseline_texts=baseline_anchor_texts,
     )
 
     hard_rejection = _hard_rejection_reason(
@@ -342,8 +351,14 @@ def _has_new_edge_concentration(
 
 def calculate_doc_unwarping_metrics(
     result: StructureOCRResult,
+    *,
+    precomputed_anchor_trigrams: Counter[str] | None = None,
 ) -> DocUnwarpingMetrics:
-    """计算字符加权、边缘和 polygon 倾斜指标。"""
+    """计算字符加权、边缘和 polygon 倾斜指标。
+
+    ``precomputed_anchor_trigrams`` 允许调用方传入已算好的高置信 trigram，
+    避免对同一结果重复提取锚点文本；``None`` 时按当前结果即时计算。
+    """
     overall = result.overall_ocr_res
     character_weights = [_character_count(text) for text in overall.rec_texts]
     character_count = sum(character_weights)
@@ -391,7 +406,11 @@ def calculate_doc_unwarping_metrics(
             out_of_bounds_count += weight
         line_tilts.append(_polygon_line_tilt_degrees(polygon))
 
-    anchor_trigrams = _internal_high_confidence_trigrams(result)
+    anchor_trigrams = (
+        precomputed_anchor_trigrams
+        if precomputed_anchor_trigrams is not None
+        else _internal_high_confidence_trigrams(result)
+    )
     return DocUnwarpingMetrics(
         line_count=len(overall.rec_texts),
         character_count=character_count,
@@ -421,9 +440,6 @@ class _MetricGains(BaseModel):
 
     mean_score: float
     score_p10: float
-    high_confidence_ratio: float
-    tilt_ratio: float
-    edge_ratio: float
     composite: float
     positive_signal_count: int
     primary_signal_present: bool
@@ -485,9 +501,6 @@ def _metric_gains(
     return _MetricGains(
         mean_score=mean_gain,
         score_p10=p10_gain,
-        high_confidence_ratio=high_confidence_gain,
-        tilt_ratio=tilt_gain,
-        edge_ratio=edge_gain,
         composite=composite,
         positive_signal_count=positive_signals,
         primary_signal_present=(
@@ -541,8 +554,11 @@ def _baseline_decision(
 def _baseline_internal_trigram_recall(
     baseline: StructureOCRResult,
     candidate: StructureOCRResult,
+    *,
+    baseline_ngrams: Counter[str] | None = None,
 ) -> float:
-    baseline_ngrams = _internal_high_confidence_trigrams(baseline)
+    if baseline_ngrams is None:
+        baseline_ngrams = _internal_high_confidence_trigrams(baseline)
     if not baseline_ngrams:
         return 1.0
     candidate_ngrams = _all_trigrams(candidate.overall_ocr_res.rec_texts)
@@ -553,11 +569,18 @@ def _baseline_internal_trigram_recall(
 def _baseline_internal_ordered_recall(
     baseline: StructureOCRResult,
     candidate: StructureOCRResult,
+    *,
+    baseline_texts: list[str] | None = None,
 ) -> float:
     """按字符最长公共子序列近似保护基线正文阅读顺序。"""
+    source_texts = (
+        baseline_texts
+        if baseline_texts is not None
+        else _internal_high_confidence_texts(baseline)
+    )
     baseline_text = "\n".join(
         _normalize_anchor_text(text)
-        for text in _internal_high_confidence_texts(baseline)
+        for text in source_texts
     )
     if not baseline_text:
         return 1.0

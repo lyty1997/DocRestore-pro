@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from types import ModuleType
 
 import numpy as np
+import pytest
 from PIL import Image
 
 
@@ -36,6 +38,9 @@ def _load_evaluator_module() -> ModuleType:
         raise RuntimeError("无法加载 evaluate_doc_unwarping.py")
     module = importlib.util.module_from_spec(spec)
     sys.path.insert(0, str(scripts_dir))
+    # 注册到 sys.modules，pydantic 才能在 model_validate 时解析
+    # ``from __future__ import annotations`` 下 Path 等前向引用。
+    sys.modules[spec.name] = module
     try:
         spec.loader.exec_module(module)
     finally:
@@ -81,3 +86,102 @@ def test_zero_candidate_padding_reuses_original_input(tmp_path: Path) -> None:
 
     assert prepared == input_path
     assert not (tmp_path / "page").exists()
+
+
+def test_candidate_paths_soft_degrades_on_missing_coordinate_image(
+    tmp_path: Path,
+) -> None:
+    """坐标图软降级（ok=True 但路径为空）时返回 None 而非抛错。"""
+    module = _load_evaluator_module()
+    ocr_dir = tmp_path / "ocr"
+    ocr_dir.mkdir()
+    (ocr_dir / "result.mmd").write_text("正文行", encoding="utf-8")
+
+    output_dir, result_markdown, coordinate_image = module._candidate_paths({
+        "ocr_dir": str(ocr_dir),
+        "coordinate_image_path": "",
+    })
+
+    assert output_dir == ocr_dir.resolve()
+    assert result_markdown == (ocr_dir / "result.mmd").resolve()
+    assert coordinate_image is None
+
+
+def test_candidate_paths_returns_coordinate_image_when_present(
+    tmp_path: Path,
+) -> None:
+    """坐标图存在且位于 OCR 目录内时按常规返回其解析路径。"""
+    module = _load_evaluator_module()
+    ocr_dir = tmp_path / "ocr"
+    ocr_dir.mkdir()
+    (ocr_dir / "result.mmd").write_text("正文行", encoding="utf-8")
+    coordinate = ocr_dir / "coordinate.png"
+    coordinate.write_bytes(b"fake-png")
+
+    _, _, coordinate_image = module._candidate_paths({
+        "ocr_dir": str(ocr_dir),
+        "coordinate_image_path": str(coordinate),
+    })
+
+    assert coordinate_image == coordinate.resolve()
+
+
+def test_candidate_paths_still_requires_ocr_dir() -> None:
+    """OCR 输出目录缺失是真错误，仍然抛出。"""
+    module = _load_evaluator_module()
+    with pytest.raises(RuntimeError):
+        module._candidate_paths({
+            "ocr_dir": "",
+            "coordinate_image_path": "",
+        })
+
+
+def test_main_isolates_failing_page_and_still_writes_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """任一页评估抛错必须被隔离，且整轮聚合结果仍写盘并透出失败页。"""
+    module = _load_evaluator_module()
+    images: list[Path] = []
+    for index in range(2):
+        image_path = tmp_path / f"img{index}.png"
+        Image.fromarray(
+            np.zeros((4, 4, 3), dtype=np.uint8),
+        ).save(image_path, format="PNG")
+        images.append(image_path)
+    output_dir = tmp_path / "run"
+
+    class _FakeWorker:
+        def handle_initialize(self, **_kwargs: object) -> dict[str, object]:
+            return {"ok": True, "runtime_versions": {"paddle": "test"}}
+
+        def handle_shutdown(self) -> dict[str, object]:
+            return {"ok": True}
+
+    def _raise_page(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("坏页")
+
+    monkeypatch.setattr(module, "Worker", _FakeWorker)
+    monkeypatch.setattr(module, "_evaluate_page", _raise_page)
+    monkeypatch.setattr(sys, "argv", [
+        "evaluate_doc_unwarping.py",
+        "--output",
+        str(output_dir),
+        "--no-content-crop",
+        "--images",
+        *[str(image) for image in images],
+    ])
+
+    module.main()
+
+    summary_path = output_dir / "summary.json"
+    report_path = output_dir / "report.md"
+    assert summary_path.is_file()
+    assert report_path.is_file()
+
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["page_count"] == 0
+    assert summary["failed_page_count"] == 2
+    assert len(summary["failed_pages"]) == 2
+    assert summary["failed_pages"][0]["error"].startswith("RuntimeError")
+    assert "失败页" in report_path.read_text(encoding="utf-8")
