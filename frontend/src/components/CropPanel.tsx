@@ -211,7 +211,20 @@ export function CropPanel({
             <div className="crop-panel-name">
               {`${(currentIdx + 1).toString()} / ${visible.length.toString()} · ${current.name}`}
             </div>
-            {currentBox !== undefined && (
+            {currentBox === undefined ? (
+              // 未检测到正文框的图没有"不裁剪此图"可点，改在同一位置放
+              // 手动裁剪按钮，紧邻"删除此图"，方便直接框选开启人工裁剪。
+              <button
+                type="button"
+                className="crop-action-btn"
+                onClick={() => {
+                  addManualBox(current);
+                }}
+                title={t("crop.addBox")}
+              >
+                {t("crop.addBox")}
+              </button>
+            ) : (
               <button
                 type="button"
                 className="crop-action-btn"
@@ -248,24 +261,13 @@ export function CropPanel({
             <div className="crop-stage-main">
               {currentBox === undefined ? (
                 <>
-                  {/* 未检测到侧栏：默认不裁剪，可手动框选开启人工裁剪 */}
+                  {/* 未检测到侧栏：默认不裁剪，可用上方按钮手动框选开启裁剪 */}
                   <img
                     className="crop-plain-img"
                     src={getCropImageUrl(imageDir, current.name)}
                     alt={current.name}
                   />
-                  <p className="crop-panel-hint">
-                    {t("crop.noBoxHint")}
-                    <button
-                      type="button"
-                      className="crop-action-btn"
-                      onClick={() => {
-                        addManualBox(current);
-                      }}
-                    >
-                      {t("crop.addBox")}
-                    </button>
-                  </p>
+                  <p className="crop-panel-hint">{t("crop.noBoxHint")}</p>
                 </>
               ) : (
                 <CropZoomViewport
