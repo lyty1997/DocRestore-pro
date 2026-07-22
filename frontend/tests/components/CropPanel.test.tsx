@@ -1,13 +1,19 @@
 /**
  * CropPanel 手动裁剪按钮位置回归测试。
  *
- * 需求：开启正文裁剪后，未检测到正文框（box=null）的图没有自动框选，
+ * 需求：开启手动输入裁剪后，没有建议框（box=null）的图不自动框选，
  * 手动裁剪按钮应出现在顶部导航行、紧邻"删除此图"（原来在下方 stage 提示
- * 里）。点击后播种裁剪框进入编辑态，导航按钮翻转为"不裁剪此图"。已检测到
- * 框时导航行仍是"不裁剪此图"，不出现手动裁剪按钮。
+ * 里）。点击后播种裁剪框进入编辑态，导航按钮翻转为"保持整图"。普通框可
+ * 转为全幅 sentinel；全幅 sentinel 可删除 key，恢复当前模式自动处理。
  */
 
-import { cleanup, render, screen, within } from "@testing-library/react";
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -34,13 +40,22 @@ vi.mock("../../src/components/CropEditor", () => ({
 
 const detectCropBoxesMock = vi.mocked(detectCropBoxes);
 
-function renderPanel(): void {
+function renderPanel(
+  seedSuggestedBoxes = true,
+  onBoxesChange: (boxes: Record<string, {
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+  }>) => void = vi.fn(),
+): void {
   render(
     <LanguageProvider>
       <CropPanel
         imageDir="/imgs"
         enabled
-        onBoxesChange={vi.fn()}
+        seedSuggestedBoxes={seedSuggestedBoxes}
+        onBoxesChange={onBoxesChange}
         onExcludeChange={vi.fn()}
       />
     </LanguageProvider>,
@@ -57,9 +72,9 @@ describe("CropPanel 手动裁剪按钮位置", () => {
     cleanup();
   });
 
-  it("未检测到正文框时，手动裁剪按钮在顶部导航行且紧邻删除按钮", async () => {
+  it("没有建议框时，手动裁剪按钮在顶部导航行且紧邻删除按钮", async () => {
     detectCropBoxesMock.mockResolvedValue({
-      // box:null 表示未检测到正文框（API 契约 CropBox | null），本测试正针对该分支
+      // box:null 表示没有建议框（API 契约 CropBox | null），本测试正针对该分支
       // eslint-disable-next-line unicorn/no-null
       images: [{ name: "a.jpg", width: 100, height: 200, box: null }],
     });
@@ -78,9 +93,9 @@ describe("CropPanel 手动裁剪按钮位置", () => {
     );
   });
 
-  it("点击手动裁剪后进入编辑态，导航按钮翻转为不裁剪此图", async () => {
+  it("点击手动裁剪后进入编辑态，导航按钮翻转为保持整图", async () => {
     detectCropBoxesMock.mockResolvedValue({
-      // box:null 表示未检测到正文框（API 契约 CropBox | null），本测试正针对该分支
+      // box:null 表示没有建议框（API 契约 CropBox | null），本测试正针对该分支
       // eslint-disable-next-line unicorn/no-null
       images: [{ name: "a.jpg", width: 100, height: 200, box: null }],
     });
@@ -92,13 +107,13 @@ describe("CropPanel 手动裁剪按钮位置", () => {
     );
 
     expect(
-      await screen.findByRole("button", { name: "不裁剪此图" }),
+      await screen.findByRole("button", { name: "保持整图" }),
     ).toBeTruthy();
     expect(screen.getByTestId("crop-editor")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "手动框选裁剪" })).toBeNull();
   });
 
-  it("已检测到框时，导航行是不裁剪此图而非手动裁剪按钮", async () => {
+  it("已有普通框时，导航行是保持整图而非手动裁剪按钮", async () => {
     detectCropBoxesMock.mockResolvedValue({
       images: [
         {
@@ -112,8 +127,70 @@ describe("CropPanel 手动裁剪按钮位置", () => {
     renderPanel();
 
     expect(
-      await screen.findByRole("button", { name: "不裁剪此图" }),
+      await screen.findByRole("button", { name: "保持整图" }),
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: "手动框选裁剪" })).toBeNull();
+  });
+
+  it("关闭建议框播种时只读取图片尺寸，不自动采用检测框", async () => {
+    const onBoxesChange = vi.fn();
+    detectCropBoxesMock.mockResolvedValue({
+      images: [
+        {
+          name: "code.jpg",
+          width: 100,
+          height: 200,
+          box: { x0: 10, y0: 0, x1: 90, y1: 200 },
+        },
+      ],
+    });
+    renderPanel(false, onBoxesChange);
+
+    expect(
+      await screen.findByRole("button", { name: "手动框选裁剪" }),
+    ).toBeTruthy();
+    expect(detectCropBoxesMock).toHaveBeenCalledWith("/imgs", false);
+    expect(screen.queryByRole("button", { name: "保持整图" })).toBeNull();
+    await waitFor(() => {
+      expect(onBoxesChange).toHaveBeenLastCalledWith({});
+    });
+  });
+
+  it("保持整图提交全幅 sentinel，恢复自动处理才删除该 key", async () => {
+    const user = userEvent.setup();
+    const onBoxesChange = vi.fn();
+    detectCropBoxesMock.mockResolvedValue({
+      images: [
+        {
+          name: "page.jpg",
+          width: 100,
+          height: 200,
+          box: { x0: 10, y0: 5, x1: 90, y1: 195 },
+        },
+      ],
+    });
+    renderPanel(true, onBoxesChange);
+
+    await user.click(
+      await screen.findByRole("button", { name: "保持整图" }),
+    );
+    expect(
+      await screen.findByRole("button", { name: "恢复自动处理" }),
+    ).toBeTruthy();
+    await waitFor(() => {
+      expect(onBoxesChange).toHaveBeenLastCalledWith({
+        "page.jpg": { x0: 0, y0: 0, x1: 100, y1: 200 },
+      });
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: "恢复自动处理" }),
+    );
+    expect(
+      await screen.findByRole("button", { name: "手动框选裁剪" }),
+    ).toBeTruthy();
+    await waitFor(() => {
+      expect(onBoxesChange).toHaveBeenLastCalledWith({});
+    });
   });
 });

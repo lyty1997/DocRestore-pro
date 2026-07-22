@@ -24,8 +24,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from docrestore.models import LayoutRegion, PageOCR
-from docrestore.ocr.base import OCR_RESULT_FILENAME
+from docrestore.models import LayoutRegion, PageOCR, TextLine
+from docrestore.ocr.base import OCR_RESULT_FILENAME, WorkerBackedOCREngine
 from docrestore.ocr.paddle_ocr import PaddleOCREngine
 from docrestore.pipeline.config import OCRConfig
 
@@ -76,6 +76,34 @@ def _write_geometry_manifest(
             coordinate_image.read_bytes(),
         ).hexdigest()
     (ocr_dir / "coordinates.json").write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def _write_basic_manifest(
+    *,
+    ocr_dir: Path,
+    input_path: Path,
+    image_size: tuple[int, int],
+    fingerprint: str = _TEST_GEOMETRY_FINGERPRINT,
+) -> None:
+    """为现有 result/text_lines 写测试用 basic 权威缓存清单。"""
+    result_path = ocr_dir / OCR_RESULT_FILENAME
+    text_lines_path = ocr_dir / "text_lines.jsonl"
+    payload = {
+        "schema_version": 1,
+        "image_size": list(image_size),
+        "input_sha256": hashlib.sha256(input_path.read_bytes()).hexdigest(),
+        "fingerprint": fingerprint,
+        "result_sha256": hashlib.sha256(result_path.read_bytes()).hexdigest(),
+        "text_lines_sha256": (
+            hashlib.sha256(text_lines_path.read_bytes()).hexdigest()
+            if text_lines_path.is_file()
+            else None
+        ),
+    }
+    (ocr_dir / "basic_cache.json").write_text(
         json.dumps(payload, ensure_ascii=False),
         encoding="utf-8",
     )
@@ -147,7 +175,6 @@ def mock_process() -> MockProcess:
                 )
                 if (
                     request.get("cmd") == "initialize"
-                    and request.get("pipeline") != "basic"
                     and resp.get("ok")
                     and "geometry_cache_fingerprint" not in resp
                 ):
@@ -380,7 +407,7 @@ async def test_structure_invalid_geometry_handshake_fails_loud(
         patch("asyncio.create_subprocess_exec", return_value=mock_process),
     ):
         engine = PaddleOCREngine(config)
-        with pytest.raises(RuntimeError, match="几何缓存运行时指纹握手"):
+        with pytest.raises(RuntimeError, match="OCR 缓存运行时指纹握手"):
             await engine.initialize()
 
     init_cmds = [
@@ -1063,6 +1090,11 @@ async def test_empty_cached_result_not_reused_reocr(
     # 有效小图：_load_existing_ocr 会用 PIL 打开取尺寸
     from PIL import Image
     Image.new("RGB", (8, 8), "white").save(image_path)
+    _write_basic_manifest(
+        ocr_dir=ocr_dir,
+        input_path=image_path,
+        image_size=(8, 8),
+    )
 
     original_exists = Path.exists
 
@@ -1124,24 +1156,202 @@ async def test_nonempty_cached_result_reused(
     ocr_dir.mkdir(parents=True)
     cached_text = "# 已缓存的有效内容\n正文"
     (ocr_dir / OCR_RESULT_FILENAME).write_text(cached_text, encoding="utf-8")
+    (ocr_dir / "text_lines.jsonl").write_text(
+        json.dumps({
+            "bbox": [1, 2, 7, 6],
+            "text": "正文",
+            "score": 0.98,
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
     image_path = tmp_path / f"{stem}.jpg"
+    from PIL import Image
+    Image.new("RGB", (8, 8), "white").save(image_path)
+    _write_basic_manifest(
+        ocr_dir=ocr_dir,
+        input_path=image_path,
+        image_size=(8, 8),
+    )
+    engine = PaddleOCREngine(basic_config)
+    engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
     cached_page = PageOCR(
         image_path=image_path,
         image_size=(8, 8),
         raw_text=cached_text,
         output_dir=ocr_dir,
+        text_lines=[TextLine((1, 2, 7, 6), "正文", 0.98)],
     )
-    engine = PaddleOCREngine(basic_config)
 
     with patch.object(
-        engine,
+        WorkerBackedOCREngine,
         "_load_existing_ocr",
         new=AsyncMock(return_value=cached_page),
-    ) as load_existing:
+    ) as base_loader:
         result = await engine._load_reusable_cache(image_path, ocr_dir)
 
     assert result is cached_page
-    load_existing.assert_awaited_once_with(image_path, ocr_dir)
+    assert result.image_size == (8, 8)
+    assert result.text_lines == [TextLine((1, 2, 7, 6), "正文", 0.98)]
+    base_loader.assert_awaited_once_with(image_path, ocr_dir)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_kind",
+    [
+        "missing_manifest",
+        "replaced_input",
+        "replaced_result",
+        "replaced_text_lines",
+        "deleted_text_lines",
+        "added_text_lines",
+        "fingerprint",
+    ],
+)
+async def test_basic_cache_manifest_rejects_stale_or_tampered_artifacts(
+    tmp_path: Path,
+    invalid_kind: str,
+) -> None:
+    """basic 缓存任一绑定项漂移都必须在读取正文前 miss。"""
+    from PIL import Image
+
+    image_path = tmp_path / "column_0.png"
+    Image.new("RGB", (8, 8), "white").save(image_path)
+    ocr_dir = tmp_path / "column_0_OCR"
+    ocr_dir.mkdir()
+    (ocr_dir / OCR_RESULT_FILENAME).write_text("cached", encoding="utf-8")
+    text_lines_path = ocr_dir / "text_lines.jsonl"
+    if invalid_kind != "added_text_lines":
+        text_lines_path.write_text(
+            '{"bbox":[1,2,7,6],"text":"cached","score":0.9}',
+            encoding="utf-8",
+        )
+    _write_basic_manifest(
+        ocr_dir=ocr_dir,
+        input_path=image_path,
+        image_size=(8, 8),
+        fingerprint=(
+            "b" * 64
+            if invalid_kind == "fingerprint"
+            else _TEST_GEOMETRY_FINGERPRINT
+        ),
+    )
+
+    if invalid_kind == "missing_manifest":
+        (ocr_dir / "basic_cache.json").unlink()
+    elif invalid_kind == "replaced_input":
+        Image.new("RGB", (8, 8), "black").save(image_path)
+    elif invalid_kind == "replaced_result":
+        (ocr_dir / OCR_RESULT_FILENAME).write_text("tampered", encoding="utf-8")
+    elif invalid_kind == "replaced_text_lines":
+        text_lines_path.write_text("tampered", encoding="utf-8")
+    elif invalid_kind == "deleted_text_lines":
+        text_lines_path.unlink()
+    elif invalid_kind == "added_text_lines":
+        text_lines_path.write_text("unexpected", encoding="utf-8")
+
+    engine = PaddleOCREngine(OCRConfig(paddle_pipeline="basic"))
+    engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
+    with patch.object(
+        WorkerBackedOCREngine,
+        "_load_existing_ocr",
+        new=AsyncMock(),
+    ) as base_loader:
+        cached = await engine._load_reusable_cache(image_path, ocr_dir)
+
+    assert cached is None
+    base_loader.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_basic_ocr_changed_same_path_input_calls_worker(
+    tmp_path: Path,
+) -> None:
+    """稳定 column 路径像素变化后不得复用旧 secondary OCR 缓存。"""
+    from PIL import Image
+
+    image_path = tmp_path / "column_0.png"
+    Image.new("RGB", (8, 8), "white").save(image_path)
+    ocr_dir = tmp_path / "column_0_OCR"
+    ocr_dir.mkdir()
+    (ocr_dir / OCR_RESULT_FILENAME).write_text("old", encoding="utf-8")
+    (ocr_dir / "text_lines.jsonl").write_text(
+        '{"bbox":[1,2,7,6],"text":"old","score":0.9}',
+        encoding="utf-8",
+    )
+    _write_basic_manifest(
+        ocr_dir=ocr_dir,
+        input_path=image_path,
+        image_size=(8, 8),
+    )
+    # 同路径、同尺寸但像素变化：模拟改手动框/首轮布局后重写 column_0.png。
+    Image.new("RGB", (8, 8), "black").save(image_path)
+
+    engine = PaddleOCREngine(OCRConfig(paddle_pipeline="basic"))
+    engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
+    worker_call = AsyncMock(return_value={
+        "ok": True,
+        "raw_text": "new",
+        "image_size": [8, 8],
+        "image_count": 0,
+        "ocr_dir": str(ocr_dir),
+        "coordinates": [],
+        "text_lines": [{
+            "bbox": [1, 2, 7, 6],
+            "text": "new",
+            "score": 0.99,
+        }],
+    })
+    with patch.object(engine, "_send_ocr_cmd", new=worker_call):
+        result = await engine.ocr(image_path, tmp_path)
+
+    assert result.raw_text == "new"
+    worker_call.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_basic_ocr_unchanged_input_reuses_cache_without_worker(
+    tmp_path: Path,
+) -> None:
+    """输入与三份摘要未变时，engine.ocr 应命中 basic 行级缓存。"""
+    from PIL import Image
+
+    image_path = tmp_path / "page.png"
+    Image.new("RGB", (8, 8), "white").save(image_path)
+    ocr_dir = tmp_path / "page_OCR"
+    ocr_dir.mkdir()
+    (ocr_dir / OCR_RESULT_FILENAME).write_text("cached", encoding="utf-8")
+    (ocr_dir / "text_lines.jsonl").write_text(
+        '{"bbox":[1,2,7,6],"text":"cached","score":0.9}',
+        encoding="utf-8",
+    )
+    _write_basic_manifest(
+        ocr_dir=ocr_dir,
+        input_path=image_path,
+        image_size=(8, 8),
+    )
+    cached_page = PageOCR(
+        image_path=image_path,
+        image_size=(8, 8),
+        raw_text="cached",
+        output_dir=ocr_dir,
+        text_lines=[TextLine((1, 2, 7, 6), "cached", 0.9)],
+    )
+    engine = PaddleOCREngine(OCRConfig(paddle_pipeline="basic"))
+    engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
+    worker_call = AsyncMock(side_effect=AssertionError("不应调用 worker"))
+    with (
+        patch.object(
+            WorkerBackedOCREngine,
+            "_load_existing_ocr",
+            new=AsyncMock(return_value=cached_page),
+        ),
+        patch.object(engine, "_send_ocr_cmd", new=worker_call),
+    ):
+        result = await engine.ocr(image_path, tmp_path)
+
+    assert result is cached_page
+    worker_call.assert_not_awaited()
 
 
 @pytest.mark.asyncio

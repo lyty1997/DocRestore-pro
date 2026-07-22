@@ -61,6 +61,7 @@ class TestPageOCR:
         assert page.regions == []
         assert page.output_dir is None
         assert page.has_eos is True
+        assert page.ocr_input_path is None
         assert page.coordinate_space is None
         assert page.geometry_image_path is None
         assert page.geometry_sha256 is None
@@ -76,6 +77,7 @@ class TestPageOCR:
             regions=[region],
             output_dir=Path("/out/page1_OCR"),
             has_eos=False,
+            ocr_input_path=Path("/img/page1_crop.jpg"),
             coordinate_space="input",
             geometry_image_path=Path("/img/page1.jpg"),
             geometry_sha256="a" * 64,
@@ -83,6 +85,7 @@ class TestPageOCR:
         assert page.cleaned_text == "cleaned"
         assert len(page.regions) == 1
         assert page.has_eos is False
+        assert page.ocr_input_path == Path("/img/page1_crop.jpg")
         assert page.coordinate_space == "input"
         assert page.geometry_sha256 == "a" * 64
 

@@ -59,21 +59,29 @@ export const en: Record<TranslationKey, string> = {
   "taskList.deleteFailed": "Delete failed",
   "taskList.clearFinishedResult": "Deleted {ok}, failed {fail}",
 
-  // ── Content crop ──
-  "crop.title": "Content crop",
-  "crop.desc": "Fine-tune the content crop box per image (remove side columns / header). When off, auto-detected crop is used.",
-  "crop.recommendation": "Manual cropping to the main content is strongly recommended for photographed documents. Standard PDFs and other digital documents do not need cropping.",
-  "crop.hint": "Click a thumbnail to switch image; drag the box to move, drag handles to resize.",
-  "crop.detecting": "Detecting suggested crop boxes…",
-  "crop.detectFailed": "Crop detection failed; falling back to auto-crop",
-  "crop.noneToCrop": "No images need cropping (already content / no side columns)",
+  // ── Input preprocessing and manual crop ──
+  "crop.title": "Document crop",
+  "crop.manualSectionTitle": "Manual crop",
+  "crop.autoTitle": "Automatic document crop",
+  "crop.autoDesc": "Detect and remove sidebars outside the document body. Turn this off for document photos that are already cropped.",
+  "crop.manualTitle": "Manual preview and adjustment",
+  "crop.manualDesc": "Draw and fine-tune a box for each image. A submitted manual box is used directly as that image's input region and has the highest priority.",
+  "crop.recommendation": "Turn automatic document crop off for pre-cropped document photos; keep it on for full screenshots with navigation or outline sidebars.",
+  "crop.hint": "Click a thumbnail to switch images; move and resize the box around the content area sent to OCR.",
+  "crop.detecting": "Loading images and crop information…",
+  "crop.detectFailed": "Failed to load images and crop information. Retry or turn off manual adjustment.",
+  "crop.noneToCrop": "There are no images available for manual cropping.",
   "crop.prev": "Previous",
   "crop.next": "Next",
   "crop.delete": "Remove image",
-  "crop.noBoxHint": "No sidebars detected; this image is not cropped by default.",
+  "crop.noBoxHint": "No manual box is set; this image follows the current mode's automatic processing.",
   "crop.addBox": "Crop manually",
-  "crop.removeBox": "Don't crop this image",
+  "crop.keepFullImage": "Keep full image",
+  "crop.restoreAuto": "Restore automatic processing",
   "crop.excludedLabel": "{count} image(s) excluded from this task (click a name to restore): ",
+  "pptPreprocess.title": "Slide correction and crop",
+  "pptPreprocess.rectifyTitle": "Automatic perspective correction",
+  "pptPreprocess.rectifyDesc": "Detect slide edges and correct perspective automatically. Turn this off for front-facing images.",
 
   // ── Task form ──
   "taskForm.sourceLabel": "Image Source",
@@ -89,6 +97,12 @@ export const en: Record<TranslationKey, string> = {
   "taskForm.deepseekOcrName": "DeepSeek-OCR-2",
   "taskForm.deepseekOcrDesc":
     "High-precision large model, suitable for complex layouts, requires GPU",
+  "taskForm.codeOcrLockedName": "PaddleOCR basic (locked for Code)",
+  "taskForm.codeOcrLockedHint":
+    "Code mode is locked to PaddleOCR basic for line-level text and coordinates. Preload and task execution use the same profile.",
+  "taskForm.pptOcrLockedName": "PaddleOCR VL (locked for PPT)",
+  "taskForm.pptOcrLockedHint":
+    "PPT mode is locked to PaddleOCR VL to preserve formulas, structure, and reading order. Preload and task execution use the same profile.",
   "taskForm.engineWarmup": "Preload Engine",
   "taskForm.engineWarming": "Loading...",
   "taskForm.engineReady": "Ready",
@@ -128,6 +142,11 @@ export const en: Record<TranslationKey, string> = {
   "taskForm.codeModeTitle": "IDE Code Mode",
   "taskForm.codeModeDesc":
     "Enable when uploading IDE editor screenshots; output independent source files (.cc/.h/.gn/.py/...) under files/ instead of merged Markdown.",
+  "taskForm.codeAdvancedCollapsed": "▸ Advanced code recognition settings",
+  "taskForm.codeAdvancedExpanded": "▾ Advanced code recognition settings",
+  "taskForm.secondaryColumnOcrTitle": "Second OCR pass per code column",
+  "taskForm.secondaryColumnOcrDesc":
+    "After the first full-image OCR locates code columns, enhance and OCR each column again. This takes longer and is off by default.",
   "taskForm.piiTitle": "Privacy Redaction",
   "taskForm.piiDesc":
     "When enabled, automatically detects and masks phone numbers, emails, ID numbers, and other PII. Custom sensitive words can also be added and work even when this is off.",

@@ -43,6 +43,7 @@ class TestOCRConfig:
         assert cfg.ocr_acceleration_reason == ""
         assert cfg.ocr_cpu_threads == 0
         assert cfg.paddle_use_doc_unwarping is False
+        assert cfg.enable_content_crop is True
         assert cfg.base_size == 1024
         assert cfg.crop_size == 768
         assert cfg.max_crops == 6
@@ -58,10 +59,21 @@ class TestOCRConfig:
             max_model_len=4096,
             max_crops=4,
             paddle_use_doc_unwarping=True,
+            enable_content_crop=False,
         )
         assert cfg.max_model_len == 4096
         assert cfg.max_crops == 4
         assert cfg.paddle_use_doc_unwarping is True
+        assert cfg.enable_content_crop is False
+
+    def test_content_crop_choice_json_roundtrip_and_legacy_default(self) -> None:
+        """关闭状态可持久化；旧 OCR JSON 缺字段时保持历史默认开启。"""
+        disabled = OCRConfig(enable_content_crop=False)
+        restored = OCRConfig.model_validate_json(disabled.model_dump_json())
+        assert restored.enable_content_crop is False
+
+        legacy = OCRConfig.model_validate_json('{"model":"deepseek/ocr-2"}')
+        assert legacy.enable_content_crop is True
 
 
 class TestDedupConfig:

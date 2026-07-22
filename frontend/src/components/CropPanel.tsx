@@ -1,10 +1,10 @@
 /**
- * 正文裁剪预览面板（文档模式）：拉取 image_dir 的建议框 → 缩略图条 / 左右
+ * 输入图手动裁剪面板：拉取 image_dir 的图片清单与尺寸 → 缩略图条 / 左右
  * 切换键选图 → 单张 CropEditor 拖拽微调 → 把最终框（图名 → 框）与删除
  * （任务级排除）清单上报给 TaskForm，提交时分别作为 crop_boxes 与
- * ocr.exclude_images。
+ * ocr.exclude_images。文档模式可播种检测建议框，代码 / PPT 模式从空框开始。
  *
- * - 列出**全部**图（含未检测到侧栏的）：无框图只预览不裁剪，但同样可删除；
+ * - 列出**全部**图（含没有建议框的）：无框图只预览不裁剪，但同样可删除；
  * - 同屏只挂一个编辑器：多图全量渲染会把表单撑出上万像素；
  * - "删除"是任务级排除（跳过处理），绝不动磁盘上的源文件，可随时恢复。
  */
@@ -23,6 +23,8 @@ import {
 interface CropPanelProps {
   readonly imageDir: string;
   readonly enabled: boolean;
+  /** 是否用检测结果播种建议框；false 时只使用返回的图片清单与尺寸。 */
+  readonly seedSuggestedBoxes?: boolean;
   /** 框变化时上报（图名 → 框）；提交时 TaskForm 作为 crop_boxes 传给后端。 */
   readonly onBoxesChange: (boxes: Record<string, CropBox>) => void;
   /** 删除（任务级排除）清单变化时上报；提交时作为 ocr.exclude_images。 */
@@ -32,6 +34,7 @@ interface CropPanelProps {
 export function CropPanel({
   imageDir,
   enabled,
+  seedSuggestedBoxes = true,
   onBoxesChange,
   onExcludeChange,
 }: CropPanelProps): React.JSX.Element | undefined {
@@ -65,11 +68,14 @@ export function CropPanel({
     setFailed(false);
     const run = async (): Promise<void> => {
       try {
-        const resp = await detectCropBoxes(imageDir);
+        /* 代码/PPT 仅取图片清单与尺寸，避免先运行文档正文检测再丢弃结果。 */
+        const resp = await detectCropBoxes(imageDir, seedSuggestedBoxes);
         if (cancelled) return;
         const init: Record<string, CropBox> = {};
-        for (const it of resp.images) {
-          if (it.box !== null) init[it.name] = it.box;
+        if (seedSuggestedBoxes) {
+          for (const it of resp.images) {
+            if (it.box !== null) init[it.name] = it.box;
+          }
         }
         setItems(resp.images);
         setBoxes(init);
@@ -85,7 +91,7 @@ export function CropPanel({
     return (): void => {
       cancelled = true;
     };
-  }, [enabled, imageDir]);
+  }, [enabled, imageDir, seedSuggestedBoxes]);
 
   // 框 / 排除清单变化统一上报；被删除图的框不上报（不该预裁剪它）
   useEffect(() => {
@@ -109,7 +115,7 @@ export function CropPanel({
     setBoxes((prev) => ({ ...prev, [name]: box }));
   };
 
-  // 无检测框的图手动开启裁剪：初始框居中 80% 宽 × 整高（与检测框同形态）
+  // 无裁剪框的图手动开启裁剪：初始框居中 80% 宽 × 整高。
   const addManualBox = (it: CropDetectItem): void => {
     updateBox(it.name, {
       x0: Math.round(it.width * 0.1),
@@ -119,8 +125,8 @@ export function CropPanel({
     });
   };
 
-  // 取消该图裁剪（检测误检 / 手动框后悔），回到"不裁剪"状态
-  const removeBox = (name: string): void => {
+  // 删除该图的显式框，恢复当前模式的自动处理链路。
+  const restoreAutoProcessing = (name: string): void => {
     setBoxes((prev) => {
       const next = { ...prev };
       delete next[name];  // eslint-disable-line @typescript-eslint/no-dynamic-delete
@@ -128,10 +134,25 @@ export function CropPanel({
     });
   };
 
+  // 全幅框是“显式保持整图” sentinel：该页不再交回自动裁剪/透视矫正。
+  const keepFullImage = (it: CropDetectItem): void => {
+    updateBox(it.name, {
+      x0: 0,
+      y0: 0,
+      x1: it.width,
+      y1: it.height,
+    });
+  };
+
   const visible = items.filter((it) => !excluded.includes(it.name));
   const currentIdx = visible.findIndex((it) => it.name === selected);
   const current = currentIdx === -1 ? undefined : visible[currentIdx];
   const currentBox = current === undefined ? undefined : boxes[current.name];
+  const currentKeepsFullImage =
+    currentBox?.x0 === 0 &&
+    currentBox.y0 === 0 &&
+    currentBox.x1 === current?.width &&
+    currentBox.y1 === current.height;
 
   // 上一张 / 下一张（到边界禁用，不回绕）
   const goTo = (delta: number): void => {
@@ -212,7 +233,7 @@ export function CropPanel({
               {`${(currentIdx + 1).toString()} / ${visible.length.toString()} · ${current.name}`}
             </div>
             {currentBox === undefined ? (
-              // 未检测到正文框的图没有"不裁剪此图"可点，改在同一位置放
+              // 当前没有裁剪框的图改在同一位置放手动裁剪按钮。
               // 手动裁剪按钮，紧邻"删除此图"，方便直接框选开启人工裁剪。
               <button
                 type="button"
@@ -229,11 +250,23 @@ export function CropPanel({
                 type="button"
                 className="crop-action-btn"
                 onClick={() => {
-                  removeBox(current.name);
+                  if (currentKeepsFullImage) {
+                    restoreAutoProcessing(current.name);
+                  } else {
+                    keepFullImage(current);
+                  }
                 }}
-                title={t("crop.removeBox")}
+                title={t(
+                  currentKeepsFullImage
+                    ? "crop.restoreAuto"
+                    : "crop.keepFullImage",
+                )}
               >
-                {t("crop.removeBox")}
+                {t(
+                  currentKeepsFullImage
+                    ? "crop.restoreAuto"
+                    : "crop.keepFullImage",
+                )}
               </button>
             )}
             <button
@@ -261,7 +294,7 @@ export function CropPanel({
             <div className="crop-stage-main">
               {currentBox === undefined ? (
                 <>
-                  {/* 未检测到侧栏：默认不裁剪，可用上方按钮手动框选开启裁剪 */}
+                  {/* 没有手动框：按当前模式设置处理，可用上方按钮显式框选。 */}
                   <img
                     className="crop-plain-img"
                     src={getCropImageUrl(imageDir, current.name)}

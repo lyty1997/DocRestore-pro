@@ -659,16 +659,21 @@ async def list_tasks(
 
 @router.post("/crop/detect", response_model=CropDetectResponse)
 async def detect_crop_boxes(req: CropDetectRequest) -> CropDetectResponse:
-    """检测 image_dir 下每张图的建议正文裁剪框（供前端"裁剪预览 + 微调"）。
+    """列出 image_dir 下图片与尺寸，并可选检测文档正文建议框。
 
-    box=None 表示该图无需裁剪（已裁剪 / 无侧栏 / 检测失败），前端可不画框。
+    ``suggest=False`` 用于代码/PPT 的纯手动裁剪，不运行文档正文检测；box=None
+    表示该图没有建议框，前端从空框开始。
     """
     image_dir = Path(req.image_dir)
     if not await asyncio.to_thread(image_dir.is_dir):
         raise ApiBusinessError(
             APIErrorCode.IMAGE_NOT_FOUND, 404, "图片目录不存在",
         )
-    raw = await asyncio.to_thread(detect_boxes_for_dir, image_dir)
+    raw = await asyncio.to_thread(
+        detect_boxes_for_dir,
+        image_dir,
+        suggest=req.suggest,
+    )
     return CropDetectResponse(
         images=[
             CropDetectItem(
@@ -857,6 +862,7 @@ _OCR_SAFE_OVERRIDE_ALLOW = frozenset({
     "model",
     "gpu_id",
     "exclude_images",
+    "enable_content_crop",
     "paddle_pipeline",
     "paddle_use_doc_unwarping",
     "paddle_ocr_timeout",
@@ -2049,6 +2055,91 @@ def _geometry_lookup_is_usable(
     )
 
 
+def _validated_code_geometry_pages(  # noqa: C901 — 权威 ref 全量 fail-closed 校验
+    target_dir: Path,
+    code_layout: object,
+    *,
+    image_dir: Path,
+    doc_dir: str,
+) -> list[str] | None:
+    """权威模式下验证 code sidecar 的全部来源页，任一异常整体 fail-closed。"""
+    if not geometry_references_are_authoritative(target_dir):
+        return []
+    source_dir = _resolve_geometry_source_dir(image_dir, doc_dir)
+    if source_dir is None:
+        return None
+
+    source_by_stem: dict[str, Path | None] = {}
+    try:
+        source_images = [
+            path
+            for path in source_dir.iterdir()
+            if path.is_file() and path.suffix.lower() in _IMAGE_EXTS
+        ]
+    except OSError:
+        return None
+    for source in source_images:
+        # 同 stem 不同扩展名无法由 ``{stem}.colN`` 唯一反查，宁可关闭放大镜。
+        source_by_stem[source.stem] = (
+            source
+            if source.stem not in source_by_stem
+            else None
+        )
+
+    files = getattr(code_layout, "files", None)
+    if not isinstance(files, list):
+        return None
+    page_lines: dict[str, list[object]] = {}
+    for file_layout in files:
+        lines = getattr(file_layout, "lines", None)
+        if not isinstance(lines, list):
+            return None
+        for line in lines:
+            page_id = getattr(line, "page", None)
+            if not isinstance(page_id, str):
+                return None
+            stem, separator, column = page_id.rpartition(".col")
+            if not separator or not stem or not column.isdigit():
+                return None
+            page_lines.setdefault(stem, []).append(line)
+    if not page_lines:
+        return None
+
+    page_names: list[str] = []
+    for stem, lines in page_lines.items():
+        source_image = source_by_stem.get(stem)
+        if source_image is None:
+            return None
+        lookup = load_geometry_reference(
+            target_dir,
+            source_image.name,
+            original_image_path=source_image,
+        )
+        reference = lookup.reference
+        if (
+            reference is None
+            or reference.source_kind == "unavailable"
+            or reference.coordinate_space != "input"
+        ):
+            return None
+        width, height = reference.image_size
+        for line in lines:
+            bbox = getattr(line, "bbox", None)
+            if (
+                not isinstance(bbox, tuple)
+                or len(bbox) != 4
+                or bbox[0] < 0
+                or bbox[1] < 0
+                or bbox[2] <= bbox[0]
+                or bbox[3] <= bbox[1]
+                or bbox[2] > width
+                or bbox[3] > height
+            ):
+                return None
+        page_names.append(source_image.name)
+    return page_names
+
+
 def _resolve_geometry_source_dir(
     image_dir: Path,
     doc_dir: str,
@@ -2245,9 +2336,11 @@ async def get_task_code_layout(
 ) -> CodeLayoutPayload:
     """返回代码任务行级版面 ``.code_layout.json``（#93：悬停行↔原图局部放大）。
 
-    可选 ``doc_dir``（多文档相对子目录）；单文档留空读根 output_dir。代码模式无
-    content_crop / 无矫正 → bbox 恒原图坐标，故无 ``processed`` 字段。无 sidecar
-    （非 VL 引擎 / 老任务 / 文档或 PPT 模式）→ 404 优雅，前端视作「无放大数据」不弹错。
+    可选 ``doc_dir``（多文档相对子目录）；单文档留空读根 output_dir。代码模式
+    支持任务级手动裁剪，bbox 属于逐页实际 OCR 输入。新任务存在权威 geometry
+    目录时，sidecar 引用的每一页都必须通过当前源图/处理图 hash、尺寸与 bbox
+    边界校验；任一页不可用则整体 404，禁止前端回退原图叠加错位 bbox。老任务
+    无权威目录时保持 legacy 行为。
     """
     manager = _get_manager()
     task = manager.get_task(task_id)
@@ -2268,9 +2361,21 @@ async def get_task_code_layout(
         code_layout = load_code_layout(target_dir)
         if code_layout is None:
             return None
+        geometry_pages = _validated_code_geometry_pages(
+            target_dir,
+            code_layout,
+            image_dir=Path(task.image_dir),
+            doc_dir=doc_dir,
+        )
+        if geometry_pages is None:
+            return None
         # processed：代码模式手动裁剪（§14.1）后行 bbox 在裁剪图坐标系，前端放大镜
         # 须改显处理图才对齐（与文档 LayoutPayload.processed 同口径、复用同一探测）。
-        processed = _has_processed_files(target_dir, task)
+        processed = _has_processed_files(
+            target_dir,
+            task,
+            geometry_pages or None,
+        )
         return CodeLayoutPayload(
             processed=processed,
             files=[

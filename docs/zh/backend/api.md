@@ -80,6 +80,7 @@ class OCRConfigRequest(BaseModel):
     model: str | None = None               # 如 "paddle-ocr/ppocr-v4" / "deepseek/ocr-2"
     gpu_id: str | None = None              # CUDA_VISIBLE_DEVICES
     exclude_images: list[str] | None = None  # 任务级排除的输入图（相对 image_dir）
+    enable_content_crop: bool | None = None  # 文档照片自动正文裁剪；默认 true，可按任务关闭
     paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
     paddle_use_doc_unwarping: bool | None = None  # 默认 false；仅明显卷曲纸页开启
     paddle_ocr_timeout: int | None = None
@@ -117,8 +118,9 @@ class CreateTaskRequest(BaseModel):
     pii: PIIConfigRequest | None = None
     code: CodeRestoreConfigRequest | None = None
     ppt: PowerPointRestoreConfigRequest | None = None   # PPT 还原模式（与 code 互斥），见 ppt-mode.md
-    # 正文裁剪框（图名 → 框，原图坐标系）：提供时建任务前按框预裁剪再跑，None=走自动
-    # 检测。字段契约见 doc-content-crop.md。
+    # 手动裁剪框（图名 → 框，原图坐标系）：文档/代码/PPT 图片模式共用；某页有框时
+    # 直接按框处理并跳过该页的模式专用自动预处理。全图框是显式保持原图的 no-op sentinel；
+    # 没有框则交还所属模式自动链路。字段契约见 doc-content-crop.md。
     crop_boxes: dict[str, CropBox] | None = None
 
 class ProgressResponse(BaseModel):
@@ -332,7 +334,7 @@ class GPUListResponse(BaseModel):
 | `GET` | `/uploads/{sid}/files/{fid}` | 预览会话内单个文件 |
 | `DELETE` | `/uploads/{sid}/files/{fid}` | 删除会话内单个文件 |
 | `POST` | `/uploads/{sid}/complete` | 完成会话，返回可用于 `image_dir` 的临时目录 |
-| `POST` | `/crop/detect` | 检测输入图的正文裁剪框（供前端预览确认后回传 `crop_boxes`） |
+| `POST` | `/crop/detect` | 列出输入图、尺寸并可选检测正文建议框；`suggest=false` 时只做手动裁剪所需的轻量列图，不运行文档正文检测 |
 | `GET` | `/crop/image` | 获取裁剪预览图 |
 | `GET` | `/ocr/status` | OCR 引擎就绪状态 |
 | `POST` | `/ocr/warmup` | 预热 OCR 引擎（首图前加载模型） |
@@ -347,10 +349,15 @@ class GPUListResponse(BaseModel):
 
 > 路由分三组：业务路由（`router`，挂 `require_auth` 统一鉴权）、`ws_router`（WS，用 `require_auth_ws`）、`health_router`（`/healthz`、`/auth/info`，不挂鉴权且 `include_in_schema=False`）；上传路由在 `api/upload.py` 的 `upload_router`。完整签名与响应模型以 `routes.py` / `upload.py` 及 OpenAPI（`/docs`）为准。
 
+代码模式的 `/tasks/{id}/code-layout` 与 `/processed-image` 共用 `.ocr_geometry` 权威清单。新任务存在该目录
+时，layout 返回前逐页验证 original/output ref 的路径、SHA-256、OpenCV 解码尺寸与 `input` 坐标系，并
+检查每行 bbox 非退化且落在对应 ref 的解码尺寸内；任一页 unavailable、缺失、损坏或越界即 404，不回退
+旧目录或原图后继续暴露 bbox。仅无权威目录的历史任务保留兼容行为。
+
 #### POST /api/v1/tasks — 创建任务
 
 - 行为：创建任务记录 → `asyncio.create_task(run_task(...))` 异步运行 → 立即返回 `TaskResponse`
-- 备注：`llm` / `ocr` / `pii` 字段用于"请求级覆盖"默认配置（不传则使用服务启动时的默认 `PipelineConfig`）。路由合成最终 `LLMConfig` / `OCRConfig` / `PIIConfig` 完整快照后传入 `TaskManager.create_task`，下游 Pipeline 直接消费。
+- 备注：`llm` / `ocr` / `pii` 字段用于"请求级覆盖"默认配置（不传则使用服务启动时的默认 `PipelineConfig`）。路由合成最终 `LLMConfig` / `OCRConfig` / `PIIConfig` 完整快照后传入 `TaskManager.create_task`，下游 Pipeline 直接消费。`ocr.enable_content_crop=false` 仅关闭文档照片无手动框页面的自动正文检测；`ppt.rectify=false` 仅关闭 PPT 透视矫正；`code.secondary_column_ocr` 控制代码栏识别增强。`crop_boxes` 对文档 / 代码 / PPT 图片模式始终优先，PDF / PPTX 仍按输入门禁跳过照片裁剪。
 
 请求示例：
 
@@ -362,7 +369,11 @@ class GPUListResponse(BaseModel):
     "model": "openai/glm-5",
     "api_key": "<YOUR_API_KEY>"
   },
-  "ocr": { "model": "paddle-ocr/ppocr-v4", "gpu_id": "1" },
+  "ocr": {
+    "model": "paddle-ocr/ppocr-v4",
+    "gpu_id": "1",
+    "enable_content_crop": false
+  },
   "pii": {
     "enable": true,
     "custom_sensitive_words": [

@@ -169,6 +169,27 @@ class TestCropHelpers:
         assert box[0] > 200  # 排除左导航
         assert box[2] < 1080  # 排除右大纲
 
+    def test_list_only_does_not_run_document_detection(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """代码/PPT 手动裁剪只取图片清单与尺寸，不运行文档正文检测。"""
+        cv2.imwrite(str(tmp_path / "page.jpg"), _make_three_column())
+
+        def fail_if_called(_image: MatLike) -> None:
+            pytest.fail("suggest=False 不应调用文档正文检测")
+
+        monkeypatch.setattr(
+            "docrestore.processing.content_crop.compute_crop_box",
+            fail_if_called,
+        )
+
+        assert detect_boxes_for_dir(tmp_path, suggest=False) == [
+            ("page.jpg", 1280, 900, None),
+        ]
+
+
 class TestCropPageManual:
     """用户手动框（任务级 crop_boxes）裁剪：裁到输出目录，绝不写源目录。"""
 
@@ -194,12 +215,14 @@ class TestCropPageManual:
 
     @pytest.mark.asyncio
     async def test_out_of_bounds_box_clamped(self, tmp_path: Path) -> None:
-        """越界框夹取到图内，仍产出有效裁剪图。"""
+        """覆盖整图的越界框夹取后作为 no-op，复用有效原图。"""
         src = tmp_path / "img.jpg"
         cv2.imwrite(str(src), _make_three_column())
         result = await crop_page_manual(
             src, tmp_path / "out", (-50, -50, 5000, 5000),
         )
+        assert result == src
+        assert not (tmp_path / "out" / ".content_crop").exists()
         cropped = cv2.imread(str(result))
         assert cropped is not None
         assert cropped.shape[1] == 1280

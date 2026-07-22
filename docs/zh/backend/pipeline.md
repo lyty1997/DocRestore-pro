@@ -99,6 +99,7 @@ class Pipeline:
   - 若由 `PipelineScheduler` 传入，则可实现**跨任务** OCR/re-OCR 串行；
   - 不传时 Pipeline 将创建默认锁，只能保证**单次调用内**串行。
 - `llm` / `ocr` / `pii`：**完整 Config 快照**，代表本次请求的最终配置；为 `None` 时 pipeline 使用 `self.config` 中的默认值。Pipeline 内部不再做"默认 dict + override dict"式合并——这一合成动作由 API 路由层在收到请求时一次性完成。
+- `ocr.enable_content_crop` 是任务级自动正文裁剪闸门，与服务端 `content_crop.enable` 总开关同时为真才对文档照片的无手动框页面执行检测；`crop_boxes` 手动框先于该闸门处理。代码、PPT、PDF 与 PPTX 继续按模式门禁跳过自动裁剪。
 - **EngineManager 集成**：调用 `set_engine_manager()` 后，OCR 引擎延迟初始化——首次 OCR 时由 EngineManager.ensure() 按需创建。`set_ocr_engine()` 仍可用于测试注入。
 
 ### 3.2 TaskManager（pipeline/task_manager.py）
@@ -311,11 +312,13 @@ structure/VL 的 bbox 底图不再复制到 `.ocr_processed`。Pipeline 为每�
 无可信 geometry 时写 `unavailable` tombstone。清单提交后按页清理旧 `.ocr_processed` 复制物，清理失败
 留痕但不影响坐标正确性，因为新 API 不再探测该旧目录。
 
-每轮 OCR 在解析引擎前执行运行级失效：删除旧 `.layout.json` / `.ppt_layout.json`，清空全部旧页及孤儿页
-ref，并删除 legacy 坐标副本。structure/VL 保持一个空的 `.ocr_geometry` 权威目录再逐页发布；basic 与其他
-引擎移除该目录、继续使用自身既有坐标规则。该顺序保证首图/引擎失败、ref 与 tombstone 双写失败、页数
-减少或 structure→basic 重跑时，API 都不能把上一代 bbox/底图冒充本轮结果。无 layout 的成功收尾也会
-删除旧 sidecar，作为第二道防线。
+每轮 OCR 在解析引擎前执行运行级失效：删除旧 `.layout.json` / `.ppt_layout.json` / `.code_layout.json`，
+清空全部旧页及孤儿页 ref，并删除 legacy 坐标副本。structure/VL 与代码模式保持一个空的
+`.ocr_geometry` 权威目录再逐页发布；
+其中 structure/VL 使用 worker 几何证据，代码 basic 则对实际 `ocr_input_path` 计算 SHA-256、校验
+`image_size` 后合成 `coordinate_space=input` ref。非代码 basic 与其他引擎移除该目录、继续使用自身既有
+坐标规则。该顺序保证首图/引擎失败、ref 与 tombstone 双写失败、页数减少或模式重跑时，API 都不能把
+上一代 bbox/底图冒充本轮结果。无 layout 的成功收尾也会删除旧 sidecar，作为第二道防线。
 
 ### 8.6 API 错误格式（结构化）
 
@@ -423,6 +426,9 @@ Pipeline.process_many(code.enable=True) → PipelineResult（markdown=""）
 ```
 
 `*` 表示 `code_cfg.secondary_column_ocr=True` 时对识别出的 column 裁剪增强后二次 OCR（默认关）。
+若任务先应用了手动 `crop_boxes`，首轮 `text_lines` 与 `image_size` 属于裁剪图像素空间；Pipeline 必须在
+`PageOCR.ocr_input_path` 保留实际 OCR 输入，`analyze_layout` 与 `rerun_column_ocr` 都以它为准。原始
+`PageOCR.image_path` 只承担来源页命名与前端页标识，禁止拿它的像素与裁剪图 bbox 混用。
 
 ### 10.3 错误处理
 

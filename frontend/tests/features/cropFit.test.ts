@@ -90,6 +90,22 @@ describe("fitRegion", () => {
     expect(v.ty).toBe(0);
   });
 
+  it("竖图视口沿用原图比例时，进入裁剪态仍保持原预览宽度", () => {
+    // 预览与编辑视口同为 600px 宽、2:3：整图基准宽度不能被固定视口高度压小。
+    const v = mustFit(
+      fitRegion(
+        600,
+        900,
+        1200,
+        1800,
+        { x0: 120, y0: 0, x1: 1080, y1: 1800 },
+      ),
+    );
+    expect(v.baseWidth).toBe(600);
+    expect(v.baseHeight).toBe(900);
+    expect(v.zoom).toBe(1);
+  });
+
   it("zoom=1 下比视口短的维度居中", () => {
     // 宽图：1600×800 → s0=0.5、基准 800×400；整图区域不放大
     const v = mustFit(

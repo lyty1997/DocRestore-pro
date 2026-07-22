@@ -73,6 +73,7 @@ class TestSchemaDropsInfraFields:
                 "paddle_server_url": "http://169.254.169.254/",
                 "paddle_server_model_name": "evil",
                 "gpu_id": "1",
+                "enable_content_crop": False,
                 "paddle_pipeline": "structure",
                 "paddle_use_doc_unwarping": True,
             },
@@ -85,6 +86,7 @@ class TestSchemaDropsInfraFields:
         ):
             assert field not in dumped
         assert dumped["gpu_id"] == "1"
+        assert dumped["enable_content_crop"] is False
         assert dumped["paddle_pipeline"] == "structure"
         assert dumped["paddle_use_doc_unwarping"] is True
 
@@ -110,6 +112,7 @@ class TestResolveOcrConfigSink:
                     "paddle_python": "/usr/bin/whoami",
                     "paddle_server_url": "http://169.254.169.254/",
                     "gpu_id": "2",
+                    "enable_content_crop": False,
                     "paddle_pipeline": "structure",
                     "paddle_use_doc_unwarping": True,
                 },
@@ -124,6 +127,7 @@ class TestResolveOcrConfigSink:
         assert cfg.paddle_server_model_name == "server-model"
         # 业务字段照常生效
         assert cfg.gpu_id == "2"
+        assert cfg.enable_content_crop is False
         assert cfg.paddle_pipeline == "structure"
         assert cfg.paddle_use_doc_unwarping is True
 

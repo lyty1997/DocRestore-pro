@@ -219,7 +219,8 @@ PP-StructureV3 / PaddleOCR-VL 的 layout、文本检测和识别实际运行在
   作为稳定页键。`input` 不等于“无几何”，不能用 `geometry_image_path=None` 表示本优化状态。
 - structure/VL 缓存必须同时具备正文、坐标和与声明空间一致的几何证据：`input` 要求调用方提供的本次
   OCR 输入 hash/尺寸匹配，`derived` 要求 OCR 目录内固定坐标图及 hash 匹配；缺任一项时重跑。侧栏
-  cropped cache 必须绑定确定的 `{stem}_cropped.png`，不能拿首遍输入代验。basic 行级 OCR 不经过此契约。
+  cropped cache 必须绑定确定的 `{stem}_cropped.png`，不能拿首遍输入代验。basic 行级 OCR 不使用
+  geometry cache schema v6，但必须遵守下述独立缓存清单契约。
 - 启用侧栏过滤时，合法 cropped cache 可直接复用；cropped cache 缺失/损坏则必须从首遍缓存 bbox
   重放侧栏决策，需要裁剪时补跑第二遍 OCR，不能静默退回未裁首遍结果。
 - pipeline 不再复制 geometry image，而是为每个原始页原子写 `.ocr_geometry/{original_stem}.json`，记录
@@ -232,6 +233,23 @@ PP-StructureV3 / PaddleOCR-VL 的 layout、文本检测和识别实际运行在
   并能证明新增内容来自风险边缘；不满足时保留基线并报告质量告警。
 - structure/VL 初始化、运行态或几何握手失败必须直接报错并清理半初始化 worker；禁止自动切回
   不产 bbox/插图的 basic，以免状态仍显示 structure/VL 而结果已静默降级。
+
+### basic 行级 OCR 缓存清单
+
+代码模式的首遍 OCR 和“代码栏二次 OCR”都会经过 Paddle basic。手动裁剪和代码栏增强可能反复使用
+稳定输出路径；如果只按 `result.mmd` 是否存在判断缓存命中，改变裁剪框后可能把旧 `text_lines.jsonl`
+当成本轮 bbox，并被新的几何引用重新签名。因此 basic 使用独立的原子缓存清单，不与 structure/VL 的
+geometry schema 混用：
+
+- 清单至少绑定实际 OCR 输入 SHA-256、`result.mmd` SHA-256、`text_lines.jsonl` SHA-256（或明确记录
+  本轮不存在该文件），以及影响 basic 推理结果的配置指纹；输入路径相同不代表内容相同。
+- 加载缓存时重新计算上述文件哈希；清单缺失、版本过旧、字段损坏、文件存在状态不一致、哈希或配置指纹
+  不匹配，一律视为 cache miss 并重新 OCR，不能回退到只检查文件名的旧行为。
+- worker 成功产出并确认正文、行级 sidecar 与输入均可读后，才以临时文件加原子替换写入清单，清单是
+  本轮 basic 缓存的最后 commit marker；清单提交失败可保留本轮内存结果，但下次必须 cache miss，失败或
+  半成品不能成为下一轮缓存。
+- 同一契约同时覆盖代码模式首遍整页/手动裁剪 OCR 与代码栏二次 OCR，确保后续发布的 bbox 几何引用
+  始终对应本轮实际像素输入。
 
 Pipeline 的 OCR producer 会按 `OCRConfig.ocr_batch_size` 分块调用 `engine.ocr_batch()`；只有引擎类真实实现该方法时才启用，避免测试 mock 动态属性误判。DeepSeek worker 已支持 vLLM continuous batching；PaddleOCR 当前默认 `ocr_batch()` 仍是逐张兼容路径，后续可单独把 ppocr-server HTTP 并发补上。
 

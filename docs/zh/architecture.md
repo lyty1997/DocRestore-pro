@@ -156,11 +156,17 @@ docrestore/
   bbox 反算回输入图。geometry manifest schema v6 将输入 SHA-256、正文 SHA-256、配置指纹、坐标空间
   和（仅 `derived`）坐标图 SHA-256 绑定为同一缓存单元，任一不一致即 fail-closed；旧 schema 缓存明确
   失效重跑。新一轮推理必须先隔离旧正文与图片产物，只有本轮实际生成新的 Markdown 后才能提交
-  manifest，禁止给旧 `result.mmd` 重新签名。Pipeline 原子写逐页 geometry reference，前端处理图 API
+  manifest，禁止给旧 `result.mmd` 重新签名。Paddle basic 不伪装成 geometry schema，而使用独立
+  `basic_cache.json` commit marker，绑定实际输入、`result.mmd`、`text_lines.jsonl`（含明确不存在状态）、
+  输入尺寸和 basic 配置/真实运行时版本指纹；缺清单或任一哈希不符即重跑。这样手动裁剪或代码栏增强即使
+  复用稳定文件名，也不会把旧行级 bbox 重新签给新底图。Pipeline 原子写逐页 geometry reference，前端处理图 API
   只按该清单读取本轮的原图/content crop/矫正图/UVDoc 图/侧栏裁剪图，不再复制图片；没有清单的旧任务
-  才沿用目录探测。每轮 OCR 在引擎初始化前先失效旧 layout/PPT sidecar、全部旧页/孤儿页 ref 和 legacy
-  坐标副本；structure/VL 随即建立空权威目录，basic/其他引擎则移除该目录，避免首图失败、页数减少或
-  structure→basic 重跑混用上一代 bbox。API 对 `original` ref 还必须重验任务当前源图 hash 与 OpenCV
+  才沿用目录探测。每轮 OCR 在引擎初始化前先失效旧 layout/PPT/code sidecar、全部旧页/孤儿页 ref 和
+  legacy 坐标副本；structure/VL 随即建立空权威目录，basic/其他引擎则移除该目录，避免首图失败、页数减少或
+  structure→basic 重跑混用上一代 bbox。代码模式虽强制 basic，但其行级 bbox 同样需要逐页底图真相源：
+  Pipeline 以本轮实际 `ocr_input_path`、`image_size` 和 SHA-256 合成 `coordinate_space=input` 的权威 ref，
+  原图页与手动裁剪页可在同一任务中分别引用，禁止再靠目录级 `.content_crop` 猜测。非代码 basic/其他
+  引擎仍移除权威目录。API 对 `original` ref 还必须重验任务当前源图 hash 与 OpenCV
   解码尺寸，并要求 sidecar 页尺寸等于 ref 尺寸。清理前必须拒绝 OCR 目录自身的 symlink，并确认解析
   路径仍位于请求的 `output_dir` 内，不能沿目录链接删除输出根之外的同名文件。
 

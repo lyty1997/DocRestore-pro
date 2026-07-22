@@ -125,7 +125,12 @@ class TestCreateTaskCodeFlowsToManager:
             json={
                 "image_dir": str(img_dir),
                 "output_dir": str(tmp_path / "out"),
-                "code": {"enable": True, "output_files_dir": "src"},
+                "code": {
+                    "enable": True,
+                    "output_files_dir": "src",
+                    "secondary_column_ocr": True,
+                    "secondary_column_ocr_scale": 3,
+                },
             },
         )
         assert resp.status_code == 200
@@ -136,6 +141,8 @@ class TestCreateTaskCodeFlowsToManager:
         assert task.code is not None, "routes 没有把 code 透传给 TaskManager"
         assert task.code.enable is True
         assert task.code.output_files_dir == "src"
+        assert task.code.secondary_column_ocr is True
+        assert task.code.secondary_column_ocr_scale == 3
         # code 模式不应隐式改写 OCR 配置；行级输出能力由 PageOCR.text_lines 体现
         assert task.ocr is None
 
@@ -161,3 +168,29 @@ class TestCreateTaskCodeFlowsToManager:
         assert routes._task_manager is not None
         task = routes._task_manager._tasks[task_id]
         assert task.code is None
+
+    @pytest.mark.asyncio
+    async def test_ppt_rectify_false_persists_to_task(
+        self, api_client: AsyncClient, tmp_path: Path,
+    ) -> None:
+        """POST /tasks 的 PPT 非默认矫正选择必须进入任务快照。"""
+        img_dir = tmp_path / "ppt_imgs"
+        img_dir.mkdir()
+        (img_dir / "slide0001.jpg").write_bytes(b"\xff\xd8\xff\xe0")
+
+        resp = await api_client.post(
+            "/api/v1/tasks",
+            json={
+                "image_dir": str(img_dir),
+                "output_dir": str(tmp_path / "ppt_out"),
+                "ppt": {"enable": True, "rectify": False},
+            },
+        )
+        assert resp.status_code == 200
+        task_id = resp.json()["task_id"]
+
+        assert routes._task_manager is not None
+        task = routes._task_manager._tasks[task_id]
+        assert task.ppt is not None
+        assert task.ppt.enable is True
+        assert task.ppt.rectify is False

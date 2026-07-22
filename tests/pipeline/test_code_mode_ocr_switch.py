@@ -35,6 +35,17 @@ def test_request_vl_ocr_forced_to_basic() -> None:
     assert eff.paddle_pipeline == "basic"
 
 
+def test_request_deepseek_code_forces_default_paddle_provider() -> None:
+    """代码模式不能只改 pipeline 后继续创建无 text_lines 的 DeepSeek。"""
+    eff = _ocr_config_for_code_mode(
+        OCRConfig(model="deepseek/ocr-2", paddle_pipeline="vl"),
+        OCRConfig(model="paddle-ocr/custom", paddle_pipeline="vl"),
+    )
+    assert eff is not None
+    assert eff.model == "paddle-ocr/custom"
+    assert eff.paddle_pipeline == "basic"
+
+
 def test_already_basic_passes_through_unchanged() -> None:
     """已是 basic 时原样返回，不必复制。"""
     basic = OCRConfig(paddle_pipeline="basic")
@@ -56,6 +67,17 @@ def test_request_basic_ocr_forced_to_vl() -> None:
         OCRConfig(paddle_pipeline="basic"), OCRConfig(paddle_pipeline="basic"),
     )
     assert eff is not None
+    assert eff.paddle_pipeline == "vl"
+
+
+def test_request_deepseek_ppt_forces_default_paddle_provider() -> None:
+    """PPT 模式必须真正创建 Paddle-VL，而非仅改 DeepSeek 配置里的枚举。"""
+    eff = _ocr_config_for_ppt_mode(
+        OCRConfig(model="deepseek/ocr-2", paddle_pipeline="basic"),
+        OCRConfig(model="deepseek/other", paddle_pipeline="basic"),
+    )
+    assert eff is not None
+    assert eff.model == "paddle-ocr/ppocr-v4"
     assert eff.paddle_pipeline == "vl"
 
 

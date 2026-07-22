@@ -99,17 +99,23 @@ interface CreateTaskBody {
     paddle_pipeline?: "basic" | "vl" | "structure" | undefined;
     /** PaddleOCR 曲面书页 UVDoc 矫正；Paddle 任务显式传 true/false。 */
     paddle_use_doc_unwarping?: boolean | undefined;
+    /** 文档模式 OCR 前正文自动裁剪；代码/PPT 模式省略。 */
+    enable_content_crop?: boolean | undefined;
     /** 任务级排除的输入图（相对 image_dir，与 crop_boxes key 同空间） */
     exclude_images?: readonly string[] | undefined;
   } | undefined;
   code?: {
     enable: boolean;
     output_files_dir?: string | undefined;
+    /** 代码栏定位后的分栏增强与二次 OCR；默认 false。 */
+    secondary_column_ocr?: boolean | undefined;
   } | undefined;
   ppt?: {
     enable: boolean;
+    /** PPT 输入图自动透视矫正；任务级显式传值。 */
+    rectify?: boolean | undefined;
   } | undefined;
-  /** 正文裁剪框（图名→框）：前端"裁剪预览+微调"确认后填，建任务前预裁剪 */
+  /** 手动输入裁剪框（图名→框）：前端确认后填，建任务前预裁剪。 */
   crop_boxes?: Record<string, CropBox> | undefined;
 }
 
@@ -337,14 +343,15 @@ export async function cropFigure(
   return handleResponse(response, CropFigureResponseSchema);
 }
 
-/** 检测 image_dir 下每张图的建议正文裁剪框（供"裁剪预览 + 拖拽微调"） */
+/** 列出 image_dir 下图片；suggest=true 时同时检测建议裁剪框。 */
 export async function detectCropBoxes(
   imageDir: string,
+  suggest = true,
 ): Promise<CropDetectResponse> {
   const response = await fetch(`${API_BASE}/crop/detect`, {
     method: "POST",
     headers: apiHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ image_dir: imageDir }),
+    body: JSON.stringify({ image_dir: imageDir, suggest }),
   });
   return handleResponse(response, CropDetectResponseSchema);
 }

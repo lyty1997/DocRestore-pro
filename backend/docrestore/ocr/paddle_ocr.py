@@ -59,7 +59,9 @@ logger = logging.getLogger(__name__)
 
 PADDLE_COORDINATE_IMAGE_FILENAME = "coordinate_image.png"
 PADDLE_COORDINATES_FILENAME = "coordinates.json"
+PADDLE_BASIC_CACHE_FILENAME = "basic_cache.json"
 _GEOMETRY_CACHE_SCHEMA_VERSION = 6
+_BASIC_CACHE_SCHEMA_VERSION = 1
 _GEOMETRY_RUNTIME_VERSION_KEYS = frozenset({
     "paddleocr",
     "paddlex",
@@ -110,6 +112,23 @@ _CoordinateCachePayload = Annotated[
 _COORDINATE_CACHE_ADAPTER: TypeAdapter[_CoordinateCachePayload] = TypeAdapter(
     _CoordinateCachePayload,
 )
+
+
+class _BasicCachePayload(BaseModel):
+    """Paddle basic 正文/行级 bbox 的权威缓存提交标记。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[1]
+    image_size: tuple[PositiveInt, PositiveInt]
+    input_sha256: str = Field(pattern=_SHA256_PATTERN)
+    fingerprint: str = Field(pattern=_SHA256_PATTERN)
+    result_sha256: str = Field(pattern=_SHA256_PATTERN)
+    #: None 明确表示本轮没有行级 sidecar；非 None 时必须绑定普通文件摘要。
+    text_lines_sha256: str | None = Field(
+        default=None,
+        pattern=_SHA256_PATTERN,
+    )
 
 
 @dataclass(frozen=True)
@@ -381,10 +400,11 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 init_cmd["server_model_name"] = (
                     self._config.paddle_server_model_name
                 )
-        if self._uses_geometry_cache():
-            init_cmd["geometry_cache_fingerprint"] = (
-                self._geometry_config_fingerprint()
-            )
+        # structure/VL 与 basic 都有权威 cache manifest；最终指纹由 worker
+        # 再混入 PaddleOCR/PaddleX/PaddlePaddle 真实运行时版本。
+        init_cmd["geometry_cache_fingerprint"] = (
+            self._geometry_config_fingerprint()
+        )
         return init_cmd
 
     async def _send_init_command(
@@ -392,10 +412,10 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         init_cmd: dict[str, object],
         on_progress: ProgressFn | None,
     ) -> dict[str, object]:
-        """初始化并接收 worker 生成的运行时几何指纹。"""
+        """初始化并接收 worker 生成的运行时 OCR 缓存指纹。"""
         self._geometry_runtime_fingerprint = None
         resp = await super()._send_init_command(init_cmd, on_progress)
-        if not resp.get("ok") or not self._uses_geometry_cache():
+        if not resp.get("ok"):
             return resp
 
         fingerprint = resp.get("geometry_cache_fingerprint")
@@ -415,7 +435,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         ):
             return {
                 "ok": False,
-                "error": "worker 未返回有效的几何缓存运行时指纹握手",
+                "error": "worker 未返回有效的 OCR 缓存运行时指纹握手",
             }
         self._geometry_runtime_fingerprint = fingerprint
         return resp
@@ -468,9 +488,13 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         return self._config.paddle_pipeline != "basic"
 
     def _geometry_config_fingerprint(self) -> str:
-        """主进程几何配置指纹；每次 worker 初始化都发送同一个原始值。"""
+        """主进程 OCR 缓存配置指纹；worker 再混入运行时版本。"""
         payload: dict[str, object] = {
-            "schema": _GEOMETRY_CACHE_SCHEMA_VERSION,
+            "schema": {
+                "geometry": _GEOMETRY_CACHE_SCHEMA_VERSION,
+                "basic": _BASIC_CACHE_SCHEMA_VERSION,
+            },
+            "model": self._config.model,
             "pipeline": self._config.paddle_pipeline,
             "pipeline_version": self._config.paddle_pipeline_version,
             "server_model": self._config.paddle_server_model_name,
@@ -502,6 +526,16 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                     )
                 ),
             },
+            "basic_profile": {
+                # worker 构造 PaddleOCR() 的默认 PP-OCRv5 模型族；具体默认映射
+                # 再由三项运行时包版本锁定，不能把遗留 provider ID 当真实模型名。
+                "model_profile": "PP-OCRv5-default",
+                "use_doc_orientation_classify": False,
+                "use_doc_unwarping": False,
+                "use_textline_orientation": False,
+                "text_det_box_thresh": 0.3,
+                "text_det_unclip_ratio": 1.8,
+            },
         }
         canonical = json.dumps(
             payload,
@@ -512,9 +546,9 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def _geometry_cache_fingerprint(self) -> str:
-        """返回 worker 握手后的最终指纹；未初始化时禁止猜测。"""
+        """返回 worker 握手后的最终缓存指纹；未初始化时禁止猜测。"""
         if self._geometry_runtime_fingerprint is None:
-            raise RuntimeError("几何缓存运行时指纹握手尚未完成")
+            raise RuntimeError("OCR 缓存运行时指纹握手尚未完成")
         return self._geometry_runtime_fingerprint
 
     @staticmethod
@@ -607,16 +641,62 @@ class PaddleOCREngine(WorkerBackedOCREngine):
     @staticmethod
     def _result_hash_matches(ocr_dir: Path, expected_sha256: str) -> bool:
         """正文必须是当前 OCR 目录内的普通文件且摘要匹配。"""
+        return PaddleOCREngine._file_hash_matches(
+            ocr_dir / OCR_RESULT_FILENAME,
+            expected_sha256,
+        )
+
+    @staticmethod
+    def _file_hash_matches(path: Path, expected_sha256: str) -> bool:
+        """文件必须非 symlink、是普通文件且 SHA-256 与 manifest 一致。"""
         try:
-            result_path = ocr_dir / OCR_RESULT_FILENAME
-            if result_path.is_symlink() or not result_path.is_file():
+            if path.is_symlink() or not path.is_file():
                 return False
             return (
-                hashlib.sha256(result_path.read_bytes()).hexdigest()
+                hashlib.sha256(path.read_bytes()).hexdigest()
                 == expected_sha256
             )
         except OSError:
             return False
+
+    @classmethod
+    def _load_basic_cache_sync(
+        cls,
+        ocr_dir: Path,
+        expected_fingerprint: str,
+        expected_input_path: Path,
+    ) -> tuple[int, int] | None:
+        """校验 basic 输入、正文与行级 sidecar；任一不可信即 cache miss。"""
+        cache_path = ocr_dir / PADDLE_BASIC_CACHE_FILENAME
+        if ocr_dir.is_symlink() or cache_path.is_symlink():
+            return None
+        try:
+            payload = _BasicCachePayload.model_validate_json(
+                cache_path.read_text(encoding="utf-8"),
+            )
+        except (OSError, UnicodeError, ValidationError):
+            return None
+        if payload.fingerprint != expected_fingerprint:
+            return None
+        if not cls._result_hash_matches(ocr_dir, payload.result_sha256):
+            return None
+        text_lines_path = ocr_dir / "text_lines.jsonl"
+        if payload.text_lines_sha256 is None:
+            if text_lines_path.exists() or text_lines_path.is_symlink():
+                return None
+        elif not cls._file_hash_matches(
+            text_lines_path,
+            payload.text_lines_sha256,
+        ):
+            return None
+        image_size = (int(payload.image_size[0]), int(payload.image_size[1]))
+        if cls._resolve_input_geometry(
+            expected_input_path,
+            payload.input_sha256,
+            image_size,
+        ) is None:
+            return None
+        return image_size
 
     @classmethod
     def _load_derived_geometry(
@@ -698,9 +778,19 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         *,
         geometry_input_path: Path | None = None,
     ) -> PageOCR:
-        """恢复正文及 structure/VL 几何；basic 沿用基类行级缓存。"""
+        """恢复正文及权威 Paddle cache；验证通过前不读取正文。"""
         cached_geometry: _LoadedGeometry | None = None
-        if self._uses_geometry_cache():
+        cached_basic_size: tuple[int, int] | None = None
+        if self._config.paddle_pipeline == "basic":
+            cached_basic_size = await asyncio.to_thread(
+                self._load_basic_cache_sync,
+                ocr_dir,
+                self._geometry_cache_fingerprint(),
+                geometry_input_path or image_path,
+            )
+            if cached_basic_size is None:
+                raise _GeometryCacheMissError("OCR basic 缓存不可信")
+        elif self._uses_geometry_cache():
             # 必须先验证 manifest、result 普通文件/hash 和输入绑定，再让基类读取
             # result.mmd；否则 symlink 缓存即使最终 miss，也已经发生越界读取。
             cached_geometry = await asyncio.to_thread(
@@ -712,6 +802,9 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             if cached_geometry is None:
                 raise _GeometryCacheMissError("OCR 几何缓存不可信")
         page = await super()._load_existing_ocr(image_path, ocr_dir)
+        if cached_basic_size is not None:
+            page.image_size = cached_basic_size
+            return page
         if cached_geometry is None:
             return page
         image_labels = (
@@ -738,7 +831,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         )
         return page
 
-    async def _load_reusable_cache(
+    async def _load_reusable_cache(  # noqa: C901 — 三种 pipeline 严格缓存门禁
         self,
         image_path: Path,
         ocr_dir: Path,
@@ -757,6 +850,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             )
             return None
         coordinates_path = ocr_dir / PADDLE_COORDINATES_FILENAME
+        basic_cache_path = ocr_dir / PADDLE_BASIC_CACHE_FILENAME
         if self._uses_geometry_cache() and (
             coordinates_path.is_symlink() or not coordinates_path.is_file()
         ):
@@ -772,6 +866,19 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 image_path.name,
             )
             return None
+        if self._config.paddle_pipeline == "basic" and (
+            basic_cache_path.is_symlink() or not basic_cache_path.is_file()
+        ):
+            logger.info("OCR basic 缓存清单不完整，将重新识别: %s", image_path.name)
+            return None
+        if self._uses_geometry_cache() and (
+            basic_cache_path.exists() or basic_cache_path.is_symlink()
+        ):
+            logger.info(
+                "structure/VL 发现上一个 basic 缓存清单，将重新识别: %s",
+                image_path.name,
+            )
+            return None
         try:
             if geometry_input_path is None:
                 cached = await self._load_existing_ocr(image_path, ocr_dir)
@@ -783,7 +890,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 )
         except _GeometryCacheMissError:
             logger.warning(
-                "已有 OCR 几何缓存损坏，不读取正文、重新 OCR: %s",
+                "已有 OCR 权威缓存损坏，不读取正文、重新 OCR: %s",
                 image_path.name,
             )
             return None

@@ -84,12 +84,19 @@ interface UseTaskRunnerReturn {
       gpu_id?: string | undefined;
       paddle_pipeline?: "basic" | "vl" | "structure" | undefined;
       paddle_use_doc_unwarping?: boolean | undefined;
+      enable_content_crop?: boolean | undefined;
       // 与实现签名（startTask）及调用链（TaskForm OCRConfig → createTask）对齐：
       // 任务级排除的输入图（相对 image_dir），不带会造成对外契约与实现漂移。
       exclude_images?: readonly string[] | undefined;
     },
-    code?: { enable: boolean },
-    ppt?: { enable: boolean },
+    code?: {
+      enable: boolean;
+      secondary_column_ocr?: boolean | undefined;
+    },
+    ppt?: {
+      enable: boolean;
+      rectify?: boolean | undefined;
+    },
     cropBoxes?: Record<string, CropBox>,
   ) => void;
   /** 重置到 idle */
@@ -426,10 +433,17 @@ export function useTaskRunner(): UseTaskRunnerReturn {
         gpu_id?: string | undefined;
         paddle_pipeline?: "basic" | "vl" | "structure" | undefined;
         paddle_use_doc_unwarping?: boolean | undefined;
+        enable_content_crop?: boolean | undefined;
         exclude_images?: readonly string[] | undefined;
       },
-      code?: { enable: boolean },
-      ppt?: { enable: boolean },
+      code?: {
+        enable: boolean;
+        secondary_column_ocr?: boolean | undefined;
+      },
+      ppt?: {
+        enable: boolean;
+        rectify?: boolean | undefined;
+      },
       cropBoxes?: Record<string, CropBox>,
     ) => {
       // 重置状态

@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearApiToken, saveApiToken } from "../../src/api/auth";
 import {
+  createTask,
+  detectCropBoxes,
   getAuthInfo,
   getOcrStatus,
   getProcessedImageUrl,
@@ -18,6 +20,105 @@ import {
 afterEach(() => {
   clearApiToken();
   vi.unstubAllGlobals();
+});
+
+describe("createTask", () => {
+  it("把文档自动裁剪开关写入 OCR 请求体", async () => {
+    const fetchMock = vi.fn(
+      (_input: RequestInfo | URL, _init?: RequestInit) =>
+        Response.json(
+          { task_id: "task-1", status: "pending" },
+          { status: 200 },
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await createTask({
+      image_dir: "/tmp/images",
+      ocr: {
+        model: "paddle-ocr/ppocr-v4",
+        enable_content_crop: false,
+      },
+    });
+
+    const requestInit = fetchMock.mock.calls[0]?.[1];
+    expect(requestInit?.body).toBe(
+      JSON.stringify({
+        image_dir: "/tmp/images",
+        ocr: {
+          model: "paddle-ocr/ppocr-v4",
+          enable_content_crop: false,
+        },
+      }),
+    );
+  });
+
+  it("把代码分栏二次 OCR 开关写入代码配置", async () => {
+    const fetchMock = vi.fn(
+      (_input: RequestInfo | URL, _init?: RequestInit) =>
+        Response.json(
+          { task_id: "task-code", status: "pending" },
+          { status: 200 },
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await createTask({
+      image_dir: "/tmp/code-images",
+      code: { enable: true, secondary_column_ocr: false },
+    });
+
+    expect(fetchMock.mock.calls[0]?.[1]?.body).toBe(
+      JSON.stringify({
+        image_dir: "/tmp/code-images",
+        code: { enable: true, secondary_column_ocr: false },
+      }),
+    );
+  });
+
+  it("把 PPT 自动透视矫正开关写入 PPT 配置", async () => {
+    const fetchMock = vi.fn(
+      (_input: RequestInfo | URL, _init?: RequestInit) =>
+        Response.json(
+          { task_id: "task-ppt", status: "pending" },
+          { status: 200 },
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await createTask({
+      image_dir: "/tmp/ppt-images",
+      ppt: { enable: true, rectify: false },
+    });
+
+    expect(fetchMock.mock.calls[0]?.[1]?.body).toBe(
+      JSON.stringify({
+        image_dir: "/tmp/ppt-images",
+        ppt: { enable: true, rectify: false },
+      }),
+    );
+  });
+});
+
+describe("detectCropBoxes", () => {
+  it("suggest=false 时请求服务端只列图片与尺寸", async () => {
+    const fetchMock = vi.fn(
+      (_input: RequestInfo | URL, _init?: RequestInit) =>
+        Response.json({ images: [] }, { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await detectCropBoxes("/tmp/code-images", false);
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/v1/crop/detect");
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+      method: "POST",
+      body: JSON.stringify({
+        image_dir: "/tmp/code-images",
+        suggest: false,
+      }),
+    });
+  });
 });
 
 describe("getUploadFileUrl", () => {

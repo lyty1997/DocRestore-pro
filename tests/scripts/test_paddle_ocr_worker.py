@@ -58,6 +58,29 @@ def _load_worker_module() -> ModuleType:
     return module
 
 
+def test_get_image_size_matches_opencv_exif_orientation(
+    tmp_path: Path,
+) -> None:
+    """手机 EXIF 旋转图尺寸须与主进程 IMREAD_COLOR 口径一致。"""
+    import cv2
+    from PIL import Image
+
+    image_path = tmp_path / "orientation-6.jpg"
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (80, 40), "white").save(image_path, exif=exif)
+    decoded = cv2.imdecode(
+        np.frombuffer(image_path.read_bytes(), dtype=np.uint8),
+        cv2.IMREAD_COLOR,
+    )
+    assert decoded is not None
+    expected = (int(decoded.shape[1]), int(decoded.shape[0]))
+    assert expected == (40, 80)
+
+    module = _load_worker_module()
+    assert module.Worker._get_image_size(image_path) == expected
+
+
 def _install_fake_paddlex(
     monkeypatch: pytest.MonkeyPatch,
     pipeline_config: dict[str, object],
@@ -172,13 +195,31 @@ def test_basic_initialize_passes_cpu_device(
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
 
     module = _load_worker_module()
+    versions = {
+        "paddleocr": "3.7.0",
+        "paddlex": "3.7.2",
+        "paddlepaddle": "3.3.0",
+    }
+    monkeypatch.setattr(module, "_runtime_ocr_versions", lambda: versions)
     worker = module.Worker()
 
     response = worker.handle_initialize(
-        pipeline="basic", device="cpu", cpu_threads=10,
+        pipeline="basic",
+        device="cpu",
+        cpu_threads=10,
+        geometry_cache_fingerprint="basic-config",
     )
 
-    assert response == {"ok": True}
+    final_fingerprint = module._finalize_geometry_cache_fingerprint(
+        "basic-config",
+        versions,
+    )
+    assert response == {
+        "ok": True,
+        "geometry_cache_fingerprint": final_fingerprint,
+        "runtime_versions": versions,
+    }
+    assert worker._geometry_cache_fingerprint == final_fingerprint
     assert captured["device"] == "cpu"
     assert captured["enable_mkldnn"] is False
     assert captured["mkldnn_cache_capacity"] == 0
@@ -427,6 +468,7 @@ def test_cpu_ocr_skips_cuda_cache_cleanup(
     module = _load_worker_module()
     worker = module.Worker()
     worker._device = "cpu"
+    worker._geometry_cache_fingerprint = "a" * 64
 
     class FakePipeline:
         def predict(self, image_path: str) -> list[object]:
@@ -469,6 +511,18 @@ def test_cpu_ocr_skips_cuda_cache_cleanup(
     assert not (ocr_dir / "images").exists()
     assert not (ocr_dir / "coordinate_image.png").exists()
     assert not (ocr_dir / "coordinates.json").exists()
+    manifest = json.loads(
+        (ocr_dir / "basic_cache.json").read_text(encoding="utf-8"),
+    )
+    assert manifest["input_sha256"] == hashlib.sha256(
+        image_path.read_bytes(),
+    ).hexdigest()
+    assert manifest["result_sha256"] == hashlib.sha256(
+        (ocr_dir / "result.mmd").read_bytes(),
+    ).hexdigest()
+    assert manifest["text_lines_sha256"] == hashlib.sha256(
+        (ocr_dir / "text_lines.jsonl").read_bytes(),
+    ).hexdigest()
 
 
 def test_basic_sidecar_write_failure_removes_new_result(
@@ -480,6 +534,7 @@ def test_basic_sidecar_write_failure_removes_new_result(
     worker = module.Worker()
     worker._device = "cpu"
     worker._pipeline_kind = "basic"
+    worker._geometry_cache_fingerprint = "a" * 64
 
     class FakePipeline:
         def predict(self, image_path: str) -> list[object]:
@@ -525,6 +580,83 @@ def test_basic_sidecar_write_failure_removes_new_result(
     assert "sidecar 写盘失败" in str(response["error"])
     assert not (ocr_dir / "result.mmd").exists()
     assert not (ocr_dir / "text_lines.jsonl").exists()
+    assert not (ocr_dir / "basic_cache.json").exists()
+
+
+@pytest.mark.parametrize("failure_stage", ["write", "replace"])
+def test_basic_manifest_commit_failure_leaves_no_reusable_marker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure_stage: str,
+) -> None:
+    """manifest 临时写/原子替换失败时正文可返回，但不得留下 commit marker。"""
+    module = _load_worker_module()
+    worker = module.Worker()
+    worker._device = "cpu"
+    worker._pipeline_kind = "basic"
+    worker._geometry_cache_fingerprint = "a" * 64
+
+    class FakePipeline:
+        def predict(self, image_path: str) -> list[object]:
+            del image_path
+            return [types.SimpleNamespace(json={"res": {}})]
+
+    worker._pipeline = FakePipeline()
+    monkeypatch.setattr(
+        worker,
+        "_extract_text_lines",
+        lambda result: [{
+            "bbox": [1, 2, 7, 6],
+            "text": "本轮",
+            "score": 0.9,
+        }],
+    )
+    monkeypatch.setattr(worker, "_get_image_size", lambda path: (8, 8))
+    image_path = tmp_path / "page.png"
+    image_path.write_bytes(b"current-input")
+
+    if failure_stage == "write":
+        original_write_text = Path.write_text
+
+        def fail_manifest_write(
+            path: Path,
+            data: str,
+            encoding: str | None = None,
+            errors: str | None = None,
+            newline: str | None = None,
+        ) -> int:
+            if path.name == ".basic_cache.tmp.json":
+                raise OSError("模拟 manifest 临时写失败")
+            return original_write_text(
+                path,
+                data,
+                encoding=encoding,
+                errors=errors,
+                newline=newline,
+            )
+
+        monkeypatch.setattr(Path, "write_text", fail_manifest_write)
+    else:
+        original_replace = Path.replace
+
+        def fail_manifest_replace(path: Path, target: Path) -> Path:
+            if path.name == ".basic_cache.tmp.json":
+                raise OSError("模拟 manifest replace 失败")
+            return original_replace(path, target)
+
+        monkeypatch.setattr(Path, "replace", fail_manifest_replace)
+
+    response: dict[str, Any] = worker.handle_ocr(
+        str(image_path),
+        str(tmp_path),
+    )
+
+    ocr_dir = tmp_path / "page_OCR"
+    assert response["ok"] is True
+    assert (ocr_dir / "result.mmd").is_file()
+    assert (ocr_dir / "text_lines.jsonl").is_file()
+    assert not (ocr_dir / "basic_cache.json").exists()
+    assert not (ocr_dir / ".basic_cache.tmp.json").exists()
 
 
 def test_ocr_directory_symlink_is_rejected_without_touching_target(

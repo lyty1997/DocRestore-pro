@@ -90,6 +90,10 @@ export const CropZoomViewport = forwardRef<
     <div
       ref={viewportRef}
       className={`figure-crop-viewport${className === undefined ? "" : ` ${className}`}`}
+      style={{
+        // CropPanel 用此比例让编辑态延续整图预览尺寸；固定高的其他调用方不受影响。
+        "--crop-image-aspect-ratio": `${naturalWidth.toString()} / ${naturalHeight.toString()}`,
+      }}
     >
       <div
         className="figure-crop-zoom"

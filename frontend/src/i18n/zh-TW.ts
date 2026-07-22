@@ -58,21 +58,29 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskList.deleteFailed": "刪除失敗",
   "taskList.clearFinishedResult": "已刪除 {ok} 個，失敗 {fail} 個",
 
-  // ── 文件正文裁剪（content_crop）──
+  // ── 輸入預處理與手動裁剪 ──
   "crop.title": "正文裁剪",
-  "crop.desc": "手動微調每張圖的正文裁剪框（去左右欄 / 頁首）。關閉則按自動偵測裁剪。",
-  "crop.recommendation": "拍攝的文件照片強烈建議手動裁剪至正文區域；規範的 PDF 等電子文件無需裁剪。",
-  "crop.hint": "點擊縮圖切換圖片；拖動方框移動、拖四周手柄縮放，框住正文區。",
-  "crop.detecting": "偵測建議裁剪框中…",
-  "crop.detectFailed": "裁剪框偵測失敗，將退回自動裁剪",
-  "crop.noneToCrop": "未偵測到需裁剪的圖（已是正文 / 無側欄）",
+  "crop.manualSectionTitle": "手動裁剪",
+  "crop.autoTitle": "自動正文裁剪",
+  "crop.autoDesc": "自動偵測並裁掉正文外的左右側欄；輸入已經裁剪好的文件照片時請關閉。",
+  "crop.manualTitle": "手動預覽與調整",
+  "crop.manualDesc": "逐張自行框選並可拖曳微調；提交的手動框會直接作為該圖片的輸入區域，並具有最高優先級。",
+  "crop.recommendation": "已裁剪的文件照片請關閉自動正文裁剪；帶導覽列或大綱欄的完整螢幕拍攝照片可保持開啟。",
+  "crop.hint": "點擊縮圖切換圖片；拖動方框移動、拖四周手柄縮放，框住送入 OCR 的內容區域。",
+  "crop.detecting": "載入圖片與裁剪資訊中…",
+  "crop.detectFailed": "圖片與裁剪資訊載入失敗，請重試或關閉手動調整。",
+  "crop.noneToCrop": "目前沒有可手動裁剪的圖片。",
   "crop.prev": "上一張",
   "crop.next": "下一張",
   "crop.delete": "刪除此圖",
-  "crop.noBoxHint": "未偵測到側欄，此圖預設不裁剪。",
+  "crop.noBoxHint": "未設定手動框，將按目前模式自動處理。",
   "crop.addBox": "手動框選裁剪",
-  "crop.removeBox": "不裁剪此圖",
+  "crop.keepFullImage": "保留整張圖片",
+  "crop.restoreAuto": "恢復自動處理",
   "crop.excludedLabel": "已排除 {count} 張，本次任務跳過（點擊檔名恢復）：",
+  "pptPreprocess.title": "投影片校正與裁剪",
+  "pptPreprocess.rectifyTitle": "自動透視校正",
+  "pptPreprocess.rectifyDesc": "自動偵測投影片四邊並校正透視；輸入已是正視圖時可關閉。",
 
   // ── 任務表單 ──
   "taskForm.sourceLabel": "圖片來源",
@@ -85,6 +93,12 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskForm.paddleOcrDesc": "輕量快速，適合常規文件，CPU/GPU 均可運行",
   "taskForm.deepseekOcrName": "DeepSeek-OCR-2",
   "taskForm.deepseekOcrDesc": "高精度大模型，適合複雜版面，需要 GPU",
+  "taskForm.codeOcrLockedName": "PaddleOCR basic（程式碼模式固定）",
+  "taskForm.codeOcrLockedHint":
+    "程式碼模式固定使用 PaddleOCR basic，以取得行級文字與座標；預載入和正式任務使用同一檔位。",
+  "taskForm.pptOcrLockedName": "PaddleOCR VL（PPT 模式固定）",
+  "taskForm.pptOcrLockedHint":
+    "PPT 模式固定使用 PaddleOCR VL，以保留公式、結構與閱讀順序；預載入和正式任務使用同一檔位。",
   "taskForm.engineWarmup": "預載入引擎",
   "taskForm.engineWarming": "引擎載入中...",
   "taskForm.engineReady": "已就緒",
@@ -123,6 +137,11 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskForm.codeModeTitle": "IDE 程式碼模式",
   "taskForm.codeModeDesc":
     "上傳 IDE 編輯器截圖時啟用：輸出獨立原始檔（.cc/.h/.gn/.py/...）到 files/，不再合成單份 Markdown。",
+  "taskForm.codeAdvancedCollapsed": "▸ 程式碼識別進階設定",
+  "taskForm.codeAdvancedExpanded": "▾ 程式碼識別進階設定",
+  "taskForm.secondaryColumnOcrTitle": "程式碼分欄二次 OCR",
+  "taskForm.secondaryColumnOcrDesc":
+    "首輪整圖 OCR 定位程式碼欄後，對各欄增強並重新 OCR；會增加耗時，預設關閉。",
   "taskForm.piiTitle": "脫敏功能",
   "taskForm.piiDesc":
     "開啟後自動檢測並脫敏手機號碼、電子郵件、身分證號等隱私資訊。也可新增自定義敏感詞，無需開啟即生效。",

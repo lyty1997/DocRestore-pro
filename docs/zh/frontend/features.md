@@ -22,10 +22,13 @@ limitations under the License.
    - **本地上传**：`FileUploader` 拖拽/选择文件 → 分片上传会话 → `UploadPreviewPanel` 预览与删改 → 完成后获取临时 `image_dir`
    - **服务器浏览**：`DirectoryPicker` 浏览服务器目录，直接选中现有 `image_dir`
    - **服务器文件聚合**：多选服务器文件 → `POST /sources/server` → 符号链接临时目录
-2. `TaskForm` 填写 `output_dir` + 可选高级配置（LLM 模型 / OCR 引擎 / PII 设置）→ 创建任务；可选点击 **预加载引擎** 提前触发后端 OCR 引擎切换
+2. `TaskForm` 填写 `output_dir` + 可选高级配置（LLM 模型 / OCR 引擎 / PII 设置）→ 创建任务；可选点击 **预加载引擎** 提前触发后端 OCR 引擎切换。“输入预处理”按模式展示：文档为“自动正文裁剪 + 手动裁剪”，PPT 为“自动透视矫正 + 手动裁剪”，代码仅显示手动裁剪；手动框三模式共用并保持最高优先级。代码栏裁剪增强后的二次 OCR 独立放在“代码识别高级设置”，不与输入裁剪混称。OCR 选择、状态匹配、预热和提交共用同一有效目标：文档可选 provider，代码明确锁定 Paddle basic，PPT 明确锁定 Paddle VL，不能让界面预热 DeepSeek 而正式任务静默改跑 Paddle
 3. `TaskProgress` 展示实时进度（WebSocket 优先，轮询降级）；`SourceImagePanel` 同步展示当前处理的源图片
 4. `TaskDetail` 汇总：普通文档任务由 `TaskResult` 展示 Markdown（含图）+ 多子文档导航；代码模式任务由 `CodeViewer` 展示源文件、来源图片和诊断标注
 5. 下载（`/download` zip）/ 人工精修保存（`PUT /results/{index}` 或 `PUT /files/{path}`）/ 重试 / 删除
+
+手动裁剪从整图预览进入编辑态时，视口按原图宽高比随可用宽度撑开，整图的基准显示尺寸不得小于进入
+编辑态前的预览；裁剪框缩小后的自动落位只会保持或放大图片，不能再由固定视口高度把竖图整体缩小。
 
 ## 2. 状态管理
 

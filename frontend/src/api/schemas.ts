@@ -356,7 +356,7 @@ export type FilesIndexEntry = z.infer<typeof FilesIndexEntrySchema>;
 export const FilesIndexSchema = z.array(FilesIndexEntrySchema);
 export type FilesIndex = z.infer<typeof FilesIndexSchema>;
 
-/** 正文裁剪框（原图像素坐标，左上 x0,y0 右下 x1,y1） */
+/** 手动输入裁剪框（原图像素坐标，左上 x0,y0 右下 x1,y1） */
 export const CropBoxSchema = z.object({
   x0: z.number(),
   y0: z.number(),
@@ -381,7 +381,7 @@ export const CropQuadSchema = z.object({
 });
 export type CropQuad = z.infer<typeof CropQuadSchema>;
 
-/** 单张图裁剪框检测结果；box=null 表示无需裁剪（已裁剪 / 无侧栏 / 检测失败） */
+/** 单张图裁剪信息；box=null 表示当前没有建议框（仅列图 / 无需裁剪 / 检测失败）。 */
 export const CropDetectItemSchema = z.object({
   name: z.string(),
   width: z.number(),

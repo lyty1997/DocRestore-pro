@@ -3141,6 +3141,48 @@ body {
   padding: 0.45rem 0.6rem;
 }
 
+.crop-option-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.45rem 0;
+}
+
+.crop-option-row + .crop-option-row {
+  border-top: 1px solid var(--color-border);
+}
+
+.crop-option-copy {
+  min-width: 0;
+}
+
+.crop-option-title {
+  color: var(--color-text);
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+
+.crop-option-copy .pii-desc {
+  margin: 0.15rem 0 0;
+}
+
+.crop-option-row .toggle-switch {
+  flex-shrink: 0;
+}
+
+.code-advanced-section {
+  margin-top: 0.15rem;
+}
+
+.code-advanced-section .crop-option-row {
+  margin-top: 0.35rem;
+  padding: 0.6rem;
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+}
+
 /* 处理模式三选一 radio */
 .mode-radio-group {
   display: flex;
@@ -5037,7 +5079,7 @@ body {
   border: 1px solid var(--color-border);
   border-radius: 4px;
 }
-/* 中性操作小按钮：手动框选裁剪 / 不裁剪此图 */
+/* 中性操作小按钮：手动框选 / 保持整图 / 恢复自动处理 */
 .crop-action-btn {
   flex: 0 0 auto;
   padding: 4px 12px;
@@ -5274,9 +5316,13 @@ body {
   background: rgba(0, 0, 0, 0.06);
   border-radius: 6px;
 }
-/* 输入图裁剪面板里的视口：高度略矮于对话框场景 */
+/* 输入图裁剪面板沿用无框预览的整图比例。固定 52vh 会让竖图进入编辑态后
+   为迁就高度而缩窄；按原图比例撑高后，整图仍保持原先的可用宽度。
+   横图用 min-height 保留操作空间，但不会改变按宽度适配的图片尺寸。 */
 .figure-crop-viewport.crop-panel-viewport {
-  height: min(52vh, 560px);
+  height: auto;
+  min-height: min(52vh, 560px);
+  aspect-ratio: var(--crop-image-aspect-ratio);
 }
 /* 内容层：宽高 = 整图适配视口的基准尺寸（JS 内联），transform 做缩放+平移 */
 .figure-crop-zoom {

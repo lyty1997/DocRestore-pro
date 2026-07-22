@@ -59,8 +59,11 @@ async def rerun_column_ocr(
 
     crop_dir = output_dir / ".code_column_ocr" / page.image_path.stem
     crop_dir.mkdir(parents=True, exist_ok=True)
+    # 发布阶段会把 image_path 恢复为原图以保留来源标识；首轮 bbox 与
+    # image_size 则仍属于实际 OCR 输入图（可能是任务级手动裁剪图）。
+    source_image_path = page.ocr_input_path or page.image_path
     crops = create_column_crops(
-        page.image_path,
+        source_image_path,
         layout,
         page.image_size,
         crop_dir,

@@ -1,5 +1,45 @@
 # 开发进度
 
+## 2026-07-23 00:11 CST · 手动裁剪编辑态保持整图预览尺寸
+
+修复手动裁剪从无框预览进入编辑态后竖图明显缩小的问题。根因是预览图按可用宽度展示，而输入裁剪
+编辑器复用了固定 `52vh / 560px` 高度的缩放视口；`fitRegion` 为保证整高裁剪框完整可见会取宽高缩放
+的较小值并保持 `zoom=1`，因此短窗口里的竖图被高度反向压窄。现由 `CropZoomViewport` 暴露原图宽高比，
+仅 `CropPanel` 专用视口改为按该比例随宽度撑高并保留最小操作高度；插图重截对话框和代码放大镜继续
+使用固定高度，既有“框完整可见”几何也未改回曾被否决的宽度强放大。
+
+新增组件宽高比输出与竖图同尺寸几何回归测试。完整质量门禁通过 strict mypy（292 个源文件）、Ruff、
+typos、前端 typecheck/lint、Vitest `344 passed`、文档链接、密钥扫描及后端
+`1984 passed, 29 skipped`；19 项 OCR fixture 缺失零执行保持既有基线。真实 Chrome 对照页测得同一
+竖图选择前后均为 `560.0px` 宽，上下边框及 8 个手柄完整可见，截图保存为
+`screenshots/current.crop-size.png`；临时验证页面已删除。
+
+## 2026-07-22 23:06 CST · 文档 / PPT / 代码模式分离输入预处理
+
+按模式拆清照片预处理入口：文档模式提供默认开启的“自动正文裁剪”和独立手动裁剪；PPT 模式提供默认
+开启的“自动透视矫正”和独立手动裁剪；代码模式只提供手动裁剪，“代码栏二次 OCR”移入代码识别高级
+设置并默认关闭。切换模式会清掉当前手动框，新输入源会清掉手动状态并恢复各模式默认开关，避免上一批
+照片的选择串到下一批。代码/PPT 的界面、预热、状态匹配和任务提交分别锁定 Paddle basic / Paddle VL，
+文档模式继续保留用户 OCR 选择。
+
+手动框对三种模式均为逐页最高优先级，不再叠加该页自动正文检测或透视矫正；“保持整图”以全幅框作为
+显式 no-op sentinel，既不重编码图片，也不会因删除框而重新触发自动处理。“恢复自动处理”才删除该页框。
+代码/PPT 打开手动面板时以 `suggest=false` 只列图片和尺寸，不运行文档正文检测。文档自动裁剪开关写入
+`OCRConfig.enable_content_crop` 任务快照，retry/resume 保持用户选择，且不能绕过服务端总开关。
+
+代码手动裁剪同时收紧了坐标与缓存根契约：`PageOCR.ocr_input_path` 记录真实 OCR 输入，布局分析和代码栏
+二次 OCR 均使用同一像素空间；basic 页逐页发布 `input` geometry ref，`/code-layout` 对来源映射、ref
+路径/hash/OpenCV 尺寸、坐标空间和 bbox 边界全量 fail-closed，混合原图/裁剪页不再猜底图。Paddle basic
+缓存新增原子 manifest，绑定输入、正文、行级 sidecar、配置和运行时版本；worker 与主进程统一 OpenCV
+解码尺寸，修复 EXIF Orientation 手机 JPEG 导致缓存永不命中和 geometry unavailable。
+
+验证：后端新增/相关聚焦回归累计 `161 passed`，前端定向 Vitest `40 passed`；完整质量门禁通过全仓
+strict mypy（292 个源文件）、Ruff、typos、密钥扫描、文档链接、前端 typecheck/lint、Vitest
+`342 passed` 和后端 `1984 passed, 29 skipped`。19 项 OCR fixture 缺失零执行仍为既有基线，未扩大；
+ESLint 仅保留 `MarkdownWysiwygEditor.tsx` 2 条既有 Fast Refresh warning，pytest 仅有 1 条依赖弃用
+warning。已生成并逐张实看 `screenshots/current.doc.png`、`current.code.png`、`current.ppt.png`，三模式入口、
+默认值、代码高级设置和 OCR 锁定显示均符合设计。
+
 ## 2026-07-22 19:24 CST · bbox identity 坐标空间零复制与权威底图引用
 
 先建立 GitHub issue #41 固化边界和验收，再实现 geometry cache schema v6。Paddle structure/VL worker

@@ -39,6 +39,9 @@ from typing import Protocol, cast
 # 禁用 PaddleOCR 的模型源连接检查，加速启动
 os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
 
+_BASIC_CACHE_FILENAME = "basic_cache.json"
+_BASIC_CACHE_TMP_FILENAME = ".basic_cache.tmp.json"
+
 
 class _PipelineConfigLoader(Protocol):
     """PaddleX pipeline 配置加载函数的最小类型契约。"""
@@ -610,6 +613,16 @@ class Worker:
                 if pipeline_kind != "basic" and coordinate_image_size is not None
                 else self._get_image_size(img_path)
             )
+            if pipeline_kind == "basic":
+                # result.mmd 与 text_lines.jsonl 都完整落盘后，最后原子提交
+                # basic manifest。提交失败不污染本轮内存结果，但下次必定 miss。
+                self._persist_basic_cache_manifest(
+                    ocr_dir,
+                    md_path,
+                    lines_path,
+                    img_path,
+                    image_size,
+                )
 
             # CPU profile 不触碰 torch/cuda；GPU/VL 路径才清理 CUDA cache。
             if self._device != "cpu":
@@ -646,6 +659,7 @@ class Worker:
             # 失败响应不得留下可被主进程误判为缓存命中的半成品。
             self._remove_content_artifacts(ocr_dir)
             self._remove_coordinate_artifacts(ocr_dir)
+            self._remove_basic_cache_artifacts(ocr_dir)
             print(
                 f"OCR 失败: {exc}", file=sys.stderr
             )
@@ -849,6 +863,24 @@ class Worker:
             raise OSError("无法清理旧坐标产物: " + "; ".join(failures))
 
     @staticmethod
+    def _remove_basic_cache_artifacts(
+        ocr_dir: Path,
+        *,
+        fail_on_error: bool = False,
+    ) -> None:
+        """删除 basic cache commit marker；清理失败时禁止开始新推理。"""
+        failures: list[str] = []
+        for name in (_BASIC_CACHE_FILENAME, _BASIC_CACHE_TMP_FILENAME):
+            path = ocr_dir / name
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                print(f"清理旧 basic 缓存清单失败 {path}: {exc}", file=sys.stderr)
+                failures.append(f"{path}: {exc}")
+        if failures and fail_on_error:
+            raise OSError("无法清理旧 basic 缓存清单: " + "; ".join(failures))
+
+    @staticmethod
     def _remove_content_artifacts(
         ocr_dir: Path,
         *,
@@ -891,6 +923,7 @@ class Worker:
         for cleanup in (
             Worker._remove_content_artifacts,
             Worker._remove_coordinate_artifacts,
+            Worker._remove_basic_cache_artifacts,
         ):
             try:
                 cleanup(ocr_dir, fail_on_error=True)
@@ -898,6 +931,61 @@ class Worker:
                 failures.append(str(exc))
         if failures:
             raise OSError("无法清理旧 OCR 产物: " + "; ".join(failures))
+
+    def _persist_basic_cache_manifest(
+        self,
+        ocr_dir: Path,
+        result_path: Path,
+        text_lines_path: Path | None,
+        input_path: Path,
+        image_size: tuple[int, int],
+    ) -> bool:
+        """绑定 basic 输入/正文/行级输出，并以 manifest 作为最后提交标记。"""
+        manifest_path = ocr_dir / _BASIC_CACHE_FILENAME
+        manifest_tmp = ocr_dir / _BASIC_CACHE_TMP_FILENAME
+        try:
+            self._remove_basic_cache_artifacts(ocr_dir, fail_on_error=True)
+            if not self._geometry_cache_fingerprint:
+                raise RuntimeError("basic 缓存运行时指纹未初始化")
+            width, height = image_size
+            if width <= 0 or height <= 0:
+                raise ValueError(f"basic 输入尺寸无效: {width}x{height}")
+            if result_path.is_symlink() or not result_path.is_file():
+                raise OSError("本轮 result.mmd 不是普通文件")
+            if input_path.is_symlink():
+                input_path.resolve(strict=True)
+            if not input_path.is_file():
+                raise OSError("本轮 OCR 输入不是可读取文件")
+
+            text_lines_sha256: str | None = None
+            if text_lines_path is not None:
+                if text_lines_path.is_symlink() or not text_lines_path.is_file():
+                    raise OSError("本轮 text_lines.jsonl 不是普通文件")
+                text_lines_sha256 = hashlib.sha256(
+                    text_lines_path.read_bytes(),
+                ).hexdigest()
+            manifest = {
+                "schema_version": 1,
+                "image_size": [width, height],
+                "input_sha256": hashlib.sha256(
+                    input_path.read_bytes(),
+                ).hexdigest(),
+                "fingerprint": self._geometry_cache_fingerprint,
+                "result_sha256": hashlib.sha256(
+                    result_path.read_bytes(),
+                ).hexdigest(),
+                "text_lines_sha256": text_lines_sha256,
+            }
+            manifest_tmp.write_text(
+                json.dumps(manifest, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            manifest_tmp.replace(manifest_path)
+        except Exception as exc:
+            self._remove_basic_cache_artifacts(ocr_dir)
+            print(f"basic 缓存清单保存失败: {exc}", file=sys.stderr)
+            return False
+        return True
 
     @staticmethod
     def _geometry_matches_input(
@@ -1256,16 +1344,20 @@ class Worker:
     def _get_image_size(
         image_path: Path,
     ) -> tuple[int, int]:
-        """获取图片尺寸（不依赖 PIL，用最简方式）。"""
+        """按主进程同一 OpenCV 口径解码尺寸（含 EXIF Orientation）。"""
         try:
-            from PIL import Image
-
-            with Image.open(image_path) as img:
-                size: tuple[int, int] = img.size
-                return size
-        except ImportError:
-            # PIL 不可用时返回占位值
-            return (0, 0)
+            import cv2
+            import numpy as np
+        except ImportError as exc:
+            raise RuntimeError("读取 OCR 输入尺寸需要 OpenCV 与 NumPy") from exc
+        try:
+            encoded = np.frombuffer(image_path.read_bytes(), dtype=np.uint8)
+            decoded = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+        except (OSError, ValueError, cv2.error) as exc:
+            raise RuntimeError(f"无法读取 OCR 输入尺寸: {image_path}") from exc
+        if decoded is None:
+            raise RuntimeError(f"无法解码 OCR 输入尺寸: {image_path}")
+        return (int(decoded.shape[1]), int(decoded.shape[0]))
 
 
 def main() -> None:

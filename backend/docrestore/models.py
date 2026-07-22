@@ -74,6 +74,9 @@ class PageOCR:
     #: bbox 所属像素空间的尺寸 (width, height)；启用 UVDoc 时不是原图尺寸。
     image_size: tuple[int, int]
     raw_text: str  # OCR 原始输出（含 grounding 标签）
+    #: 本页实际喂给 OCR 的输入图。任务级手动裁剪后 ``image_path`` 会恢复为
+    #: 原图以保留来源标识，而 bbox / ``image_size`` 仍属于此输入图坐标空间。
+    ocr_input_path: Path | None = None
     cleaned_text: str = ""  # 清洗后的纯文本（cleaner 填充）
     regions: list[Region] = field(default_factory=list)
     output_dir: Path | None = None  # {output_dir}/{image_stem}_OCR/

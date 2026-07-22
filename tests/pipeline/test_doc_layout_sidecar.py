@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from pathlib import Path
 from unittest.mock import patch
@@ -39,6 +40,21 @@ from docrestore.output.geometry_reference import (
 from docrestore.output.layout_sidecar import DOC_LAYOUT_FILENAME, load_doc_layout
 from docrestore.pipeline.config import LLMConfig, PIIConfig, PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline, _reset_geometry_run_state
+
+
+@pytest.fixture(autouse=True)
+def _inline_asyncio_to_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本文件验证同步 sidecar helper，不验证线程池调度。"""
+
+    async def run_in_place(
+        func: object,
+        *args: object,
+        **kwargs: object,
+    ) -> object:
+        assert callable(func)
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", run_in_place)
 
 
 def _cfg() -> PipelineConfig:
@@ -342,6 +358,7 @@ def test_geometry_run_reset_sweeps_old_generation_and_orphan_pages(
     (legacy_dir / "orphan_ocr.png").write_bytes(b"old")
     (out / DOC_LAYOUT_FILENAME).write_text("{}", encoding="utf-8")
     (out / ".ppt_layout.json").write_text("{}", encoding="utf-8")
+    (out / ".code_layout.json").write_text("{}", encoding="utf-8")
 
     _reset_geometry_run_state(out, authoritative=True)
 
@@ -350,6 +367,7 @@ def test_geometry_run_reset_sweeps_old_generation_and_orphan_pages(
     assert not legacy_dir.exists()
     assert not (out / DOC_LAYOUT_FILENAME).exists()
     assert not (out / ".ppt_layout.json").exists()
+    assert not (out / ".code_layout.json").exists()
 
     (geometry_dir / "stale.json").write_text("{}", encoding="utf-8")
     _reset_geometry_run_state(out, authoritative=False)
