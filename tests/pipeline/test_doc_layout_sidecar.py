@@ -21,19 +21,24 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from PIL import Image
 
 from docrestore.models import LayoutRegion, PageOCR
+from docrestore.output.geometry_reference import (
+    geometry_reference_path,
+    load_geometry_reference,
+    publish_geometry_reference,
+    publish_unavailable_geometry_reference,
+    remove_legacy_geometry_image,
+)
 from docrestore.output.layout_sidecar import DOC_LAYOUT_FILENAME, load_doc_layout
 from docrestore.pipeline.config import LLMConfig, PIIConfig, PipelineConfig
-from docrestore.pipeline.pipeline import (
-    Pipeline,
-    _publish_geometry_image,
-    _remove_published_geometry_image,
-)
+from docrestore.pipeline.pipeline import Pipeline, _reset_geometry_run_state
 
 
 def _cfg() -> PipelineConfig:
@@ -61,86 +66,294 @@ def _make_page(
     )
 
 
-def test_publish_geometry_image_uses_original_page_key(tmp_path: Path) -> None:
-    """处理图 stem 可带 crop，但发布名必须由原始照片 page key 派生。"""
-    source = tmp_path / "processed_crop_OCR" / "coordinate_image.png"
-    source.parent.mkdir()
-    expected = b"lossless-uvdoc-png"
-    source.write_bytes(expected)
-    out = tmp_path / "out"
-
-    published = _publish_geometry_image(source, out, "original_page")
-
-    assert published == out / ".ocr_processed" / "original_page_ocr.png"
-    assert published.read_bytes() == expected
+def _save_geometry(path: Path, size: tuple[int, int] = (16, 12)) -> str:
+    """保存小型真图并返回文件 SHA-256。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", size, "white").save(path)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def test_publish_geometry_image_is_atomic_on_copy_failure(
+def test_original_geometry_writes_reference_without_image_copy(
     tmp_path: Path,
 ) -> None:
-    """复制中断不能用半张新图覆盖上一份完整坐标真相图。"""
-    source = tmp_path / "source" / "coordinate_image.png"
-    source.parent.mkdir()
-    source.write_bytes(b"complete-new-image")
+    """identity 原图只落权威 ref，不再生成 `.ocr_processed` 图片。"""
+    original = tmp_path / "source" / "page.jpg"
+    digest = _save_geometry(original)
     out = tmp_path / "out"
-    published_dir = out / ".ocr_processed"
-    published_dir.mkdir(parents=True)
-    target = published_dir / "page_ocr.png"
-    target.write_bytes(b"complete-old-image")
+    out.mkdir()
 
-    def fail_after_partial_copy(source_path: Path, target_path: Path) -> None:
-        del source_path
-        Path(target_path).write_bytes(b"partial")
-        raise OSError("模拟复制中断")
+    reference = publish_geometry_reference(
+        output_dir=out,
+        page_filename="page.jpg",
+        original_image_path=original,
+        geometry_image_path=original,
+        coordinate_space="input",
+        geometry_sha256=digest,
+        image_size=(16, 12),
+    )
+
+    assert reference.source_kind == "original"
+    assert reference.relative_path is None
+    assert geometry_reference_path(out, "page.jpg").is_file()
+    assert not (out / ".ocr_processed").exists()
+    unbound = load_geometry_reference(out, "page.jpg")
+    assert unbound.authoritative is True
+    assert unbound.reference is None
+
+    lookup = load_geometry_reference(
+        out,
+        "page.jpg",
+        original_image_path=original,
+    )
+    assert lookup.authoritative is True
+    assert lookup.reference == reference
+    assert lookup.image_path is None
+
+
+def test_original_geometry_revalidates_staged_symlink_bytes(
+    tmp_path: Path,
+) -> None:
+    """original ref 可读服务 stage 软链，但目标内容变化后立即 fail-closed。"""
+    source = tmp_path / "source" / "page.jpg"
+    digest = _save_geometry(source)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    staged = stage / "page.jpg"
+    staged.symlink_to(source)
+    out = tmp_path / "out"
+    out.mkdir()
+    publish_geometry_reference(
+        output_dir=out,
+        page_filename="page.jpg",
+        original_image_path=staged,
+        geometry_image_path=staged,
+        coordinate_space="input",
+        geometry_sha256=digest,
+        image_size=(16, 12),
+    )
+
+    valid = load_geometry_reference(
+        out,
+        "page.jpg",
+        original_image_path=staged,
+    )
+    assert valid.reference is not None
+
+    Image.new("RGB", (16, 12), "black").save(source)
+    invalid = load_geometry_reference(
+        out,
+        "page.jpg",
+        original_image_path=staged,
+    )
+    assert invalid.authoritative is True
+    assert invalid.reference is None
+
+
+def test_geometry_size_uses_worker_cv2_exif_orientation_semantics(
+    tmp_path: Path,
+) -> None:
+    """EXIF Orientation=6 JPEG 按 cv2 解码为旋转后的 20×40 坐标空间。"""
+    original = tmp_path / "source" / "page.jpg"
+    original.parent.mkdir()
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (40, 20), "white").save(original, exif=exif)
+    digest = hashlib.sha256(original.read_bytes()).hexdigest()
+    out = tmp_path / "out"
+    out.mkdir()
+
+    reference = publish_geometry_reference(
+        output_dir=out,
+        page_filename="page.jpg",
+        original_image_path=original,
+        geometry_image_path=original,
+        coordinate_space="input",
+        geometry_sha256=digest,
+        image_size=(20, 40),
+    )
+    lookup = load_geometry_reference(
+        out,
+        "page.jpg",
+        original_image_path=original,
+    )
+
+    assert reference.image_size == (20, 40)
+    assert lookup.reference == reference
+
+
+def test_derived_geometry_reference_keeps_single_physical_image(
+    tmp_path: Path,
+) -> None:
+    """UVDoc 图仍在 OCR cache 原位，API ref 直接指向它而不复制。"""
+    original = tmp_path / "source" / "page.jpg"
+    _save_geometry(original)
+    out = tmp_path / "out"
+    derived = out / "page_OCR" / "coordinate_image.png"
+    digest = _save_geometry(derived, (20, 14))
+
+    reference = publish_geometry_reference(
+        output_dir=out,
+        page_filename="page.jpg",
+        original_image_path=original,
+        geometry_image_path=derived,
+        coordinate_space="derived",
+        geometry_sha256=digest,
+        image_size=(20, 14),
+    )
+
+    assert reference.relative_path == "page_OCR/coordinate_image.png"
+    assert load_geometry_reference(out, "page.jpg").image_path == derived
+    assert list(out.rglob("coordinate_image.png")) == [derived]
+    assert not (out / ".ocr_processed").exists()
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        ".content_crop/page_crop.jpg",
+        ".rectified/page_after.jpg",
+        "page_cropped.png",
+    ],
+)
+def test_input_geometry_reuses_existing_output_image(
+    tmp_path: Path,
+    relative_path: str,
+) -> None:
+    """正文裁剪、PPT 矫正和侧栏二次裁剪都只引用既有输入图。"""
+    original = tmp_path / "source" / "page.jpg"
+    _save_geometry(original)
+    out = tmp_path / "out"
+    geometry = out / relative_path
+    digest = _save_geometry(geometry)
+
+    reference = publish_geometry_reference(
+        output_dir=out,
+        page_filename="page.jpg",
+        original_image_path=original,
+        geometry_image_path=geometry,
+        coordinate_space="input",
+        geometry_sha256=digest,
+        image_size=(16, 12),
+    )
+
+    assert reference.source_kind == "output"
+    assert reference.relative_path == relative_path
+    assert load_geometry_reference(out, "page.jpg").image_path == geometry
+    assert not (out / ".ocr_processed").exists()
+
+
+def test_geometry_reference_replace_is_atomic(tmp_path: Path) -> None:
+    """replace 失败时旧 ref 保持完整，临时 JSON 会被清理。"""
+    out = tmp_path / "out"
+    out.mkdir()
+    publish_unavailable_geometry_reference(
+        output_dir=out,
+        page_filename="page.jpg",
+        image_size=(16, 12),
+    )
+    target = geometry_reference_path(out, "page.jpg")
+    old_bytes = target.read_bytes()
 
     with (
         patch(
-            "docrestore.pipeline.pipeline.shutil.copy2",
-            side_effect=fail_after_partial_copy,
+            "docrestore.output.geometry_reference.os.replace",
+            side_effect=OSError("模拟原子替换失败"),
         ),
-        pytest.raises(OSError, match="模拟复制中断"),
+        pytest.raises(OSError, match="模拟原子替换失败"),
     ):
-        _publish_geometry_image(source, out, "page")
+        publish_unavailable_geometry_reference(
+            output_dir=out,
+            page_filename="page.jpg",
+            image_size=(32, 24),
+        )
 
-    assert target.read_bytes() == b"complete-old-image"
-    assert not (published_dir / ".page_ocr.png.tmp").exists()
+    assert target.read_bytes() == old_bytes
+    assert not list((out / ".ocr_geometry").glob("*.tmp"))
 
 
-def test_remove_published_geometry_image_clears_stale_page(
+def test_unavailable_tombstone_replaces_old_output_reference(
     tmp_path: Path,
 ) -> None:
-    """本轮无可信 geometry 时可按原始页键删除上一轮发布图。"""
+    """本轮无几何时必须覆盖旧 output ref，不能让 API 继续读旧图。"""
+    original = tmp_path / "source" / "page.jpg"
+    _save_geometry(original)
     out = tmp_path / "out"
-    target = out / ".ocr_processed" / "page_ocr.png"
-    target.parent.mkdir(parents=True)
-    target.write_bytes(b"stale-coordinate-image")
+    geometry = out / "page_OCR" / "coordinate_image.png"
+    digest = _save_geometry(geometry)
+    publish_geometry_reference(
+        output_dir=out,
+        page_filename="page.jpg",
+        original_image_path=original,
+        geometry_image_path=geometry,
+        coordinate_space="derived",
+        geometry_sha256=digest,
+        image_size=(16, 12),
+    )
 
-    _remove_published_geometry_image(out, "page")
+    tombstone = publish_unavailable_geometry_reference(
+        output_dir=out,
+        page_filename="page.jpg",
+        image_size=(16, 12),
+    )
 
-    assert not target.exists()
+    lookup = load_geometry_reference(out, "page.jpg")
+    assert tombstone.source_kind == "unavailable"
+    assert lookup.reference == tombstone
+    assert lookup.image_path is None
 
 
-def test_geometry_publish_and_cleanup_reject_symlink_directory(
+def test_reference_and_legacy_cleanup_reject_symlink_directories(
     tmp_path: Path,
 ) -> None:
-    """发布和清理均不得跟随 `.ocr_processed` symlink 越出输出目录。"""
-    source = tmp_path / "source" / "coordinate_image.png"
-    source.parent.mkdir()
-    source.write_bytes(b"source-image")
+    """两个内部目录都不能沿 symlink 写入或删除输出根外文件。"""
     out = tmp_path / "out"
     out.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
-    outside_target = outside / "page_ocr.png"
-    outside_target.write_bytes(b"outside-sentinel")
+    sentinel = outside / "page_ocr.png"
+    sentinel.write_bytes(b"outside-sentinel")
+    (out / ".ocr_geometry").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(OSError, match="符号链接"):
+        publish_unavailable_geometry_reference(
+            output_dir=out,
+            page_filename="page.jpg",
+            image_size=(16, 12),
+        )
+
+    (out / ".ocr_geometry").unlink()
     (out / ".ocr_processed").symlink_to(outside, target_is_directory=True)
-
     with pytest.raises(OSError, match="符号链接"):
-        _publish_geometry_image(source, out, "page")
-    with pytest.raises(OSError, match="符号链接"):
-        _remove_published_geometry_image(out, "page")
+        remove_legacy_geometry_image(out, "page.jpg")
+    assert sentinel.read_bytes() == b"outside-sentinel"
 
-    assert outside_target.read_bytes() == b"outside-sentinel"
+
+def test_geometry_run_reset_sweeps_old_generation_and_orphan_pages(
+    tmp_path: Path,
+) -> None:
+    """开跑即删除旧 sidecar、全部页 ref 和 legacy 副本，页数减少也不混代。"""
+    out = tmp_path / "out"
+    geometry_dir = out / ".ocr_geometry"
+    geometry_dir.mkdir(parents=True)
+    (geometry_dir / "current.json").write_text("{}", encoding="utf-8")
+    (geometry_dir / "orphan.json").write_text("{}", encoding="utf-8")
+    legacy_dir = out / ".ocr_processed"
+    legacy_dir.mkdir()
+    (legacy_dir / "orphan_ocr.png").write_bytes(b"old")
+    (out / DOC_LAYOUT_FILENAME).write_text("{}", encoding="utf-8")
+    (out / ".ppt_layout.json").write_text("{}", encoding="utf-8")
+
+    _reset_geometry_run_state(out, authoritative=True)
+
+    assert geometry_dir.is_dir()
+    assert list(geometry_dir.iterdir()) == []
+    assert not legacy_dir.exists()
+    assert not (out / DOC_LAYOUT_FILENAME).exists()
+    assert not (out / ".ppt_layout.json").exists()
+
+    (geometry_dir / "stale.json").write_text("{}", encoding="utf-8")
+    _reset_geometry_run_state(out, authoritative=False)
+    assert not geometry_dir.exists()
 
 
 async def test_sidecar_written_with_block_bbox_and_text(tmp_path: Path) -> None:
@@ -245,6 +458,7 @@ async def test_no_sidecar_when_no_layout_regions(tmp_path: Path) -> None:
     """非 VL 引擎（无版面区域）→ 不落 sidecar，前端无数据不高亮。"""
     out = tmp_path / "out"
     out.mkdir()
+    (out / DOC_LAYOUT_FILENAME).write_text("旧版面", encoding="utf-8")
     page = _make_page(out, "IMG_0001", (3024, 4032), [])
 
     pipeline = Pipeline(_cfg())

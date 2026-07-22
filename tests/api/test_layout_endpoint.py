@@ -21,12 +21,18 @@ doc_dir 边界守卫（``..`` 越界 → 404）。
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
+from PIL import Image
 
 from docrestore.api import routes
+from docrestore.output.geometry_reference import (
+    initialize_geometry_reference_directory,
+    publish_geometry_reference,
+)
 from docrestore.output.layout_sidecar import (
     DocLayout,
     LayoutBlock,
@@ -55,13 +61,27 @@ def _sample_layout() -> DocLayout:
     ])
 
 
-def _inject_task(task_id: str, output_dir: Path) -> None:
+def _small_layout() -> DocLayout:
+    """geometry ref 回归用的小尺寸版面，避免测试生成大图。"""
+    return DocLayout(pages=[LayoutPage(
+        filename="IMG_0001.jpg",
+        image_size=(32, 24),
+        blocks=[LayoutBlock((1, 1, 30, 20), "text", "正文")],
+    )])
+
+
+def _inject_task(
+    task_id: str,
+    output_dir: Path,
+    *,
+    image_dir: Path | None = None,
+) -> None:
     """注入一个已完成 Task，output_dir 指向给定目录。"""
     assert routes._task_manager is not None
     task = Task(
         task_id=task_id,
         status=TaskStatus.COMPLETED,
-        image_dir=str(output_dir / "imgs"),
+        image_dir=str(image_dir or output_dir / "imgs"),
         output_dir=str(output_dir),
     )
     routes._task_manager._tasks[task_id] = task
@@ -171,6 +191,13 @@ def _jpg_bytes() -> bytes:
     return b"\xff\xd8\xff\xd9"
 
 
+def _save_image(path: Path, size: tuple[int, int] = (32, 24)) -> str:
+    """保存供权威 ref 校验的真实图片并返回 SHA-256。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", size, "white").save(path)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 @pytest.mark.asyncio
 async def test_ppt_fallback_returns_processed_layout(
     api_client: AsyncClient, tmp_path: Path,
@@ -260,6 +287,318 @@ async def test_processed_image_served_content_crop(
         params={"name": "IMG_0001.jpg"},
     )
     assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_authoritative_original_ignores_stale_processed_images(
+    api_client: AsyncClient, tmp_path: Path,
+) -> None:
+    """stage 源软链仍匹配 ref；旧 crop/rectified/复制图均不得被 API 猜中。"""
+    out = tmp_path / "out_authoritative_original"
+    out.mkdir()
+    write_doc_layout(out, _small_layout())
+    original = tmp_path / "source" / "IMG_0001.jpg"
+    digest = _save_image(original)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    staged = stage / "IMG_0001.jpg"
+    staged.symlink_to(original)
+    publish_geometry_reference(
+        output_dir=out,
+        page_filename="IMG_0001.jpg",
+        original_image_path=staged,
+        geometry_image_path=staged,
+        coordinate_space="input",
+        geometry_sha256=digest,
+        image_size=(32, 24),
+    )
+    for directory, filename in (
+        (".ocr_processed", "IMG_0001_ocr.png"),
+        (".rectified", "IMG_0001_after.jpg"),
+        (".content_crop", "IMG_0001_crop.jpg"),
+    ):
+        stale = out / directory / filename
+        stale.parent.mkdir(exist_ok=True)
+        stale.write_bytes(_jpg_bytes())
+    _inject_task("t-authoritative-original", out, image_dir=stage)
+
+    layout = await api_client.get(
+        "/api/v1/tasks/t-authoritative-original/layout",
+    )
+    image = await api_client.get(
+        "/api/v1/tasks/t-authoritative-original/processed-image",
+        params={"name": "IMG_0001.jpg"},
+    )
+
+    assert layout.status_code == 200
+    assert layout.json()["processed"] is False
+    assert image.status_code == 404
+
+
+@pytest.mark.parametrize("mutation", ["replace", "delete"])
+@pytest.mark.asyncio
+async def test_authoritative_original_source_change_fails_closed(
+    api_client: AsyncClient,
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    """当前源图被同尺寸替换或删除后，旧 ref 和遗留处理图均不可承载 bbox。"""
+    out = tmp_path / f"out_original_{mutation}"
+    out.mkdir()
+    write_doc_layout(out, _small_layout())
+    original = tmp_path / f"source_{mutation}" / "IMG_0001.jpg"
+    digest = _save_image(original)
+    stage = tmp_path / f"stage_{mutation}"
+    stage.mkdir()
+    staged = stage / "IMG_0001.jpg"
+    staged.symlink_to(original)
+    publish_geometry_reference(
+        output_dir=out,
+        page_filename="IMG_0001.jpg",
+        original_image_path=staged,
+        geometry_image_path=staged,
+        coordinate_space="input",
+        geometry_sha256=digest,
+        image_size=(32, 24),
+    )
+    if mutation == "replace":
+        Image.new("RGB", (32, 24), "black").save(original)
+    else:
+        original.unlink()
+    stale = out / ".content_crop" / "IMG_0001_crop.jpg"
+    stale.parent.mkdir()
+    stale.write_bytes(_jpg_bytes())
+    _inject_task(f"t-original-{mutation}", out, image_dir=stage)
+
+    layout = await api_client.get(
+        f"/api/v1/tasks/t-original-{mutation}/layout",
+    )
+    image = await api_client.get(
+        f"/api/v1/tasks/t-original-{mutation}/processed-image",
+        params={"name": "IMG_0001.jpg"},
+    )
+
+    assert layout.status_code == 404
+    assert image.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_original_geometry_uses_task_image_dir_plus_doc_dir(
+    api_client: AsyncClient,
+    tmp_path: Path,
+) -> None:
+    """多文档 original ref 必须绑定 image_dir/doc_dir/page，而非源根同名页。"""
+    out = tmp_path / "out_original_doc_dir"
+    target = out / "docA"
+    target.mkdir(parents=True)
+    write_doc_layout(target, _small_layout())
+    image_dir = tmp_path / "source_tree"
+    original = image_dir / "docA" / "IMG_0001.jpg"
+    digest = _save_image(original)
+    _save_image(image_dir / "IMG_0001.jpg")
+    Image.new("RGB", (32, 24), "black").save(
+        image_dir / "IMG_0001.jpg",
+    )
+    publish_geometry_reference(
+        output_dir=target,
+        page_filename="IMG_0001.jpg",
+        original_image_path=original,
+        geometry_image_path=original,
+        coordinate_space="input",
+        geometry_sha256=digest,
+        image_size=(32, 24),
+    )
+    _inject_task("t-original-doc-dir", out, image_dir=image_dir)
+
+    layout = await api_client.get(
+        "/api/v1/tasks/t-original-doc-dir/layout",
+        params={"doc_dir": "docA"},
+    )
+
+    assert layout.status_code == 200
+    assert [page["filename"] for page in layout.json()["pages"]] == [
+        "IMG_0001.jpg",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_authoritative_output_serves_exact_geometry_reference(
+    api_client: AsyncClient, tmp_path: Path,
+) -> None:
+    """UVDoc/侧栏底图按 ref 精确返回，不受遗留高优先级文件干扰。"""
+    out = tmp_path / "out_authoritative_output"
+    out.mkdir()
+    write_doc_layout(out, _small_layout())
+    original = tmp_path / "source" / "IMG_0001.jpg"
+    _save_image(original)
+    geometry = out / "IMG_0001_OCR" / "coordinate_image.png"
+    digest = _save_image(geometry)
+    publish_geometry_reference(
+        output_dir=out,
+        page_filename="IMG_0001.jpg",
+        original_image_path=original,
+        geometry_image_path=geometry,
+        coordinate_space="derived",
+        geometry_sha256=digest,
+        image_size=(32, 24),
+    )
+    stale = out / ".content_crop" / "IMG_0001_crop.jpg"
+    stale.parent.mkdir()
+    stale.write_bytes(_jpg_bytes())
+    _inject_task("t-authoritative-output", out)
+
+    layout = await api_client.get(
+        "/api/v1/tasks/t-authoritative-output/layout",
+    )
+    image = await api_client.get(
+        "/api/v1/tasks/t-authoritative-output/processed-image",
+        params={"name": "IMG_0001.jpg"},
+    )
+
+    assert layout.status_code == 200
+    assert layout.json()["processed"] is True
+    assert image.status_code == 200
+    assert image.content == geometry.read_bytes()
+
+
+@pytest.mark.parametrize("sidecar_kind", ["doc", "ppt"])
+@pytest.mark.asyncio
+async def test_authoritative_ref_size_mismatch_hides_layout_page(
+    api_client: AsyncClient,
+    tmp_path: Path,
+    sidecar_kind: str,
+) -> None:
+    """doc/PPT sidecar 页尺寸与 ref 不同，即使图片本身可信也必须隐藏该页。"""
+    out = tmp_path / f"out_size_mismatch_{sidecar_kind}"
+    out.mkdir()
+    if sidecar_kind == "doc":
+        write_doc_layout(out, DocLayout(pages=[LayoutPage(
+            filename="IMG_0001.jpg",
+            image_size=(31, 24),
+            blocks=[LayoutBlock((1, 1, 30, 20), "text", "正文")],
+        )]))
+    else:
+        ppt = build_ppt_layout([
+            (
+                "IMG_0001.jpg",
+                (31, 24),
+                [PptLayoutRegion((1, 1, 30, 20), "text", "正文")],
+            ),
+        ])
+        assert ppt is not None
+        write_ppt_layout(out, ppt)
+    original = tmp_path / f"source_size_{sidecar_kind}" / "IMG_0001.jpg"
+    _save_image(original)
+    geometry = out / "IMG_0001_OCR" / "coordinate_image.png"
+    digest = _save_image(geometry)
+    publish_geometry_reference(
+        output_dir=out,
+        page_filename="IMG_0001.jpg",
+        original_image_path=original,
+        geometry_image_path=geometry,
+        coordinate_space="derived",
+        geometry_sha256=digest,
+        image_size=(32, 24),
+    )
+    _inject_task(f"t-size-mismatch-{sidecar_kind}", out)
+
+    layout = await api_client.get(
+        f"/api/v1/tasks/t-size-mismatch-{sidecar_kind}/layout",
+    )
+
+    assert layout.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_authoritative_hash_mismatch_fails_closed_without_legacy_fallback(
+    api_client: AsyncClient, tmp_path: Path,
+) -> None:
+    """ref 目标被替换后，布局与图片均不可回退到旧 crop。"""
+    out = tmp_path / "out_authoritative_hash"
+    out.mkdir()
+    write_doc_layout(out, _small_layout())
+    original = tmp_path / "source" / "IMG_0001.jpg"
+    _save_image(original)
+    geometry = out / "IMG_0001_OCR" / "coordinate_image.png"
+    digest = _save_image(geometry)
+    publish_geometry_reference(
+        output_dir=out,
+        page_filename="IMG_0001.jpg",
+        original_image_path=original,
+        geometry_image_path=geometry,
+        coordinate_space="derived",
+        geometry_sha256=digest,
+        image_size=(32, 24),
+    )
+    Image.new("RGB", (32, 24), "black").save(geometry)
+    stale = out / ".content_crop" / "IMG_0001_crop.jpg"
+    stale.parent.mkdir()
+    stale.write_bytes(_jpg_bytes())
+    _inject_task("t-authoritative-hash", out)
+
+    layout = await api_client.get(
+        "/api/v1/tasks/t-authoritative-hash/layout",
+    )
+    image = await api_client.get(
+        "/api/v1/tasks/t-authoritative-hash/processed-image",
+        params={"name": "IMG_0001.jpg"},
+    )
+
+    assert layout.status_code == 404
+    assert image.status_code == 404
+
+
+def test_empty_authoritative_directory_disables_legacy_heuristic(
+    tmp_path: Path,
+) -> None:
+    """权威目录内缺页 ref 是无效几何，不是旧任务。"""
+    out = tmp_path / "out_empty_authoritative"
+    initialize_geometry_reference_directory(out)
+    stale = out / ".content_crop" / "page_crop.jpg"
+    stale.parent.mkdir()
+    stale.write_bytes(_jpg_bytes())
+
+    resolved = routes._find_processed_image(
+        str(out),
+        "",
+        "page.jpg",
+        [(".content_crop", "_crop", None)],
+    )
+
+    assert resolved is None
+
+
+def test_authoritative_geometry_target_symlink_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """即使 symlink 目标仍在输出根内且 hash 相同，也不能作为权威底图。"""
+    out = tmp_path / "out_geometry_symlink"
+    out.mkdir()
+    original = tmp_path / "source" / "page.jpg"
+    _save_image(original)
+    geometry = out / "page_OCR" / "coordinate_image.png"
+    digest = _save_image(geometry)
+    publish_geometry_reference(
+        output_dir=out,
+        page_filename="page.jpg",
+        original_image_path=original,
+        geometry_image_path=geometry,
+        coordinate_space="derived",
+        geometry_sha256=digest,
+        image_size=(32, 24),
+    )
+    real_geometry = out / "page_OCR" / "real_coordinate_image.png"
+    geometry.replace(real_geometry)
+    geometry.symlink_to(real_geometry.name)
+
+    resolved = routes._find_processed_image(
+        str(out),
+        "",
+        "page.jpg",
+        [(".content_crop", "_crop", None)],
+    )
+
+    assert resolved is None
 
 
 def test_processed_image_prefers_uvdoc_coordinate_image(

@@ -25,7 +25,6 @@ import contextlib
 import json
 import logging
 import re
-import shutil
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -82,6 +81,14 @@ from docrestore.models import (
 )
 from docrestore.ocr.base import OCREngine
 from docrestore.ocr.engine_manager import EngineManager
+from docrestore.output.geometry_reference import (
+    GEOMETRY_REFERENCE_DIRNAME,
+    LEGACY_GEOMETRY_DIRNAME,
+    initialize_geometry_reference_directory,
+    publish_geometry_reference,
+    publish_unavailable_geometry_reference,
+    remove_legacy_geometry_image,
+)
 from docrestore.output.renderer import Renderer
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
@@ -631,6 +638,67 @@ def find_image_dirs(root: Path) -> list[Path]:
     return _collect(root)
 
 
+def _clear_generated_directory(
+    output_dir: Path,
+    dirname: str,
+    *,
+    allowed_name: Callable[[str], bool],
+    remove_directory: bool = True,
+) -> None:
+    """清空并删除任务内部生成目录，拒绝越界、目录 symlink 和未知条目。"""
+    root = output_dir.resolve(strict=False)
+    directory = root / dirname
+    if directory.is_symlink():
+        raise OSError(f"{dirname} 不得是符号链接")
+    if not directory.exists():
+        return
+    resolved = directory.resolve(strict=True)
+    if resolved != directory or not resolved.is_relative_to(root):
+        raise OSError(f"{dirname} 越出输出目录")
+    if not directory.is_dir():
+        raise OSError(f"{dirname} 不是目录")
+    for entry in directory.iterdir():
+        if not allowed_name(entry.name):
+            raise OSError(f"{dirname} 含未知条目: {entry.name}")
+        if entry.is_dir() and not entry.is_symlink():
+            raise OSError(f"{dirname} 不得含子目录: {entry.name}")
+        entry.unlink()
+    if remove_directory:
+        directory.rmdir()
+
+
+def _reset_geometry_run_state(
+    output_dir: Path,
+    *,
+    authoritative: bool,
+) -> None:
+    """开跑前失效上一轮 bbox sidecar/ref，避免失败或页数减少时混代。"""
+    root = output_dir.resolve(strict=False)
+    for filename in (".layout.json", ".ppt_layout.json"):
+        sidecar = root / filename
+        if sidecar.is_symlink():
+            sidecar.unlink()
+        elif sidecar.exists():
+            if not sidecar.is_file():
+                raise OSError(f"旧版面 sidecar 不是普通文件: {filename}")
+            sidecar.unlink()
+    # 先删 legacy，geometry 模式下再原位清空权威目录而不制造“目录短暂消失”
+    # 的回退窗口；非 geometry 模式最后移除权威目录，恢复其自身旧启发式。
+    _clear_generated_directory(
+        root,
+        LEGACY_GEOMETRY_DIRNAME,
+        allowed_name=lambda name: name.endswith("_ocr.png"),
+    )
+    _clear_generated_directory(
+        root,
+        GEOMETRY_REFERENCE_DIRNAME,
+        allowed_name=lambda name: name.endswith((".json", ".tmp")),
+        remove_directory=not authoritative,
+    )
+    if authoritative:
+        initialize_geometry_reference_directory(root)
+
+
 def _scan_pdfs(image_dir: Path) -> list[Path]:
     """扫描目录根层的 PDF 文件，排序返回（不递归，与 scan_images 同层语义）。"""
     return sorted(
@@ -670,61 +738,6 @@ def _has_foreign_images(image_dir: Path) -> bool:
             ):
                 return True
     return False
-
-
-def _geometry_publish_target(
-    output_dir: Path,
-    original_stem: str,
-    *,
-    create_directory: bool,
-) -> Path:
-    """构造安全发布路径；拒绝目录 symlink 与异常 page key。"""
-    if Path(original_stem).name != original_stem or original_stem in {".", ".."}:
-        raise ValueError(f"非法 OCR page stem: {original_stem}")
-    root = output_dir.resolve(strict=False)
-    target_dir = root / ".ocr_processed"
-    if target_dir.is_symlink():
-        raise OSError(".ocr_processed 不得是符号链接")
-    if create_directory:
-        target_dir.mkdir(parents=True, exist_ok=True)
-    if target_dir.exists():
-        resolved_dir = target_dir.resolve(strict=True)
-        if not resolved_dir.is_relative_to(root):
-            raise OSError(".ocr_processed 越出输出目录")
-    return target_dir / f"{original_stem}_ocr.png"
-
-
-def _remove_published_geometry_image(
-    output_dir: Path,
-    original_stem: str,
-) -> None:
-    """清理本页旧 UVDoc 图；无法证明路径安全时拒绝跟随。"""
-    target = _geometry_publish_target(
-        output_dir, original_stem, create_directory=False,
-    )
-    target.unlink(missing_ok=True)
-
-
-def _publish_geometry_image(
-    source_path: Path,
-    output_dir: Path,
-    original_stem: str,
-) -> Path:
-    """原子发布 bbox 真相 PNG，失败不暴露半张图。"""
-    source = source_path.resolve(strict=True)
-    target = _geometry_publish_target(
-        output_dir, original_stem, create_directory=True,
-    )
-    if source == target.resolve(strict=False):
-        return target
-    temporary = target.with_name(f".{target.name}.tmp")
-    temporary.unlink(missing_ok=True)
-    try:
-        shutil.copy2(source, temporary)
-        temporary.replace(target)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return target
 
 
 class Pipeline:
@@ -1812,6 +1825,16 @@ class Pipeline:
         ]
         layout = build_ppt_layout(layout_pages)
         if layout is None:
+            try:
+                await asyncio.to_thread(
+                    (output_dir / ".ppt_layout.json").unlink,
+                    missing_ok=True,
+                )
+            except OSError:
+                logger.warning(
+                    "清理旧 PPT 版面 sidecar 失败（不返回错位 bbox）",
+                    exc_info=True,
+                )
             return
         try:
             await asyncio.to_thread(write_ppt_layout, output_dir, layout)
@@ -1939,6 +1962,8 @@ class Pipeline:
             layout = build_doc_layout(layout_pages)
             if layout is not None:
                 write_doc_layout(output_dir, layout)
+            else:
+                (output_dir / ".layout.json").unlink(missing_ok=True)
 
         try:
             await asyncio.to_thread(_build_and_write)
@@ -2554,6 +2579,7 @@ class Pipeline:
         original_image: Path,
         ocr_input: Path,
         output_dir: Path,
+        geometry_references: bool,
         cleaner: OCRCleaner,
         guard: PIIGuard | None,
         quality: QualityReport | None,
@@ -2566,48 +2592,82 @@ class Pipeline:
         total: int,
     ) -> None:
         """清洗单页 OCR 结果，入队并上报进度。"""
-        if page.geometry_image_path is None:
+        if geometry_references:
+            geometry_path = page.geometry_image_path
+            coordinate_space = page.coordinate_space
+            geometry_sha256 = page.geometry_sha256
+            geometry_values = (
+                geometry_path,
+                coordinate_space,
+                geometry_sha256,
+            )
             try:
-                await asyncio.to_thread(
-                    _remove_published_geometry_image,
-                    output_dir,
-                    original_image.stem,
-                )
+                if (
+                    geometry_path is not None
+                    and coordinate_space is not None
+                    and geometry_sha256 is not None
+                ):
+                    await asyncio.to_thread(
+                        publish_geometry_reference,
+                        output_dir=output_dir,
+                        page_filename=original_image.name,
+                        original_image_path=original_image,
+                        geometry_image_path=geometry_path,
+                        coordinate_space=coordinate_space,
+                        geometry_sha256=geometry_sha256,
+                        image_size=page.image_size,
+                    )
+                else:
+                    if any(value is not None for value in geometry_values):
+                        logger.warning(
+                            "OCR geometry 证据不完整，已丢弃本页 layout: %s",
+                            original_image.name,
+                        )
+                    page.geometry_image_path = None
+                    page.coordinate_space = None
+                    page.geometry_sha256 = None
+                    page.layout_regions = []
+                    await asyncio.to_thread(
+                        publish_unavailable_geometry_reference,
+                        output_dir=output_dir,
+                        page_filename=original_image.name,
+                        image_size=page.image_size,
+                    )
             except (OSError, ValueError):
                 logger.warning(
-                    "清理旧 OCR 坐标图失败: %s",
-                    original_image.name,
-                    exc_info=True,
-                )
-        else:
-            try:
-                page.geometry_image_path = await asyncio.to_thread(
-                    _publish_geometry_image,
-                    page.geometry_image_path,
-                    output_dir,
-                    original_image.stem,
-                )
-            except (OSError, ValueError):
-                # 不能让 bbox 回退叠到另一像素空间：正文可继续，几何必须弃权。
-                logger.warning(
-                    "发布 OCR 坐标图失败，已丢弃本页 layout 避免错位: %s",
+                    "发布 OCR geometry reference 失败，已丢弃本页 layout: %s",
                     original_image.name,
                     exc_info=True,
                 )
                 page.geometry_image_path = None
+                page.coordinate_space = None
+                page.geometry_sha256 = None
                 page.layout_regions = []
                 try:
                     await asyncio.to_thread(
-                        _remove_published_geometry_image,
-                        output_dir,
-                        original_image.stem,
+                        publish_unavailable_geometry_reference,
+                        output_dir=output_dir,
+                        page_filename=original_image.name,
+                        image_size=page.image_size,
                     )
                 except (OSError, ValueError):
                     logger.warning(
-                        "清理失败的 OCR 坐标图发布物失败: %s",
+                        "写入 unavailable geometry tombstone 失败: %s",
                         original_image.name,
                         exc_info=True,
                     )
+            try:
+                await asyncio.to_thread(
+                    remove_legacy_geometry_image,
+                    output_dir,
+                    original_image.name,
+                )
+            except (OSError, ValueError):
+                logger.warning(
+                    "清理旧 OCR 坐标图失败（新 ref 已禁止读取）: %s",
+                    original_image.name,
+                    exc_info=True,
+                )
         if ocr_input != original_image:
             page.image_path = original_image
         raw_before_clean = page.raw_text
@@ -2677,13 +2737,24 @@ class Pipeline:
         """
         total = len(images)
         try:
+            cleaner = OCRCleaner()
+            guard = PIIGuard(pii_cfg) if pii_cfg.enable else None
+            ocr_cfg = ocr or self._config.ocr
+            geometry_references = (
+                ocr_cfg.model.split("/", 1)[0] == "paddle-ocr"
+                and ocr_cfg.paddle_pipeline in {"vl", "structure"}
+            )
+            # 必须先于 engine 初始化和首图 OCR 失效上一轮 sidecar/ref。这样首图
+            # 失败、双重 tombstone 写失败或本轮页数减少都不会暴露旧 bbox。
+            await asyncio.to_thread(
+                _reset_geometry_run_state,
+                output_dir,
+                authoritative=geometry_references,
+            )
             engine = await self._resolve_ocr_engine(ocr, report_fn)
             # 紧跟 ensure() 同步捕获本任务降级原因（下一行不得插入 await）。
             if degraded_sink is not None and self._engine_manager is not None:
                 degraded_sink.append(self._engine_manager.degraded_reason)
-            cleaner = OCRCleaner()
-            guard = PIIGuard(pii_cfg) if pii_cfg.enable else None
-            ocr_cfg = ocr or self._config.ocr
             batch_size = max(1, ocr_cfg.ocr_batch_size)
             if not self._engine_supports_ocr_batch(engine):
                 batch_size = 1
@@ -2717,6 +2788,7 @@ class Pipeline:
                         original_image=original,
                         ocr_input=input_path,
                         output_dir=output_dir,
+                        geometry_references=geometry_references,
                         cleaner=cleaner,
                         guard=guard,
                         quality=quality,

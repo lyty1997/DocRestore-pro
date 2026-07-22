@@ -1,5 +1,35 @@
 # 开发进度
 
+## 2026-07-22 19:24 CST · bbox identity 坐标空间零复制与权威底图引用
+
+先建立 GitHub issue #41 固化边界和验收，再实现 geometry cache schema v6。Paddle structure/VL worker
+不再依据 profile 或宽高猜测：只有运行态明确未用文档预处理，且 `output_img` 与本次 OCR 输入的 OpenCV
+解码数组在 shape、dtype、像素上完全相同，才标记 `coordinate_space=input`，直接引用输入文件；UVDoc
+或任何像素变化都走 `derived`，保留唯一一份无损 `coordinate_image.png`。manifest 同时绑定输入、正文、
+配置与适用底图 hash；旧 schema、混合字段、输入替换、裁剪页错绑等情况一律 cache miss。
+
+`PageOCR` 补齐坐标空间和 geometry hash。Pipeline 对 structure/VL 原子发布逐页
+`.ocr_geometry/{stem}.json`，原图、content crop、透视矫正图、侧栏二次裁剪图均复用已有文件，derived 图
+也只引用 OCR cache 中唯一实体，不再复制到 `.ocr_processed`。API 在权威目录存在时只按清单的路径、
+hash、尺寸读取；损坏、缺失、越界、symlink 或 unavailable 页 fail-closed，且不回退可能残留的旧处理图；
+无 `.ocr_geometry` 的历史任务继续沿用旧启发式。离线 UVDoc 评估器同步理解 input/derived，identity 不再因
+没有坐标 PNG 被误报为几何降级。basic 文字 OCR 不进入这套 geometry 契约，自动无 GPU 的 cpu/basic 与
+低显存 GPU 的 gpu_low/basic 选择行为未改变。
+
+最终安全审查补齐四个运行期边界：裁剪缓存只有先通过当前原图绑定的首遍 v6 cache 才能复用；缓存正文、
+manifest 与行级文件 symlink 在读取前拒绝；每轮在引擎初始化前清理旧 layout/PPT sidecar、全部旧页/
+孤儿页 ref 和 legacy 副本，避免首图失败、页数减少及 structure→basic 混代；API 对 original ref 重验
+当前源图 hash 与 OpenCV 解码尺寸，并核对 sidecar/ref 尺寸。图片验证统一使用 OpenCV，EXIF Orientation=6
+手机 JPEG 不会再因 Pillow 元数据宽高与 OCR 像素空间相反而误丢 layout。
+
+验证：geometry 聚焦测试 `140 passed`；Ruff 通过，13 个改动源/测试文件 strict mypy 通过；正确
+`PYTHONPATH=backend` 下全量后端 `1941 passed, 29 skipped`（19 项 OCR fixture 缺失基线未扩大）；前端
+typecheck、lint 与 329 项 Vitest、typos、密钥扫描、文档链接和 `git diff --check` 通过。完整门禁的全仓
+mypy 仍有 ngram/preprocessor/DeepSeek 既有 5 条类型错误；裸 pytest 仍受环境中指向旧 checkout 的
+editable 安装污染，已用显式 `PYTHONPATH` 完成全量替代验证。既有 5 页样本的输入约 7.48 MB，旧坐标
+PNG 共约 37.34 MB 且 Pipeline 还会再复制一轮；identity 分支现在可避免约 74.7 MB 重复 PNG，同时保留
+bbox、颜色采样、resume 和前端 overlay 所需的真实像素空间。
+
 ## 2026-07-19 23:36 CST · doc-unwarping 评估器修复 + 裁剪面板手动按钮位置
 
 对 `dev` 分支未合并改动跑 xhigh 代码评审（workflow-backed），确认并修复两处正确性 bug：

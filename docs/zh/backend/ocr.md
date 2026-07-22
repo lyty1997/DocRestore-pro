@@ -200,21 +200,34 @@ PP-StructureV3 / PaddleOCR-VL 的 layout、文本检测和识别实际运行在
 `doc_preprocessor_res.output_img` 上。UVDoc 是非线性稠密形变，即使输出宽高与输入相同，其 bbox 也不能
 直接叠加到 UVDoc 前的 content crop，更不能按宽高比例反算。
 
-- worker 对 structure/VL 每页保存无损 `coordinate_image.png`，并在最终 `result.mmd` 完成后把
-  `coordinates.json` 作为最后 commit marker 落盘；manifest 绑定正文 SHA-256、坐标图 SHA-256、
-  配置指纹和实际 `image_size`，加载端必须重新计算两个文件的哈希。仅 PNG 格式和尺寸匹配仍可能是
-  同尺寸串页，不能据此复用正文/layout。每轮 worker 推理前还必须删除旧 `result.mmd`、Paddle 临时
+- geometry cache schema v6 把 structure/VL 的像素空间显式区分为 `input` / `derived`。worker 只有在
+  本次方向分类与去畸变都关闭、Paddle 运行态声明未使用文档预处理，并且 OCR 输入的解码数组与
+  `doc_preprocessor_res.output_img` 在 shape、dtype、内容上完全相同时，才写
+  `coordinate_space=input`，直接复用输入图而不生成 `coordinate_image.png`。任何条件未知或像素不同都
+  保守写 `coordinate_space=derived` 并保存一份无损坐标图；禁止只凭开关、相同宽高或 profile 名称猜测
+  identity。
+- worker 在最终 `result.mmd` 完成后把 `coordinates.json` 作为最后 commit marker 落盘；manifest 对两种
+  空间都绑定 OCR 输入 SHA-256、正文 SHA-256、配置指纹和实际 `image_size`，`derived` 额外绑定坐标图
+  SHA-256。加载端重新计算适用文件的哈希；仅格式和尺寸匹配仍可能是同尺寸串页，不能据此复用正文/layout。
+  schema v5 及更早缓存不隐式迁移，按 cache miss 重跑。每轮 worker 推理前还必须删除旧
+  `result.mmd`、Paddle 临时
   Markdown 与图片目录；本轮没有实际生成新的 `{stem}.md` 时直接失败，禁止用旧正文与新 bbox 生成
   一份哈希自洽但页面错配的 manifest。worker 在创建或遍历 `{stem}_OCR` 前必须拒绝该目录本身是
   symlink，并校验其解析路径仍在 `output_dir` 下；目录内的 symlink 只 unlink 链接本身，绝不递归跟随。
-- `PageOCR.geometry_image_path` 指向 bbox 所属像素图；`PageOCR.image_size` 始终描述这个坐标空间，
-  `image_path` 仍保留原始照片作为稳定页键。区域颜色也只能从 geometry image 采样。
-- structure/VL 缓存必须同时具备正文、坐标和 geometry image；旧缓存缺任一项时重跑，不能只凭
-  `result.mmd` 复用后丢失 bbox。basic 行级 OCR 不经过这套几何缓存契约。
+- `PageOCR.coordinate_space` 明确记录 `input` / `derived`；`geometry_image_path` 始终指向 bbox 所属的
+  实际像素图，`geometry_sha256` 绑定其文件字节，`image_size` 描述该空间，`image_path` 仍保留原始照片
+  作为稳定页键。`input` 不等于“无几何”，不能用 `geometry_image_path=None` 表示本优化状态。
+- structure/VL 缓存必须同时具备正文、坐标和与声明空间一致的几何证据：`input` 要求调用方提供的本次
+  OCR 输入 hash/尺寸匹配，`derived` 要求 OCR 目录内固定坐标图及 hash 匹配；缺任一项时重跑。侧栏
+  cropped cache 必须绑定确定的 `{stem}_cropped.png`，不能拿首遍输入代验。basic 行级 OCR 不经过此契约。
 - 启用侧栏过滤时，合法 cropped cache 可直接复用；cropped cache 缺失/损坏则必须从首遍缓存 bbox
   重放侧栏决策，需要裁剪时补跑第二遍 OCR，不能静默退回未裁首遍结果。
-- pipeline 将 geometry image 发布为 `.ocr_processed/{original_stem}_ocr.png`；处理图 API 的选择顺序为
-  `.ocr_processed` → 透视矫正图 → content crop。前端仍按原图名请求，无需改协议。
+- pipeline 不再复制 geometry image，而是为每个原始页原子写 `.ocr_geometry/{original_stem}.json`，记录
+  原图或任务输出内实际底图的相对路径、坐标空间、SHA-256 和尺寸。API 发现 `.ocr_geometry` 后只信该
+  清单：原图页在返回 layout 前重验任务当前源图字节与 OpenCV 解码尺寸，并返回 404 让前端使用 source
+  image；任务输出图按清单返回，sidecar 页尺寸也必须与 ref 一致。清单缺失、损坏、越界或 hash 不符时
+  禁止回退旧目录启发式。只有没有该目录的旧任务才沿用
+  `.ocr_processed` → 透视矫正图 → content crop。新清单提交后清理旧 `.ocr_processed` 图片。
 - UVDoc 输出触边只说明存在截边风险，不能靠总字数自动选择重跑结果。候选必须保留基线内部高置信正文，
   并能证明新增内容来自风险边缘；不满足时保留基线并报告质量告警。
 - structure/VL 初始化、运行态或几何握手失败必须直接报错并清理半初始化 worker；禁止自动切回

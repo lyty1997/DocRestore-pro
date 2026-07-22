@@ -314,7 +314,7 @@ class GPUListResponse(BaseModel):
 | `GET` | `/tasks/{id}/quality` | 读取质量报告 `.quality_report.json` |
 | `GET` | `/tasks/{id}/layout` | 文档模式版面叠加数据（前端块高亮/裁剪定位） |
 | `GET` | `/tasks/{id}/code-layout` | 代码模式版面叠加数据 |
-| `GET` | `/tasks/{id}/processed-image` | 获取预处理/矫正后的中间图 |
+| `GET` | `/tasks/{id}/processed-image` | 按逐页 geometry reference 获取 bbox 底图；原图 ref 在 `/layout` 读取期重验当前源图 hash/OpenCV 尺寸，输出图重验受限路径/hash/尺寸；无新清单的旧任务才按 `.ocr_processed`、透视矫正图、content crop 依次探测 |
 | `POST` | `/tasks/{id}/crop-figure` | 对结果内插图按框二次裁剪 |
 | `GET` | `/tasks/{id}/source-images` | 列出任务输入图片文件名 |
 | `GET` | `/tasks/{id}/source-images/{filename:path}` | 获取任务输入源图片文件 |

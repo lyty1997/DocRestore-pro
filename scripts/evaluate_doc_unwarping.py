@@ -106,7 +106,8 @@ class CandidateRun(BaseModel):
     elapsed_seconds: float
     output_dir: Path
     result_markdown: Path
-    # UVDoc 几何软降级时坐标图缺失（正文与逐行证据仍完整），此处允许为空。
+    # 几何审计图：input 空间复用本轮 OCR 输入，derived 空间指向派生图；
+    # worker 几何软降级时允许为空，正文与逐行证据仍可用。
     coordinate_image: Path | None
     raw_text_sha256: str
     evidence_file: Path
@@ -252,22 +253,44 @@ def _quality_evidence(response: dict[str, object]) -> dict[str, object]:
 
 def _candidate_paths(
     response: dict[str, object],
+    *,
+    candidate_input: Path | None = None,
 ) -> tuple[Path, Path, Path | None]:
-    """解析候选输出目录、正文与（可选）坐标图。
+    """解析候选输出目录、正文与（可选）几何审计图。
 
-    坐标图只是审计用可视化，不参与择优决策。worker 无法提交与正文绑定的
-    坐标真相图时会软降级为 ``coordinate_image_path=""``（仍 ``ok=True``、正文
-    与逐行证据完整），此处据此返回坐标图 ``None`` 而非按致命错误中断整轮评测。
+    几何图只是审计用可视化，不参与择优决策。v6 协议中：
+
+    - ``coordinate_space=input`` 时，bbox 属于本轮已知 OCR 输入，不信任
+      worker 额外返回的图路径；
+    - ``coordinate_space=derived`` 时，只接受 OCR 输出目录内的派生图；
+    - 空间未知、缺失或对应图缺失时软降级为 ``None``，不猜测坐标空间。
+
     OCR 输出目录与正文缺失才是真错误，仍然抛出。
     """
     raw_output_dir = response.get("ocr_dir")
-    raw_coordinate_image = response.get("coordinate_image_path")
     if not isinstance(raw_output_dir, str) or not raw_output_dir:
         raise RuntimeError("worker 未返回 OCR 输出目录")
     output_dir = Path(raw_output_dir).resolve(strict=True)
     result_markdown = (output_dir / "result.mmd").resolve(strict=True)
     if not result_markdown.is_file():
         raise RuntimeError("候选正文不是普通文件")
+
+    coordinate_space = response.get("coordinate_space")
+    if coordinate_space == "input":
+        if candidate_input is None:
+            return output_dir, result_markdown, None
+        try:
+            input_geometry = candidate_input.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return output_dir, result_markdown, None
+        if not input_geometry.is_file():
+            return output_dir, result_markdown, None
+        return output_dir, result_markdown, input_geometry
+
+    if coordinate_space != "derived":
+        return output_dir, result_markdown, None
+
+    raw_coordinate_image = response.get("coordinate_image_path")
     if not isinstance(raw_coordinate_image, str) or not raw_coordinate_image:
         return output_dir, result_markdown, None
     coordinate_image = Path(raw_coordinate_image).resolve(strict=True)
@@ -296,11 +319,15 @@ def _run_candidate(
     elapsed = time.perf_counter() - started
     _require_worker_success(response, f"{mode} OCR")
     evidence = _quality_evidence(response)
-    output_dir, result_markdown, coordinate_image = _candidate_paths(response)
+    output_dir, result_markdown, coordinate_image = _candidate_paths(
+        response,
+        candidate_input=image_path,
+    )
     if coordinate_image is None:
-        # 坐标图软降级留痕：正文与逐行证据仍参与择优，仅缺失审计可视化。
+        # 几何软降级留痕：正文与逐行证据仍参与择优，仅缺失审计可视化。
         print(
-            f"[degrade] {mode} 坐标图缺失（UVDoc 几何未提交），"
+            f"[degrade] {mode} 几何审计图不可用"
+            "（坐标空间未知或派生图未提交），"
             f"仅用正文与逐行证据继续: {image_path.name}",
             file=sys.stderr,
             flush=True,

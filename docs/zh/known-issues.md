@@ -16,6 +16,31 @@ limitations under the License.
 
 # 已知问题
 
+## #41 identity 坐标空间重复保存 bbox 底图（2026-07-22，已修复）
+
+**现象**：structure/VL 即使关闭 UVDoc、方向分类也固定关闭，仍把
+`doc_preprocessor_res.output_img` 重新编码为 `coordinate_image.png`；Pipeline 随后再复制一份到
+`.ocr_processed`。现有 UVDoc 评估集 5/5 页中，OCR 输入与坐标图逐像素完全一致；输入文件约
+0.7–2.1 MB，重复 PNG 约 3.3–10.5 MB，bbox 本身则已在 `coordinates.json`。
+
+**边界**：不能普遍删除底图。UVDoc 是非线性稠密形变；侧栏二次裁剪、resume、颜色采样和前端 overlay
+也必须取得 bbox 的真实像素平面。仅凭开关关闭或宽高相同无法证明 identity。只跳过复制也不够：旧
+content crop / 矫正图可能残留，API 若继续按目录优先级猜测，会把本轮 bbox 叠到上一轮处理图。
+
+**处理**：geometry cache 升级为 schema v6，显式区分 `coordinate_space=input|derived`。worker
+只有在 Paddle 运行态确认未预处理且输出与 OCR 输入解码像素精确相同时才用 `input`，manifest 绑定
+输入/正文 hash 后直接引用输入图；否则用 `derived` 并保留一份无损坐标图。Pipeline 不再复制图片，
+而是原子写逐页 `.ocr_geometry` 权威清单；API 发现清单后只按其中路径/hash 取图，绝不回退旧启发式。
+任一 hash、路径、symlink、正文或空间声明不一致仍 fail-closed；旧 geometry schema 明确失效。设计与
+验收记录见 GitHub issue #41。
+
+**证据**：identity、同尺寸像素漂移、runtime 预处理声明、input 无 PNG 的 fresh/cache、derived 单图、
+输入/父原图替换、旧 schema、裁剪二次 OCR、运行代次清理、孤儿页、原子引用、tombstone、EXIF 旋转图、
+API hash/path/尺寸/symlink 拒绝和旧任务兼容等 140 项聚焦回归通过；Ruff 与 13 个改动源/测试文件的
+strict mypy 通过；正确 `PYTHONPATH` 下全量后端为 `1941 passed, 29 skipped`。按已有 5 页实测产物，
+input 共约 7.48 MB，而旧流程两轮重复 PNG 各约 37.34 MB；identity 分支现在不再生成这两轮约
+74.7 MB 的副本。
+
 ## UVDoc 离线评估器：坐标图软降级被当致命错误 + 单页失败丢整轮聚合（2026-07-19，已修复）
 
 **现象**（xhigh 代码评审发现，`scripts/evaluate_doc_unwarping.py`）：

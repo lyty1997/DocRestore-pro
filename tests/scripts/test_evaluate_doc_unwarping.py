@@ -88,10 +88,10 @@ def test_zero_candidate_padding_reuses_original_input(tmp_path: Path) -> None:
     assert not (tmp_path / "page").exists()
 
 
-def test_candidate_paths_soft_degrades_on_missing_coordinate_image(
+def test_candidate_paths_soft_degrades_on_missing_coordinate_space(
     tmp_path: Path,
 ) -> None:
-    """坐标图软降级（ok=True 但路径为空）时返回 None 而非抛错。"""
+    """旧响应缺坐标空间时不猜测，软降级为 None。"""
     module = _load_evaluator_module()
     ocr_dir = tmp_path / "ocr"
     ocr_dir.mkdir()
@@ -107,10 +107,10 @@ def test_candidate_paths_soft_degrades_on_missing_coordinate_image(
     assert coordinate_image is None
 
 
-def test_candidate_paths_returns_coordinate_image_when_present(
+def test_candidate_paths_returns_derived_coordinate_image(
     tmp_path: Path,
 ) -> None:
-    """坐标图存在且位于 OCR 目录内时按常规返回其解析路径。"""
+    """derived 空间只使用 OCR 目录内的派生图。"""
     module = _load_evaluator_module()
     ocr_dir = tmp_path / "ocr"
     ocr_dir.mkdir()
@@ -120,10 +120,95 @@ def test_candidate_paths_returns_coordinate_image_when_present(
 
     _, _, coordinate_image = module._candidate_paths({
         "ocr_dir": str(ocr_dir),
+        "coordinate_space": "derived",
         "coordinate_image_path": str(coordinate),
     })
 
     assert coordinate_image == coordinate.resolve()
+
+
+def test_candidate_paths_input_space_reuses_candidate_input(
+    tmp_path: Path,
+) -> None:
+    """input 空间复用本轮 OCR 输入，不要求重复坐标 PNG。"""
+    module = _load_evaluator_module()
+    ocr_dir = tmp_path / "ocr"
+    ocr_dir.mkdir()
+    (ocr_dir / "result.mmd").write_text("正文行", encoding="utf-8")
+    candidate_input = tmp_path / "candidate.png"
+    candidate_input.write_bytes(b"candidate-input")
+
+    _, _, coordinate_image = module._candidate_paths(
+        {
+            "ocr_dir": str(ocr_dir),
+            "coordinate_space": "input",
+            # input 空间不应信任 worker 另行声明的图路径。
+            "coordinate_image_path": str(ocr_dir / "stale.png"),
+        },
+        candidate_input=candidate_input,
+    )
+
+    assert coordinate_image == candidate_input.resolve()
+
+
+@pytest.mark.parametrize("coordinate_space", [None, "future-space", 42])
+def test_candidate_paths_unknown_space_does_not_guess_from_path(
+    tmp_path: Path,
+    coordinate_space: object,
+) -> None:
+    """未知/缺失空间即使带有可用路径也不猜测，避免错位。"""
+    module = _load_evaluator_module()
+    ocr_dir = tmp_path / "ocr"
+    ocr_dir.mkdir()
+    (ocr_dir / "result.mmd").write_text("正文行", encoding="utf-8")
+    coordinate = ocr_dir / "coordinate.png"
+    coordinate.write_bytes(b"fake-png")
+    response: dict[str, object] = {
+        "ocr_dir": str(ocr_dir),
+        "coordinate_image_path": str(coordinate),
+    }
+    if coordinate_space is not None:
+        response["coordinate_space"] = coordinate_space
+
+    _, _, coordinate_image = module._candidate_paths(response)
+
+    assert coordinate_image is None
+
+
+def test_run_candidate_input_space_does_not_report_degradation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """input 空间有本轮输入可审计，不应打印几何降级。"""
+    module = _load_evaluator_module()
+    candidate_input = tmp_path / "candidate.png"
+    candidate_input.write_bytes(b"candidate-input")
+    output_root = tmp_path / "run" / "baseline"
+    ocr_dir = output_root / "candidate_OCR"
+    ocr_dir.mkdir(parents=True)
+    raw_text = "正文行"
+    (ocr_dir / "result.mmd").write_text(raw_text, encoding="utf-8")
+
+    class _FakeWorker:
+        def handle_ocr(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+            return {
+                "ok": True,
+                "raw_text": raw_text,
+                "ocr_dir": str(ocr_dir),
+                "coordinate_space": "input",
+                "quality_evidence": {"width": 1},
+            }
+
+    run, _ = module._run_candidate(
+        _FakeWorker(),
+        candidate_input,
+        output_root,
+        mode="baseline",
+        use_doc_unwarping=False,
+    )
+
+    assert run.coordinate_image == candidate_input.resolve()
+    assert "[degrade]" not in capsys.readouterr().err
 
 
 def test_candidate_paths_still_requires_ocr_dir() -> None:

@@ -47,6 +47,40 @@ def _geometry_init_response(**extra: object) -> dict[str, object]:
     }
 
 
+def _write_geometry_manifest(
+    *,
+    ocr_dir: Path,
+    input_path: Path,
+    result_text: str,
+    image_size: tuple[int, int],
+    coordinates: list[dict[str, object]],
+    coordinate_space: str,
+    coordinate_image: Path | None = None,
+    fingerprint: str = _TEST_GEOMETRY_FINGERPRINT,
+) -> None:
+    """写入测试用 v6 geometry manifest，并绑定正文与实际 OCR 输入。"""
+    result_path = ocr_dir / OCR_RESULT_FILENAME
+    result_path.write_text(result_text, encoding="utf-8")
+    payload: dict[str, object] = {
+        "schema_version": 6,
+        "coordinate_space": coordinate_space,
+        "image_size": list(image_size),
+        "input_sha256": hashlib.sha256(input_path.read_bytes()).hexdigest(),
+        "fingerprint": fingerprint,
+        "result_sha256": hashlib.sha256(result_path.read_bytes()).hexdigest(),
+        "coordinates": coordinates,
+    }
+    if coordinate_image is not None:
+        payload["coordinate_image"] = coordinate_image.name
+        payload["coordinate_image_sha256"] = hashlib.sha256(
+            coordinate_image.read_bytes(),
+        ).hexdigest()
+    (ocr_dir / "coordinates.json").write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
 @pytest.fixture
 def paddle_config() -> OCRConfig:
     """PaddleOCR 配置。"""
@@ -476,20 +510,22 @@ async def test_ocr_success(
     ocr_dir.mkdir()
     coordinate_image_path = ocr_dir / "coordinate_image.png"
     Image.new("RGB", (320, 240), "white").save(coordinate_image_path)
+    raw_text = "# 标题\n\n![](images/0.jpg)"
+    coordinates: list[dict[str, object]] = [
+        {"label": "paragraph_title", "bbox": [10, 20, 100, 40],
+         "text": "标题"},
+        {"label": "image", "bbox": [10, 60, 200, 220], "text": ""},
+    ]
     mock_process.set_responses([
         {"ok": True},  # initialize
         {  # ocr
             "ok": True,
-            "raw_text": "# 标题\n\n![](images/0.jpg)",
+            "raw_text": raw_text,
             "image_size": [320, 240],
             "image_count": 1,
             "ocr_dir": str(ocr_dir),
             "coordinate_image_path": str(coordinate_image_path),
-            "coordinates": [
-                {"label": "paragraph_title", "bbox": [10, 20, 100, 40],
-                 "text": "标题"},
-                {"label": "image", "bbox": [10, 60, 200, 220], "text": ""},
-            ],
+            "coordinates": coordinates,
         },
     ])
 
@@ -506,6 +542,16 @@ async def test_ocr_success(
 
     async def run_in_place(func: object, *args: object) -> object:
         assert callable(func)
+        if getattr(func, "__name__", "") == "_load_coordinate_cache_sync":
+            _write_geometry_manifest(
+                ocr_dir=ocr_dir,
+                input_path=image_path,
+                result_text=raw_text,
+                image_size=(320, 240),
+                coordinates=coordinates,
+                coordinate_space="derived",
+                coordinate_image=coordinate_image_path,
+            )
         return func(*args)
 
     with (
@@ -533,7 +579,11 @@ async def test_ocr_success(
 
         assert result.image_path == image_path
         assert result.image_size == (320, 240)
+        assert result.coordinate_space == "derived"
         assert result.geometry_image_path == coordinate_image_path.resolve()
+        assert result.geometry_sha256 == hashlib.sha256(
+            coordinate_image_path.read_bytes(),
+        ).hexdigest()
         assert "标题" in result.raw_text
         assert len(result.regions) == 1
         assert result.regions[0].label == "image"
@@ -1195,6 +1245,8 @@ def test_invalid_coordinate_artifacts_are_cache_miss(
     manifest_path = ocr_dir / "coordinates.json"
     result_path = ocr_dir / OCR_RESULT_FILENAME
     result_path.write_text("缓存正文", encoding="utf-8")
+    input_path = tmp_path / "invalid_geometry.jpg"
+    input_path.write_bytes(b"input-sentinel")
     expected_result_hash = hashlib.sha256(
         result_path.read_bytes(),
     ).hexdigest()
@@ -1226,7 +1278,10 @@ def test_invalid_coordinate_artifacts_are_cache_miss(
             else list(expected_size)
         )
         manifest: dict[str, object] = {
+            "schema_version": 6,
+            "coordinate_space": "derived",
             "image_size": manifest_size,
+            "input_sha256": hashlib.sha256(input_path.read_bytes()).hexdigest(),
             "coordinate_image": "coordinate_image.png",
             "coordinate_image_sha256": (
                 "not-a-sha256"
@@ -1265,6 +1320,7 @@ def test_invalid_coordinate_artifacts_are_cache_miss(
     assert PaddleOCREngine._load_coordinate_cache_sync(
         ocr_dir,
         expected_fingerprint,
+        input_path,
     ) is None
 
 
@@ -1289,7 +1345,12 @@ async def test_structure_cache_restores_coordinates_and_geometry(
     Image.new("RGB", (16, 12), "white").save(coordinate_image)
     (ocr_dir / "coordinates.json").write_text(
         json.dumps({
+            "schema_version": 6,
+            "coordinate_space": "derived",
             "image_size": [16, 12],
+            "input_sha256": hashlib.sha256(
+                image_path.read_bytes(),
+            ).hexdigest(),
             "coordinate_image": "coordinate_image.png",
             "coordinate_image_sha256": hashlib.sha256(
                 coordinate_image.read_bytes(),
@@ -1345,11 +1406,241 @@ async def test_structure_cache_restores_coordinates_and_geometry(
 
     assert result.raw_text == cached_text
     assert result.image_size == (16, 12)
+    assert result.coordinate_space == "derived"
     assert result.geometry_image_path == coordinate_image.resolve()
+    assert result.geometry_sha256 == hashlib.sha256(
+        coordinate_image.read_bytes(),
+    ).hexdigest()
     assert [region.content for region in result.layout_regions] == [cached_text]
     assert [payload["cmd"] for payload in _sent_payloads(mock_process)] == [
         "initialize",
     ]
+
+
+@pytest.mark.asyncio
+async def test_input_geometry_cache_restores_without_coordinate_png(
+    tmp_path: Path,
+) -> None:
+    """input-space cache 绑定实际 OCR 输入，并恢复 PageOCR 而不要求 PNG。"""
+    from PIL import Image
+
+    image_path = tmp_path / "identity.jpg"
+    Image.new("RGB", (18, 14), "white").save(image_path)
+    ocr_dir = tmp_path / "identity_OCR"
+    ocr_dir.mkdir()
+    cached_text = "identity 缓存正文"
+    coordinates: list[dict[str, object]] = [{
+        "label": "text",
+        "bbox": [1, 2, 17, 12],
+        "text": cached_text,
+    }]
+    _write_geometry_manifest(
+        ocr_dir=ocr_dir,
+        input_path=image_path,
+        result_text=cached_text,
+        image_size=(18, 14),
+        coordinates=coordinates,
+        coordinate_space="input",
+    )
+    cached_page = PageOCR(
+        image_path=image_path,
+        image_size=(18, 14),
+        raw_text=cached_text,
+        output_dir=ocr_dir,
+    )
+    engine = PaddleOCREngine(OCRConfig(paddle_pipeline="structure"))
+    engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
+
+    with patch(
+        "docrestore.ocr.base.WorkerBackedOCREngine._load_existing_ocr",
+        new=AsyncMock(return_value=cached_page),
+    ):
+        result = await engine._load_existing_ocr(image_path, ocr_dir)
+
+    assert result.coordinate_space == "input"
+    assert result.geometry_image_path == image_path.resolve()
+    assert result.geometry_sha256 == hashlib.sha256(
+        image_path.read_bytes(),
+    ).hexdigest()
+    assert result.image_size == (18, 14)
+    assert [region.content for region in result.layout_regions] == [cached_text]
+    assert not (ocr_dir / "coordinate_image.png").exists()
+
+
+@pytest.mark.parametrize("invalid_kind", ["replaced_input", "mixed_fields", "v5"])
+def test_input_geometry_cache_rejects_ambiguous_or_stale_manifest(
+    tmp_path: Path,
+    invalid_kind: str,
+) -> None:
+    """input 文件替换、分支字段混用和旧 schema 都必须判 cache miss。"""
+    from PIL import Image
+
+    image_path = tmp_path / "input.jpg"
+    Image.new("RGB", (16, 12), "white").save(image_path)
+    ocr_dir = tmp_path / "input_OCR"
+    ocr_dir.mkdir()
+    _write_geometry_manifest(
+        ocr_dir=ocr_dir,
+        input_path=image_path,
+        result_text="缓存正文",
+        image_size=(16, 12),
+        coordinates=[],
+        coordinate_space="input",
+    )
+    manifest_path = ocr_dir / "coordinates.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if invalid_kind == "replaced_input":
+        Image.new("RGB", (16, 12), "black").save(image_path)
+    elif invalid_kind == "mixed_fields":
+        coordinate_image = ocr_dir / "coordinate_image.png"
+        Image.new("RGB", (16, 12), "white").save(coordinate_image)
+        manifest["coordinate_image"] = coordinate_image.name
+        manifest["coordinate_image_sha256"] = hashlib.sha256(
+            coordinate_image.read_bytes(),
+        ).hexdigest()
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    else:
+        manifest.pop("schema_version")
+        manifest.pop("coordinate_space")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert PaddleOCREngine._load_coordinate_cache_sync(
+        ocr_dir,
+        _TEST_GEOMETRY_FINGERPRINT,
+        image_path,
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_result_symlink_is_rejected_before_cached_text_is_read(
+    tmp_path: Path,
+) -> None:
+    """越界 result symlink 必须在调用基类正文读取器之前判 cache miss。"""
+    from PIL import Image
+
+    image_path = tmp_path / "input.jpg"
+    Image.new("RGB", (16, 12), "white").save(image_path)
+    ocr_dir = tmp_path / "input_OCR"
+    ocr_dir.mkdir()
+    outside_result = tmp_path / "outside.mmd"
+    outside_result.write_text("不得读取的正文", encoding="utf-8")
+    result_path = ocr_dir / OCR_RESULT_FILENAME
+    result_path.symlink_to(outside_result)
+    manifest = {
+        "schema_version": 6,
+        "coordinate_space": "input",
+        "image_size": [16, 12],
+        "input_sha256": hashlib.sha256(image_path.read_bytes()).hexdigest(),
+        "fingerprint": _TEST_GEOMETRY_FINGERPRINT,
+        "result_sha256": hashlib.sha256(outside_result.read_bytes()).hexdigest(),
+        "coordinates": [],
+    }
+    (ocr_dir / "coordinates.json").write_text(
+        json.dumps(manifest),
+        encoding="utf-8",
+    )
+    engine = PaddleOCREngine(OCRConfig(paddle_pipeline="structure"))
+    engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
+
+    with patch(
+        "docrestore.ocr.base.WorkerBackedOCREngine._load_existing_ocr",
+        new=AsyncMock(),
+    ) as base_loader:
+        cached = await engine._load_reusable_cache(image_path, ocr_dir)
+
+    assert cached is None
+    base_loader.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cropped_cache_uses_cropped_image_as_geometry_input(
+    tmp_path: Path,
+) -> None:
+    """cropped resume 必须把确定的裁剪 PNG 传给 v6 input hash 校验。"""
+    from PIL import Image
+
+    original = tmp_path / "page.jpg"
+    Image.new("RGB", (20, 20), "white").save(original)
+    cropped_input = tmp_path / "page_cropped.png"
+    Image.new("RGB", (10, 20), "white").save(cropped_input)
+    cropped_ocr_dir = tmp_path / "page_cropped_OCR"
+    cropped_ocr_dir.mkdir()
+    (cropped_ocr_dir / OCR_RESULT_FILENAME).write_text(
+        "裁剪缓存",
+        encoding="utf-8",
+    )
+    base_ocr_dir = tmp_path / "page_OCR"
+    base_ocr_dir.mkdir()
+    (base_ocr_dir / OCR_RESULT_FILENAME).write_text(
+        "首遍缓存",
+        encoding="utf-8",
+    )
+    base_cached = PageOCR(
+        image_path=original,
+        image_size=(20, 20),
+        raw_text="首遍缓存",
+        output_dir=base_ocr_dir,
+    )
+    cached = PageOCR(
+        image_path=original,
+        image_size=(10, 20),
+        raw_text="裁剪缓存",
+        output_dir=cropped_ocr_dir,
+        coordinate_space="input",
+        geometry_image_path=cropped_input,
+        geometry_sha256=hashlib.sha256(cropped_input.read_bytes()).hexdigest(),
+    )
+    engine = PaddleOCREngine(OCRConfig(paddle_pipeline="structure"))
+    load_cache = AsyncMock(side_effect=[base_cached, cached])
+
+    with (
+        patch.object(engine, "_resync_if_needed", new=AsyncMock()),
+        patch.object(engine, "_load_reusable_cache", load_cache),
+    ):
+        result = await engine.ocr(original, tmp_path)
+
+    assert result is cached
+    assert load_cache.await_args_list == [
+        ((original, base_ocr_dir), {}),
+        (
+            (original, cropped_ocr_dir),
+            {"geometry_input_path": cropped_input},
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cropped_cache_is_not_loaded_when_parent_cache_is_stale(
+    tmp_path: Path,
+) -> None:
+    """当前原图无法通过首遍 v6 绑定时，不得绕过它直接复用旧 cropped cache。"""
+    original = tmp_path / "page.jpg"
+    original.write_bytes(b"new-parent")
+    base_ocr_dir = tmp_path / "page_OCR"
+    base_ocr_dir.mkdir()
+    (base_ocr_dir / OCR_RESULT_FILENAME).write_text("旧首遍", encoding="utf-8")
+    cropped_ocr_dir = tmp_path / "page_cropped_OCR"
+    cropped_ocr_dir.mkdir()
+    (cropped_ocr_dir / OCR_RESULT_FILENAME).write_text(
+        "旧裁剪正文",
+        encoding="utf-8",
+    )
+    engine = PaddleOCREngine(OCRConfig(paddle_pipeline="structure"))
+    load_cache = AsyncMock(return_value=None)
+
+    with (
+        patch.object(engine, "_resync_if_needed", new=AsyncMock()),
+        patch.object(engine, "_load_reusable_cache", load_cache),
+        patch.object(
+            engine,
+            "_send_ocr_cmd",
+            new=AsyncMock(side_effect=RuntimeError("fresh OCR sentinel")),
+        ),
+        pytest.raises(RuntimeError, match="fresh OCR sentinel"),
+    ):
+        await engine.ocr(original, tmp_path)
+
+    load_cache.assert_awaited_once_with(original, base_ocr_dir)
 
 
 @pytest.mark.asyncio
@@ -1361,20 +1652,40 @@ async def test_column_crop_stays_png_and_disables_second_unwarping(
 
     config = OCRConfig(paddle_pipeline="structure")
     engine = PaddleOCREngine(config)
+    engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
     source = tmp_path / "coordinate_image.png"
     Image.new("RGB", (80, 100), "white").save(source)
     cropped_ocr_dir = tmp_path / "page_cropped_OCR"
     cropped_ocr_dir.mkdir()
-    cropped_geometry = cropped_ocr_dir / "coordinate_image.png"
-    Image.new("RGB", (40, 100), "white").save(cropped_geometry)
-    send = AsyncMock(return_value={
-        "ok": True,
-        "raw_text": "裁剪后正文",
-        "image_size": [40, 100],
-        "coordinates": [],
-        "text_lines": [],
-        "coordinate_image_path": str(cropped_geometry),
-    })
+    cropped_input = tmp_path / "page_cropped.png"
+
+    async def fake_send(
+        input_path: Path,
+        output_dir: Path,
+        *,
+        use_doc_unwarping: bool | None = None,
+    ) -> dict[str, object]:
+        assert input_path == cropped_input
+        assert output_dir == tmp_path
+        assert use_doc_unwarping is False
+        _write_geometry_manifest(
+            ocr_dir=cropped_ocr_dir,
+            input_path=input_path,
+            result_text="裁剪后正文",
+            image_size=(40, 100),
+            coordinates=[],
+            coordinate_space="input",
+        )
+        return {
+            "ok": True,
+            "raw_text": "裁剪后正文",
+            "image_size": [40, 100],
+            "coordinates": [],
+            "text_lines": [],
+            "coordinate_space": "input",
+        }
+
+    send = AsyncMock(side_effect=fake_send)
     async def run_in_place(func: object, *args: object) -> object:
         assert callable(func)
         return func(*args)
@@ -1391,7 +1702,6 @@ async def test_column_crop_stays_png_and_disables_second_unwarping(
             (0, 0, 500, 999),
         )
 
-    cropped_input = tmp_path / "page_cropped.png"
     assert cropped_input.is_file()
     with Image.open(cropped_input) as image:
         assert image.format == "PNG"
@@ -1402,4 +1712,9 @@ async def test_column_crop_stays_png_and_disables_second_unwarping(
         use_doc_unwarping=False,
     )
     assert result.raw_text == "裁剪后正文"
-    assert result.geometry_image_path == cropped_geometry.resolve()
+    assert result.coordinate_space == "input"
+    assert result.geometry_image_path == cropped_input.resolve()
+    assert result.geometry_sha256 == hashlib.sha256(
+        cropped_input.read_bytes(),
+    ).hexdigest()
+    assert not (cropped_ocr_dir / "coordinate_image.png").exists()

@@ -147,13 +147,22 @@ docrestore/
   已就绪的 ppocr-server，避免无意义的 vLLM 冷启动。structure/VL 的初始化、运行态或几何握手失败
   必须 fail-loud，禁止自动退为不产版面 bbox/插图的 basic 后伪装成功。客户端切换到非 Paddle
   provider 时必须显式清除该 Paddle 专用值，不能继承服务端的 `true` 默认值。
-- **bbox 像素空间契约**：启用 UVDoc 的 OCR 管线必须把 `doc_preprocessor_res.output_img` 作为
-  `PageOCR.geometry_image_path`；`image_size`、layout bbox、颜色采样、sidecar 和前端处理图都以该图为
-  唯一真相源。正文、坐标图和 manifest 是绑定正文 SHA-256、坐标图 SHA-256 与配置指纹的同一缓存
-  单元，任一不一致即 fail-closed；PNG 格式和尺寸相同不能证明它属于当前页面。新一轮推理必须先隔离
-  旧正文与图片产物，只有本轮实际生成新的 Markdown 后才能提交 manifest，禁止给旧 `result.mmd` 重新签名。
-  清理前必须拒绝 OCR 目录自身的 symlink，并确认解析路径仍位于请求的 `output_dir` 内，不能沿目录链接
-  删除输出根之外的同名文件。
+- **bbox 像素空间契约**：structure/VL 必须显式产出 `PageOCR.coordinate_space`，并把
+  `image_size`、layout bbox、颜色采样、sidecar 和前端底图绑定到同一像素空间。worker 只有在本次
+  文档预处理明确未生效，且 `doc_preprocessor_res.output_img` 与 OCR 输入的解码像素 shape、dtype、内容
+  都完全相同时，才可标记为 `input`：此时 `geometry_image_path` 直接引用经 SHA-256 与尺寸校验的
+  OCR 输入，不重复写 `coordinate_image.png`。任何像素变化（包括 UVDoc 非线性形变）均标记为
+  `derived`，继续保存一份无损坐标图；不能只凭 UVDoc 开关或宽高相同推断 identity，更不能按比例把
+  bbox 反算回输入图。geometry manifest schema v6 将输入 SHA-256、正文 SHA-256、配置指纹、坐标空间
+  和（仅 `derived`）坐标图 SHA-256 绑定为同一缓存单元，任一不一致即 fail-closed；旧 schema 缓存明确
+  失效重跑。新一轮推理必须先隔离旧正文与图片产物，只有本轮实际生成新的 Markdown 后才能提交
+  manifest，禁止给旧 `result.mmd` 重新签名。Pipeline 原子写逐页 geometry reference，前端处理图 API
+  只按该清单读取本轮的原图/content crop/矫正图/UVDoc 图/侧栏裁剪图，不再复制图片；没有清单的旧任务
+  才沿用目录探测。每轮 OCR 在引擎初始化前先失效旧 layout/PPT sidecar、全部旧页/孤儿页 ref 和 legacy
+  坐标副本；structure/VL 随即建立空权威目录，basic/其他引擎则移除该目录，避免首图失败、页数减少或
+  structure→basic 重跑混用上一代 bbox。API 对 `original` ref 还必须重验任务当前源图 hash 与 OpenCV
+  解码尺寸，并要求 sidecar 页尺寸等于 ref 尺寸。清理前必须拒绝 OCR 目录自身的 symlink，并确认解析
+  路径仍位于请求的 `output_dir` 内，不能沿目录链接删除输出根之外的同名文件。
 
 ### 5.2 去重算法
 - 使用 `difflib.SequenceMatcher` 做模糊行匹配

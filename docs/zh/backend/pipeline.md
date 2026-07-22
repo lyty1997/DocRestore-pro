@@ -304,6 +304,19 @@ LLM 负责在精修时处理段间重叠的去重，`_reassemble()` 只做简单
 
 任务失败时已生成的 `{stem}_OCR/` 目录及各阶段 debug 产物保留在 output_dir 中，便于排查与手动恢复。
 
+structure/VL 的 bbox 底图不再复制到 `.ocr_processed`。Pipeline 为每个原始页原子写
+`.ocr_geometry/{original_stem}.json`：原图记录为 `original`，content crop、透视矫正图、UVDoc 图与侧栏
+二次裁剪图记录为任务输出目录内的受限相对路径，并绑定 `coordinate_space`、SHA-256 与 `image_size`。
+写入前验证 `PageOCR` 的 path/space/hash 同生同灭，路径必须是普通图片且不能越出当前文档输出目录；
+无可信 geometry 时写 `unavailable` tombstone。清单提交后按页清理旧 `.ocr_processed` 复制物，清理失败
+留痕但不影响坐标正确性，因为新 API 不再探测该旧目录。
+
+每轮 OCR 在解析引擎前执行运行级失效：删除旧 `.layout.json` / `.ppt_layout.json`，清空全部旧页及孤儿页
+ref，并删除 legacy 坐标副本。structure/VL 保持一个空的 `.ocr_geometry` 权威目录再逐页发布；basic 与其他
+引擎移除该目录、继续使用自身既有坐标规则。该顺序保证首图/引擎失败、ref 与 tombstone 双写失败、页数
+减少或 structure→basic 重跑时，API 都不能把上一代 bbox/底图冒充本轮结果。无 layout 的成功收尾也会
+删除旧 sidecar，作为第二道防线。
+
 ### 8.6 API 错误格式（结构化）
 
 `Task.error` 已收敛为「类型名 + 截断 200 字符摘要，不含路径/堆栈」（`task_manager.py`）；完整 traceback 仅在 `config.debug=True` 时落盘到 `{output_dir}/debug/error.txt`，不进 API 响应。API 层业务错误为结构化 `{code, detail, params}`（`api/errors.py`），详见 `docs/zh/backend/api.md` §6。

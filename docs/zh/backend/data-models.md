@@ -71,10 +71,17 @@ class PageOCR:
     output_dir: Path | None = None     # 该页输出目录：{output_dir}/{image_stem}_OCR/（OCR 层保证填充，下游可断言非 None）
     has_eos: bool = True               # 是否正常结束（无 eos 可能是循环输出截断）
     text_lines: list[TextLine] = field(default_factory=list)  # 行级 bbox + text + score；代码模式必填，文档模式可空
+    layout_regions: list[LayoutRegion] = field(default_factory=list)
+    coordinate_space: Literal["input", "derived"] | None = None  # bbox 像素空间来源；无几何时为空
+    geometry_image_path: Path | None = None  # bbox 所属实际像素图；input 可直接引用 OCR 输入
+    geometry_sha256: str | None = None  # geometry_image_path 文件字节摘要
 ```
 
 **生命周期**：
 - OCR 层创建，填充 `image_path`、`image_size`、`raw_text`、`regions`、`output_dir`、`has_eos`，以及代码模式所需的 `text_lines`
+- structure/VL 有可信 bbox 时同时填充 `layout_regions`、`coordinate_space`、`geometry_image_path` 与
+  `geometry_sha256`：`input` 表示底图与该次 worker OCR 输入逐像素一致，`derived` 表示底图是 UVDoc 等
+  预处理后的独立像素平面；两者都不是软降级，无几何输出才统一留空
 - 清洗层填充 `cleaned_text`
 - 去重层读取 `cleaned_text` 进行合并
 - 代码模式从 `text_lines` 进入 IDE 布局识别链路；OCR 引擎若不支持行级输出，应在代码模式下明确报告能力缺失而不是静默退化

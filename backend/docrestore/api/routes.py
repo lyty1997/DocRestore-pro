@@ -112,6 +112,12 @@ from docrestore.output.exporters import (
     get_exporter,
 )
 from docrestore.output.exporters.json_exporter import Detail
+from docrestore.output.geometry_reference import (
+    GeometryReferenceLookup,
+    any_processed_geometry_reference,
+    geometry_references_are_authoritative,
+    load_geometry_reference,
+)
 from docrestore.pipeline.path_guard import (
     OutputDirRejected,
     validate_output_dir,
@@ -1933,8 +1939,20 @@ def _processed_source_variants(
     ]
 
 
-def _has_processed_files(target_dir: Path, task: Task) -> bool:
+def _has_processed_files(
+    target_dir: Path,
+    task: Task,
+    page_names: list[str] | None = None,
+) -> bool:
     """处理图目录是否有文件 → 决定 ``LayoutPayload.processed``（须显处理图对齐）。"""
+    authoritative = any_processed_geometry_reference(target_dir)
+    if authoritative is not None:
+        if page_names is None:
+            return authoritative
+        return any(
+            load_geometry_reference(target_dir, name).image_path is not None
+            for name in page_names
+        )
     output_dir = Path(task.output_dir).resolve(strict=False)
     page_root = target_dir.resolve(strict=False)
     if not page_root.is_relative_to(output_dir):
@@ -1974,6 +1992,9 @@ def _find_processed_image(
     target_dir = _resolve_doc_dir_target(output_dir, doc_dir)
     if target_dir is None:
         return None
+    geometry = load_geometry_reference(target_dir, name)
+    if geometry.authoritative:
+        return geometry.image_path
     original = Path(name)
     for dirname, tag, fixed_suffix in variants:
         variant = Path(dirname)
@@ -1992,6 +2013,66 @@ def _find_processed_image(
             continue
         return candidate
     return None
+
+
+def _authoritative_geometry_lookups(
+    target_dir: Path,
+    page_names: list[str],
+    *,
+    image_dir: Path,
+    doc_dir: str,
+) -> dict[str, GeometryReferenceLookup] | None:
+    """新任务返回逐页权威查询；``original`` 绑定任务当前源页。"""
+    if not geometry_references_are_authoritative(target_dir):
+        return None
+    source_dir = _resolve_geometry_source_dir(image_dir, doc_dir)
+    return {
+        name: load_geometry_reference(
+            target_dir,
+            name,
+            original_image_path=(source_dir / name if source_dir else None),
+        )
+        for name in page_names
+    }
+
+
+def _geometry_lookup_is_usable(
+    lookup: GeometryReferenceLookup,
+    image_size: tuple[int, int],
+) -> bool:
+    """ref 可承载 bbox，且 sidecar 与权威 ref 必须是同一像素空间。"""
+    reference = lookup.reference
+    return (
+        reference is not None
+        and reference.source_kind != "unavailable"
+        and reference.image_size == image_size
+    )
+
+
+def _resolve_geometry_source_dir(
+    image_dir: Path,
+    doc_dir: str,
+) -> Path | None:
+    """解析 ``task.image_dir/doc_dir``，只允许最终页文件是 stage symlink。
+
+    ``image_dir`` 本身先归一为真实根；其下 ``doc_dir`` 必须是无 symlink 的真实
+    目录，防止被篡改的中间目录把页名带出任务源根。最终页路径不 resolve，交由
+    geometry ref 校验按当前字节读取，从而兼容服务 `_stage_files` 创建的文件软链。
+    """
+    root = image_dir.resolve(strict=False)
+    relative = Path(doc_dir)
+    if relative.is_absolute() or ".." in relative.parts:
+        return None
+    lexical = root / relative
+    if not lexical.is_relative_to(root):
+        return None
+    try:
+        resolved = lexical.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if resolved != lexical or not resolved.is_dir():
+        return None
+    return resolved
 
 
 def _resolve_doc_dir_target(output_dir: Path, doc_dir: str) -> Path | None:
@@ -2043,14 +2124,35 @@ async def get_task_layout(
         if target_dir is None:
             return None
 
-        # processed：OCR 前做过预处理（PPT 矫正 / content_crop 裁剪 / 手动裁剪）→
-        # bbox 在处理图坐标系，前端须改显对应处理图才对齐（§13/§15）。按处理图目录
-        # 是否有文件统一判定（逐页 onError 回退兜底混合页：未处理页 bbox 本在原图系）。
-        processed = _has_processed_files(target_dir, task)
-
         # 文档模式：.layout.json。无预处理→bbox 原图坐标；content_crop→裁剪图坐标。
         doc_layout = load_doc_layout(target_dir)
         if doc_layout is not None:
+            page_names = [page.filename for page in doc_layout.pages]
+            doc_lookups = _authoritative_geometry_lookups(
+                target_dir,
+                page_names,
+                image_dir=Path(task.image_dir),
+                doc_dir=doc_dir,
+            )
+            valid_doc_pages = (
+                doc_layout.pages
+                if doc_lookups is None
+                else [
+                    page
+                    for page in doc_layout.pages
+                    if _geometry_lookup_is_usable(
+                        doc_lookups[page.filename],
+                        page.image_size,
+                    )
+                ]
+            )
+            if not valid_doc_pages:
+                return None
+            processed = _has_processed_files(
+                target_dir,
+                task,
+                [page.filename for page in valid_doc_pages],
+            )
             return LayoutPayload(
                 processed=processed,
                 pages=[
@@ -2069,13 +2171,39 @@ async def get_task_layout(
                             for i, block in enumerate(page.blocks)
                         ],
                     )
-                    for page in doc_layout.pages
+                    for page in valid_doc_pages
                 ],
             )
 
         # PPT 模式回退：.ppt_layout.json，bbox 在矫正图坐标系。regions.content→text。
         ppt_layout = load_ppt_layout(target_dir)
         if ppt_layout is not None:
+            page_names = [page.filename for page in ppt_layout.pages]
+            ppt_lookups = _authoritative_geometry_lookups(
+                target_dir,
+                page_names,
+                image_dir=Path(task.image_dir),
+                doc_dir=doc_dir,
+            )
+            valid_ppt_pages = (
+                ppt_layout.pages
+                if ppt_lookups is None
+                else [
+                    page
+                    for page in ppt_layout.pages
+                    if _geometry_lookup_is_usable(
+                        ppt_lookups[page.filename],
+                        page.image_size,
+                    )
+                ]
+            )
+            if not valid_ppt_pages:
+                return None
+            processed = _has_processed_files(
+                target_dir,
+                task,
+                [page.filename for page in valid_ppt_pages],
+            )
             return LayoutPayload(
                 processed=processed,
                 pages=[
@@ -2094,7 +2222,7 @@ async def get_task_layout(
                             for i, region in enumerate(page.regions)
                         ],
                     )
-                    for page in ppt_layout.pages
+                    for page in valid_ppt_pages
                 ],
             )
         return None

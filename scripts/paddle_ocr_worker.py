@@ -469,6 +469,7 @@ class Worker:
             # 清理失败都停止推理，不能让新 bbox/新识别结果绑定旧正文。
             self._remove_previous_ocr_artifacts(ocr_dir)
 
+            effective_unwarping = False
             # 非 basic 每次推理都显式传方向分类与去畸变开关，禁止 PaddleX
             # 默认值悄悄改变坐标空间。二次裁剪图由主进程显式传 False。
             if pipeline_kind != "basic":
@@ -494,6 +495,7 @@ class Worker:
             text_lines: list[dict[str, object]] = []
             coordinate_image_path: Path | None = None
             coordinate_image_size: tuple[int, int] | None = None
+            coordinate_space: str | None = None
             geometry_result: object | None = None
             geometry_coordinates: list[dict[str, object]] = []
             quality_evidence: dict[str, object] | None = None
@@ -582,6 +584,8 @@ class Worker:
                         geometry_coordinates,
                         ocr_dir,
                         md_path,
+                        img_path,
+                        effective_unwarping=effective_unwarping,
                     )
                     if geometry_result is not None and md_path.is_file()
                     else None
@@ -592,7 +596,11 @@ class Worker:
                     # 把 bbox 叠加到输入 crop；正文仍可返回，layout 明确降为空。
                     coordinates = []
                 else:
-                    coordinate_image_path, coordinate_image_size = geometry
+                    (
+                        coordinate_space,
+                        coordinate_image_path,
+                        coordinate_image_size,
+                    ) = geometry
                     coordinates = geometry_coordinates
 
             # structure/VL 的 bbox 属于 UVDoc output_img；basic 未启用 UVDoc，
@@ -617,6 +625,7 @@ class Worker:
                 "text_lines": text_lines,
             }
             if pipeline_kind != "basic":
+                response["coordinate_space"] = coordinate_space or "none"
                 response["coordinate_image_path"] = (
                     str(coordinate_image_path)
                     if coordinate_image_path is not None
@@ -890,18 +899,53 @@ class Worker:
         if failures:
             raise OSError("无法清理旧 OCR 产物: " + "; ".join(failures))
 
+    @staticmethod
+    def _geometry_matches_input(
+        res: dict[str, object],
+        image: object,
+        input_bytes: bytes,
+        *,
+        effective_unwarping: bool,
+    ) -> bool:
+        """本轮 Paddle 输出是否可证明与 OCR 输入处于同一像素空间。"""
+        if effective_unwarping:
+            return False
+        model_settings = res.get("model_settings")
+        if (
+            not isinstance(model_settings, dict)
+            or model_settings.get("use_doc_preprocessor") is not False
+        ):
+            return False
+
+        import cv2
+        import numpy as np
+
+        if not isinstance(image, np.ndarray):
+            return False
+        encoded = np.frombuffer(input_bytes, dtype=np.uint8)
+        decoded = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+        return (
+            isinstance(decoded, np.ndarray)
+            and decoded.shape == image.shape
+            and decoded.dtype == image.dtype
+            and bool(np.array_equal(decoded, image))
+        )
+
     def _persist_coordinate_artifacts(
         self,
         res: object,
         coordinates: list[dict[str, object]],
         ocr_dir: Path,
         result_path: Path,
-    ) -> tuple[Path, tuple[int, int]] | None:
-        """在正文完成后事务式保存 UVDoc 坐标图和最终 commit manifest。
+        input_path: Path,
+        *,
+        effective_unwarping: bool,
+    ) -> tuple[str, Path, tuple[int, int]] | None:
+        """在正文完成后事务式保存 geometry manifest 与必要的派生坐标图。
 
         PaddleOCR 的 layout bbox 属于 ``doc_preprocessor_res.output_img``。
-        PNG 或 JSON 任一落盘失败时删除整组产物并返回 ``None``，调用方据此
-        丢弃 bbox，避免把非线性 UVDoc 坐标误用到输入 crop。
+        只有运行态和逐像素比较都证明其等于输入时才直接引用输入图；否则保存
+        无损 PNG。任一提交失败都删除整组产物并返回 ``None``。
         """
         image_path = ocr_dir / "coordinate_image.png"
         manifest_path = ocr_dir / "coordinates.json"
@@ -932,43 +976,75 @@ class Worker:
 
             if not isinstance(image, np.ndarray):
                 raise TypeError("doc_preprocessor_res.output_img 不是 ndarray")
+            if input_path.is_symlink():
+                # 输入 staging 允许是 symlink；这里只拒绝链接本身消失，摘要绑定
+                # 当前解析目标的实际字节，不把路径写进 manifest。
+                input_path.resolve(strict=True)
+            if not input_path.is_file():
+                raise OSError("本轮 OCR 输入不是可读取文件")
+            input_bytes = input_path.read_bytes()
+            input_sha256 = hashlib.sha256(input_bytes).hexdigest()
+            coordinate_space = (
+                "input"
+                if self._geometry_matches_input(
+                    res,
+                    image,
+                    input_bytes,
+                    effective_unwarping=effective_unwarping,
+                )
+                else "derived"
+            )
 
-            if not cv2.imwrite(str(image_tmp), image):
-                raise OSError("OpenCV 写入 coordinate_image.png 失败")
-            # 必须对编码器实际写出的 PNG 字节取摘要，而不是对 ndarray
-            # 取摘要；临时文件随后只做原子 rename，最终文件字节保持不变。
-            with image_tmp.open("rb") as coordinate_image_file:
-                coordinate_image_sha256 = hashlib.file_digest(
-                    coordinate_image_file,
-                    "sha256",
-                ).hexdigest()
+            coordinate_image_sha256: str | None = None
+            if coordinate_space == "derived":
+                if not cv2.imwrite(str(image_tmp), image):
+                    raise OSError("OpenCV 写入 coordinate_image.png 失败")
+                # 必须对编码器实际写出的 PNG 字节取摘要，而不是对 ndarray
+                # 取摘要；临时文件随后只做原子 rename，最终字节保持不变。
+                with image_tmp.open("rb") as coordinate_image_file:
+                    coordinate_image_sha256 = hashlib.file_digest(
+                        coordinate_image_file,
+                        "sha256",
+                    ).hexdigest()
 
             if result_path.is_symlink() or not result_path.is_file():
                 raise OSError("本轮 result.mmd 不是普通文件，拒绝签署几何 manifest")
             manifest: dict[str, object] = {
+                "schema_version": 6,
+                "coordinate_space": coordinate_space,
                 "image_size": [width, height],
-                "coordinate_image": image_path.name,
-                "coordinate_image_sha256": coordinate_image_sha256,
+                "input_sha256": input_sha256,
                 "fingerprint": self._geometry_cache_fingerprint,
                 "result_sha256": hashlib.sha256(
                     result_path.read_bytes(),
                 ).hexdigest(),
                 "coordinates": coordinates,
             }
+            if coordinate_space == "derived":
+                manifest["coordinate_image"] = image_path.name
+                manifest["coordinate_image_sha256"] = (
+                    coordinate_image_sha256
+                )
             manifest_tmp.write_text(
                 json.dumps(manifest, ensure_ascii=False),
                 encoding="utf-8",
             )
             # manifest 是最后的 commit marker；只有它存在，主进程才会复用
             # result.mmd + coordinate_image.png 这一整组缓存。
-            image_tmp.replace(image_path)
+            if coordinate_space == "derived":
+                image_tmp.replace(image_path)
             manifest_tmp.replace(manifest_path)
         except Exception as exc:
             Worker._remove_coordinate_artifacts(ocr_dir)
             print(f"坐标真相源保存失败: {exc}", file=sys.stderr)
             return None
 
-        return image_path.resolve(), (width, height)
+        geometry_path = (
+            input_path.resolve(strict=True)
+            if coordinate_space == "input"
+            else image_path.resolve(strict=True)
+        )
+        return coordinate_space, geometry_path, (width, height)
 
     @staticmethod
     def _parse_bbox(

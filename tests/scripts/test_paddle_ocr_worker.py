@@ -698,6 +698,7 @@ def test_layout_pipeline_persists_uvdoc_coordinate_artifacts(
     assert response["ok"] is True
     assert response["image_size"] == [11, 7]
     assert response["coordinates"] == [coordinate]
+    assert response["coordinate_space"] == "derived"
     assert response["coordinate_image_path"] == str(saved_image.resolve())
     assert "quality_evidence" not in response
     assert "quality_evidence_error" not in response
@@ -708,7 +709,10 @@ def test_layout_pipeline_persists_uvdoc_coordinate_artifacts(
     assert saved_image.exists()
     assert manifest_path.exists()
     assert json.loads(manifest_path.read_text(encoding="utf-8")) == {
+        "schema_version": 6,
+        "coordinate_space": "derived",
         "image_size": [11, 7],
+        "input_sha256": hashlib.sha256(b"fake").hexdigest(),
         "coordinate_image": "coordinate_image.png",
         "coordinate_image_sha256": hashlib.sha256(
             saved_image.read_bytes(),
@@ -756,6 +760,130 @@ def test_layout_pipeline_persists_uvdoc_coordinate_artifacts(
     assert multi_result_response["quality_evidence"] == {}
     assert multi_result_response["quality_evidence_error"] == (
         "单张 OCR 输入未恰好返回一份逐行质量证据"
+    )
+
+
+def test_layout_pipeline_identity_geometry_reuses_input(
+    tmp_path: Path,
+) -> None:
+    """运行态与逐像素比较均证明 identity 时只写 manifest，不重复编码 PNG。"""
+    import cv2
+
+    module = _load_worker_module()
+    worker = module.Worker()
+    worker._device = "cpu"
+    worker._pipeline_kind = "structure"
+    worker._geometry_cache_fingerprint = "identity-fingerprint"
+
+    image_path = tmp_path / "identity.png"
+    input_pixels = np.arange(8 * 12 * 3, dtype=np.uint8).reshape((8, 12, 3))
+    assert cv2.imwrite(str(image_path), input_pixels)
+    decoded = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    assert decoded is not None
+    coordinate = {
+        "label": "text",
+        "bbox": [1, 1, 10, 7],
+        "text": "identity geometry",
+    }
+
+    class FakeResult(dict[str, object]):
+        @property
+        def json(self) -> dict[str, object]:
+            return {
+                "res": {
+                    "parsing_res_list": [{
+                        "block_label": "text",
+                        "block_bbox": coordinate["bbox"],
+                        "block_content": coordinate["text"],
+                    }],
+                },
+            }
+
+        def save_to_markdown(self, save_path: str) -> None:
+            Path(save_path, "identity.md").write_text(
+                "identity geometry",
+                encoding="utf-8",
+            )
+
+    class FakePipeline:
+        def predict(
+            self,
+            image_path_arg: str,
+            **kwargs: object,
+        ) -> list[FakeResult]:
+            del image_path_arg, kwargs
+            return [FakeResult({
+                "model_settings": {"use_doc_preprocessor": False},
+                "doc_preprocessor_res": {"output_img": decoded},
+            })]
+
+    worker._pipeline = FakePipeline()
+    response: dict[str, Any] = worker.handle_ocr(
+        str(image_path),
+        str(tmp_path),
+        use_doc_unwarping=False,
+    )
+
+    ocr_dir = tmp_path / "identity_OCR"
+    manifest = json.loads(
+        (ocr_dir / "coordinates.json").read_text(encoding="utf-8"),
+    )
+    assert response["ok"] is True
+    assert response["coordinate_space"] == "input"
+    assert response["coordinate_image_path"] == str(image_path.resolve())
+    assert response["coordinates"] == [coordinate]
+    assert not (ocr_dir / "coordinate_image.png").exists()
+    assert manifest == {
+        "schema_version": 6,
+        "coordinate_space": "input",
+        "image_size": [12, 8],
+        "input_sha256": hashlib.sha256(image_path.read_bytes()).hexdigest(),
+        "fingerprint": "identity-fingerprint",
+        "result_sha256": hashlib.sha256(b"identity geometry").hexdigest(),
+        "coordinates": [coordinate],
+    }
+
+
+def test_geometry_identity_probe_rejects_preprocessing_or_pixel_drift(
+    tmp_path: Path,
+) -> None:
+    """开关关闭不够：运行态预处理、UVDoc 或同尺寸像素漂移都必须走 derived。"""
+    import cv2
+
+    module = _load_worker_module()
+    image_path = tmp_path / "probe.png"
+    pixels = np.arange(6 * 9 * 3, dtype=np.uint8).reshape((6, 9, 3))
+    assert cv2.imwrite(str(image_path), pixels)
+    image_bytes = image_path.read_bytes()
+    decoded = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    assert decoded is not None
+    identity_result = {"model_settings": {"use_doc_preprocessor": False}}
+
+    assert module.Worker._geometry_matches_input(
+        identity_result,
+        decoded,
+        image_bytes,
+        effective_unwarping=False,
+    )
+    drifted = decoded.copy()
+    drifted[0, 0, 0] ^= np.uint8(1)
+    assert not module.Worker._geometry_matches_input(
+        identity_result,
+        drifted,
+        image_bytes,
+        effective_unwarping=False,
+    )
+    assert not module.Worker._geometry_matches_input(
+        identity_result,
+        decoded,
+        image_bytes,
+        effective_unwarping=True,
+    )
+    assert not module.Worker._geometry_matches_input(
+        {"model_settings": {"use_doc_preprocessor": True}},
+        decoded,
+        image_bytes,
+        effective_unwarping=False,
     )
 
 
