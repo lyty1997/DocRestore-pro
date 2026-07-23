@@ -232,7 +232,7 @@ VL `doc_parser` 本身就是已集成的 OCR 引擎，沿用现有接口（`ocr/
 async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR: ...
 ```
 
-区域裁图由 VL worker 自动产出到 `PageOCR.regions[].cropped_path`，**S3 无需新增识别代码**。PPT 模式由 `_ocr_config_for_ppt_mode` **强制 `paddle_pipeline="vl"`**（AGE-9x，与代码模式强制 basic 对称，防误配 basic 静默降级）。S3 的工作量主要落在**验证 VL 裁图覆盖化学结构/分子模型**（spike 已验证）+ 公式 LaTeX 兜底。
+区域裁图由 VL worker 自动产出到 `PageOCR.regions[].cropped_path`，**S3 无需新增识别代码**。PPT 模式由 `_ocr_config_for_ppt_mode` **同时强制 PaddleOCR provider 与 `paddle_pipeline="vl"`**（AGE-9x，与代码模式强制 Paddle basic 对称，防止请求残留 DeepSeek provider 或误配 basic 后静默走错能力链路）。S3 的工作量主要落在**验证 VL 裁图覆盖化学结构/分子模型**（spike 已验证）+ 公式 LaTeX 兜底。
 
 ### S4 组装与合并（新增 `output/ppt_renderer.py`）
 
@@ -344,7 +344,11 @@ onSubmit(trimmed, outputDir, llm, pii, ocr, code, ppt);
 ```
 
 - `onSubmit` 签名追加 `ppt?: PowerPointRestoreConfig`；`useTaskRunner` 透传到 `CreateTaskRequest.ppt`。
-- 前端 `PowerPointRestoreConfig` 接口：`{ enable: boolean }`（**无** `llm_polish`，AGE-9x 删）。
+- 前端 `PowerPointRestoreConfig` 接口：`{ enable: boolean; rectify?: boolean }`（**无** `llm_polish`，AGE-9x 删）。
+- PPT 模式在统一“输入预处理”区域展示“自动透视矫正”（默认开）与“手动裁剪”（默认关）。前者显式写入
+  `ppt.rectify`；已是正视截图、已人工校正或检测可能误判的照片可关闭。后者复用任务级 `crop_boxes`，
+  某页存在手动框时直接按框裁剪，不再叠加透视矫正。
+- PPT 不展示也不提交文档专用 `ocr.enable_content_crop`，且后端继续跳过 `content_crop`。
 - **统一 LLM 精修开关**（AGE-9x，见 §15）：独立于模式 radio 的单一 toggle，绑 `refineEnabled`（默认开），对文档 / 代码 / PPT 三模式均生效，写入 `llm.enable_refine`。**不再有 PPT 专属润色开关**。
 - **i18n keys**（`en.ts` / `zh-CN.ts` / `zh-TW.ts` 同位置）：`taskForm.modeLabel` / `taskForm.mode_doc` / `taskForm.mode_code` / `taskForm.mode_ppt` / `taskForm.docModeDesc` / `taskForm.pptModeDesc` / `taskForm.refineTitle` / `taskForm.refineDesc` / `progress.pptPage`。
 - 互斥天然由 radio 单选保证；后端再加一道校验（§8）防御非常规请求。

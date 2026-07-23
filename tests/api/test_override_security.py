@@ -24,6 +24,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from httpx import AsyncClient
 
@@ -71,7 +73,9 @@ class TestSchemaDropsInfraFields:
                 "paddle_server_url": "http://169.254.169.254/",
                 "paddle_server_model_name": "evil",
                 "gpu_id": "1",
-                "paddle_pipeline": "basic",
+                "enable_content_crop": False,
+                "paddle_pipeline": "structure",
+                "paddle_use_doc_unwarping": True,
             },
         )
         dumped = req_ocr.model_dump(exclude_none=True)
@@ -82,7 +86,9 @@ class TestSchemaDropsInfraFields:
         ):
             assert field not in dumped
         assert dumped["gpu_id"] == "1"
-        assert dumped["paddle_pipeline"] == "basic"
+        assert dumped["enable_content_crop"] is False
+        assert dumped["paddle_pipeline"] == "structure"
+        assert dumped["paddle_use_doc_unwarping"] is True
 
 
 class TestResolveOcrConfigSink:
@@ -106,7 +112,9 @@ class TestResolveOcrConfigSink:
                     "paddle_python": "/usr/bin/whoami",
                     "paddle_server_url": "http://169.254.169.254/",
                     "gpu_id": "2",
-                    "paddle_pipeline": "basic",
+                    "enable_content_crop": False,
+                    "paddle_pipeline": "structure",
+                    "paddle_use_doc_unwarping": True,
                 },
             },
         )
@@ -119,7 +127,9 @@ class TestResolveOcrConfigSink:
         assert cfg.paddle_server_model_name == "server-model"
         # 业务字段照常生效
         assert cfg.gpu_id == "2"
-        assert cfg.paddle_pipeline == "basic"
+        assert cfg.enable_content_crop is False
+        assert cfg.paddle_pipeline == "structure"
+        assert cfg.paddle_use_doc_unwarping is True
 
     def test_sink_strips_even_if_dump_leaks_infra(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -167,7 +177,9 @@ class TestApiBaseGuardEndpoint:
 
     @pytest.mark.asyncio
     async def test_metadata_api_base_rejected(
-        self, api_client: AsyncClient,
+        self,
+        api_client: AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """POST 带指向云元数据端点的 api_base → 400，且在建任务前拦截。
 
@@ -175,6 +187,15 @@ class TestApiBaseGuardEndpoint:
         image_dir / OCR 数据。状态码 400 区别于 pydantic 422；detail 含
         ``api_base`` 进一步坐实是本守卫拒绝。
         """
+        async def run_in_place(
+            func: object,
+            *args: object,
+            **kwargs: object,
+        ) -> object:
+            assert callable(func)
+            return func(*args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "to_thread", run_in_place)
         resp = await api_client.post(
             "/api/v1/tasks",
             json={

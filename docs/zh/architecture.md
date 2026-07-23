@@ -138,6 +138,37 @@ docrestore/
 - **统一子进程架构**：两个引擎均以 subprocess worker 运行在各自的 conda 环境中，通过 JSON Lines 协议通信，后端不直接依赖 torch/vllm
 - **EngineManager**：按需切换引擎，同一时刻只有一个引擎占用 GPU。前端选择引擎后，后端自动启动/关闭对应 worker 和 ppocr-server
 - OCR Router：统一工厂函数，根据模型标识符创建对应引擎
+- **文档去畸变策略**：PaddleOCR 的 UVDoc 是面向卷曲纸页的神经网络非线性重映射，不是屏幕照片的
+  通用透视校正。任务字段 `paddle_use_doc_unwarping` 默认 `false`；屏幕拍摄、平整纸页、扫描件和
+  PDF 渲染页保持关闭；明显卷曲书页先裁到单页正文，再由用户按首尾行/相邻页结果考虑显式开启。
+  构造 worker 与每次 `predict()` 都必须传同一布尔值，不依赖 Paddle/PaddleX 默认参数；文档方向分类
+  固定关闭。该值是 EngineManager worker 复用和 geometry cache 指纹的一部分，变化时必须重建
+  worker 并使旧几何缓存失效；仅切换该值时，VL 使用的模型、GPU 与 server 配置没有变化，必须保留
+  已就绪的 ppocr-server，避免无意义的 vLLM 冷启动。structure/VL 的初始化、运行态或几何握手失败
+  必须 fail-loud，禁止自动退为不产版面 bbox/插图的 basic 后伪装成功。客户端切换到非 Paddle
+  provider 时必须显式清除该 Paddle 专用值，不能继承服务端的 `true` 默认值。
+- **bbox 像素空间契约**：structure/VL 必须显式产出 `PageOCR.coordinate_space`，并把
+  `image_size`、layout bbox、颜色采样、sidecar 和前端底图绑定到同一像素空间。worker 只有在本次
+  文档预处理明确未生效，且 `doc_preprocessor_res.output_img` 与 OCR 输入的解码像素 shape、dtype、内容
+  都完全相同时，才可标记为 `input`：此时 `geometry_image_path` 直接引用经 SHA-256 与尺寸校验的
+  OCR 输入，不重复写 `coordinate_image.png`。任何像素变化（包括 UVDoc 非线性形变）均标记为
+  `derived`，继续保存一份无损坐标图；不能只凭 UVDoc 开关或宽高相同推断 identity，更不能按比例把
+  bbox 反算回输入图。geometry manifest schema v6 将输入 SHA-256、正文 SHA-256、配置指纹、坐标空间
+  和（仅 `derived`）坐标图 SHA-256 绑定为同一缓存单元，任一不一致即 fail-closed；旧 schema 缓存明确
+  失效重跑。新一轮推理必须先隔离旧正文与图片产物，只有本轮实际生成新的 Markdown 后才能提交
+  manifest，禁止给旧 `result.mmd` 重新签名。Paddle basic 不伪装成 geometry schema，而使用独立
+  `basic_cache.json` commit marker，绑定实际输入、`result.mmd`、`text_lines.jsonl`（含明确不存在状态）、
+  输入尺寸和 basic 配置/真实运行时版本指纹；缺清单或任一哈希不符即重跑。这样手动裁剪或代码栏增强即使
+  复用稳定文件名，也不会把旧行级 bbox 重新签给新底图。Pipeline 原子写逐页 geometry reference，前端处理图 API
+  只按该清单读取本轮的原图/content crop/矫正图/UVDoc 图/侧栏裁剪图，不再复制图片；没有清单的旧任务
+  才沿用目录探测。每轮 OCR 在引擎初始化前先失效旧 layout/PPT/code sidecar、全部旧页/孤儿页 ref 和
+  legacy 坐标副本；structure/VL 随即建立空权威目录，basic/其他引擎则移除该目录，避免首图失败、页数减少或
+  structure→basic 重跑混用上一代 bbox。代码模式虽强制 basic，但其行级 bbox 同样需要逐页底图真相源：
+  Pipeline 以本轮实际 `ocr_input_path`、`image_size` 和 SHA-256 合成 `coordinate_space=input` 的权威 ref，
+  原图页与手动裁剪页可在同一任务中分别引用，禁止再靠目录级 `.content_crop` 猜测。非代码 basic/其他
+  引擎仍移除权威目录。API 对 `original` ref 还必须重验任务当前源图 hash 与 OpenCV
+  解码尺寸，并要求 sidecar 页尺寸等于 ref 尺寸。清理前必须拒绝 OCR 目录自身的 symlink，并确认解析
+  路径仍位于请求的 `output_dir` 内，不能沿目录链接删除输出根之外的同名文件。
 
 ### 5.2 去重算法
 - 使用 `difflib.SequenceMatcher` 做模糊行匹配

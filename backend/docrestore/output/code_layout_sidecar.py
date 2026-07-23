@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""代码模式版面 sidecar：悬停行 ↔ 原图局部放大的位置真相源 ``.code_layout.json``。
+"""代码模式版面 sidecar：悬停行 ↔ OCR 输入图局部放大的位置真相源 ``.code_layout.json``。
 
-代码模式收尾时落盘、前端放大镜端读取后按行级 bbox 在原图上裁出局部放大（#93）。
+代码模式收尾时落盘，前端按权威 geometry ref 选原图或手动裁剪图，
+再按行级 bbox 局部放大（#93）。
 本模块纯函数（dataclass + 序列化），不依赖 OCR / PII / 导出工具，便于单测。
 
 相对文档模式 ``.layout.json`` 的差异：
@@ -51,11 +52,11 @@ _CODE_LAYOUT_VERSION = 1
 
 @dataclass(frozen=True)
 class CodeLineBox:
-    """单行代码在原图的像素框：行号 + 来源页标识 + bbox。"""
+    """单行代码在实际 OCR 输入图的像素框：行号 + 来源页标识 + bbox。"""
 
     line_no: int  # OCR 行号（与前端编辑器 data-line 同值）
     page: str  # 来源页标识 ``{page_stem}.col{column_index}``（对齐 source_page_ranges）
-    bbox: tuple[int, int, int, int]  # (x1, y1, x2, y2) 原图像素
+    bbox: tuple[int, int, int, int]  # (x1, y1, x2, y2) OCR 输入像素
 
 
 @dataclass(frozen=True)

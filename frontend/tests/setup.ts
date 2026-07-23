@@ -21,3 +21,10 @@ class ResizeObserverStub {
 }
 
 globalThis.ResizeObserver = ResizeObserverStub;
+
+// jsdom 未实现 scrollIntoView；CropPanel 切图后把激活缩略图滚进视口会调用它。
+if (typeof Element.prototype.scrollIntoView !== "function") {
+  Element.prototype.scrollIntoView = function scrollIntoViewStub(): void {
+    // no-op
+  };
+}

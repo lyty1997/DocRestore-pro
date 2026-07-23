@@ -134,9 +134,9 @@ class EngineManager:
         切换时序：
         1. switch_lock 防止并发切换
         2. gpu_lock 等待当前 OCR 操作完成
-        3. shutdown 旧引擎 + ppocr-server
-        4. 启动 ppocr-server（如 PaddleOCR）
-        5. 创建 + initialize 新引擎
+        3. shutdown 旧 worker
+        4. 仅当 provider / GPU / VL server 配置变化时切换 ppocr-server
+        5. 创建 + initialize 新 worker
         """
 
     async def shutdown(self) -> None:
@@ -145,6 +145,8 @@ class EngineManager:
 
 **ppocr-server 自动管理**：
 - PaddleOCR 需要先启动 ppocr genai_server。EngineManager 在切换到 PaddleOCR 时自动以子进程启动 server，切走时自动关闭。
+- worker 与 server 使用不同复用边界：仅切换 `paddle_use_doc_unwarping` 时只重建 worker，并复用同一
+  模型、GPU 和 server 配置下已就绪的 ppocr-server；不得为客户端预处理开关重复冷启动 vLLM。
 - 启动后通过 TCP 端口轮询健康检查，探测超时 `paddle_server_connect_timeout`（默认 `2.0s`），轮询间隔 `paddle_server_poll_interval`（默认 `2.0s`）；总超时 `paddle_server_startup_timeout`。
 - 关闭策略：SIGTERM → wait(`paddle_server_shutdown_timeout`，默认 `10.0s`) → SIGKILL。
 
@@ -173,7 +175,9 @@ class EngineManager:
 `cpu_structure`（低硬件保插图档，issue #1 调研结论落地，见 `docs/zh/cpu-ocr-illustration-spike.md`）：
 - 显式指定（非 `auto` 命中，`auto` 无 GPU 时仍走 text-only `cpu`）。走 PaddleOCR **PP-StructureV3** 的"甜点"配置：
   轻量 OCR `PP-OCRv6_medium`（det+rec，与 `cpu`/basic 同款）+ 大版面 `PP-DocLayout_plus-L`（高召回）+
-  **关**表格/公式识别 + 图表区域裁图。实测峰值 RSS **~3.1 GiB**（装得进 8 GiB 机器）、密集插图召回 6/6。
+  **关**表格/公式识别 + 图表区域裁图。当前 3072 detector 策略下代表页
+  实测峰值 RSS **~6.4 GiB**，按 16 GiB 系统内存部署；早期 736/min 策略的
+  ~3.1 GiB / 8 GiB 结论不再是当前生产配置。密集插图召回 6/6。
 - 相对 `cpu`(text-only) 的增益：**保留插图/图表**（版面检测 → 裁图 → `<img>` 引用进 Markdown，复用现有
   sidecar 链路）。相对 GPU VL 放弃：表格 HTML 化 / 公式 LaTeX 化（那需 server OCR + table/formula 重模块，
   ~15 GiB，与低硬件冲突，留给 GPU）。
@@ -182,10 +186,70 @@ class EngineManager:
 - 输出与 VL 同构（`parsing_res_list` + `imgs/` + `{stem}.md`），worker 复用 vl 的 `_extract_coordinates` /
   `_reorganize_output`；主进程 `_build_layout_regions` 的图片区域标签集按 pipeline 区分：structure 含
   `{image, chart, table, figure}`（甜点下 table 也裁成 `<img>`），vl 仍 `{image, chart}`（table 走 HTML）。
-- 降级留痕（不埋雷）：低配机若因大版面模型下载/加载失败无法构造 `PPStructureV3`，`PaddleOCREngine.initialize`
-  **不硬失败整单**，而是 `logger.warning`（明确告知"丢插图/图表裁图，仅保留正文"）后把 `paddle_pipeline`
-  切回 `basic` 重启 worker 重初始化；降级对用户可见、不静默吞异常、不假装 structure 成功。单张推理失败仍走
-  既有 `raise RuntimeError`（fail-loud，非静默）。
+- structure 显式使用 `text_det_thresh=.4`、`box_thresh=.3`、`unclip_ratio=1.1`、
+  `limit_side_len=3072/max`。CPU/GPU 内容级细扫中 `.25~.3125` 正文相同，`.325` 已出现真实召回断崖，
+  因而取 `.3`；3072 只下采样 DB detector，不能把整页 UVDoc/layout 输入统一降到 2048（流程图页实测回归）。
+  这些参数不注入 basic 或 PaddleOCR-VL。
+- 资源目标按 **16GB 系统内存**设计：单 worker、单页串行，进程 RSS 硬验收线为 14GiB，给系统和主进程
+  预留约 2GiB；当前代表页实测峰值约 6.4GiB。`cpu_structure` 是显式质量档，`cpu` 仍是低资源
+  text-only basic 档，两者不能用同一任务结果互相归因。
+
+### UVDoc 坐标真相源
+
+PP-StructureV3 / PaddleOCR-VL 的 layout、文本检测和识别实际运行在
+`doc_preprocessor_res.output_img` 上。UVDoc 是非线性稠密形变，即使输出宽高与输入相同，其 bbox 也不能
+直接叠加到 UVDoc 前的 content crop，更不能按宽高比例反算。
+
+- geometry cache schema v6 把 structure/VL 的像素空间显式区分为 `input` / `derived`。worker 只有在
+  本次方向分类与去畸变都关闭、Paddle 运行态声明未使用文档预处理，并且 OCR 输入的解码数组与
+  `doc_preprocessor_res.output_img` 在 shape、dtype、内容上完全相同时，才写
+  `coordinate_space=input`，直接复用输入图而不生成 `coordinate_image.png`。任何条件未知或像素不同都
+  保守写 `coordinate_space=derived` 并保存一份无损坐标图；禁止只凭开关、相同宽高或 profile 名称猜测
+  identity。
+- worker 在最终 `result.mmd` 完成后把 `coordinates.json` 作为最后 commit marker 落盘；manifest 对两种
+  空间都绑定 OCR 输入 SHA-256、正文 SHA-256、配置指纹和实际 `image_size`，`derived` 额外绑定坐标图
+  SHA-256。加载端重新计算适用文件的哈希；仅格式和尺寸匹配仍可能是同尺寸串页，不能据此复用正文/layout。
+  schema v5 及更早缓存不隐式迁移，按 cache miss 重跑。每轮 worker 推理前还必须删除旧
+  `result.mmd`、Paddle 临时
+  Markdown 与图片目录；本轮没有实际生成新的 `{stem}.md` 时直接失败，禁止用旧正文与新 bbox 生成
+  一份哈希自洽但页面错配的 manifest。worker 在创建或遍历 `{stem}_OCR` 前必须拒绝该目录本身是
+  symlink，并校验其解析路径仍在 `output_dir` 下；目录内的 symlink 只 unlink 链接本身，绝不递归跟随。
+- `PageOCR.coordinate_space` 明确记录 `input` / `derived`；`geometry_image_path` 始终指向 bbox 所属的
+  实际像素图，`geometry_sha256` 绑定其文件字节，`image_size` 描述该空间，`image_path` 仍保留原始照片
+  作为稳定页键。`input` 不等于“无几何”，不能用 `geometry_image_path=None` 表示本优化状态。
+- structure/VL 缓存必须同时具备正文、坐标和与声明空间一致的几何证据：`input` 要求调用方提供的本次
+  OCR 输入 hash/尺寸匹配，`derived` 要求 OCR 目录内固定坐标图及 hash 匹配；缺任一项时重跑。侧栏
+  cropped cache 必须绑定确定的 `{stem}_cropped.png`，不能拿首遍输入代验。basic 行级 OCR 不使用
+  geometry cache schema v6，但必须遵守下述独立缓存清单契约。
+- 启用侧栏过滤时，合法 cropped cache 可直接复用；cropped cache 缺失/损坏则必须从首遍缓存 bbox
+  重放侧栏决策，需要裁剪时补跑第二遍 OCR，不能静默退回未裁首遍结果。
+- pipeline 不再复制 geometry image，而是为每个原始页原子写 `.ocr_geometry/{original_stem}.json`，记录
+  原图或任务输出内实际底图的相对路径、坐标空间、SHA-256 和尺寸。API 发现 `.ocr_geometry` 后只信该
+  清单：原图页在返回 layout 前重验任务当前源图字节与 OpenCV 解码尺寸，并返回 404 让前端使用 source
+  image；任务输出图按清单返回，sidecar 页尺寸也必须与 ref 一致。清单缺失、损坏、越界或 hash 不符时
+  禁止回退旧目录启发式。只有没有该目录的旧任务才沿用
+  `.ocr_processed` → 透视矫正图 → content crop。新清单提交后清理旧 `.ocr_processed` 图片。
+- UVDoc 输出触边只说明存在截边风险，不能靠总字数自动选择重跑结果。候选必须保留基线内部高置信正文，
+  并能证明新增内容来自风险边缘；不满足时保留基线并报告质量告警。
+- structure/VL 初始化、运行态或几何握手失败必须直接报错并清理半初始化 worker；禁止自动切回
+  不产 bbox/插图的 basic，以免状态仍显示 structure/VL 而结果已静默降级。
+
+### basic 行级 OCR 缓存清单
+
+代码模式的首遍 OCR 和“代码栏二次 OCR”都会经过 Paddle basic。手动裁剪和代码栏增强可能反复使用
+稳定输出路径；如果只按 `result.mmd` 是否存在判断缓存命中，改变裁剪框后可能把旧 `text_lines.jsonl`
+当成本轮 bbox，并被新的几何引用重新签名。因此 basic 使用独立的原子缓存清单，不与 structure/VL 的
+geometry schema 混用：
+
+- 清单至少绑定实际 OCR 输入 SHA-256、`result.mmd` SHA-256、`text_lines.jsonl` SHA-256（或明确记录
+  本轮不存在该文件），以及影响 basic 推理结果的配置指纹；输入路径相同不代表内容相同。
+- 加载缓存时重新计算上述文件哈希；清单缺失、版本过旧、字段损坏、文件存在状态不一致、哈希或配置指纹
+  不匹配，一律视为 cache miss 并重新 OCR，不能回退到只检查文件名的旧行为。
+- worker 成功产出并确认正文、行级 sidecar 与输入均可读后，才以临时文件加原子替换写入清单，清单是
+  本轮 basic 缓存的最后 commit marker；清单提交失败可保留本轮内存结果，但下次必须 cache miss，失败或
+  半成品不能成为下一轮缓存。
+- 同一契约同时覆盖代码模式首遍整页/手动裁剪 OCR 与代码栏二次 OCR，确保后续发布的 bbox 几何引用
+  始终对应本轮实际像素输入。
 
 Pipeline 的 OCR producer 会按 `OCRConfig.ocr_batch_size` 分块调用 `engine.ocr_batch()`；只有引擎类真实实现该方法时才启用，避免测试 mock 动态属性误判。DeepSeek worker 已支持 vLLM continuous batching；PaddleOCR 当前默认 `ocr_batch()` 仍是逐张兼容路径，后续可单独把 ppocr-server HTTP 并发补上。
 
@@ -277,6 +341,12 @@ class ColumnFilter:
 2. 如果正文区域占比异常 → 裁剪图片到正文区域，重新 OCR
 
 **配置项**（OCRConfig）：
+
+- `paddle_use_doc_unwarping: bool = False` — 只对明显卷曲的纸质书页开启 UVDoc。屏幕拍摄、平整纸页、
+  扫描件和 PDF 渲染页保持关闭；`basic`、DeepSeek、代码模式和 PPT 模式不支持。该值同时进入 worker
+  构造参数、首遍 `predict()`、EngineManager 匹配维度和 geometry cache 指纹。侧栏裁剪后的二次 OCR
+  始终固定为 `false`，避免重复非线性变形。structure/VL 初始化或几何握手失败会直接报错并回收
+  worker，不再自动降成不产 bbox/插图的 basic。
 - `enable_column_filter: bool = False` — 启用坐标侧栏过滤（PaddleOCR 精度不足，默认关）
 - `column_filter_min_sidebar: int = 5` — 最少侧栏区域数才触发过滤
 - `column_filter_thresholds: ColumnFilterThresholds` — 具体阈值（见下表）

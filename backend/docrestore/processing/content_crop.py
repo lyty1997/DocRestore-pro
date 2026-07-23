@@ -299,7 +299,9 @@ def _crop_manual_sync(
 ) -> Path:
     """``crop_page_manual`` 的同步实现：跳过检测，直接按用户框裁剪。
 
-    框夹取到图内；读图失败 / 写盘失败回退原图（同 ``_crop_sync`` 契约）。
+    框夹取到图内；全图框是显式“保持整图” sentinel，直接返回原图但仍由
+    ``_prepare_ocr_input`` 的手动分支跳过模式自动预处理。读图失败 / 写盘失败
+    回退原图（同 ``_crop_sync`` 契约）。
     """
     image = cv2.imread(str(image_path))
     if image is None:
@@ -310,6 +312,9 @@ def _crop_manual_sync(
     y0 = max(0, min(box[1], h - 1))
     x1 = max(x0 + 1, min(box[2], w))
     y1 = max(y0 + 1, min(box[3], h))
+    if (x0, y0, x1, y1) == (0, 0, w, h):
+        logger.info("手动裁剪为全图框，保持原图并跳过自动预处理：%s", image_path)
+        return image_path
     return _save_cropped(
         image, image_path, output_dir, (x0, y0, x1, y1),
         save_debug=save_debug, debug_dir=debug_dir,
@@ -326,7 +331,8 @@ async def crop_page_manual(
 ) -> Path:
     """按用户手动框（任务级 ``OCRConfig.crop_boxes``）裁剪一页，供 OCR 用。
 
-    裁剪图落 ``output_dir/<debug_dir>``，**绝不写用户目录**——旧版"建任务前
+    非全图裁剪落 ``output_dir/<debug_dir>``；全图框直接复用原图并作为显式
+    no-op。**绝不写用户目录**——旧版"建任务前
     就地覆盖原图"在只读挂载（NAS）上 imwrite 静默失败、可写时又会毁原图，
     已废弃。任何失败回退原图路径，不中断下游 OCR。
     """
@@ -381,11 +387,14 @@ class DegenerateQuadError(Exception):
 
 def detect_boxes_for_dir(
     image_dir: Path,
+    *,
+    suggest: bool = True,
 ) -> list[tuple[str, int, int, CropBoxTuple | None]]:
-    """对 image_dir 下每张图检测建议正文框（MVP 纵向整高）。
+    """列出 image_dir 下的图片尺寸，并可选检测建议正文框（MVP 纵向整高）。
 
     返回 ``[(相对名, 宽, 高, (x0,y0,x1,y1) | None), ...]``；box=None 表示无需裁剪
-    （已裁剪 / 无侧栏 / 检测失败）。供前端"裁剪预览 + 拖拽微调"取建议框。
+    （已裁剪 / 无侧栏 / 检测失败或 ``suggest=False``）。供前端“裁剪预览 +
+    拖拽微调”取图片清单；代码/PPT 手动裁剪传 ``suggest=False``，不运行文档正文检测。
     """
     items: list[tuple[str, int, int, CropBoxTuple | None]] = []
     for p in sorted(image_dir.rglob("*")):
@@ -398,7 +407,7 @@ def detect_boxes_for_dir(
             logger.warning("裁剪建议读图失败，跳过: %s", p)
             continue
         h, w = img.shape[:2]
-        box = compute_crop_box(img)
+        box = compute_crop_box(img) if suggest else None
         rel = str(p.relative_to(image_dir))
         items.append(
             (rel, w, h, None if box is None else (box[0], 0, box[1], h)),

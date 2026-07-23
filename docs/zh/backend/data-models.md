@@ -64,20 +64,32 @@ class TextLine:
 class PageOCR:
     """单张照片的 OCR 结果"""
     image_path: Path                   # 原始照片路径
-    image_size: tuple[int, int]        # 原图尺寸 (width, height)
+    image_size: tuple[int, int]        # bbox 所属像素空间尺寸 (width, height)
     raw_text: str                      # OCR 原始输出（含 grounding 标签）
     cleaned_text: str = ""             # 清洗后的纯文本（cleaner 填充）
     regions: list[Region] = field(default_factory=list)
     output_dir: Path | None = None     # 该页输出目录：{output_dir}/{image_stem}_OCR/（OCR 层保证填充，下游可断言非 None）
     has_eos: bool = True               # 是否正常结束（无 eos 可能是循环输出截断）
     text_lines: list[TextLine] = field(default_factory=list)  # 行级 bbox + text + score；代码模式必填，文档模式可空
+    ocr_input_path: Path | None = None  # Pipeline 实际送入 worker 的预处理图；原图输入时也显式记录
+    layout_regions: list[LayoutRegion] = field(default_factory=list)
+    coordinate_space: Literal["input", "derived"] | None = None  # bbox 像素空间来源；无几何时为空
+    geometry_image_path: Path | None = None  # bbox 所属实际像素图；input 可直接引用 OCR 输入
+    geometry_sha256: str | None = None  # geometry_image_path 文件字节摘要
 ```
 
 **生命周期**：
-- OCR 层创建，填充 `image_path`、`image_size`、`raw_text`、`regions`、`output_dir`、`has_eos`，以及代码模式所需的 `text_lines`
+- OCR 层创建，填充 `image_path`、`image_size`、`raw_text`、`regions`、`output_dir`、`has_eos`，以及代码模式所需的 `text_lines`；Pipeline 在逐页发布前把本轮实际送入 worker 的路径写入 `ocr_input_path`，再把 `image_path` 恢复为原始来源页标识
+- structure/VL 有可信 bbox 时同时填充 `layout_regions`、`coordinate_space`、`geometry_image_path` 与
+  `geometry_sha256`：`input` 表示底图与该次 worker OCR 输入逐像素一致，`derived` 表示底图是 UVDoc 等
+  预处理后的独立像素平面；两者都不是软降级，无几何输出才统一留空
 - 清洗层填充 `cleaned_text`
 - 去重层读取 `cleaned_text` 进行合并
-- 代码模式从 `text_lines` 进入 IDE 布局识别链路；OCR 引擎若不支持行级输出，应在代码模式下明确报告能力缺失而不是静默退化
+- 代码模式从 `text_lines` 进入 IDE 布局识别链路；`image_size` 与 `text_lines.bbox` 均绑定
+  `ocr_input_path` 像素空间。手动裁剪后启用代码栏二次 OCR 时必须从该预处理图裁栏，不能用恢复后的原图
+  `image_path`；Pipeline 还会用 `ocr_input_path` + SHA-256 为代码 basic 页发布 input-space geometry ref，
+  供 API 精确选择原图或手动裁剪底图。OCR 引擎若不支持行级输出，应在代码模式下明确报告能力缺失而不是
+  静默退化
 
 ### 3.4 MergeResult
 
@@ -334,6 +346,7 @@ class ColumnFilterThresholds(BaseModel):
 
 **模型与通用预处理**
 - `model: str = "paddle-ocr/ppocr-v4"` — 统一模型标识符（以 `paddle-ocr/` 开头走 PaddleOCR，以 `deepseek/` 开头走 DeepSeek-OCR-2）
+- `enable_content_crop: bool = True` — 任务级自动正文裁剪开关；仅当它与服务端 `PipelineConfig.content_crop.enable` 同时开启时，对文档照片的无手动框页面运行自动检测。随 OCR 快照持久化，重试 / 继续保持用户选择；`crop_boxes` 始终优先
 - `model_path: str = "models/DeepSeek-OCR-2"` — DeepSeek 本地权重路径
 - `gpu_memory_utilization`, `max_model_len`, `max_tokens`
 - `base_size=1024` / `crop_size=768` / `max_crops=6` / `min_crops=2`
@@ -352,6 +365,7 @@ class ColumnFilterThresholds(BaseModel):
 - `column_filter_thresholds: ColumnFilterThresholds`
 
 **PaddleOCR 专用**
+- `paddle_use_doc_unwarping: bool = False` — 曲面纸页 UVDoc 非线性去畸变；默认关闭以保护屏幕照片、平整纸页、扫描件和 PDF 渲染页，只有明显卷曲书页才显式开启。仅 `vl` / `structure` 支持，`basic` 不支持
 - `paddle_python: str = ""` — PaddleOCR worker conda 环境 python 路径
 - `paddle_ocr_timeout: int = 300` / `paddle_restart_interval: int = 20`
 - `paddle_worker_script: str = ""` — 空串回退仓库内默认路径
@@ -489,6 +503,8 @@ class CodeRestoreConfig(BaseModel):
 ```
 
 当前仅 `tab_breadcrumb` 分组策略可用；`content_only` 是保留枚举，不应在开发中按已实现能力使用。
+`secondary_column_ocr` 默认关闭：开启后仅在首轮整图 OCR 与 IDE 行号锚点分析之后逐代码栏裁剪增强、二次
+OCR，并把行 bbox 映射回首轮 OCR 输入坐标系；它不是文档正文自动裁剪，也不替代任务级手动 `crop_boxes`。
 
 ### 4.9 CodeDiagnostic
 

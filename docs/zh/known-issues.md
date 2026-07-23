@@ -16,6 +16,145 @@ limitations under the License.
 
 # 已知问题
 
+## #41 identity 坐标空间重复保存 bbox 底图（2026-07-22，已修复）
+
+**现象**：structure/VL 即使关闭 UVDoc、方向分类也固定关闭，仍把
+`doc_preprocessor_res.output_img` 重新编码为 `coordinate_image.png`；Pipeline 随后再复制一份到
+`.ocr_processed`。现有 UVDoc 评估集 5/5 页中，OCR 输入与坐标图逐像素完全一致；输入文件约
+0.7–2.1 MB，重复 PNG 约 3.3–10.5 MB，bbox 本身则已在 `coordinates.json`。
+
+**边界**：不能普遍删除底图。UVDoc 是非线性稠密形变；侧栏二次裁剪、resume、颜色采样和前端 overlay
+也必须取得 bbox 的真实像素平面。仅凭开关关闭或宽高相同无法证明 identity。只跳过复制也不够：旧
+content crop / 矫正图可能残留，API 若继续按目录优先级猜测，会把本轮 bbox 叠到上一轮处理图。
+
+**处理**：geometry cache 升级为 schema v6，显式区分 `coordinate_space=input|derived`。worker
+只有在 Paddle 运行态确认未预处理且输出与 OCR 输入解码像素精确相同时才用 `input`，manifest 绑定
+输入/正文 hash 后直接引用输入图；否则用 `derived` 并保留一份无损坐标图。Pipeline 不再复制图片，
+而是原子写逐页 `.ocr_geometry` 权威清单；API 发现清单后只按其中路径/hash 取图，绝不回退旧启发式。
+任一 hash、路径、symlink、正文或空间声明不一致仍 fail-closed；旧 geometry schema 明确失效。设计与
+验收记录见 GitHub issue #41。
+
+**证据**：identity、同尺寸像素漂移、runtime 预处理声明、input 无 PNG 的 fresh/cache、derived 单图、
+输入/父原图替换、旧 schema、裁剪二次 OCR、运行代次清理、孤儿页、原子引用、tombstone、EXIF 旋转图、
+API hash/path/尺寸/symlink 拒绝和旧任务兼容等 140 项聚焦回归通过；Ruff 与 13 个改动源/测试文件的
+strict mypy 通过；正确 `PYTHONPATH` 下全量后端为 `1941 passed, 29 skipped`。按已有 5 页实测产物，
+input 共约 7.48 MB，而旧流程两轮重复 PNG 各约 37.34 MB；identity 分支现在不再生成这两轮约
+74.7 MB 的副本。
+
+## 已裁剪照片仍可能被自动正文裁剪误判（2026-07-22，已修复）
+
+**现象**：文档模式默认运行 `content_crop`。它虽有“正文占满宽度则原样放行”的启发式，但已裁剪照片
+仍可能因留白、分栏或稀疏正文被误判为含侧栏，再裁一次后丢失正文。此前前端只有“手动微调裁剪框”
+开关；关闭该面板的真实含义反而是继续自动裁剪，用户无法表达“这批输入已经裁好，请保持原图”。
+
+**根因**：是否已人工裁剪是输入来源事实，不能从像素版面可靠反推。把自动检测的安全放行判据当成唯一
+决策源，会让误判变成不可控的数据损失；同时把手动编辑器开关与自动策略隐式耦合，界面语义也不完整。
+
+**处理**：新增任务级 `OCRConfig.enable_content_crop`，默认 `true` 并随 OCR 完整快照持久化；服务端
+`PipelineConfig.content_crop.enable` 仍是总开关，两者同时开启才自动检测。文档模式前端把“自动正文裁剪”
+和“手动预览与调整”拆为两个独立开关，前者显式提交 true/false，已裁剪输入可关闭；后者仍可单独开启，
+`crop_boxes` 手动框始终优先。代码、PPT、PDF、PPTX 继续按既有门禁跳过自动裁剪，任务重试 / 继续沿用
+原选择；该输入相关选择不写 `localStorage`，选择新图片来源时也恢复模式默认值，避免关闭状态误粘到
+下一批未裁原图。
+
+**模式边界补充（2026-07-22 用户确认）**：统一“输入预处理”入口但不统一算法。PPT 展示独立的
+`ppt.rectify` 透视矫正开关，代码不展示正文自动裁剪；文档 / PPT / 代码均可使用手动 `crop_boxes`。
+代码栏二次 OCR 是 OCR 后的代码识别高级能力，单独命名、默认关闭。
+
+**同轮发现的 basic 缓存串代风险**：手动裁剪图和代码栏增强图使用稳定输出路径；旧实现仅凭
+`result.mmd` 存在就复用 basic 缓存，裁剪框或像素改变后可能继续读取旧 `text_lines.jsonl`，再把旧 bbox
+发布到新底图。现以独立 `basic_cache.json` 最后提交标记绑定实际输入、正文、行级 sidecar、尺寸和
+配置/运行时指纹；旧缓存、半成品或任一哈希不一致都重跑。经验是：任何会产坐标的缓存都必须同时绑定
+“输入像素 + 正文 + 坐标 sidecar”，只给正文或输出路径做键不足以保证几何一致性。
+
+**经验**：对可能删除内容的 CV 自动化，只靠“检测不到就放行”不足以替代用户意图；应同时提供显式
+opt-out，并把自动策略与人工覆盖建模为两个正交状态。
+
+## UVDoc 离线评估器：坐标图软降级被当致命错误 + 单页失败丢整轮聚合（2026-07-19，已修复）
+
+**现象**（xhigh 代码评审发现，`scripts/evaluate_doc_unwarping.py`）：
+- **坐标图软降级被硬失败**：worker 无法提交与正文绑定的坐标真相图时会软降级——仍返回
+  `ok=True`、正文与逐行质量证据完整，只是 `coordinate_image_path=""`、`coordinates=[]`
+  （worker `handle_ocr` 的 `geometry is None` 分支）。但评估器 `_candidate_paths` 见空坐标
+  路径即抛 `RuntimeError("worker 未返回可信坐标图")`，把一个“降级但成功”的页面当成致命错误。
+- **单页失败丢整轮聚合**：`main()` 逐页循环无 try/except，且 `summary.json`/`report.md` 只在
+  循环后写。任一页抛错（坏图、软降级、content_crop 失败等）都会中断整轮，已处理页的聚合结果
+  连同后续页一起丢失，只剩各页 `decision.json`。两个 bug 会叠加——软降级正是中断触发源之一。
+
+**根因**：坐标图只是审计用可视化，不参与择优决策（决策只吃 `quality_evidence`），却被当成候选
+必需产物做硬校验；批处理评测缺少“单页隔离 + 部分成功仍出聚合”的容错。
+
+**处理**：
+- `_candidate_paths` 返回类型改为 `tuple[Path, Path, Path | None]`：OCR 目录/正文缺失仍抛错，
+  坐标图为空则视为软降级返回 `None`；`_run_candidate` 打印 `[degrade]` 告警留痕，
+  `CandidateRun.coordinate_image` 改为 `Path | None`。降级在 stderr 与 `summary.json`（坐标图为
+  null）双处可见，不静默吞。
+- `main()` 逐页循环包 `try/except Exception`（`scripts/**` 已忽略 BLE001；批处理隔离且失败透到
+  stderr + summary + report，非静默吞异常；`KeyboardInterrupt` 不属 `Exception`，Ctrl+C 仍生效）：
+  失败页记入新增 `PageFailure`，计入 `EvaluationSummary.failed_pages/failed_page_count`，报告新增
+  “失败页”表格；聚合结果无论有无失败页都写盘。
+- 证据：`tests/scripts/test_evaluate_doc_unwarping.py` 新增软降级返回 `None`、缺 OCR 目录仍抛错、
+  `main()` 单页失败隔离后仍写出 summary/report 并透出失败页等用例，`pytest` 通过。
+
+**同轮评审确认的清理（行为不变）**：`_MetricGains` 删除只写不读且命名误导的
+`high_confidence_ratio/tilt_ratio/edge_ratio` 三个死字段；`select_doc_unwarping_candidate` 把基线
+锚点文本/trigram 由每对 A/B 重复算 3 次收敛为算一次并按参数线程传递；`_prepare_candidate_input`
+直接粘贴已解码的 `rgb` 省掉一份全分辨率拷贝；`_sha256_file` 改用 `hashlib.file_digest`。
+
+## #40 CPU 书页 OCR：检测召回、UVDoc 截边与 bbox 坐标（主要修复已落地，2026-07-18）
+
+**现象**：`cpu` profile 的 text-only basic 在卷曲书页上可产生字数接近但内容错误的
+输出，且按契约不产出 structure layout；`cpu_structure` 降低默认检测阈值后能找回大部分
+逐行正文，但贴边首字、页末行和 bbox 高亮仍可出错。
+
+**根因**：默认 `box_thresh=.6` 会过滤真实的低分逐行框，layout 随后用多行大框调单行
+recognizer；因此可视大框主要是 fallback，不是 DB detector 直接黏行。另一个独立根因是
+UVDoc 的非线性形变：它可把贴边字符推出固定画布，且 layout bbox 属于 UVDoc 输出而不是
+去畸变前的 crop。
+
+**已落地**：
+
+- structure 的 CPU/GPU 共用 `det_thresh=.4 / box_thresh=.3 / unclip=1.1 / 3072 max`；`.325`
+  已在两端出现真实召回断崖，旧 `.3125` 不再使用。
+- worker 保存无损 UVDoc 坐标图，最终 manifest 同时绑定配置指纹、正文 SHA-256 和坐标图 SHA-256；
+  加载端重算两个文件哈希，不能只验 PNG 格式/尺寸。缓存、颜色采样、sidecar 和前端处理图共用同一
+  像素空间；几何产物缺失、损坏或与正文/坐标图串代时 fail-closed 丢弃 bbox。新推理先清理旧正文、
+  Paddle 临时 Markdown 与图片目录；本轮未生成新 Markdown 就失败，不能给旧 `result.mmd` 配新 bbox 后
+  重新签出一份表面哈希合法的 manifest。清理前拒绝 `{stem}_OCR` 自身是 symlink 或解析到
+  `output_dir` 外；目录内链接只 unlink，不跟随删除外部目标。
+- 侧栏裁剪二次 OCR 固定用 PNG 并关闭第二次 UVDoc，避免 JPEG 损失和重复非线性变形。
+- resume 遇到缺失/损坏的 cropped cache 会从首遍 bbox 重放侧栏决策，需要时补跑，不退回未裁正文。
+- UVDoc 改为任务级显式开关且默认关闭：屏幕拍摄、平整纸页、扫描件和 PDF 渲染页保持关闭，只有明显
+  卷曲书页才开启。构造器和每次 `predict()` 都显式传同一个值，方向分类固定关闭；开关变化会重建
+  worker，并与 PaddleOCR/PaddleX/PaddlePaddle 运行时版本一起使旧几何缓存失效；仅切换开关时复用
+  模型、GPU 和 server 配置未变的 ppocr-server，避免重复 vLLM 冷启动。前端切换到 DeepSeek 时显式
+  发送 `paddle_use_doc_unwarping=false`，避免继承服务端的 Paddle 专用 `true` 默认值后被 API 拒绝。
+- structure/VL 初始化、PaddleX 运行态或几何握手失败一律 fail-loud 并清理 worker，禁止自动降成
+  不产 bbox/插图的 basic 后仍以 structure 状态继续，避免再次出现“字数接近但内容/版面错误”。
+- 内容验收改为逐页实读 + precision/recall/F1 + 幻觉、首尾行、图片块和 bbox 联合门禁，
+  禁止再以输出字数作为主指标。
+
+**平面/曲面 A/B**：CPU structure 的屏幕拍摄页关闭 UVDoc 时保留 `README`、完整“处理流程”、1–5 条
+安装步骤和 9 个 bbox；开启后整段“处理流程”与 `README` 消失，第 5 步变成无意义文本，多个 bbox
+左边界塌到 `x=0`。GPU VL 同图方向一致：关闭组完整，开启组丢 `README` 并把第 5 步变成乱码。
+明显卷曲书页在 CPU structure 上相反：关闭时首段和代码段大面积乱码，开启后恢复连贯正文。GPU VL
+存在内容/几何跷跷板：关闭时主文更完整但混入右侧相邻页，开启时去掉相邻页却伤到贴边首字符。
+因此开关默认关闭；明显卷曲页应先手动裁正文，再按实际首尾行/相邻页结果决定是否开启，不能用一套固定
+UVDoc 策略覆盖所有 pipeline 和页面。
+
+**自动选择离线复测（2026-07-19）**：在 production `content_crop` 后对 2 张平整页和 3 张曲面页运行
+同进程 CPU structure off/on，候选使用 `5%` 安全补边。修正跨画布 edge 假信号并增加字符量下限、
+精确重复和阅读顺序门禁后，平整页 `2/2` 保留基线，曲面页 `2/3` 采用候选、`1/3` 假阴性；双跑耗时约为单基线
+`2.16×`，峰值约 `6.4 GiB`。这证明“补边 + UVDoc”对部分曲面页有效，但自动覆盖率和成本仍不足以
+替代显式开关，因此没有改生产默认，也没有增加用户步骤。
+
+**仍有限制**：全局白边、全局降分辨率、server detector、水平投影切行和 DBNet 直出都已
+证伪为回归、超内存或无法恢复画布外像素。局部多视图实验能继续找回边缘文字且不回归好页，
+但当前仍含人工/oracle ROI 选择，未进入生产默认。自动 A/B 目前也只比较 OCR 文字证据，尚未覆盖图片块、
+layout 标签和块级阅读顺序；总字符量不能证明正文语义覆盖，精确重复门禁也不识别轻微变体；候选独占
+补边时左右 edge 指标不可跨坐标系比较。完整数据见
+[issue #40 内容级调优实测报告](issue-40-cpu-structure-report.md)。
+
 ## PaddleOCR-VL server 模式：`max_completion_tokens is too large: 4096`（2026-07-15，已修）
 
 **现象**：12GB 卡（gpu_balanced，如 RTX 4070 SUPER）跑 VL OCR，任务失败：
@@ -1116,6 +1255,7 @@ resume 时若 OCR/精修缓存命中，`layout_regions` 不重建（VL 块坐标
 处理策略（2026-06-29 回退）：
 - PPT 重新纳入 `skip_content_crop`（`skip = code_cfg.enable or ppt_cfg.enable or is_pdf_rendered_dir`），
   PPT 只做透视矫正、**不自动裁剪**；需要裁剪走手动框（任务级 `crop_boxes`，独占、模式无关）。
+- 前端把透视矫正明确标成 PPT 专用自动预处理并提供任务级开关；不要再把它命名为正文自动裁剪。
 - `_processed_source_variants` 移除链末 `_after_crop` 变体（PPT 不再产）。
 - 回归测试 `tests/pipeline/test_ppt_content_crop_skip.py` 锁定：PPT 不产 `.content_crop`，文档模式同图作对照。
 - 历史任务（如 121528c1）已落盘的 `.content_crop/*_after_crop.*` 是回退前产物，重跑该任务即不再裁剪。

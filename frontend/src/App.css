@@ -28,6 +28,15 @@
   --color-sidebar-hover: rgb(79 195 247 / 0.08);
   --color-sidebar-active: rgb(79 195 247 / 0.15);
   --color-on-primary: #fff;
+  --color-toggle-inactive: #64748b;
+  --color-toggle-inactive-hover: #74839a;
+  --color-toggle-active: #0284c7;
+  --color-toggle-active-hover: #0789cc;
+  --color-toggle-thumb: #fff;
+  --color-toggle-focus: #7dd3fc;
+  --color-toggle-disabled: #4b5563;
+  --color-toggle-thumb-disabled: #a8b3c3;
+  --color-toggle-border: rgb(255 255 255 / 0.16);
   --radius: 8px;
   --shadow: 0 2px 8px rgb(0 0 0 / 0.3);
   --font-weight-base: 400;
@@ -58,6 +67,15 @@
   --color-sidebar-hover: rgb(139 105 20 / 0.06);
   --color-sidebar-active: rgb(139 105 20 / 0.12);
   --color-on-primary: #fff;
+  --color-toggle-inactive: #8a8479;
+  --color-toggle-inactive-hover: #726c62;
+  --color-toggle-active: #2f6f89;
+  --color-toggle-active-hover: #255a70;
+  --color-toggle-thumb: #fffcf7;
+  --color-toggle-focus: #0f829d;
+  --color-toggle-disabled: #d8d1c5;
+  --color-toggle-thumb-disabled: #aaa294;
+  --color-toggle-border: rgb(42 37 23 / 0.12);
   --radius: 8px;
   --shadow: 0 2px 8px rgb(0 0 0 / 0.08);
   --font-weight-base: 500;
@@ -1261,6 +1279,56 @@ body {
   border: 1px solid var(--color-border);
   border-radius: var(--radius);
   background: var(--color-surface);
+}
+
+.source-heading-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.4rem;
+}
+
+.source-heading-label {
+  color: var(--color-text-secondary);
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.source-unwarping-option {
+  display: flex;
+  flex: 1 1 18rem;
+  flex-direction: column;
+  gap: 0.12rem;
+  max-width: 32rem;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.source-unwarping-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.source-unwarping-title {
+  color: var(--color-text);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.source-unwarping-desc {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: 0.72rem;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.source-unwarping-desc--unsupported {
+  color: var(--color-warning-dark);
 }
 
 .source-tabs {
@@ -3073,6 +3141,48 @@ body {
   padding: 0.45rem 0.6rem;
 }
 
+.crop-option-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.45rem 0;
+}
+
+.crop-option-row + .crop-option-row {
+  border-top: 1px solid var(--color-border);
+}
+
+.crop-option-copy {
+  min-width: 0;
+}
+
+.crop-option-title {
+  color: var(--color-text);
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+
+.crop-option-copy .pii-desc {
+  margin: 0.15rem 0 0;
+}
+
+.crop-option-row .toggle-switch {
+  flex-shrink: 0;
+}
+
+.code-advanced-section {
+  margin-top: 0.15rem;
+}
+
+.code-advanced-section .crop-option-row {
+  margin-top: 0.35rem;
+  padding: 0.6rem;
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+}
+
 /* 处理模式三选一 radio */
 .mode-radio-group {
   display: flex;
@@ -3121,14 +3231,29 @@ body {
 
 /* Toggle switch */
 .toggle-switch {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
   cursor: pointer;
 }
 
+.form-group label.toggle-switch {
+  display: inline-flex;
+  margin-bottom: 0;
+}
+
 .toggle-switch input {
-  display: none;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  border: 0;
+  opacity: 0;
+  white-space: nowrap;
 }
 
 .toggle-slider {
@@ -3137,9 +3262,10 @@ body {
   flex-shrink: 0;
   width: 40px;
   height: 22px;
-  background: var(--color-border-light);
+  background: var(--color-toggle-inactive);
   border-radius: 11px;
-  transition: background 0.25s;
+  box-shadow: inset 0 0 0 1px var(--color-toggle-border);
+  transition: background-color 0.2s, box-shadow 0.2s;
 }
 
 .toggle-slider::after {
@@ -3149,23 +3275,44 @@ body {
   left: 2px;
   width: 18px;
   height: 18px;
-  background: var(--color-text);
+  background: var(--color-toggle-thumb);
   border-radius: 50%;
-  transition: transform 0.25s;
+  transition: background-color 0.2s, transform 0.2s;
   box-shadow: 0 1px 3px rgb(0 0 0 / 0.3);
 }
 
+.toggle-switch:hover input:not(:checked):not(:disabled) + .toggle-slider {
+  background: var(--color-toggle-inactive-hover);
+}
+
 .toggle-switch input:checked + .toggle-slider {
-  background: var(--color-primary);
+  background: var(--color-toggle-active);
+}
+
+.toggle-switch:hover input:checked:not(:disabled) + .toggle-slider {
+  background: var(--color-toggle-active-hover);
 }
 
 .toggle-switch input:checked + .toggle-slider::after {
   transform: translateX(18px);
 }
 
+.toggle-switch input:focus-visible + .toggle-slider {
+  outline: 2px solid var(--color-toggle-focus);
+  outline-offset: 2px;
+}
+
 .toggle-switch input:disabled + .toggle-slider {
-  opacity: 0.5;
+  background: var(--color-toggle-disabled);
   cursor: not-allowed;
+}
+
+.toggle-switch input:disabled + .toggle-slider::after {
+  background: var(--color-toggle-thumb-disabled);
+}
+
+.toggle-switch input:disabled ~ .toggle-label {
+  opacity: 0.55;
 }
 
 .toggle-label {
@@ -4932,7 +5079,7 @@ body {
   border: 1px solid var(--color-border);
   border-radius: 4px;
 }
-/* 中性操作小按钮：手动框选裁剪 / 不裁剪此图 */
+/* 中性操作小按钮：手动框选 / 保持整图 / 恢复自动处理 */
 .crop-action-btn {
   flex: 0 0 auto;
   padding: 4px 12px;
@@ -5169,9 +5316,13 @@ body {
   background: rgba(0, 0, 0, 0.06);
   border-radius: 6px;
 }
-/* 输入图裁剪面板里的视口：高度略矮于对话框场景 */
+/* 输入图裁剪面板沿用无框预览的整图比例。固定 52vh 会让竖图进入编辑态后
+   为迁就高度而缩窄；按原图比例撑高后，整图仍保持原先的可用宽度。
+   横图用 min-height 保留操作空间，但不会改变按宽度适配的图片尺寸。 */
 .figure-crop-viewport.crop-panel-viewport {
-  height: min(52vh, 560px);
+  height: auto;
+  min-height: min(52vh, 560px);
+  aspect-ratio: var(--crop-image-aspect-ratio);
 }
 /* 内容层：宽高 = 整图适配视口的基准尺寸（JS 内联），transform 做缩放+平移 */
 .figure-crop-zoom {

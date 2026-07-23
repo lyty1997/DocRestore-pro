@@ -90,6 +90,7 @@ from docrestore.api.schemas import (
     UpdateMarkdownRequest,
 )
 from docrestore.ocr.gpu_detect import list_gpus, pick_best_gpu
+from docrestore.ocr.router import _parse_model
 from docrestore.models import TaskProgress
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
@@ -111,6 +112,12 @@ from docrestore.output.exporters import (
     get_exporter,
 )
 from docrestore.output.exporters.json_exporter import Detail
+from docrestore.output.geometry_reference import (
+    GeometryReferenceLookup,
+    any_processed_geometry_reference,
+    geometry_references_are_authoritative,
+    load_geometry_reference,
+)
 from docrestore.pipeline.path_guard import (
     OutputDirRejected,
     validate_output_dir,
@@ -652,16 +659,21 @@ async def list_tasks(
 
 @router.post("/crop/detect", response_model=CropDetectResponse)
 async def detect_crop_boxes(req: CropDetectRequest) -> CropDetectResponse:
-    """检测 image_dir 下每张图的建议正文裁剪框（供前端"裁剪预览 + 微调"）。
+    """列出 image_dir 下图片与尺寸，并可选检测文档正文建议框。
 
-    box=None 表示该图无需裁剪（已裁剪 / 无侧栏 / 检测失败），前端可不画框。
+    ``suggest=False`` 用于代码/PPT 的纯手动裁剪，不运行文档正文检测；box=None
+    表示该图没有建议框，前端从空框开始。
     """
     image_dir = Path(req.image_dir)
     if not await asyncio.to_thread(image_dir.is_dir):
         raise ApiBusinessError(
             APIErrorCode.IMAGE_NOT_FOUND, 404, "图片目录不存在",
         )
-    raw = await asyncio.to_thread(detect_boxes_for_dir, image_dir)
+    raw = await asyncio.to_thread(
+        detect_boxes_for_dir,
+        image_dir,
+        suggest=req.suggest,
+    )
     return CropDetectResponse(
         images=[
             CropDetectItem(
@@ -850,7 +862,9 @@ _OCR_SAFE_OVERRIDE_ALLOW = frozenset({
     "model",
     "gpu_id",
     "exclude_images",
+    "enable_content_crop",
     "paddle_pipeline",
+    "paddle_use_doc_unwarping",
     "paddle_ocr_timeout",
 })
 
@@ -881,6 +895,46 @@ def _resolve_ocr_config(
             update={"crop_boxes": crop_boxes},
         )
     return ocr_cfg
+
+
+def _guard_paddle_doc_unwarping(
+    ocr: OCRConfig,
+    *,
+    code: CodeRestoreConfig | None = None,
+    ppt: PowerPointRestoreConfig | None = None,
+) -> None:
+    """拒绝 UVDoc 与 provider、pipeline 或任务模式不兼容的组合。"""
+    if not ocr.paddle_use_doc_unwarping:
+        return
+
+    provider, _ = _parse_model(ocr.model)
+    context: str | None = None
+    detail: str | None = None
+    if provider != "paddle-ocr":
+        context = "ocr_model"
+        detail = f"OCR 模型 {ocr.model}"
+    elif code is not None and code.enable:
+        context = "code_mode"
+        detail = "代码模式"
+    elif ppt is not None and ppt.enable:
+        context = "ppt_mode"
+        detail = "PPT 模式"
+    elif ocr.paddle_pipeline == "basic":
+        context = "paddle_basic"
+        detail = "PaddleOCR basic pipeline"
+
+    if context is None or detail is None:
+        return
+    raise ApiBusinessError(
+        APIErrorCode.OCR_OPTION_UNSUPPORTED,
+        400,
+        f"{detail} 不支持 paddle_use_doc_unwarping；"
+        "该选项仅适用于 PaddleOCR vl/structure 文档模式",
+        params={
+            "option": "paddle_use_doc_unwarping",
+            "context": context,
+        },
+    )
 
 
 def _resolve_output_dir(req: CreateTaskRequest) -> str | None:
@@ -1072,6 +1126,12 @@ async def create_task(
             APIErrorCode.MODE_CONFLICT, 400,
             "代码模式与 PPT 模式不能同时启用",
         )
+
+    _guard_paddle_doc_unwarping(
+        ocr_cfg if ocr_cfg is not None else defaults.ocr,
+        code=code_cfg if code_cfg is not None else defaults.code,
+        ppt=ppt_cfg if ppt_cfg is not None else defaults.ppt,
+    )
 
     # output_dir 边界守卫（#34）：越界 400 不建任务，否则该目录会在任务删除时
     # 被 rmtree（任意目录递归删除）。详见 _resolve_output_dir。
@@ -1865,8 +1925,10 @@ async def get_source_image(task_id: str, filename: str) -> FileResponse:
     return FileResponse(path=target)
 
 
-def _processed_source_variants(task: Task) -> list[tuple[str, str]]:
-    """该任务可能的处理图 ``(debug_dir, 文件名后缀标记)``，按优先级（矫正先于裁剪）。
+def _processed_source_variants(
+    task: Task,
+) -> list[tuple[str, str, str | None]]:
+    """处理图 ``(目录, 名称标记, 固定后缀)``，按 bbox 真相源优先级。
 
     OCR 前预处理把图喂 OCR、坐标随处理图（§13/§15）。PPT 矫正产 ``_after``、文档/手动
     裁剪产 ``_crop``，二者互斥（PPT 不自动裁剪，2026-06-29 回退 §14.2 矫正后串联），命中
@@ -1877,21 +1939,45 @@ def _processed_source_variants(task: Task) -> list[tuple[str, str]]:
         task.ppt.rectify_debug_dir if task.ppt is not None else ".rectified"
     )
     return [
-        (rectify_dir, "_after"),
-        (".content_crop", "_crop"),
+        (".ocr_processed", "_ocr", ".png"),
+        (rectify_dir, "_after", None),
+        (".content_crop", "_crop", None),
     ]
 
 
-def _has_processed_files(target_dir: Path, task: Task) -> bool:
+def _has_processed_files(
+    target_dir: Path,
+    task: Task,
+    page_names: list[str] | None = None,
+) -> bool:
     """处理图目录是否有文件 → 决定 ``LayoutPayload.processed``（须显处理图对齐）。"""
-    for dirname, _tag in _processed_source_variants(task):
-        directory = target_dir / dirname
+    authoritative = any_processed_geometry_reference(target_dir)
+    if authoritative is not None:
+        if page_names is None:
+            return authoritative
+        return any(
+            load_geometry_reference(target_dir, name).image_path is not None
+            for name in page_names
+        )
+    output_dir = Path(task.output_dir).resolve(strict=False)
+    page_root = target_dir.resolve(strict=False)
+    if not page_root.is_relative_to(output_dir):
+        return False
+    for dirname, _tag, _suffix in _processed_source_variants(task):
+        variant = Path(dirname)
+        if variant.is_absolute() or ".." in variant.parts:
+            continue
         try:
+            directory = (target_dir / variant).resolve(strict=True)
+            if not directory.is_relative_to(page_root):
+                continue
             if directory.is_dir() and any(
-                p.is_file() for p in directory.iterdir()
+                p.resolve(strict=True).is_relative_to(page_root)
+                and p.is_file()
+                for p in directory.iterdir()
             ):
                 return True
-        except OSError:
+        except (OSError, RuntimeError):
             continue
     return False
 
@@ -1900,7 +1986,7 @@ def _find_processed_image(
     output_dir_str: str,
     doc_dir: str,
     name: str,
-    variants: list[tuple[str, str]],
+    variants: list[tuple[str, str, str | None]],
 ) -> Path | None:
     """逐 variant 目录按原图名找处理图（``{stem}{tag}{suffix}``），越界/缺失跳过。
 
@@ -1912,19 +1998,172 @@ def _find_processed_image(
     target_dir = _resolve_doc_dir_target(output_dir, doc_dir)
     if target_dir is None:
         return None
+    geometry = load_geometry_reference(target_dir, name)
+    if geometry.authoritative:
+        return geometry.image_path
     original = Path(name)
-    for dirname, tag in variants:
-        candidate = (
-            target_dir / dirname / f"{original.stem}{tag}{original.suffix}"
-        )
-        if not candidate.is_relative_to(output_dir):
+    for dirname, tag, fixed_suffix in variants:
+        variant = Path(dirname)
+        if variant.is_absolute() or ".." in variant.parts:
             continue
-        if not candidate.is_file():
+        suffix = fixed_suffix or original.suffix
+        try:
+            candidate = (
+                target_dir / variant / f"{original.stem}{tag}{suffix}"
+            ).resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if not candidate.is_relative_to(target_dir) or not candidate.is_file():
             continue
         if candidate.suffix.lower() not in _IMAGE_EXTS:
             continue
         return candidate
     return None
+
+
+def _authoritative_geometry_lookups(
+    target_dir: Path,
+    page_names: list[str],
+    *,
+    image_dir: Path,
+    doc_dir: str,
+) -> dict[str, GeometryReferenceLookup] | None:
+    """新任务返回逐页权威查询；``original`` 绑定任务当前源页。"""
+    if not geometry_references_are_authoritative(target_dir):
+        return None
+    source_dir = _resolve_geometry_source_dir(image_dir, doc_dir)
+    return {
+        name: load_geometry_reference(
+            target_dir,
+            name,
+            original_image_path=(source_dir / name if source_dir else None),
+        )
+        for name in page_names
+    }
+
+
+def _geometry_lookup_is_usable(
+    lookup: GeometryReferenceLookup,
+    image_size: tuple[int, int],
+) -> bool:
+    """ref 可承载 bbox，且 sidecar 与权威 ref 必须是同一像素空间。"""
+    reference = lookup.reference
+    return (
+        reference is not None
+        and reference.source_kind != "unavailable"
+        and reference.image_size == image_size
+    )
+
+
+def _validated_code_geometry_pages(  # noqa: C901 — 权威 ref 全量 fail-closed 校验
+    target_dir: Path,
+    code_layout: object,
+    *,
+    image_dir: Path,
+    doc_dir: str,
+) -> list[str] | None:
+    """权威模式下验证 code sidecar 的全部来源页，任一异常整体 fail-closed。"""
+    if not geometry_references_are_authoritative(target_dir):
+        return []
+    source_dir = _resolve_geometry_source_dir(image_dir, doc_dir)
+    if source_dir is None:
+        return None
+
+    source_by_stem: dict[str, Path | None] = {}
+    try:
+        source_images = [
+            path
+            for path in source_dir.iterdir()
+            if path.is_file() and path.suffix.lower() in _IMAGE_EXTS
+        ]
+    except OSError:
+        return None
+    for source in source_images:
+        # 同 stem 不同扩展名无法由 ``{stem}.colN`` 唯一反查，宁可关闭放大镜。
+        source_by_stem[source.stem] = (
+            source
+            if source.stem not in source_by_stem
+            else None
+        )
+
+    files = getattr(code_layout, "files", None)
+    if not isinstance(files, list):
+        return None
+    page_lines: dict[str, list[object]] = {}
+    for file_layout in files:
+        lines = getattr(file_layout, "lines", None)
+        if not isinstance(lines, list):
+            return None
+        for line in lines:
+            page_id = getattr(line, "page", None)
+            if not isinstance(page_id, str):
+                return None
+            stem, separator, column = page_id.rpartition(".col")
+            if not separator or not stem or not column.isdigit():
+                return None
+            page_lines.setdefault(stem, []).append(line)
+    if not page_lines:
+        return None
+
+    page_names: list[str] = []
+    for stem, lines in page_lines.items():
+        source_image = source_by_stem.get(stem)
+        if source_image is None:
+            return None
+        lookup = load_geometry_reference(
+            target_dir,
+            source_image.name,
+            original_image_path=source_image,
+        )
+        reference = lookup.reference
+        if (
+            reference is None
+            or reference.source_kind == "unavailable"
+            or reference.coordinate_space != "input"
+        ):
+            return None
+        width, height = reference.image_size
+        for line in lines:
+            bbox = getattr(line, "bbox", None)
+            if (
+                not isinstance(bbox, tuple)
+                or len(bbox) != 4
+                or bbox[0] < 0
+                or bbox[1] < 0
+                or bbox[2] <= bbox[0]
+                or bbox[3] <= bbox[1]
+                or bbox[2] > width
+                or bbox[3] > height
+            ):
+                return None
+        page_names.append(source_image.name)
+    return page_names
+
+
+def _resolve_geometry_source_dir(
+    image_dir: Path,
+    doc_dir: str,
+) -> Path | None:
+    """解析 ``task.image_dir/doc_dir``，只允许最终页文件是 stage symlink。
+
+    ``image_dir`` 本身先归一为真实根；其下 ``doc_dir`` 必须是无 symlink 的真实
+    目录，防止被篡改的中间目录把页名带出任务源根。最终页路径不 resolve，交由
+    geometry ref 校验按当前字节读取，从而兼容服务 `_stage_files` 创建的文件软链。
+    """
+    root = image_dir.resolve(strict=False)
+    relative = Path(doc_dir)
+    if relative.is_absolute() or ".." in relative.parts:
+        return None
+    lexical = root / relative
+    if not lexical.is_relative_to(root):
+        return None
+    try:
+        resolved = lexical.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if resolved != lexical or not resolved.is_dir():
+        return None
+    return resolved
 
 
 def _resolve_doc_dir_target(output_dir: Path, doc_dir: str) -> Path | None:
@@ -1976,14 +2215,35 @@ async def get_task_layout(
         if target_dir is None:
             return None
 
-        # processed：OCR 前做过预处理（PPT 矫正 / content_crop 裁剪 / 手动裁剪）→
-        # bbox 在处理图坐标系，前端须改显对应处理图才对齐（§13/§15）。按处理图目录
-        # 是否有文件统一判定（逐页 onError 回退兜底混合页：未处理页 bbox 本在原图系）。
-        processed = _has_processed_files(target_dir, task)
-
         # 文档模式：.layout.json。无预处理→bbox 原图坐标；content_crop→裁剪图坐标。
         doc_layout = load_doc_layout(target_dir)
         if doc_layout is not None:
+            page_names = [page.filename for page in doc_layout.pages]
+            doc_lookups = _authoritative_geometry_lookups(
+                target_dir,
+                page_names,
+                image_dir=Path(task.image_dir),
+                doc_dir=doc_dir,
+            )
+            valid_doc_pages = (
+                doc_layout.pages
+                if doc_lookups is None
+                else [
+                    page
+                    for page in doc_layout.pages
+                    if _geometry_lookup_is_usable(
+                        doc_lookups[page.filename],
+                        page.image_size,
+                    )
+                ]
+            )
+            if not valid_doc_pages:
+                return None
+            processed = _has_processed_files(
+                target_dir,
+                task,
+                [page.filename for page in valid_doc_pages],
+            )
             return LayoutPayload(
                 processed=processed,
                 pages=[
@@ -2002,13 +2262,39 @@ async def get_task_layout(
                             for i, block in enumerate(page.blocks)
                         ],
                     )
-                    for page in doc_layout.pages
+                    for page in valid_doc_pages
                 ],
             )
 
         # PPT 模式回退：.ppt_layout.json，bbox 在矫正图坐标系。regions.content→text。
         ppt_layout = load_ppt_layout(target_dir)
         if ppt_layout is not None:
+            page_names = [page.filename for page in ppt_layout.pages]
+            ppt_lookups = _authoritative_geometry_lookups(
+                target_dir,
+                page_names,
+                image_dir=Path(task.image_dir),
+                doc_dir=doc_dir,
+            )
+            valid_ppt_pages = (
+                ppt_layout.pages
+                if ppt_lookups is None
+                else [
+                    page
+                    for page in ppt_layout.pages
+                    if _geometry_lookup_is_usable(
+                        ppt_lookups[page.filename],
+                        page.image_size,
+                    )
+                ]
+            )
+            if not valid_ppt_pages:
+                return None
+            processed = _has_processed_files(
+                target_dir,
+                task,
+                [page.filename for page in valid_ppt_pages],
+            )
             return LayoutPayload(
                 processed=processed,
                 pages=[
@@ -2027,7 +2313,7 @@ async def get_task_layout(
                             for i, region in enumerate(page.regions)
                         ],
                     )
-                    for page in ppt_layout.pages
+                    for page in valid_ppt_pages
                 ],
             )
         return None
@@ -2050,9 +2336,11 @@ async def get_task_code_layout(
 ) -> CodeLayoutPayload:
     """返回代码任务行级版面 ``.code_layout.json``（#93：悬停行↔原图局部放大）。
 
-    可选 ``doc_dir``（多文档相对子目录）；单文档留空读根 output_dir。代码模式无
-    content_crop / 无矫正 → bbox 恒原图坐标，故无 ``processed`` 字段。无 sidecar
-    （非 VL 引擎 / 老任务 / 文档或 PPT 模式）→ 404 优雅，前端视作「无放大数据」不弹错。
+    可选 ``doc_dir``（多文档相对子目录）；单文档留空读根 output_dir。代码模式
+    支持任务级手动裁剪，bbox 属于逐页实际 OCR 输入。新任务存在权威 geometry
+    目录时，sidecar 引用的每一页都必须通过当前源图/处理图 hash、尺寸与 bbox
+    边界校验；任一页不可用则整体 404，禁止前端回退原图叠加错位 bbox。老任务
+    无权威目录时保持 legacy 行为。
     """
     manager = _get_manager()
     task = manager.get_task(task_id)
@@ -2073,9 +2361,21 @@ async def get_task_code_layout(
         code_layout = load_code_layout(target_dir)
         if code_layout is None:
             return None
+        geometry_pages = _validated_code_geometry_pages(
+            target_dir,
+            code_layout,
+            image_dir=Path(task.image_dir),
+            doc_dir=doc_dir,
+        )
+        if geometry_pages is None:
+            return None
         # processed：代码模式手动裁剪（§14.1）后行 bbox 在裁剪图坐标系，前端放大镜
         # 须改显处理图才对齐（与文档 LayoutPayload.processed 同口径、复用同一探测）。
-        processed = _has_processed_files(target_dir, task)
+        processed = _has_processed_files(
+            target_dir,
+            task,
+            geometry_pages or None,
+        )
         return CodeLayoutPayload(
             processed=processed,
             files=[
@@ -2111,12 +2411,13 @@ async def get_processed_image(
     name: str,
     doc_dir: str = "",
 ) -> FileResponse:
-    """提供 OCR 前**处理图**（PPT 矫正 ``_after`` / content_crop 裁剪 ``_crop``）。
+    """提供 bbox 真相图（UVDoc ``_ocr.png`` / 矫正 ``_after`` / 裁剪 ``_crop``）。
 
     预处理把图喂 OCR、bbox 随处理图坐标系，前端按原图名（pageKey）取对应处理图
     叠框对齐（§13/§15）。原图名 → 逐 variant 探
-    ``{output_dir}/{doc_dir}/{debug_dir}/{stem}{tag}{suffix}``（后缀沿用原图），
-    命中即返回；均无 → 404（前端 onError 回退原图，未处理页 bbox 本在原图系）。
+    ``{output_dir}/{doc_dir}/{debug_dir}/{stem}{tag}{suffix}``（UVDoc 固定 PNG，
+    其余处理图沿用原图后缀），命中即返回；均无 → 404（前端 onError 回退原图，
+    未处理页 bbox 本在原图系）。
     边界守卫镜像 ``get_source_image``：词法 ``is_relative_to`` 不跟随 symlink。
     """
     manager = _get_manager()
@@ -2578,6 +2879,8 @@ async def get_ocr_status(request: Request) -> OCRStatusResponse:
         ),
         ocr_acceleration_reason=ocr_config.ocr_acceleration_reason,
         paddle_pipeline=ocr_config.paddle_pipeline,
+        default_paddle_pipeline=em.default_config.paddle_pipeline,
+        paddle_use_doc_unwarping=ocr_config.paddle_use_doc_unwarping,
         ocr_batch_size=ocr_config.ocr_batch_size,
         ocr_cpu_threads=ocr_config.ocr_cpu_threads,
         gpu_memory_utilization=ocr_config.gpu_memory_utilization,
@@ -2676,11 +2979,31 @@ async def warmup_ocr_engine(
     # gpu_id=None 先落地成推荐值，便于 is_ready 匹配和日志可读
     target_gpu = req.gpu_id or pick_best_gpu() or "0"
 
+    # 用服务端默认值补齐未传字段，再校验最终生效配置。无效组合必须在
+    # ready/switching 快速返回前 fail-fast，不能因当前状态掩盖错误请求。
+    manager = _get_manager()
+    update: dict[str, object] = {
+        "model": req.model,
+        "gpu_id": target_gpu,
+    }
+    if req.paddle_pipeline is not None:
+        update["paddle_pipeline"] = req.paddle_pipeline
+    if req.paddle_use_doc_unwarping is not None:
+        update["paddle_use_doc_unwarping"] = (
+            req.paddle_use_doc_unwarping
+        )
+    warmup_config = manager.pipeline.config.ocr.model_copy(update=update)
+    _guard_paddle_doc_unwarping(warmup_config)
+
     # 已匹配且就绪 → 直接返回
     if (
         em.is_ready
         and em.current_model == req.model
         and em.current_gpu == target_gpu
+        and em.current_config.paddle_pipeline
+        == warmup_config.paddle_pipeline
+        and em.current_config.paddle_use_doc_unwarping
+        == warmup_config.paddle_use_doc_unwarping
     ):
         return {"status": "ready", "message": "引擎已就绪"}
 
@@ -2688,19 +3011,14 @@ async def warmup_ocr_engine(
     if em.is_switching:
         return {"status": "switching", "message": "引擎正在切换中"}
 
-    # 构造完整配置并发起后台预热
-    manager = _get_manager()
-    warmup_config = manager.pipeline.config.ocr.model_copy(
-        update={"model": req.model, "gpu_id": target_gpu},
-    )
-
     async def _do_warmup() -> None:
         """后台执行引擎预热。"""
         try:
             await em.ensure(warmup_config)
             logger.info(
-                "OCR 引擎预热完成: %s (GPU %s)",
-                req.model, target_gpu,
+                "OCR 引擎预热完成: %s (GPU %s, pipeline=%s, UVDoc=%s)",
+                req.model, target_gpu, warmup_config.paddle_pipeline,
+                warmup_config.paddle_use_doc_unwarping,
             )
         except asyncio.CancelledError:
             # 应用 shutdown 时 TaskManager 会 cancel 所有后台任务

@@ -51,7 +51,7 @@ if require_tool ruff; then
 fi
 
 if require_tool typos; then
-  run_required typos backend tests scripts frontend docs AGENTS.md README.md README.en.md pyproject.toml
+  run_required typos backend tests scripts frontend docs codex-rules .codex/hooks/README.md AGENTS.md CLAUDE.md README.md README.en.md pyproject.toml
 fi
 
 if [ -f frontend/package.json ]; then

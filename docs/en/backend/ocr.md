@@ -134,9 +134,9 @@ class EngineManager:
         切换时序：
         1. switch_lock 防止并发切换
         2. gpu_lock 等待当前 OCR 操作完成
-        3. shutdown 旧引擎 + ppocr-server
-        4. 启动 ppocr-server（如 PaddleOCR）
-        5. 创建 + initialize 新引擎
+        3. shutdown the old worker
+        4. switch ppocr-server only when provider / GPU / VL server config changes
+        5. create + initialize the new worker
         """
 
     async def shutdown(self) -> None:
@@ -145,6 +145,7 @@ class EngineManager:
 
 **Automatic ppocr-server management**:
 - PaddleOCR requires a running ppocr genai_server. EngineManager automatically starts the server as a subprocess when switching to PaddleOCR, and shuts it down when switching away.
+- Worker and server reuse have separate boundaries. Changing only `paddle_use_doc_unwarping` rebuilds the worker while retaining a ready ppocr-server for the same model, GPU, and server configuration; a client-side preprocessing toggle must not cold-start vLLM again.
 - After startup, health is checked via TCP port polling: probe timeout `paddle_server_connect_timeout` (default `2.0s`), polling interval `paddle_server_poll_interval` (default `2.0s`); overall timeout `paddle_server_startup_timeout`.
 - Shutdown strategy: SIGTERM -> wait(`paddle_server_shutdown_timeout`, default `10.0s`) -> SIGKILL.
 
@@ -235,9 +236,21 @@ class ColumnFilter:
 2. If the main-content region ratio is abnormal -> crop the image to the main-content area and re-run OCR
 
 **Configuration** (OCRConfig):
+- `paddle_use_doc_unwarping: bool = False` -- Enable UVDoc only for visibly curved paper pages. Keep it off for photographed screens, flat pages, scans, and rendered PDF pages. It is unsupported by `basic`, DeepSeek, code mode, and PPT mode. The value is part of worker construction, the first `predict()` call, EngineManager matching, and the geometry-cache fingerprint. A sidebar-crop re-OCR always forces it to `false` to avoid a second non-linear remap. Structure/VL initialization or geometry-handshake failures terminate the worker and fail loudly; they no longer fall back to basic, which would lose layout boxes and figures.
 - `enable_column_filter: bool = False` -- Enable coordinate-based sidebar filtering (PaddleOCR precision is insufficient; disabled by default)
 - `column_filter_min_sidebar: int = 5` -- Minimum sidebar region count to trigger filtering
 - `column_filter_thresholds: ColumnFilterThresholds` -- Specific thresholds (see table below)
+
+**Geometry-cache contract**: structure/VL stores `coordinate_image.png` together with
+`coordinates.json` as the final commit marker. The manifest binds the configuration
+fingerprint, `result.mmd` SHA-256, coordinate-image SHA-256, and actual image dimensions;
+the loader recomputes both file hashes. A valid PNG with matching dimensions may still
+belong to another page and must be rejected when its content hash differs. Before a new
+run, the worker removes stale result/source Markdown and image directories. If the current
+run does not produce fresh `{stem}.md`, it fails instead of signing an old result together
+with new geometry. The `{stem}_OCR` directory itself must not be a symlink and its resolved
+path must stay under `output_dir`; links inside it are unlinked without recursively following
+their external targets.
 
 **ColumnFilterThresholds** (all coordinates normalized to `0..coord_range`):
 

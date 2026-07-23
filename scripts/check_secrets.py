@@ -39,8 +39,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-SCAN_DIRS = ["backend", "scripts", "frontend/src", "frontend/tests", "docs", ".github"]
+SCAN_DIRS = ["backend", "scripts", "frontend/src", "frontend/tests", "docs", "codex-rules", ".github"]
 SCAN_ROOT_FILES = [
+    ".codex/hooks/README.md",
     "README.md",
     "README.en.md",
     "AGENTS.md",

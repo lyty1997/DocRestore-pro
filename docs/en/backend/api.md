@@ -68,10 +68,10 @@ class LLMConfigRequest(BaseModel):
 class OCRConfigRequest(BaseModel):
     model: str | None = None               # e.g. "paddle-ocr/ppocr-v4" / "deepseek/ocr-2"
     gpu_id: str | None = None              # CUDA_VISIBLE_DEVICES
-    paddle_python: str | None = None
+    exclude_images: list[str] | None = None
+    paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
+    paddle_use_doc_unwarping: bool | None = None
     paddle_ocr_timeout: int | None = None
-    paddle_server_url: str | None = None
-    paddle_server_model_name: str | None = None
 
 class CustomSensitiveWord(BaseModel):
     word: str
@@ -206,6 +206,8 @@ class UploadCompleteResponse(BaseModel):
 class OCRWarmupRequest(BaseModel):
     model: str = "paddle-ocr/ppocr-v4"
     gpu_id: str | None = None  # None lets the backend pick the best GPU
+    paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
+    paddle_use_doc_unwarping: bool | None = None
 
 class OCRStatusResponse(BaseModel):
     current_model: str
@@ -213,6 +215,9 @@ class OCRStatusResponse(BaseModel):
     current_gpu_name: str = ""  # human-readable GPU model for the UI
     is_ready: bool       # _engine.is_ready
     is_switching: bool   # _switch_lock.locked()
+    paddle_pipeline: str = ""          # current worker's effective pipeline
+    default_paddle_pipeline: str = ""  # server default for document tasks
+    paddle_use_doc_unwarping: bool = False
 
 class GPUInfoResponse(BaseModel):
     index: str
@@ -437,7 +442,7 @@ The frontend `FileUploader` component uses the following flow:
 
 #### GET /api/v1/ocr/status -- Current OCR engine state
 
-- Returns `OCRStatusResponse { current_model, current_gpu, current_gpu_name, is_ready, is_switching }`; fields are read directly from the `EngineManager` properties of the same name. `current_gpu_name` exposes the human-readable model string for the UI.
+- The response includes `current_model`, GPU fields, readiness fields, `paddle_pipeline`, `default_paddle_pipeline`, and `paddle_use_doc_unwarping`. The two pipeline fields deliberately separate the current worker (which may be basic after a code task) from the server default for the next document task.
 - Returns 500 if `app.state.engine_manager` is missing (e.g. test apps that inject a mocked engine without going through the `lifespan`).
 
 #### GET /api/v1/gpus -- Enumerate visible GPUs + recommendation
@@ -448,12 +453,13 @@ The frontend `FileUploader` component uses the following flow:
 
 #### POST /api/v1/ocr/warmup -- Trigger engine warmup
 
-- Request `OCRWarmupRequest { model, gpu_id }`; when `gpu_id` is omitted or `null`, the route calls `pick_best_gpu()` to resolve a concrete physical index before passing it to `ensure()`.
+- The request may include `model`, `gpu_id`, `paddle_pipeline`, and `paddle_use_doc_unwarping`. When `gpu_id` is omitted or `null`, the route resolves a concrete physical index with `pick_best_gpu()`.
 - Response `{ status, message }`:
-  - `ready`: the current engine matches both `model` and `gpu_id` and is already initialized.
+  - `ready`: the initialized engine matches model, GPU, pipeline, and document-unwarping policy.
   - `switching`: `EngineManager._switch_lock` is currently held (another caller is mid-switch).
-  - `accepted`: the route synthesizes a full `OCRConfig` via `manager.pipeline.config.ocr.model_copy(update={...})`, then dispatches `engine_manager.ensure(config)` through `asyncio.create_task` and returns immediately.
+  - `accepted`: the route synthesizes a full `OCRConfig` via `manager.pipeline.config.ocr.model_copy(update={...})`, then dispatches `engine_manager.ensure(config)` through the managed `TaskManager.spawn_background` lifecycle and returns immediately; shutdown cancels and gathers it.
 - Background warmup failures are only logged (`logger.warning`); the frontend polls `/ocr/status` to determine the final state.
+- For warmup, `paddle_use_doc_unwarping=true` is accepted only for PaddleOCR `vl/structure`; DeepSeek and `basic` fail with structured `400 OCR_OPTION_UNSUPPORTED`. Warmup has no task-mode field. Task creation additionally rejects code and PPT modes with the same structured error. Direct OCR-factory or Pipeline calls raise `ValueError` instead of silently ignoring the option.
 
 ## 4. Dependencies
 

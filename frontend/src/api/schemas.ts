@@ -231,6 +231,16 @@ export const OcrStatusResponseSchema = z.object({
    * vl_no_server_python / vl_server_python_missing。旧后端缺字段时回退为 ""。
    */
   degraded_reason: z.string().default(""),
+  /** 当前 Paddle pipeline；旧后端缺字段时按未知处理，不误禁用 UI。 */
+  paddle_pipeline: z
+    .union([z.enum(["basic", "vl", "structure"]), z.literal("")])
+    .default(""),
+  /** 服务端文档任务默认 pipeline；与上一笔任务的当前 worker 状态分离。 */
+  default_paddle_pipeline: z
+    .union([z.enum(["basic", "vl", "structure"]), z.literal("")])
+    .default(""),
+  /** 当前引擎的曲面书页 UVDoc 配置；旧后端缺字段时按默认关闭。 */
+  paddle_use_doc_unwarping: z.boolean().default(false),
 });
 export type OcrStatusResponse = z.infer<typeof OcrStatusResponseSchema>;
 
@@ -346,7 +356,7 @@ export type FilesIndexEntry = z.infer<typeof FilesIndexEntrySchema>;
 export const FilesIndexSchema = z.array(FilesIndexEntrySchema);
 export type FilesIndex = z.infer<typeof FilesIndexSchema>;
 
-/** 正文裁剪框（原图像素坐标，左上 x0,y0 右下 x1,y1） */
+/** 手动输入裁剪框（原图像素坐标，左上 x0,y0 右下 x1,y1） */
 export const CropBoxSchema = z.object({
   x0: z.number(),
   y0: z.number(),
@@ -371,7 +381,7 @@ export const CropQuadSchema = z.object({
 });
 export type CropQuad = z.infer<typeof CropQuadSchema>;
 
-/** 单张图裁剪框检测结果；box=null 表示无需裁剪（已裁剪 / 无侧栏 / 检测失败） */
+/** 单张图裁剪信息；box=null 表示当前没有建议框（仅列图 / 无需裁剪 / 检测失败）。 */
 export const CropDetectItemSchema = z.object({
   name: z.string(),
   width: z.number(),

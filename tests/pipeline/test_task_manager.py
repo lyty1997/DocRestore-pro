@@ -41,6 +41,7 @@ from docrestore.persistence.database import TaskDatabase, TaskRow
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
     LLMConfig,
+    OCRConfig,
     PowerPointRestoreConfig,
 )
 from docrestore.pipeline.task_manager import (
@@ -555,7 +556,12 @@ class TestRetryTask:
             status=TaskStatus.FAILED,
             image_dir="/orig/imgs",
             output_dir="/orig/out",
-            code=CodeRestoreConfig(enable=True, output_files_dir="src"),
+            code=CodeRestoreConfig(
+                enable=True,
+                output_files_dir="src",
+                secondary_column_ocr=True,
+                secondary_column_ocr_scale=3,
+            ),
         )
         mgr._tasks[failed.task_id] = failed
 
@@ -563,6 +569,49 @@ class TestRetryTask:
 
         assert isinstance(new, Task)
         assert new.code == failed.code
+        assert new.code is not None
+        assert new.code.secondary_column_ocr is True
+        assert new.code.secondary_column_ocr_scale == 3
+
+    @pytest.mark.asyncio
+    async def test_retry_preserves_ppt_rectify_choice(self) -> None:
+        """PPT 重试沿用显式关闭的矫正开关。"""
+        mgr = _make_manager()
+        failed = Task(
+            task_id="failed-ppt",
+            status=TaskStatus.FAILED,
+            image_dir="/orig/imgs",
+            output_dir="/orig/out",
+            ppt=PowerPointRestoreConfig(enable=True, rectify=False),
+        )
+        mgr._tasks[failed.task_id] = failed
+
+        new = await mgr.retry_task(failed.task_id)
+
+        assert isinstance(new, Task)
+        assert new.ppt == failed.ppt
+        assert new.ppt is not None
+        assert new.ppt.rectify is False
+
+    @pytest.mark.asyncio
+    async def test_retry_preserves_auto_crop_choice(self) -> None:
+        """失败任务重试沿用 OCR 快照中的自动裁剪关闭状态。"""
+        mgr = _make_manager()
+        failed = Task(
+            task_id="failed-auto-crop",
+            status=TaskStatus.FAILED,
+            image_dir="/orig/imgs",
+            output_dir="/orig/out",
+            ocr=OCRConfig(enable_content_crop=False),
+        )
+        mgr._tasks[failed.task_id] = failed
+
+        new = await mgr.retry_task(failed.task_id)
+
+        assert isinstance(new, Task)
+        assert new.ocr == failed.ocr
+        assert new.ocr is not None
+        assert new.ocr.enable_content_crop is False
 
     @pytest.mark.asyncio
     async def test_retry_infers_legacy_code_mode_from_output(
@@ -658,7 +707,12 @@ class TestResumeTask:
             status=TaskStatus.FAILED,
             image_dir="/orig/imgs",
             output_dir=str(tmp_path / "out"),
-            code=CodeRestoreConfig(enable=True, output_files_dir="src"),
+            code=CodeRestoreConfig(
+                enable=True,
+                output_files_dir="src",
+                secondary_column_ocr=True,
+                secondary_column_ocr_scale=3,
+            ),
         )
         mgr._tasks[failed.task_id] = failed
 
@@ -667,6 +721,32 @@ class TestResumeTask:
         assert isinstance(new, Task)
         assert new.output_dir == failed.output_dir
         assert new.code == failed.code
+        assert new.code is not None
+        assert new.code.secondary_column_ocr is True
+        assert new.code.secondary_column_ocr_scale == 3
+
+    @pytest.mark.asyncio
+    async def test_resume_preserves_auto_crop_choice(
+        self, tmp_path: Path,
+    ) -> None:
+        """继续任务复用输出目录时也不能把自动裁剪恢复成默认开启。"""
+        mgr = _make_manager()
+        failed = Task(
+            task_id="failed-auto-crop",
+            status=TaskStatus.FAILED,
+            image_dir="/orig/imgs",
+            output_dir=str(tmp_path / "out"),
+            ocr=OCRConfig(enable_content_crop=False),
+        )
+        mgr._tasks[failed.task_id] = failed
+
+        new = await mgr.resume_task(failed.task_id)
+
+        assert isinstance(new, Task)
+        assert new.output_dir == failed.output_dir
+        assert new.ocr == failed.ocr
+        assert new.ocr is not None
+        assert new.ocr.enable_content_crop is False
 
     @pytest.mark.asyncio
     async def test_resume_infers_legacy_code_mode_from_output(
@@ -701,7 +781,7 @@ class TestResumeTask:
             status=TaskStatus.FAILED,
             image_dir="/orig/imgs",
             output_dir=str(tmp_path / "out"),
-            ppt=PowerPointRestoreConfig(enable=True),
+            ppt=PowerPointRestoreConfig(enable=True, rectify=False),
         )
         mgr._tasks[failed.task_id] = failed
 
@@ -710,6 +790,8 @@ class TestResumeTask:
         assert isinstance(new, Task)
         assert new.output_dir == failed.output_dir
         assert new.ppt == failed.ppt
+        assert new.ppt is not None
+        assert new.ppt.rectify is False
 
 
 class TestListTasksInMemory:

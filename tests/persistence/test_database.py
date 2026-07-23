@@ -26,7 +26,12 @@ import pytest
 
 from docrestore.models import PipelineWarning
 from docrestore.persistence.database import TaskDatabase
-from docrestore.pipeline.config import LLMConfig
+from docrestore.pipeline.config import (
+    CodeRestoreConfig,
+    LLMConfig,
+    OCRConfig,
+    PowerPointRestoreConfig,
+)
 
 
 @pytest.fixture
@@ -42,6 +47,13 @@ async def db(tmp_path: Path) -> AsyncIterator[TaskDatabase]:
 async def test_insert_and_get_task(db: TaskDatabase) -> None:
     """插入任务后应能查询到（完整 Config 快照往返）。"""
     llm_snapshot = LLMConfig(model="gpt-4")
+    ocr_snapshot = OCRConfig(enable_content_crop=False)
+    code_snapshot = CodeRestoreConfig(
+        enable=True,
+        secondary_column_ocr=True,
+        secondary_column_ocr_scale=3,
+    )
+    ppt_snapshot = PowerPointRestoreConfig(enable=False, rectify=False)
 
     await db.insert_task(
         task_id="abc12345",
@@ -49,7 +61,9 @@ async def test_insert_and_get_task(db: TaskDatabase) -> None:
         image_dir="/test/images",
         output_dir="/test/output",
         llm=llm_snapshot,
-        ocr=None,
+        ocr=ocr_snapshot,
+        code=code_snapshot,
+        ppt=ppt_snapshot,
         created_at="2026-04-08T10:00:00",
     )
 
@@ -60,7 +74,12 @@ async def test_insert_and_get_task(db: TaskDatabase) -> None:
     assert row.image_dir == "/test/images"
     assert row.output_dir == "/test/output"
     assert row.llm == llm_snapshot
-    assert row.ocr is None
+    assert row.ocr == ocr_snapshot
+    assert row.ocr.enable_content_crop is False
+    assert row.code == code_snapshot
+    assert row.code.secondary_column_ocr is True
+    assert row.ppt == ppt_snapshot
+    assert row.ppt.rectify is False
     assert row.error is None
     assert row.created_at == "2026-04-08T10:00:00"
 

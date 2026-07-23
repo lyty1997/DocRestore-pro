@@ -1,4 +1,4 @@
-# 代码模式源图放大镜（悬停行 → 原图局部放大 + 底部缩略图定位）
+# 代码模式 OCR 输入图放大镜（悬停行 → 局部放大 + 底部缩略图定位）
 
 > 跟踪 issue：#93 ｜ 状态：已落地（含编辑态光标跟随增量，2026-06-26）
 > 关联：Epic E 光标↔原图 bbox 高亮（`docs/zh/cursor-bbox-highlight.md`，文档/PPT 形态）
@@ -8,7 +8,7 @@
 代码模式右侧源图（原始拍照）整张缩在窄栏里**根本看不清**。本设计给代码模式一个
 跟随鼠标的「源图放大镜」：
 
-- 悬停某代码行 → 在编辑栏顶部放大显示**该行±1 行**对应的原图局部；
+- 悬停某代码行 → 在编辑栏顶部放大显示**该行±1 行**对应的 OCR 输入图局部；
 - 整张源图退化为**界面最下方**的缩略图条，标记当前行所属那张。
 
 与文档/PPT 的「光标↔原图 bbox 高亮」（Epic E `.layout.json`）同属「正文位置 ↔ 原图坐标」
@@ -22,7 +22,7 @@
 | 触发 | **鼠标悬停代码行** | 只读虚拟化查看器无真光标；悬停最贴近「指着这行看它来自哪块原图」 |
 | 放大镜位置 | **嵌入 IDE 编辑栏顶部**（固定条，随编辑栏宽） | 用户拍板；与代码同列，视线不跳栏 |
 | 缩略图位置 | **整个界面最下方**，横跨全宽 | 用户拍板；替换原全尺寸右侧源图面板，源图只以缩略图存在 |
-| 坐标系 | 原图像素，不经处理图 | 代码模式无 content_crop / 无矫正，OCR 输入即原图（开工复核） |
+| 坐标系 | 实际 OCR 输入像素空间 | 默认是原图；任务级手动框生效时是 `.content_crop/*_crop`，前端随 `processed` 标志读取同一底图 |
 
 ## 3. 数据链与坐标对齐（已逐行核实）
 
@@ -39,9 +39,18 @@
 4. **页标识复用**：sidecar 的 `page` 用 `{page_stem}.col{column_index}`（与 files-index 的
    `source_pages` / `source_page_ranges` 同格式），前端现成
    `pageKeyBySourcePage: Map<sourcePage, CodeSourceImage>` 直接解析到源图文件名 + URL。
-5. **原图坐标**：代码模式不做 content_crop（文档模式专属）、不做透视矫正（PPT 专属），
-   故 bbox 落在原图像素系；前端加载原图读 `img.naturalWidth/naturalHeight` 即可，
-   **不需 processed-image 链路**（开工时复核「代码模式 OCR 输入＝原图」假设）。
+5. **OCR 输入坐标**：代码模式不做自动 `content_crop` 或 PPT 透视矫正；无手动框时 bbox 仍在原图像素系。
+   有任务级手动框时 bbox 在裁剪图像素系，代码 layout API 用 `processed=true` 指示前端通过
+   `/processed-image` 读取同一裁剪底图。代码栏二次 OCR 也必须从 `PageOCR.ocr_input_path` 裁栏并把 bbox
+   回映射到该输入空间，不能从恢复后的原始来源图裁像素。代码 basic 页同样逐页发布权威 geometry ref：
+   原图页记录 `source_kind=original`，手动裁剪页记录任务输出相对路径；混合页与续跑都不再按目录猜底图。
+   `/code-layout` 在返回 sidecar 前必须逐页重验该 ref：原图重新校验任务当前源图 hash/尺寸，输出图校验
+   路径边界、hash/尺寸，并要求 ref 坐标系为 `input`、每行 bbox 非退化且落在该解码尺寸内；缺失、
+   unavailable、损坏或越界时整体 404，禁止让前端回退原图后继续叠加失去底图依据的 bbox。
+6. **引擎能力边界**：代码模式不仅把 `paddle_pipeline` 设为 `basic`，还必须把 provider 锁定为
+   PaddleOCR；DeepSeek 即使携带 `paddle_pipeline="basic"` 仍不会产出代码布局所需的 `text_lines`。
+   前端切换过 OCR 模型或直接 API 请求都不能绕过此约束。“代码栏二次 OCR”复用同一 Paddle basic
+   引擎与缓存清单，不是另一种自动裁剪。
 
 ## 4. Sidecar 设计 `.code_layout.json`
 
@@ -56,7 +65,7 @@ dot 前缀＝内部文件，不进下载 zip / asset 白名单（与 `.layout.js
       "lines": [
         { "line_no": 12,                      // int，OCR 行号（== 前端 data-line）
           "page": "page0001.col0",            // str，{stem}.col{idx}
-          "bbox": [120, 880, 1640, 932] }     // 4×int 原图像素 (x0,y0,x1,y1)
+          "bbox": [120, 880, 1640, 932] }     // 4×int 实际 OCR 输入像素 (x0,y0,x1,y1)
       ]
     }
   ]
@@ -123,7 +132,8 @@ if layout is not None:
 
 ### 5.3 路由 `GET /api/v1/tasks/{task_id}/code-layout`
 
-镜像 `get_task_layout`，但**不涉及 processed**（代码模式原图坐标）：
+镜像 `get_task_layout`，并按逐页 geometry ref 决定底图：无手动框页使用原图，手动框页返回
+`processed=true` 并由 `/processed-image` 提供同一 OCR 输入图：
 
 - 入参：`task_id`（path）、`doc_dir`（可选，多文档相对子目录）；
   `..` / 绝对路径 / `is_relative_to(output_dir)` 越界 → 视作无数据 404。
@@ -198,7 +208,7 @@ export function computeMagnifierRegion(
 
 | 情形 | 行为 |
 |---|---|
-| 无 sidecar（老任务 / 非 VL / 无行 bbox） | `/code-layout` 404 → 不显示放大镜；缩略图条仍在（仅无放大） |
+| 无 sidecar（老任务 / 无行 bbox / 权威 ref 无效） | `/code-layout` 404 → 不显示放大镜；缩略图条仍在（仅无放大） |
 | 当前行无 bbox（推断行 / gap 空行） | 向两侧就近找有 bbox 的行；扫描窗口内仍无 → 不放大 |
 | line±1 跨页边界 | 只并当前行同页的相邻行 bbox；放大镜只显当前页 |
 | jsdom / 无布局测量 | `CropZoomViewport` 回退整图 100% 宽（已有行为），不崩 |
@@ -227,14 +237,15 @@ export function computeMagnifierRegion(
 - **F5** 截图视觉验证（强制）
 
 **验收门槛**：单测断言从输入派生（禁写死数据集标识符）；B3 三态端点证据；
-F5 截图证明「悬停某行→放大镜显示该行原图局部 + 底部缩略图标出当前图」，至少覆盖一条跨页边界行；
+F5 截图证明「悬停某行→放大镜显示该行 OCR 输入图局部 + 底部缩略图标出当前图」，至少覆盖一条跨页边界行；
 上下游未就绪用 fixture 构造 `SourceFile`（含 `CodeLine.bbox` + provenance）自测，留输入输出证据。
 
 ## 10. 不做（防 scope 蔓延）
 
-- 不重跑行级 OCR、不做服务端裁图（纯前端 CSS 放大）。
+- 放大镜展示阶段不额外重跑行级 OCR、不额外生成服务端裁图（纯前端 CSS 放大）；上游用户显式开启的
+  “代码栏二次 OCR”和手动裁剪仍按各自预处理链路执行。
 - 不动文档 / PPT 模式高亮链路。
-- 代码模式若将来引入几何预处理 → 再按 processed-image 机制扩展（本期假设原图坐标）。
+- 不增加代码模式自动几何预处理；任务级手动框沿用现有 geometry ref + `processed-image` 机制。
 
 ## 11. 编辑态光标跟随高亮（增量，2026-06-26）
 

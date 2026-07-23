@@ -22,10 +22,13 @@ import { SourcePicker } from "./SourcePicker";
 
 /** OCR 引擎状态 */
 type EngineStatus = "idle" | "warming" | "ready" | "error";
+type PaddlePipeline = "basic" | "vl" | "structure";
 
 interface OcrWarmupTarget {
   model: string;
   gpuId: string;
+  paddlePipeline: PaddlePipeline | "";
+  paddleUseDocUnwarping: boolean;
 }
 
 /** localStorage 持久化的 LLM 配置 */
@@ -107,11 +110,15 @@ export interface PIIConfig {
 /** AGE-8 IDE 代码模式配置 */
 export interface CodeRestoreConfig {
   enable: boolean;
+  /** 代码栏定位后的分栏增强与二次 OCR；默认关闭。 */
+  secondary_column_ocr?: boolean | undefined;
 }
 
 /** PPT 屏摄还原模式配置 */
 export interface PowerPointRestoreConfig {
   enable: boolean;
+  /** PPT 输入图的自动透视矫正；任务级显式传值。 */
+  rectify?: boolean | undefined;
 }
 
 /** 处理模式三选一 */
@@ -121,7 +128,11 @@ type ProcessingMode = "doc" | "code" | "ppt";
 export interface OCRConfig {
   model: string;
   gpu_id?: string | undefined;
-  paddle_pipeline?: "basic" | "vl" | undefined;
+  paddle_pipeline?: "basic" | "vl" | "structure" | undefined;
+  /** PaddleOCR 曲面书页 UVDoc 矫正；任务级显式传值，避免依赖服务端默认。 */
+  paddle_use_doc_unwarping?: boolean | undefined;
+  /** 文档模式 OCR 前正文自动裁剪；文档任务显式传值，代码/PPT 模式省略。 */
+  enable_content_crop?: boolean | undefined;
   /** 任务级排除的输入图（裁剪面板删除的图，相对 image_dir） */
   exclude_images?: readonly string[] | undefined;
 }
@@ -142,6 +153,23 @@ function isOcrEngineValue(value: string): value is OcrEngineValue {
 const GPU_AUTO_VALUE = "";
 
 const DEFAULT_OCR_MODEL = "paddle-ocr/ppocr-v4";
+
+const MODE_LOCKED_OCR = {
+  code: { model: DEFAULT_OCR_MODEL, pipeline: "basic" },
+  ppt: { model: DEFAULT_OCR_MODEL, pipeline: "vl" },
+} as const;
+type LockedModeOcr = (typeof MODE_LOCKED_OCR)[keyof typeof MODE_LOCKED_OCR];
+
+function getLockedModeOcr(mode: ProcessingMode): LockedModeOcr | undefined {
+  if (mode === "code") return MODE_LOCKED_OCR.code;
+  if (mode === "ppt") return MODE_LOCKED_OCR.ppt;
+  return undefined;
+}
+
+/** 是否为支持任务级 UVDoc 开关的 PaddleOCR 引擎。 */
+function isPaddleOcrModel(model: string): boolean {
+  return model.startsWith("paddle-ocr/");
+}
 
 /** 拼 "0 - RTX 4070 SUPER (12 GB)" 标签；缺信息时退化为 "GPU 0" */
 function formatGpuLabel(
@@ -196,6 +224,10 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
   /* OCR 引擎选择 + 预热状态 */
   const [ocrModel, setOcrModel] = useState<string>(DEFAULT_OCR_MODEL);
+  /** 曲面书页 UVDoc 矫正默认关；仅文档模式 + PaddleOCR 可开启。 */
+  const [paddleUseDocUnwarping, setPaddleUseDocUnwarping] = useState(false);
+  /** 服务端文档任务默认 pipeline；明确为 basic 时禁用 UVDoc 开关。 */
+  const [paddlePipeline, setPaddlePipeline] = useState<PaddlePipeline | "">("");
   /** "" = 自动（后端 pick_best_gpu）；其余为显式物理索引 */
   const [gpuId, setGpuId] = useState<string>(GPU_AUTO_VALUE);
   const [gpus, setGpus] = useState<readonly GpuInfo[]>([]);
@@ -208,6 +240,8 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   const selectedWarmupTargetRef = useRef<OcrWarmupTarget>({
     model: DEFAULT_OCR_MODEL,
     gpuId: GPU_AUTO_VALUE,
+    paddlePipeline: "",
+    paddleUseDocUnwarping: false,
   });
 
   const stopWarmupPolling = useCallback((): void => {
@@ -223,7 +257,10 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
   const isCurrentWarmupTarget = useCallback((target: OcrWarmupTarget): boolean => {
     const current = selectedWarmupTargetRef.current;
-    return current.model === target.model && current.gpuId === target.gpuId;
+    return current.model === target.model &&
+      current.gpuId === target.gpuId &&
+      current.paddlePipeline === target.paddlePipeline &&
+      current.paddleUseDocUnwarping === target.paddleUseDocUnwarping;
   }, []);
 
   /* 挂载时拉取 GPU 列表；后端未就绪时退避重试，就绪后自动恢复，无需重启前端。
@@ -241,13 +278,30 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
   /* 处理模式三选一：doc（默认）/ code（IDE 代码）/ ppt（屏摄幻灯片） */
   const [mode, setMode] = useState<ProcessingMode>("doc");
-  const [cropEnabled, setCropEnabled] = useState(false);
+  /** 文档 OCR 前正文自动裁剪默认开启；已裁剪好的输入可显式关闭。 */
+  const [docContentCropEnabled, setDocContentCropEnabled] = useState(true);
+  /** PPT 输入图自动透视矫正默认开启，与文档正文裁剪互不影响。 */
+  const [pptRectifyEnabled, setPptRectifyEnabled] = useState(true);
+  /** 代码分栏增强 + 二次 OCR 默认关闭，归入代码识别高级设置。 */
+  const [secondaryColumnOcrEnabled, setSecondaryColumnOcrEnabled] =
+    useState(false);
+  const [showCodeAdvanced, setShowCodeAdvanced] = useState(false);
+  const [manualCropEnabled, setManualCropEnabled] = useState(false);
   const [cropBoxes, setCropBoxes] = useState<Record<string, CropBox>>({});
   /* 裁剪面板中删除（任务级排除）的图，相对 image_dir */
   const [cropExcluded, setCropExcluded] = useState<readonly string[]>([]);
-  /* 手动裁剪面板：文档（叠在自动裁剪上）+ 代码（纯手动，§14.1）模式可用；
-     PPT 走自动矫正+裁剪、不开手动面板。 */
-  const cropAllowed = mode === "doc" || mode === "code";
+  const lockedModeOcr = getLockedModeOcr(mode);
+  /* 文档保留用户选择；代码/PPT 显示、预热、状态匹配、提交统一使用强制链路。 */
+  const effectiveOcrModel = lockedModeOcr?.model ?? ocrModel;
+  const effectivePaddlePipeline =
+    lockedModeOcr?.pipeline ?? paddlePipeline;
+  const paddleSelected = isPaddleOcrModel(effectiveOcrModel);
+  const docUnwarpingUnsupported = paddlePipeline === "basic";
+  const effectivePaddleUseDocUnwarping =
+    mode === "doc" &&
+    paddleSelected &&
+    !docUnwarpingUnsupported &&
+    paddleUseDocUnwarping;
   /* 统一 LLM 精修开关：对所有模式生效（文档分段 / 代码 / PPT 按页）。
      默认开，保持文档/代码模式既有行为；关闭时所有模式只输出 OCR 清洗结果。 */
   const [refineEnabled, setRefineEnabled] = useState(true);
@@ -404,8 +458,27 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   }, [startNerSetupPolling, t]);
 
   useEffect(() => {
-    selectedWarmupTargetRef.current = { model: ocrModel, gpuId };
-  }, [ocrModel, gpuId]);
+    selectedWarmupTargetRef.current = {
+      model: effectiveOcrModel,
+      gpuId,
+      // 后端状态轮询会刷新文档默认 pipeline；那不是用户改目标，不能把正在
+      // 等待的 structure/vl 目标中途改写后误停轮询。
+      paddlePipeline: selectedWarmupTargetRef.current.paddlePipeline,
+      paddleUseDocUnwarping: effectivePaddleUseDocUnwarping,
+    };
+  }, [effectiveOcrModel, effectivePaddleUseDocUnwarping, gpuId]);
+
+  /* basic 不提供 UVDoc；状态从后端明确后立即清掉不可执行的旧勾选。 */
+  useEffect(() => {
+    if (!docUnwarpingUnsupported || !paddleUseDocUnwarping) return;
+    stopWarmupPolling();
+    setPaddleUseDocUnwarping(false);
+    setEngineStatus("idle");
+  }, [
+    docUnwarpingUnsupported,
+    paddleUseDocUnwarping,
+    stopWarmupPolling,
+  ]);
 
   /* 挂载时查询默认引擎预热状态；后端未就绪时退避重试，就绪后自动恢复。
      仅挂载时查询，闭包捕获初始 ocrModel/gpuId（默认引擎），符合原意。 */
@@ -415,9 +488,17 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
         const s = await getOcrStatus();
         if (isCancelled()) return;
         setDegradedReason(s.degraded_reason);  // #96：透出 VL 退本地等降级
+        setPaddlePipeline(s.default_paddle_pipeline);
         /* gpuId=""（自动）时，只要模型匹配就认为是已就绪 */
         const gpuMatches = gpuId === GPU_AUTO_VALUE || s.current_gpu === gpuId;
-        if (s.current_model === ocrModel && gpuMatches) {
+        const statusPipeline =
+          lockedModeOcr?.pipeline ?? s.default_paddle_pipeline;
+        if (
+          s.current_model === effectiveOcrModel &&
+          gpuMatches &&
+          (statusPipeline === "" || s.paddle_pipeline === statusPipeline) &&
+          !s.paddle_use_doc_unwarping
+        ) {
           setEngineStatus(
             s.is_ready ? "ready" : (s.is_switching ? "warming" : "idle"),
           );
@@ -455,9 +536,20 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
   /** 轮询引擎状态直到就绪或超时 */
   const pollEngineReady = useCallback(
-    (targetModel: string, targetGpu: string, retryWhenIdle: boolean): void => {
+    (
+      targetModel: string,
+      targetGpu: string,
+      targetPaddlePipeline: PaddlePipeline | "",
+      targetPaddleUseDocUnwarping: boolean,
+      retryWhenIdle: boolean,
+    ): void => {
       stopWarmupPolling();
-      const target: OcrWarmupTarget = { model: targetModel, gpuId: targetGpu };
+      const target: OcrWarmupTarget = {
+        model: targetModel,
+        gpuId: targetGpu,
+        paddlePipeline: targetPaddlePipeline,
+        paddleUseDocUnwarping: targetPaddleUseDocUnwarping,
+      };
       let retryingWarmup = false;
       let shouldRetryWarmup = retryWhenIdle;
       const id = setInterval(() => {
@@ -469,11 +561,15 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
           try {
             const s = await getOcrStatus();
             setDegradedReason(s.degraded_reason);  // #96
+            setPaddlePipeline(s.default_paddle_pipeline);
             const gpuMatches =
               targetGpu === GPU_AUTO_VALUE || s.current_gpu === targetGpu;
             if (
               s.current_model === targetModel &&
               gpuMatches &&
+              (targetPaddlePipeline === "" ||
+                s.paddle_pipeline === targetPaddlePipeline) &&
+              s.paddle_use_doc_unwarping === targetPaddleUseDocUnwarping &&
               s.is_ready
             ) {
               setEngineStatus("ready");
@@ -483,7 +579,12 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
             if (shouldRetryWarmup && !s.is_switching && !retryingWarmup) {
               retryingWarmup = true;
               try {
-                const resp = await warmupOcrEngine(targetModel, targetGpu);
+                const resp = await warmupOcrEngine(
+                  targetModel,
+                  targetGpu,
+                  targetPaddleUseDocUnwarping,
+                  targetPaddlePipeline,
+                );
                 shouldRetryWarmup = resp.status === "switching";
               } finally {
                 retryingWarmup = false;
@@ -510,42 +611,108 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
   /** 预加载引擎：调 warmup API 并启动轮询 */
   const handleWarmup = useCallback((): void => {
-    const target: OcrWarmupTarget = { model: ocrModel, gpuId };
+    const target: OcrWarmupTarget = {
+      model: effectiveOcrModel,
+      gpuId,
+      paddlePipeline: effectivePaddlePipeline,
+      paddleUseDocUnwarping: effectivePaddleUseDocUnwarping,
+    };
     selectedWarmupTargetRef.current = target;
     setEngineStatus("warming");
     void (async (): Promise<void> => {
       try {
-        const resp = await warmupOcrEngine(ocrModel, gpuId);
+        const resp = await warmupOcrEngine(
+          effectiveOcrModel,
+          gpuId,
+          effectivePaddleUseDocUnwarping,
+          effectivePaddlePipeline,
+        );
         if (!isCurrentWarmupTarget(target)) return;
         if (resp.status === "ready") {
           setEngineStatus("ready");
           return;
         }
         /* accepted 或 switching → 开始轮询 */
-        pollEngineReady(ocrModel, gpuId, resp.status === "switching");
+        pollEngineReady(
+          effectiveOcrModel,
+          gpuId,
+          effectivePaddlePipeline,
+          effectivePaddleUseDocUnwarping,
+          resp.status === "switching",
+        );
       } catch {
         if (isCurrentWarmupTarget(target)) setEngineStatus("error");
       }
     })().catch((): void => {
       /* 异常已在预加载流程内处理；这里兜底满足 Promise 消费约束。 */
     });
-  }, [ocrModel, gpuId, isCurrentWarmupTarget, pollEngineReady]);
+  }, [
+    effectivePaddleUseDocUnwarping,
+    effectiveOcrModel,
+    effectivePaddlePipeline,
+    gpuId,
+    isCurrentWarmupTarget,
+    pollEngineReady,
+  ]);
 
   const handleOcrModelChange = (value: string): void => {
+    if (mode !== "doc") return;
     stopWarmupPolling();
-    selectedWarmupTargetRef.current = { model: value, gpuId };
+    const nextUseDocUnwarping =
+      isPaddleOcrModel(value) &&
+      !docUnwarpingUnsupported &&
+      paddleUseDocUnwarping;
+    selectedWarmupTargetRef.current = {
+      model: value,
+      gpuId,
+      paddlePipeline,
+      paddleUseDocUnwarping: nextUseDocUnwarping,
+    };
+    if (!isPaddleOcrModel(value)) setPaddleUseDocUnwarping(false);
     setOcrModel(value);
     setEngineStatus("idle");
   };
 
   const handleGpuIdChange = (value: string): void => {
     stopWarmupPolling();
-    selectedWarmupTargetRef.current = { model: ocrModel, gpuId: value };
+    selectedWarmupTargetRef.current = {
+      model: effectiveOcrModel,
+      gpuId: value,
+      paddlePipeline: effectivePaddlePipeline,
+      paddleUseDocUnwarping: effectivePaddleUseDocUnwarping,
+    };
     setGpuId(value);
     setEngineStatus("idle");
   };
 
+  const handleModeChange = (nextMode: ProcessingMode): void => {
+    stopWarmupPolling();
+    if (nextMode !== "doc") setPaddleUseDocUnwarping(false);
+    const nextLockedOcr = getLockedModeOcr(nextMode);
+    selectedWarmupTargetRef.current = {
+      model: nextLockedOcr?.model ?? ocrModel,
+      gpuId,
+      paddlePipeline: nextLockedOcr?.pipeline ?? paddlePipeline,
+      paddleUseDocUnwarping:
+        nextMode === "doc" ? effectivePaddleUseDocUnwarping : false,
+    };
+    /* 手动框属于当前模式的输入预处理，切换模式时必须清空，避免跨模式串框。 */
+    setManualCropEnabled(false);
+    setCropBoxes({});
+    setCropExcluded([]);
+    setMode(nextMode);
+    setEngineStatus("idle");
+  };
+
   const handleSourceComplete = useCallback((dir: string): void => {
+    /* 新来源代表新批次：清旧框，并恢复各模式输入预处理/增强项的安全默认。 */
+    setManualCropEnabled(false);
+    setCropBoxes({});
+    setCropExcluded([]);
+    setDocContentCropEnabled(true);
+    setPptRectifyEnabled(true);
+    setSecondaryColumnOcrEnabled(false);
+    setShowCodeAdvanced(false);
     setImageDir(dir);
   }, []);
 
@@ -588,30 +755,42 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
           }
         : undefined;
 
-    /* OCR 引擎配置：模型 / GPU 有显式值，或裁剪面板有排除图才传；
-       gpuId="" 表示自动（不覆盖） */
-    const codeNeedsPaddleBasic =
-      mode === "code" && ocrModel.startsWith("paddle-ocr/");
+    /* OCR 任务始终显式传 UVDoc true/false，避免 UI 关闭态依赖服务端默认；
+       DeepSeek 固定传 false，防止配置合并继承服务端的 Paddle true 后被拒绝。
+       gpuId="" 表示自动（不覆盖）。 */
     const excludeActive =
-      cropAllowed && cropEnabled && cropExcluded.length > 0;
+      manualCropEnabled && cropExcluded.length > 0;
     const hasOcrOverride =
-      ocrModel !== DEFAULT_OCR_MODEL ||
+      effectiveOcrModel !== DEFAULT_OCR_MODEL ||
       gpuId !== GPU_AUTO_VALUE ||
-      codeNeedsPaddleBasic ||
-      excludeActive;
+      lockedModeOcr !== undefined ||
+      excludeActive ||
+      mode === "doc" ||
+      paddleSelected;
     const ocr: OCRConfig | undefined = hasOcrOverride
       ? {
-          model: ocrModel,
+          model: effectiveOcrModel,
           gpu_id: gpuId === GPU_AUTO_VALUE ? undefined : gpuId,
-          paddle_pipeline: codeNeedsPaddleBasic ? "basic" : undefined,
+          paddle_pipeline: lockedModeOcr?.pipeline,
+          paddle_use_doc_unwarping: effectivePaddleUseDocUnwarping,
+          ...(mode === "doc"
+            ? { enable_content_crop: docContentCropEnabled }
+            : {}),
           exclude_images: excludeActive ? cropExcluded : undefined,
         }
       : undefined;
 
     const code: CodeRestoreConfig | undefined =
-      mode === "code" ? { enable: true } : undefined;
+      mode === "code"
+        ? {
+            enable: true,
+            secondary_column_ocr: secondaryColumnOcrEnabled,
+          }
+        : undefined;
     const ppt: PowerPointRestoreConfig | undefined =
-      mode === "ppt" ? { enable: true } : undefined;
+      mode === "ppt"
+        ? { enable: true, rectify: pptRectifyEnabled }
+        : undefined;
 
     onSubmit(
       trimmed,
@@ -621,7 +800,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
       ocr,
       code,
       ppt,
-      cropAllowed && cropEnabled ? cropBoxes : undefined,
+      manualCropEnabled ? cropBoxes : undefined,
     );
   };
 
@@ -630,6 +809,24 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   const nerBlocksSubmit =
     piiEnabled && nerStatus !== undefined && !nerStatus.available;
   const canSubmit = !disabled && imageDir.trim() !== "" && !nerBlocksSubmit;
+  let cropSectionTitle = t("crop.manualSectionTitle");
+  if (mode === "doc") {
+    cropSectionTitle = t("crop.title");
+  } else if (mode === "ppt") {
+    cropSectionTitle = t("pptPreprocess.title");
+  }
+  let lockedOcrName: string | undefined;
+  let ocrEngineHint =
+    isOcrEngineValue(effectiveOcrModel)
+      ? t(OCR_ENGINE_KEYS[effectiveOcrModel].desc)
+      : "";
+  if (mode === "code") {
+    lockedOcrName = t("taskForm.codeOcrLockedName");
+    ocrEngineHint = t("taskForm.codeOcrLockedHint");
+  } else if (mode === "ppt") {
+    lockedOcrName = t("taskForm.pptOcrLockedName");
+    ocrEngineHint = t("taskForm.pptOcrLockedHint");
+  }
 
   return (
     <div className="task-form">
@@ -653,7 +850,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
               name="processing-mode"
               checked={mode === "doc"}
               onChange={() => {
-                setMode("doc");
+                handleModeChange("doc");
               }}
               disabled={disabled}
             />
@@ -673,7 +870,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
               name="processing-mode"
               checked={mode === "code"}
               onChange={() => {
-                setMode("code");
+                handleModeChange("code");
               }}
               disabled={disabled}
             />
@@ -693,7 +890,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
               name="processing-mode"
               checked={mode === "ppt"}
               onChange={() => {
-                setMode("ppt");
+                handleModeChange("ppt");
               }}
               disabled={disabled}
             />
@@ -709,32 +906,212 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
         {mode === "ppt" && (
           <p className="pii-desc">{t("taskForm.pptModeDesc")}</p>
         )}
+        {mode === "code" && (
+          <div className="code-advanced-section">
+            <button
+              type="button"
+              className="llm-toggle-btn"
+              aria-expanded={showCodeAdvanced}
+              onClick={() => {
+                setShowCodeAdvanced((value) => !value);
+              }}
+              disabled={disabled}
+            >
+              {showCodeAdvanced
+                ? t("taskForm.codeAdvancedExpanded")
+                : t("taskForm.codeAdvancedCollapsed")}
+            </button>
+            {showCodeAdvanced && (
+              <div className="crop-option-row">
+                <div className="crop-option-copy">
+                  <span
+                    id="secondary-column-ocr-title"
+                    className="crop-option-title"
+                  >
+                    {t("taskForm.secondaryColumnOcrTitle")}
+                  </span>
+                  <p id="secondary-column-ocr-desc" className="pii-desc">
+                    {t("taskForm.secondaryColumnOcrDesc")}
+                  </p>
+                </div>
+                <label
+                  className="toggle-switch"
+                  htmlFor="secondary-column-ocr-toggle"
+                >
+                  <input
+                    id="secondary-column-ocr-toggle"
+                    type="checkbox"
+                    checked={secondaryColumnOcrEnabled}
+                    aria-labelledby="secondary-column-ocr-title"
+                    aria-describedby="secondary-column-ocr-desc"
+                    onChange={(event) => {
+                      setSecondaryColumnOcrEnabled(event.target.checked);
+                    }}
+                    disabled={disabled}
+                  />
+                  <span className="toggle-slider" />
+                  <span className="toggle-label">
+                    {secondaryColumnOcrEnabled
+                      ? t("common.enabled")
+                      : t("common.disabled")}
+                  </span>
+                </label>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 统一来源选择：本地上传 / 服务器浏览 */}
       <div className="form-group">
-        <label>{t("taskForm.sourceLabel")}</label>
+        <div className="source-heading-row">
+          <span className="source-heading-label">
+            {t("taskForm.sourceLabel")}
+          </span>
+          {mode === "doc" && paddleSelected && (
+            <div className="source-unwarping-option">
+              <div className="source-unwarping-title-row">
+                <span
+                  id="paddle-doc-unwarping-title"
+                  className="source-unwarping-title"
+                >
+                  {t("taskForm.docUnwarpingTitle")}
+                </span>
+                <label
+                  className="toggle-switch"
+                  htmlFor="paddle-doc-unwarping-toggle"
+                >
+                  <input
+                    id="paddle-doc-unwarping-toggle"
+                    type="checkbox"
+                    checked={paddleUseDocUnwarping}
+                    aria-labelledby="paddle-doc-unwarping-title"
+                    aria-describedby="paddle-doc-unwarping-desc"
+                    onChange={(event) => {
+                      stopWarmupPolling();
+                      setPaddleUseDocUnwarping(event.target.checked);
+                      setEngineStatus("idle");
+                    }}
+                    disabled={disabled || docUnwarpingUnsupported}
+                  />
+                  <span className="toggle-slider" />
+                  <span className="toggle-label">
+                    {paddleUseDocUnwarping
+                      ? t("common.enabled")
+                      : t("common.disabled")}
+                  </span>
+                </label>
+              </div>
+              <p
+                id="paddle-doc-unwarping-desc"
+                className={
+                  docUnwarpingUnsupported
+                    ? "source-unwarping-desc source-unwarping-desc--unsupported"
+                    : "source-unwarping-desc"
+                }
+                role={docUnwarpingUnsupported ? "status" : undefined}
+              >
+                {docUnwarpingUnsupported
+                  ? t("taskForm.docUnwarpingUnsupported")
+                  : t("taskForm.docUnwarpingDesc")}
+              </p>
+            </div>
+          )}
+        </div>
         <SourcePicker
           onComplete={handleSourceComplete}
           disabled={disabled}
         />
       </div>
 
-      {/* 手动裁剪：开关 + 拖拽微调面板（文档 / 代码模式 + 已选源时显示，§14.1）。
-          文档模式叠在自动裁剪上微调；代码模式纯手动（自动裁剪不适配 IDE，已跳过）。
-          与 LLM 精修 / 脱敏同款 section + toggle-switch，保证入口显眼一致。 */}
-      {cropAllowed && imageDir.trim() !== "" && (
+      {/* 输入预处理：文档自动正文裁剪、PPT 自动透视矫正各自独立；
+          三种模式都可手动框选，显式手动框始终由后端优先执行。 */}
+      {imageDir.trim() !== "" && (
         <div className="form-group pii-section">
           <div className="pii-header">
-            <span className="pii-title">{t("crop.title")}</span>
-            <label className="toggle-switch" htmlFor="crop-toggle">
+            <span className="pii-title">{cropSectionTitle}</span>
+          </div>
+          {mode === "doc" && (
+            <div className="crop-option-row">
+              <div className="crop-option-copy">
+                <span id="auto-crop-title" className="crop-option-title">
+                  {t("crop.autoTitle")}
+                </span>
+                <p id="auto-crop-desc" className="pii-desc">
+                  {t("crop.autoDesc")}
+                </p>
+              </div>
+              <label className="toggle-switch" htmlFor="auto-crop-toggle">
+                <input
+                  id="auto-crop-toggle"
+                  type="checkbox"
+                  checked={docContentCropEnabled}
+                  aria-labelledby="auto-crop-title"
+                  aria-describedby="auto-crop-desc"
+                  onChange={(event) => {
+                    setDocContentCropEnabled(event.target.checked);
+                  }}
+                  disabled={disabled}
+                />
+                <span className="toggle-slider" />
+                <span className="toggle-label">
+                  {docContentCropEnabled
+                    ? t("common.enabled")
+                    : t("common.disabled")}
+                </span>
+              </label>
+            </div>
+          )}
+          {mode === "ppt" && (
+            <div className="crop-option-row">
+              <div className="crop-option-copy">
+                <span id="ppt-rectify-title" className="crop-option-title">
+                  {t("pptPreprocess.rectifyTitle")}
+                </span>
+                <p id="ppt-rectify-desc" className="pii-desc">
+                  {t("pptPreprocess.rectifyDesc")}
+                </p>
+              </div>
+              <label className="toggle-switch" htmlFor="ppt-rectify-toggle">
+                <input
+                  id="ppt-rectify-toggle"
+                  type="checkbox"
+                  checked={pptRectifyEnabled}
+                  aria-labelledby="ppt-rectify-title"
+                  aria-describedby="ppt-rectify-desc"
+                  onChange={(event) => {
+                    setPptRectifyEnabled(event.target.checked);
+                  }}
+                  disabled={disabled}
+                />
+                <span className="toggle-slider" />
+                <span className="toggle-label">
+                  {pptRectifyEnabled
+                    ? t("common.enabled")
+                    : t("common.disabled")}
+                </span>
+              </label>
+            </div>
+          )}
+          <div className="crop-option-row">
+            <div className="crop-option-copy">
+              <span id="manual-crop-title" className="crop-option-title">
+                {t("crop.manualTitle")}
+              </span>
+              <p id="manual-crop-desc" className="pii-desc">
+                {t("crop.manualDesc")}
+              </p>
+            </div>
+            <label className="toggle-switch" htmlFor="manual-crop-toggle">
               <input
-                id="crop-toggle"
+                id="manual-crop-toggle"
                 type="checkbox"
-                checked={cropEnabled}
+                checked={manualCropEnabled}
+                aria-labelledby="manual-crop-title"
+                aria-describedby="manual-crop-desc"
                 onChange={(event) => {
                   const on = event.target.checked;
-                  setCropEnabled(on);
+                  setManualCropEnabled(on);
                   if (!on) {
                     setCropBoxes({});
                     setCropExcluded([]);
@@ -744,14 +1121,19 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
               />
               <span className="toggle-slider" />
               <span className="toggle-label">
-                {cropEnabled ? t("common.enabled") : t("common.disabled")}
+                {manualCropEnabled
+                  ? t("common.enabled")
+                  : t("common.disabled")}
               </span>
             </label>
           </div>
-          <p className="pii-desc">{t("crop.desc")}</p>
+          {mode === "doc" && (
+            <p className="pii-risk-note">{t("crop.recommendation")}</p>
+          )}
           <CropPanel
             imageDir={imageDir}
-            enabled={cropEnabled}
+            enabled={manualCropEnabled}
+            seedSuggestedBoxes={mode === "doc"}
             onBoxesChange={setCropBoxes}
             onExcludeChange={setCropExcluded}
           />
@@ -793,17 +1175,24 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
             <select
               id="ocr-engine"
               className="ocr-engine-select"
-              value={ocrModel}
+              value={effectiveOcrModel}
+              aria-describedby="ocr-engine-hint"
               onChange={(e) => {
                 handleOcrModelChange(e.target.value);
               }}
-              disabled={disabled}
+              disabled={disabled || lockedModeOcr !== undefined}
             >
-              {OCR_ENGINE_VALUES.map((value) => (
-                <option key={value} value={value}>
-                  {t(OCR_ENGINE_KEYS[value].label)}
+              {lockedOcrName === undefined ? (
+                OCR_ENGINE_VALUES.map((value) => (
+                  <option key={value} value={value}>
+                    {t(OCR_ENGINE_KEYS[value].label)}
+                  </option>
+                ))
+              ) : (
+                <option value={effectiveOcrModel}>
+                  {lockedOcrName}
                 </option>
-              ))}
+              )}
             </select>
           </div>
           <div className="ocr-gpu-field">
@@ -852,10 +1241,10 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
             </span>
           </div>
         </div>
-        <p className="ocr-engine-hint">
-          {isOcrEngineValue(ocrModel) ? t(OCR_ENGINE_KEYS[ocrModel].desc) : ""}
+        <p id="ocr-engine-hint" className="ocr-engine-hint">
+          {ocrEngineHint}
         </p>
-        {degradedReason !== "" && (
+        {degradedReason !== "" && effectivePaddlePipeline === "vl" && (
           <p className="ocr-engine-degraded" role="alert">
             ⚠ {t("taskForm.engineDegraded")}
           </p>

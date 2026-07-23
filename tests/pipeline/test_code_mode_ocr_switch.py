@@ -9,9 +9,12 @@
 
 from __future__ import annotations
 
+import pytest
+
 from docrestore.pipeline.config import OCRConfig
 from docrestore.pipeline.pipeline import (
     _ocr_config_for_code_mode,
+    _ocr_config_for_mode,
     _ocr_config_for_ppt_mode,
 )
 
@@ -29,6 +32,17 @@ def test_request_vl_ocr_forced_to_basic() -> None:
         OCRConfig(paddle_pipeline="vl"), OCRConfig(paddle_pipeline="vl"),
     )
     assert eff is not None
+    assert eff.paddle_pipeline == "basic"
+
+
+def test_request_deepseek_code_forces_default_paddle_provider() -> None:
+    """代码模式不能只改 pipeline 后继续创建无 text_lines 的 DeepSeek。"""
+    eff = _ocr_config_for_code_mode(
+        OCRConfig(model="deepseek/ocr-2", paddle_pipeline="vl"),
+        OCRConfig(model="paddle-ocr/custom", paddle_pipeline="vl"),
+    )
+    assert eff is not None
+    assert eff.model == "paddle-ocr/custom"
     assert eff.paddle_pipeline == "basic"
 
 
@@ -56,9 +70,41 @@ def test_request_basic_ocr_forced_to_vl() -> None:
     assert eff.paddle_pipeline == "vl"
 
 
+def test_request_deepseek_ppt_forces_default_paddle_provider() -> None:
+    """PPT 模式必须真正创建 Paddle-VL，而非仅改 DeepSeek 配置里的枚举。"""
+    eff = _ocr_config_for_ppt_mode(
+        OCRConfig(model="deepseek/ocr-2", paddle_pipeline="basic"),
+        OCRConfig(model="deepseek/other", paddle_pipeline="basic"),
+    )
+    assert eff is not None
+    assert eff.model == "paddle-ocr/ppocr-v4"
+    assert eff.paddle_pipeline == "vl"
+
+
 def test_ppt_already_vl_passes_through_unchanged() -> None:
     """已是 vl 时原样返回同一对象（共用 helper 的穿透分支）。"""
     vl = OCRConfig(paddle_pipeline="vl")
     assert (
         _ocr_config_for_ppt_mode(vl, OCRConfig(paddle_pipeline="basic")) is vl
     )
+
+
+@pytest.mark.parametrize(
+    ("code_enabled", "ppt_enabled", "mode_name"),
+    [(True, False, "代码"), (False, True, "PPT")],
+)
+def test_non_document_mode_rejects_doc_unwarping(
+    code_enabled: bool,
+    ppt_enabled: bool,
+    mode_name: str,
+) -> None:
+    """绕过 HTTP 直接跑 Pipeline 时，代码/PPT 也不得静默接受 UVDoc。"""
+    config = OCRConfig(paddle_use_doc_unwarping=True)
+
+    with pytest.raises(ValueError, match=rf"{mode_name}模式不支持"):
+        _ocr_config_for_mode(
+            code_enabled=code_enabled,
+            ppt_enabled=ppt_enabled,
+            ocr=config,
+            default_ocr=OCRConfig(),
+        )

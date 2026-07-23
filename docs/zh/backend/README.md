@@ -59,6 +59,7 @@ backend/docrestore/
 ├── persistence/
 │   └── database.py        # TaskDatabase（SQLite 任务持久化）
 ├── output/
+│   ├── geometry_reference.py # bbox 底图权威引用（原图零复制 / 派生图单份）
 │   ├── renderer.py        # Markdown 渲染输出
 │   └── code_renderer.py   # 代码模式 files/ 与 files-index.json 输出
 ├── utils/

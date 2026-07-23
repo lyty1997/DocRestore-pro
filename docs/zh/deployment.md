@@ -213,8 +213,8 @@ bash scripts/start.sh frontend  # 前端页面：http://localhost:5173
 | `PPOCR_GPU_ID` | 空（自动） | PaddleOCR server 使用的 GPU；留空时由 `gpu_detect.pick_best_gpu` 自动推荐 |
 | `PPOCR_PORT` | `8119` | PaddleOCR server 端口 |
 | `PPOCR_MODEL` | `PaddleOCR-VL-1.6-0.9B` | PaddleOCR 模型名 |
-| `DOCRESTORE_OCR_ACCELERATION_PROFILE` | `auto` | OCR 硬件自适应 profile：`auto`/`manual`/`gpu_server`/`gpu_balanced`/`gpu_low`/`cpu` |
-| `DOCRESTORE_OCR_CPU_THREADS` | `0` | CPU profile 下 PaddleOCR basic 线程数；`0` 表示按逻辑核数自动（默认最多 16），可显式设更高 |
+| `DOCRESTORE_OCR_ACCELERATION_PROFILE` | `auto` | OCR profile：`auto`/`manual`/`gpu_server`/`gpu_balanced`/`gpu_low`/`cpu`/`cpu_structure` |
+| `DOCRESTORE_OCR_CPU_THREADS` | `0` | `cpu`/`cpu_structure` 线程数；`0` 表示按逻辑核数自动（默认最多 16） |
 
 ### 3.2 PaddleOCR 安装变量
 
@@ -383,11 +383,19 @@ DOCRESTORE_OCR_ACCELERATION_PROFILE=manual bash scripts/start.sh backend
 # 普通无 GPU PC：强制 CPU/basic fallback
 DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu DOCRESTORE_OCR_CPU_THREADS=8 bash scripts/start.sh backend
 
+# 纯 CPU 文档质量档：保留 structure 版面/插图，建议系统内存 ≥16GB
+DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu_structure DOCRESTORE_OCR_CPU_THREADS=16 bash scripts/start.sh backend
+
 # GPU 服务器：强制高吞吐 profile
 DOCRESTORE_OCR_ACCELERATION_PROFILE=gpu_server bash scripts/start.sh backend
 ```
 
-注意：`gpu_low` / `cpu` 会牺牲 PaddleOCR-VL 的版面结构、公式/图表裁图和 markdown 结构能力，只适合作为“能跑”的 fallback。PPT 模式仍需要 VL 能力；低硬件下应优先使用文档/代码基础能力。
+注意：`gpu_low` / `cpu` 会牺牲 PaddleOCR-VL 的版面结构、公式/图表裁图和 markdown 结构能力，只适合作为“能跑”的 fallback。CPU-only 环境不能运行项目当前基于 vLLM/CUDA 的 PaddleOCR-VL server；拍摄质量不佳、卷曲或需要版面/插图时使用 `cpu_structure`，它以 PP-StructureV3 替代 VL，仍不等价于 VL 的公式/复杂表格能力。当前单 worker 代表页峰值约 6.4GB，按 16GB 系统内存留余量部署。
+
+UVDoc 曲面书页矫正由前端任务开关或请求字段 `ocr.paddle_use_doc_unwarping` 显式控制，默认
+`false`。屏幕拍摄、平整纸页、扫描件和 PDF 渲染页保持关闭；明显卷曲纸页先手动裁到单页正文，
+再视识别结果考虑开启，若首字/页末缺失则关闭重试。`basic` 不支持该开关，因此纯 CPU 需要
+`cpu_structure`。切换该值会重建 OCR worker，并使旧的 geometry cache 失效。
 
 ### 4.2 PaddleOCR 配置
 

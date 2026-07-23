@@ -80,7 +80,9 @@ class OCRConfigRequest(BaseModel):
     model: str | None = None               # 如 "paddle-ocr/ppocr-v4" / "deepseek/ocr-2"
     gpu_id: str | None = None              # CUDA_VISIBLE_DEVICES
     exclude_images: list[str] | None = None  # 任务级排除的输入图（相对 image_dir）
-    paddle_pipeline: Literal["basic", "vl"] | None = None
+    enable_content_crop: bool | None = None  # 文档照片自动正文裁剪；默认 true，可按任务关闭
+    paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
+    paddle_use_doc_unwarping: bool | None = None  # 默认 false；仅明显卷曲纸页开启
     paddle_ocr_timeout: int | None = None
 
 class CustomSensitiveWord(BaseModel):
@@ -116,8 +118,9 @@ class CreateTaskRequest(BaseModel):
     pii: PIIConfigRequest | None = None
     code: CodeRestoreConfigRequest | None = None
     ppt: PowerPointRestoreConfigRequest | None = None   # PPT 还原模式（与 code 互斥），见 ppt-mode.md
-    # 正文裁剪框（图名 → 框，原图坐标系）：提供时建任务前按框预裁剪再跑，None=走自动
-    # 检测。字段契约见 doc-content-crop.md。
+    # 手动裁剪框（图名 → 框，原图坐标系）：文档/代码/PPT 图片模式共用；某页有框时
+    # 直接按框处理并跳过该页的模式专用自动预处理。全图框是显式保持原图的 no-op sentinel；
+    # 没有框则交还所属模式自动链路。字段契约见 doc-content-crop.md。
     crop_boxes: dict[str, CropBox] | None = None
 
 class ProgressResponse(BaseModel):
@@ -265,6 +268,8 @@ class UploadCompleteResponse(BaseModel):
 class OCRWarmupRequest(BaseModel):
     model: str = "paddle-ocr/ppocr-v4"
     gpu_id: str | None = None   # 为 None 时后端 pick_best_gpu 自动选
+    paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
+    paddle_use_doc_unwarping: bool | None = None
 
 class OCRStatusResponse(BaseModel):
     current_model: str
@@ -272,6 +277,9 @@ class OCRStatusResponse(BaseModel):
     current_gpu_name: str = "" # 可读型号，便于前端显示
     is_ready: bool       # _engine.is_ready
     is_switching: bool   # _switch_lock.locked()
+    paddle_pipeline: str = ""          # 当前 worker 实际 pipeline
+    default_paddle_pipeline: str = ""  # 服务端文档任务默认 pipeline
+    paddle_use_doc_unwarping: bool = False
 
 class GPUInfoResponse(BaseModel):
     index: str
@@ -308,7 +316,7 @@ class GPUListResponse(BaseModel):
 | `GET` | `/tasks/{id}/quality` | 读取质量报告 `.quality_report.json` |
 | `GET` | `/tasks/{id}/layout` | 文档模式版面叠加数据（前端块高亮/裁剪定位） |
 | `GET` | `/tasks/{id}/code-layout` | 代码模式版面叠加数据 |
-| `GET` | `/tasks/{id}/processed-image` | 获取预处理/矫正后的中间图 |
+| `GET` | `/tasks/{id}/processed-image` | 按逐页 geometry reference 获取 bbox 底图；原图 ref 在 `/layout` 读取期重验当前源图 hash/OpenCV 尺寸，输出图重验受限路径/hash/尺寸；无新清单的旧任务才按 `.ocr_processed`、透视矫正图、content crop 依次探测 |
 | `POST` | `/tasks/{id}/crop-figure` | 对结果内插图按框二次裁剪 |
 | `GET` | `/tasks/{id}/source-images` | 列出任务输入图片文件名 |
 | `GET` | `/tasks/{id}/source-images/{filename:path}` | 获取任务输入源图片文件 |
@@ -326,7 +334,7 @@ class GPUListResponse(BaseModel):
 | `GET` | `/uploads/{sid}/files/{fid}` | 预览会话内单个文件 |
 | `DELETE` | `/uploads/{sid}/files/{fid}` | 删除会话内单个文件 |
 | `POST` | `/uploads/{sid}/complete` | 完成会话，返回可用于 `image_dir` 的临时目录 |
-| `POST` | `/crop/detect` | 检测输入图的正文裁剪框（供前端预览确认后回传 `crop_boxes`） |
+| `POST` | `/crop/detect` | 列出输入图、尺寸并可选检测正文建议框；`suggest=false` 时只做手动裁剪所需的轻量列图，不运行文档正文检测 |
 | `GET` | `/crop/image` | 获取裁剪预览图 |
 | `GET` | `/ocr/status` | OCR 引擎就绪状态 |
 | `POST` | `/ocr/warmup` | 预热 OCR 引擎（首图前加载模型） |
@@ -341,10 +349,15 @@ class GPUListResponse(BaseModel):
 
 > 路由分三组：业务路由（`router`，挂 `require_auth` 统一鉴权）、`ws_router`（WS，用 `require_auth_ws`）、`health_router`（`/healthz`、`/auth/info`，不挂鉴权且 `include_in_schema=False`）；上传路由在 `api/upload.py` 的 `upload_router`。完整签名与响应模型以 `routes.py` / `upload.py` 及 OpenAPI（`/docs`）为准。
 
+代码模式的 `/tasks/{id}/code-layout` 与 `/processed-image` 共用 `.ocr_geometry` 权威清单。新任务存在该目录
+时，layout 返回前逐页验证 original/output ref 的路径、SHA-256、OpenCV 解码尺寸与 `input` 坐标系，并
+检查每行 bbox 非退化且落在对应 ref 的解码尺寸内；任一页 unavailable、缺失、损坏或越界即 404，不回退
+旧目录或原图后继续暴露 bbox。仅无权威目录的历史任务保留兼容行为。
+
 #### POST /api/v1/tasks — 创建任务
 
 - 行为：创建任务记录 → `asyncio.create_task(run_task(...))` 异步运行 → 立即返回 `TaskResponse`
-- 备注：`llm` / `ocr` / `pii` 字段用于"请求级覆盖"默认配置（不传则使用服务启动时的默认 `PipelineConfig`）。路由合成最终 `LLMConfig` / `OCRConfig` / `PIIConfig` 完整快照后传入 `TaskManager.create_task`，下游 Pipeline 直接消费。
+- 备注：`llm` / `ocr` / `pii` 字段用于"请求级覆盖"默认配置（不传则使用服务启动时的默认 `PipelineConfig`）。路由合成最终 `LLMConfig` / `OCRConfig` / `PIIConfig` 完整快照后传入 `TaskManager.create_task`，下游 Pipeline 直接消费。`ocr.enable_content_crop=false` 仅关闭文档照片无手动框页面的自动正文检测；`ppt.rectify=false` 仅关闭 PPT 透视矫正；`code.secondary_column_ocr` 控制代码栏识别增强。`crop_boxes` 对文档 / 代码 / PPT 图片模式始终优先，PDF / PPTX 仍按输入门禁跳过照片裁剪。
 
 请求示例：
 
@@ -356,7 +369,11 @@ class GPUListResponse(BaseModel):
     "model": "openai/glm-5",
     "api_key": "<YOUR_API_KEY>"
   },
-  "ocr": { "model": "paddle-ocr/ppocr-v4", "gpu_id": "1" },
+  "ocr": {
+    "model": "paddle-ocr/ppocr-v4",
+    "gpu_id": "1",
+    "enable_content_crop": false
+  },
   "pii": {
     "enable": true,
     "custom_sensitive_words": [
@@ -542,7 +559,7 @@ doc-2/images/...
 
 #### GET /api/v1/ocr/status — 查询当前 OCR 引擎状态
 
-- 返回 `OCRStatusResponse { current_model, current_gpu, current_gpu_name, is_ready, is_switching }`，字段直接来自 `EngineManager` 同名属性；`current_gpu_name` 供前端展示可读型号
+- 返回值包含 `current_model/current_gpu/current_gpu_name/is_ready/is_switching/paddle_pipeline/default_paddle_pipeline/paddle_use_doc_unwarping`；`paddle_pipeline` 是当前 worker 实际值，`default_paddle_pipeline` 是下一笔文档任务的服务端默认值，不能把上一笔代码任务留下的 basic 当成文档能力
 - `app.state.engine_manager` 未挂载时返回 500（注入引擎或未启动 lifespan 的测试场景）
 
 #### GET /api/v1/gpus — 枚举可用 GPU + 推荐索引
@@ -553,12 +570,15 @@ doc-2/images/...
 
 #### POST /api/v1/ocr/warmup — 触发引擎预热
 
-- 请求 `OCRWarmupRequest { model, gpu_id }`；`gpu_id` 省略或传 `null` 时路由调 `pick_best_gpu()` 落地为具体物理索引再传给 `ensure()`
+- 请求可带 `model/gpu_id/paddle_pipeline/paddle_use_doc_unwarping`；`gpu_id` 省略或传 `null` 时路由调 `pick_best_gpu()` 落地为具体物理索引再传给 `ensure()`
 - 响应 `{ status, message }`：
-  - `ready`：当前引擎已就绪且 model/gpu_id 都匹配，立即返回
+  - `ready`：当前引擎已就绪且 model/gpu_id/pipeline/UVDoc 都匹配，立即返回
   - `switching`：`EngineManager._switch_lock` 被持有（其它请求触发的切换正在进行中）
-  - `accepted`：用 `manager.pipeline.config.ocr.model_copy(update={...})` 合成完整 `OCRConfig`，`asyncio.create_task` 后台调用 `engine_manager.ensure(config)`，立即返回
+  - `accepted`：用 `manager.pipeline.config.ocr.model_copy(update={...})` 合成完整 `OCRConfig`，再由 `TaskManager.spawn_background` 受管地调用 `engine_manager.ensure(config)`，立即返回；shutdown 会 cancel + gather
 - 后台预热失败仅 `logger.warning`，不会写回 API 响应；前端通过轮询 `/ocr/status` 自行判断终态
+- warmup 的 `paddle_use_doc_unwarping=true` 只接受 PaddleOCR `vl/structure`，DeepSeek / `basic` 返回
+  `400 OCR_OPTION_UNSUPPORTED`；warmup 请求不含任务模式。创建任务时，代码模式和 PPT 模式也会返回同一
+  结构化错误。内部直接调用 OCR 工厂或 Pipeline 时则抛 `ValueError`，同样不会静默忽略
 
 ## 4. 依赖的接口
 

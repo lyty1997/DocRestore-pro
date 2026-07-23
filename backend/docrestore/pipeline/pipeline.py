@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import re
@@ -81,6 +82,14 @@ from docrestore.models import (
 )
 from docrestore.ocr.base import OCREngine
 from docrestore.ocr.engine_manager import EngineManager
+from docrestore.output.geometry_reference import (
+    GEOMETRY_REFERENCE_DIRNAME,
+    LEGACY_GEOMETRY_DIRNAME,
+    initialize_geometry_reference_directory,
+    publish_geometry_reference,
+    publish_unavailable_geometry_reference,
+    remove_legacy_geometry_image,
+)
 from docrestore.output.renderer import Renderer
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
@@ -401,16 +410,28 @@ def _ocr_config_force_pipeline(
     default_ocr: OCRConfig,
     pipeline_name: str,
 ) -> OCRConfig | None:
-    """把有效 OCR 配置的 ``paddle_pipeline`` 强制为 ``pipeline_name``。
+    """把有效 OCR 配置强制为 Paddle provider 的指定 pipeline。
 
-    底座（请求级 ``ocr`` 或 ``default_ocr``）已是目标 pipeline 则原样返回 ``ocr``
-    （可能为 None=无请求级覆盖）；否则在底座上 ``model_copy`` 强制覆盖。代码模式
-    与 PPT 模式共用，避免两份近乎相同的 force 逻辑各自漂移。
+    请求本身是 Paddle 时保留其 model；否则优先采用服务默认的 Paddle model，
+    默认也不是 Paddle 时回到项目基准 model。只改 ``paddle_pipeline`` 而保留
+    DeepSeek provider 会创建错误引擎，代码模式拿不到 text_lines，PPT 也拿不到 VL。
     """
     base = ocr if ocr is not None else default_ocr
-    if base.paddle_pipeline == pipeline_name:
+    if base.model.startswith("paddle-ocr/"):
+        paddle_model = base.model
+    elif default_ocr.model.startswith("paddle-ocr/"):
+        paddle_model = default_ocr.model
+    else:
+        paddle_model = "paddle-ocr/ppocr-v4"
+    if (
+        base.model == paddle_model
+        and base.paddle_pipeline == pipeline_name
+    ):
         return ocr
-    return base.model_copy(update={"paddle_pipeline": pipeline_name})
+    return base.model_copy(update={
+        "model": paddle_model,
+        "paddle_pipeline": pipeline_name,
+    })
 
 
 def _ocr_config_for_code_mode(
@@ -448,6 +469,15 @@ def _ocr_config_for_mode(
 ) -> OCRConfig | None:
     """按处理模式选有效 OCR 配置：代码模式强制 basic、PPT 模式强制 vl，
     文档模式（或都不启用）原样返回请求级 ``ocr``。code/ppt 互斥由 API 层保证。"""
+    base = ocr if ocr is not None else default_ocr
+    if (
+        (code_enabled or ppt_enabled)
+        and base.paddle_use_doc_unwarping
+    ):
+        mode_name = "代码" if code_enabled else "PPT"
+        raise ValueError(
+            f"{mode_name}模式不支持 paddle_use_doc_unwarping",
+        )
     if code_enabled:
         return _ocr_config_for_code_mode(ocr, default_ocr)
     if ppt_enabled:
@@ -619,6 +649,76 @@ def find_image_dirs(root: Path) -> list[Path]:
         return results
 
     return _collect(root)
+
+
+def _clear_generated_directory(
+    output_dir: Path,
+    dirname: str,
+    *,
+    allowed_name: Callable[[str], bool],
+    remove_directory: bool = True,
+) -> None:
+    """清空并删除任务内部生成目录，拒绝越界、目录 symlink 和未知条目。"""
+    root = output_dir.resolve(strict=False)
+    directory = root / dirname
+    if directory.is_symlink():
+        raise OSError(f"{dirname} 不得是符号链接")
+    if not directory.exists():
+        return
+    resolved = directory.resolve(strict=True)
+    if resolved != directory or not resolved.is_relative_to(root):
+        raise OSError(f"{dirname} 越出输出目录")
+    if not directory.is_dir():
+        raise OSError(f"{dirname} 不是目录")
+    for entry in directory.iterdir():
+        if not allowed_name(entry.name):
+            raise OSError(f"{dirname} 含未知条目: {entry.name}")
+        if entry.is_dir() and not entry.is_symlink():
+            raise OSError(f"{dirname} 不得含子目录: {entry.name}")
+        entry.unlink()
+    if remove_directory:
+        directory.rmdir()
+
+
+def _file_sha256(path: Path) -> str:
+    """流式计算文件 SHA-256，供逐页 geometry ref 绑定实际 OCR 输入。"""
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _reset_geometry_run_state(
+    output_dir: Path,
+    *,
+    authoritative: bool,
+) -> None:
+    """开跑前失效上一轮 bbox sidecar/ref，避免失败或页数减少时混代。"""
+    root = output_dir.resolve(strict=False)
+    for filename in (".layout.json", ".ppt_layout.json", ".code_layout.json"):
+        sidecar = root / filename
+        if sidecar.is_symlink():
+            sidecar.unlink()
+        elif sidecar.exists():
+            if not sidecar.is_file():
+                raise OSError(f"旧版面 sidecar 不是普通文件: {filename}")
+            sidecar.unlink()
+    # 先删 legacy，geometry 模式下再原位清空权威目录而不制造“目录短暂消失”
+    # 的回退窗口；非 geometry 模式最后移除权威目录，恢复其自身旧启发式。
+    _clear_generated_directory(
+        root,
+        LEGACY_GEOMETRY_DIRNAME,
+        allowed_name=lambda name: name.endswith("_ocr.png"),
+    )
+    _clear_generated_directory(
+        root,
+        GEOMETRY_REFERENCE_DIRNAME,
+        allowed_name=lambda name: name.endswith((".json", ".tmp")),
+        remove_directory=not authoritative,
+    )
+    if authoritative:
+        initialize_geometry_reference_directory(root)
 
 
 def _scan_pdfs(image_dir: Path) -> list[Path]:
@@ -1383,6 +1483,22 @@ class Pipeline:
             or ppt_cfg.enable
             or is_pdf_rendered_dir(image_dir)
         )
+        effective_content_crop_enabled = (
+            (ocr_effective or self._config.ocr).enable_content_crop
+        )
+        content_crop_cfg = self._config.content_crop.model_copy(
+            update={
+                "enable": (
+                    self._config.content_crop.enable
+                    and effective_content_crop_enabled
+                ),
+            },
+        )
+        mode_content_crop_cfg = (
+            content_crop_cfg.model_copy(update={"enable": False})
+            if skip_content_crop
+            else content_crop_cfg
+        )
 
         ocr_task = asyncio.create_task(
             self._ocr_producer(
@@ -1390,10 +1506,10 @@ class Pipeline:
                 pages_ref, controller, _report, ocr_effective, pii_cfg,
                 degraded_sink=degraded_sink,
                 quality=quality, ppt=ppt_cfg,
-                content_crop=(
-                    None if skip_content_crop else self._config.content_crop
-                ),
+                # 非文档模式只禁自动检测，仍下传目录/debug 配置供手动框落图。
+                content_crop=mode_content_crop_cfg,
                 overrides=overrides,
+                input_geometry_references=code_cfg.enable,
             ),
             name=f"ocr-producer-{image_dir.name}",
         )
@@ -1747,6 +1863,16 @@ class Pipeline:
         ]
         layout = build_ppt_layout(layout_pages)
         if layout is None:
+            try:
+                await asyncio.to_thread(
+                    (output_dir / ".ppt_layout.json").unlink,
+                    missing_ok=True,
+                )
+            except OSError:
+                logger.warning(
+                    "清理旧 PPT 版面 sidecar 失败（不返回错位 bbox）",
+                    exc_info=True,
+                )
             return
         try:
             await asyncio.to_thread(write_ppt_layout, output_dir, layout)
@@ -1874,6 +2000,8 @@ class Pipeline:
             layout = build_doc_layout(layout_pages)
             if layout is not None:
                 write_doc_layout(output_dir, layout)
+            else:
+                (output_dir / ".layout.json").unlink(missing_ok=True)
 
         try:
             await asyncio.to_thread(_build_and_write)
@@ -1983,23 +2111,9 @@ class Pipeline:
                     page.image_path.stem,
                 )
                 continue
-            try:
-                from PIL import Image
-                with Image.open(page.image_path) as img:
-                    image_size = img.size
-            except OSError as exc:
-                # 用 bbox 兜底（max x2,y2）；记 warning：兜底尺寸通常小于真实画幅
-                # （不含右/下留白），会让列检测/版面分析略偏，应可见而非静默。
-                logger.warning(
-                    "代码模式：打开原图失败，改用 bbox 兜底尺寸"
-                    "（版面可能略偏）: %s: %s",
-                    page.image_path.name, exc,
-                )
-                image_size = (
-                    max((ln.bbox[2] for ln in text_lines), default=0),
-                    max((ln.bbox[3] for ln in text_lines), default=0),
-                )
-            layout = analyze_layout(text_lines, image_size)
+            # text_lines 与 image_size 同属实际 OCR 输入图坐标空间。手动裁剪后
+            # image_path 已恢复为原图，仅可作为来源标识，不能再据其尺寸分析布局。
+            layout = analyze_layout(text_lines, page.image_size)
             if code_cfg.secondary_column_ocr:
                 secondary_ocr_engine = await self._resolve_ocr_engine(
                     ocr_cfg, report_fn,
@@ -2482,13 +2596,15 @@ class Pipeline:
                     return [await engine.ocr(img, output_dir)]
             return [await engine.ocr(img, output_dir)]
 
-    async def _publish_ocr_page(
+    async def _publish_ocr_page(  # noqa: C901 — OCR 与 geometry 原子发布分支
         self,
         *,
         page: PageOCR,
         original_image: Path,
         ocr_input: Path,
         output_dir: Path,
+        engine_geometry_references: bool,
+        input_geometry_references: bool,
         cleaner: OCRCleaner,
         guard: PIIGuard | None,
         quality: QualityReport | None,
@@ -2501,6 +2617,126 @@ class Pipeline:
         total: int,
     ) -> None:
         """清洗单页 OCR 结果，入队并上报进度。"""
+        # bbox / image_size 属于实际 OCR 输入图；先保留它，再把 image_path 恢复
+        # 为原图来源标识。代码 basic 也据此逐页发布权威 input geometry ref。
+        page.ocr_input_path = ocr_input
+        if input_geometry_references:
+            try:
+                geometry_sha256 = await asyncio.to_thread(
+                    _file_sha256, ocr_input,
+                )
+                await asyncio.to_thread(
+                    publish_geometry_reference,
+                    output_dir=output_dir,
+                    page_filename=original_image.name,
+                    original_image_path=original_image,
+                    geometry_image_path=ocr_input,
+                    coordinate_space="input",
+                    geometry_sha256=geometry_sha256,
+                    image_size=page.image_size,
+                )
+                page.geometry_image_path = ocr_input
+                page.coordinate_space = "input"
+                page.geometry_sha256 = geometry_sha256
+            except (OSError, ValueError):
+                logger.warning(
+                    "发布代码 OCR input geometry reference 失败: %s",
+                    original_image.name,
+                    exc_info=True,
+                )
+                page.geometry_image_path = None
+                page.coordinate_space = None
+                page.geometry_sha256 = None
+                try:
+                    await asyncio.to_thread(
+                        publish_unavailable_geometry_reference,
+                        output_dir=output_dir,
+                        page_filename=original_image.name,
+                        image_size=page.image_size,
+                    )
+                except (OSError, ValueError):
+                    logger.warning(
+                        "写入代码 OCR unavailable geometry tombstone 失败: %s",
+                        original_image.name,
+                        exc_info=True,
+                    )
+        elif engine_geometry_references:
+            geometry_path = page.geometry_image_path
+            coordinate_space = page.coordinate_space
+            page_geometry_sha256 = page.geometry_sha256
+            geometry_values = (
+                geometry_path,
+                coordinate_space,
+                page_geometry_sha256,
+            )
+            try:
+                if (
+                    geometry_path is not None
+                    and coordinate_space is not None
+                    and page_geometry_sha256 is not None
+                ):
+                    await asyncio.to_thread(
+                        publish_geometry_reference,
+                        output_dir=output_dir,
+                        page_filename=original_image.name,
+                        original_image_path=original_image,
+                        geometry_image_path=geometry_path,
+                        coordinate_space=coordinate_space,
+                        geometry_sha256=page_geometry_sha256,
+                        image_size=page.image_size,
+                    )
+                else:
+                    if any(value is not None for value in geometry_values):
+                        logger.warning(
+                            "OCR geometry 证据不完整，已丢弃本页 layout: %s",
+                            original_image.name,
+                        )
+                    page.geometry_image_path = None
+                    page.coordinate_space = None
+                    page.geometry_sha256 = None
+                    page.layout_regions = []
+                    await asyncio.to_thread(
+                        publish_unavailable_geometry_reference,
+                        output_dir=output_dir,
+                        page_filename=original_image.name,
+                        image_size=page.image_size,
+                    )
+            except (OSError, ValueError):
+                logger.warning(
+                    "发布 OCR geometry reference 失败，已丢弃本页 layout: %s",
+                    original_image.name,
+                    exc_info=True,
+                )
+                page.geometry_image_path = None
+                page.coordinate_space = None
+                page.geometry_sha256 = None
+                page.layout_regions = []
+                try:
+                    await asyncio.to_thread(
+                        publish_unavailable_geometry_reference,
+                        output_dir=output_dir,
+                        page_filename=original_image.name,
+                        image_size=page.image_size,
+                    )
+                except (OSError, ValueError):
+                    logger.warning(
+                        "写入 unavailable geometry tombstone 失败: %s",
+                        original_image.name,
+                        exc_info=True,
+                    )
+        if engine_geometry_references or input_geometry_references:
+            try:
+                await asyncio.to_thread(
+                    remove_legacy_geometry_image,
+                    output_dir,
+                    original_image.name,
+                )
+            except (OSError, ValueError):
+                logger.warning(
+                    "清理旧 OCR 坐标图失败（新 ref 已禁止读取）: %s",
+                    original_image.name,
+                    exc_info=True,
+                )
         if ocr_input != original_image:
             page.image_path = original_image
         raw_before_clean = page.raw_text
@@ -2558,6 +2794,7 @@ class Pipeline:
         ppt: PowerPointRestoreConfig | None = None,
         content_crop: ContentCropConfig | None = None,
         overrides: ImageOverrides | None = None,
+        input_geometry_references: bool = False,
     ) -> None:
         """OCR 生产者：OCR → 清洗 → 可选 regex-only PII → 入队。
 
@@ -2570,13 +2807,27 @@ class Pipeline:
         """
         total = len(images)
         try:
+            cleaner = OCRCleaner()
+            guard = PIIGuard(pii_cfg) if pii_cfg.enable else None
+            ocr_cfg = ocr or self._config.ocr
+            engine_geometry_references = (
+                ocr_cfg.model.split("/", 1)[0] == "paddle-ocr"
+                and ocr_cfg.paddle_pipeline in {"vl", "structure"}
+            )
+            authoritative_geometry = (
+                engine_geometry_references or input_geometry_references
+            )
+            # 必须先于 engine 初始化和首图 OCR 失效上一轮 sidecar/ref。这样首图
+            # 失败、双重 tombstone 写失败或本轮页数减少都不会暴露旧 bbox。
+            await asyncio.to_thread(
+                _reset_geometry_run_state,
+                output_dir,
+                authoritative=authoritative_geometry,
+            )
             engine = await self._resolve_ocr_engine(ocr, report_fn)
             # 紧跟 ensure() 同步捕获本任务降级原因（下一行不得插入 await）。
             if degraded_sink is not None and self._engine_manager is not None:
                 degraded_sink.append(self._engine_manager.degraded_reason)
-            cleaner = OCRCleaner()
-            guard = PIIGuard(pii_cfg) if pii_cfg.enable else None
-            ocr_cfg = ocr or self._config.ocr
             batch_size = max(1, ocr_cfg.ocr_batch_size)
             if not self._engine_supports_ocr_batch(engine):
                 batch_size = 1
@@ -2610,6 +2861,8 @@ class Pipeline:
                         original_image=original,
                         ocr_input=input_path,
                         output_dir=output_dir,
+                        engine_geometry_references=engine_geometry_references,
+                        input_geometry_references=input_geometry_references,
                         cleaner=cleaner,
                         guard=guard,
                         quality=quality,

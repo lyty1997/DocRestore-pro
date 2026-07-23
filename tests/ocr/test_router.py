@@ -75,6 +75,25 @@ class TestCreateEngine:
         engine = create_engine("deepseek", config)
         assert isinstance(engine, DeepSeekOCR2Engine)
 
+    def test_deepseek_rejects_paddle_doc_unwarping(self) -> None:
+        """直接调用工厂也不能静默忽略 Paddle 专用 UVDoc 选项。"""
+        config = OCRConfig(
+            model="deepseek/ocr-2",
+            paddle_use_doc_unwarping=True,
+        )
+        with pytest.raises(ValueError, match="仅适用于 PaddleOCR"):
+            create_engine(config.model, config)
+
+    def test_paddle_basic_rejects_doc_unwarping(self) -> None:
+        """basic 在创建边界即拒绝 UVDoc，不启动 worker 后再猜。"""
+        config = OCRConfig(
+            model="paddle-ocr/ppocr-v4",
+            paddle_pipeline="basic",
+            paddle_use_doc_unwarping=True,
+        )
+        with pytest.raises(ValueError, match="basic pipeline"):
+            create_engine(config.model, config)
+
     def test_unsupported_provider(self) -> None:
         """不支持的 provider 抛出异常"""
         config = OCRConfig(model="unknown/model")

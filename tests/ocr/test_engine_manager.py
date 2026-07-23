@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -57,6 +58,25 @@ def _make_mock_engine() -> MagicMock:
     engine.initialize = AsyncMock(return_value=None)
     engine.shutdown = AsyncMock(return_value=None)
     return engine
+
+
+def _install_ready_ppocr_server_state(
+    manager: EngineManager,
+    config: OCRConfig,
+) -> MagicMock:
+    """给 manager 注入一个与 config 匹配的已就绪托管 server。"""
+    actual_config = config.model_copy(update={
+        "gpu_id": manager._resolve_ppocr_server_gpu(config),
+        "paddle_server_url": (
+            config.paddle_server_url
+            or config.build_default_paddle_server_url()
+        ),
+    })
+    proc = MagicMock()
+    proc.returncode = None
+    manager._ppocr_server_proc = proc
+    manager._ppocr_server_config = actual_config
+    return proc
 
 
 class TestEnsureIdempotent:
@@ -125,6 +145,241 @@ class TestEnsureSwitching:
             )
 
         engine_a.shutdown.assert_awaited_once()
+        assert manager.engine is engine_b
+
+    @pytest.mark.asyncio
+    async def test_doc_unwarping_change_triggers_switch_and_log(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """model/GPU/pipeline 相同但 UVDoc 改变时重建 worker 并记录原因。"""
+        config = OCRConfig(
+            model="paddle-ocr/ppocr-v4",
+            gpu_id="0",
+            paddle_pipeline="structure",
+            paddle_use_doc_unwarping=False,
+        )
+        manager = EngineManager(config, asyncio.Lock())
+        engine_a = _make_mock_engine()
+        engine_b = _make_mock_engine()
+        caplog.set_level(logging.INFO, logger=em_mod.__name__)
+
+        with patch(
+            "docrestore.ocr.engine_manager.create_engine",
+            side_effect=[engine_a, engine_b],
+        ) as mock_create:
+            await manager.ensure()
+            await manager.ensure(config.model_copy(update={
+                "paddle_use_doc_unwarping": True,
+            }))
+
+        assert mock_create.call_count == 2
+        engine_a.shutdown.assert_awaited_once()
+        assert manager.engine is engine_b
+        assert manager.current_config.paddle_use_doc_unwarping is True
+        assert "UVDoc False → True" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_vl_doc_unwarping_change_reuses_ready_server(
+        self,
+    ) -> None:
+        """VL 仅 UVDoc false→true：替换 worker，不 stop/start 已就绪 server。"""
+        config = OCRConfig(
+            model="paddle-ocr/ppocr-v4",
+            gpu_id="0",
+            paddle_pipeline="vl",
+            paddle_use_doc_unwarping=False,
+        )
+        manager = EngineManager(config, asyncio.Lock())
+        engine_a = _make_mock_engine()
+        engine_b = _make_mock_engine()
+        start_server = AsyncMock(return_value=None)
+        stop_server = AsyncMock(return_value=None)
+
+        with (
+            patch.object(manager, "_start_ppocr_server", start_server),
+            patch.object(manager, "_stop_ppocr_server", stop_server),
+            patch(
+                "docrestore.ocr.engine_manager.create_engine",
+                side_effect=[engine_a, engine_b],
+            ) as create_engine_mock,
+        ):
+            await manager.ensure(config)
+            server_proc = _install_ready_ppocr_server_state(manager, config)
+            start_server.reset_mock()
+            stop_server.reset_mock()
+
+            await manager.ensure(config.model_copy(update={
+                "paddle_use_doc_unwarping": True,
+            }))
+
+        engine_a.shutdown.assert_awaited_once()
+        engine_b.initialize.assert_awaited_once()
+        start_server.assert_not_awaited()
+        stop_server.assert_not_awaited()
+        assert manager.engine is engine_b
+        assert manager._ppocr_server_proc is server_proc
+        # 首次启动时空 URL 会落地为实际地址；复用的新 worker 必须继承它。
+        second_config = create_engine_mock.call_args_list[1].args[1]
+        assert isinstance(second_config, OCRConfig)
+        assert second_config.paddle_server_url == (
+            config.build_default_paddle_server_url()
+        )
+
+    @pytest.mark.asyncio
+    async def test_vl_doc_unwarping_init_failure_preserves_server_for_retry(
+        self,
+    ) -> None:
+        """UVDoc worker 切换失败只清半成品；server 保留并可供下一次重试。"""
+        config = OCRConfig(
+            model="paddle-ocr/ppocr-v4",
+            gpu_id="0",
+            paddle_pipeline="vl",
+            paddle_use_doc_unwarping=False,
+        )
+        target = config.model_copy(update={
+            "paddle_use_doc_unwarping": True,
+        })
+        manager = EngineManager(config, asyncio.Lock())
+        engine_a = _make_mock_engine()
+        bad_engine = _make_mock_engine()
+        bad_engine.initialize = AsyncMock(
+            side_effect=RuntimeError("worker init failed"),
+        )
+        engine_c = _make_mock_engine()
+        start_server = AsyncMock(return_value=None)
+        stop_server = AsyncMock(return_value=None)
+
+        with (
+            patch.object(manager, "_start_ppocr_server", start_server),
+            patch.object(manager, "_stop_ppocr_server", stop_server),
+            patch(
+                "docrestore.ocr.engine_manager.create_engine",
+                side_effect=[engine_a, bad_engine, engine_c],
+            ),
+        ):
+            await manager.ensure(config)
+            server_proc = _install_ready_ppocr_server_state(manager, config)
+            start_server.reset_mock()
+            stop_server.reset_mock()
+
+            with pytest.raises(RuntimeError, match="worker init failed"):
+                await manager.ensure(target)
+
+            assert manager.engine is None
+            assert manager._ppocr_server_proc is server_proc
+            start_server.assert_not_awaited()
+            stop_server.assert_not_awaited()
+
+            # 失败后的下一次相同请求继续复用同一 server，不做昂贵冷启动。
+            await manager.ensure(target)
+
+        engine_a.shutdown.assert_awaited_once()
+        bad_engine.shutdown.assert_awaited_once()
+        engine_c.initialize.assert_awaited_once()
+        start_server.assert_not_awaited()
+        stop_server.assert_not_awaited()
+        assert manager.engine is engine_c
+        assert manager._ppocr_server_proc is server_proc
+
+    @pytest.mark.parametrize(
+        "update",
+        [
+            {"model": "deepseek/ocr-2"},
+            {"gpu_id": "1"},
+            {"paddle_pipeline": "structure"},
+            {"paddle_server_python": "/other/python"},
+            {"paddle_server_port": 8120},
+            {"paddle_server_model_name": "PaddleOCR-VL-test"},
+            {"paddle_server_backend_config": "/other/backend.yaml"},
+        ],
+    )
+    def test_ready_server_not_reused_for_non_uvdoc_change(
+        self,
+        update: dict[str, object],
+    ) -> None:
+        """provider/GPU/pipeline/server 参数变化都必须走完整 server 切换。"""
+        config = OCRConfig(
+            model="paddle-ocr/ppocr-v4",
+            gpu_id="0",
+            paddle_pipeline="vl",
+        )
+        manager = EngineManager(config, asyncio.Lock())
+        _install_ready_ppocr_server_state(manager, config)
+        target = config.model_copy(update={
+            "paddle_use_doc_unwarping": True,
+            **update,
+        })
+
+        assert manager._can_reuse_ppocr_server(target) is False
+
+    @pytest.mark.parametrize(
+        "update",
+        [
+            {"paddle_ocr_timeout": 301},
+            {"paddle_pipeline_version": "v1"},
+            {"exclude_images": ["input.jpg"]},
+            {"crop_boxes": {"input.jpg": (1, 2, 30, 40)}},
+        ],
+    )
+    def test_ready_server_reused_for_worker_only_change(
+        self,
+        update: dict[str, object],
+    ) -> None:
+        """worker 侧配置随 UVDoc 改变时不应触发 server 冷启动。"""
+        config = OCRConfig(
+            model="paddle-ocr/ppocr-v4",
+            gpu_id="0",
+            paddle_pipeline="vl",
+        )
+        manager = EngineManager(config, asyncio.Lock())
+        _install_ready_ppocr_server_state(manager, config)
+        target = config.model_copy(update={
+            "paddle_use_doc_unwarping": True,
+            **update,
+        })
+
+        assert manager._can_reuse_ppocr_server(target) is True
+
+    @pytest.mark.asyncio
+    async def test_vl_server_identity_change_restarts_server(
+        self,
+    ) -> None:
+        """VL server 端口变化时关闭旧服务并启动新服务。"""
+        config = OCRConfig(
+            model="paddle-ocr/ppocr-v4",
+            gpu_id="0",
+            paddle_pipeline="vl",
+        )
+        target = config.model_copy(update={
+            "paddle_use_doc_unwarping": True,
+            "paddle_server_port": 8120,
+        })
+        manager = EngineManager(config, asyncio.Lock())
+        engine_a = _make_mock_engine()
+        engine_b = _make_mock_engine()
+        start_server = AsyncMock(return_value=None)
+        stop_server = AsyncMock(return_value=None)
+
+        with (
+            patch.object(manager, "_start_ppocr_server", start_server),
+            patch.object(manager, "_stop_ppocr_server", stop_server),
+            patch(
+                "docrestore.ocr.engine_manager.create_engine",
+                side_effect=[engine_a, engine_b],
+            ),
+        ):
+            await manager.ensure(config)
+            _install_ready_ppocr_server_state(manager, config)
+            start_server.reset_mock()
+            stop_server.reset_mock()
+
+            await manager.ensure(target)
+
+        engine_a.shutdown.assert_awaited_once()
+        engine_b.initialize.assert_awaited_once()
+        stop_server.assert_awaited_once()
+        start_server.assert_awaited_once()
         assert manager.engine is engine_b
 
     @pytest.mark.asyncio
@@ -316,10 +571,23 @@ class TestStartPpocrServer:
     @pytest.mark.asyncio
     async def test_skip_when_python_path_not_exists(
         self,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """配置了路径但文件不存在时跳过，不报错。"""
         manager, config = _make_manager(model="paddle-ocr/ppocr-v4")
         config.paddle_server_python = "/nonexistent/bin/python"
+
+        async def _run_in_place(
+            func: object,
+            *args: object,
+            **kwargs: object,
+        ) -> object:
+            assert callable(func)
+            return func(*args, **kwargs)
+
+        # 这里只验证不存在路径的降级分支，不验证线程池；内联执行可避免
+        # 受限 CI 环境在事件循环退出时等待默认 executor。
+        monkeypatch.setattr(asyncio, "to_thread", _run_in_place)
 
         await manager._start_ppocr_server(config, on_progress=None)
 
@@ -349,6 +617,14 @@ class TestStartPpocrServer:
         async def _fake_drain(*_a: object, **_k: object) -> None:
             return None
 
+        async def _run_in_place(
+            func: object,
+            *args: object,
+            **kwargs: object,
+        ) -> object:
+            assert callable(func)
+            return func(*args, **kwargs)
+
         names_at_wait: dict[str, set[str]] = {}
 
         async def _fake_wait_ready(*_a: object, **_k: object) -> None:
@@ -358,6 +634,7 @@ class TestStartPpocrServer:
             }
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_spawn)
+        monkeypatch.setattr(asyncio, "to_thread", _run_in_place)
         monkeypatch.setattr(em_mod, "_track_pgid", lambda _pid: None)
         monkeypatch.setattr(em_mod, "_drain_stream_to_logger", _fake_drain)
         monkeypatch.setattr(

@@ -166,6 +166,50 @@ async def test_rerun_column_ocr_remaps_dual_column_lines(
 
 
 @pytest.mark.asyncio
+async def test_rerun_column_ocr_crops_from_actual_ocr_input(
+    tmp_path: Path,
+) -> None:
+    """手动裁剪后必须从 crop 取列像素，并回映射到首轮 crop 坐标空间。"""
+    original_path = tmp_path / "page.png"
+    crop_path = tmp_path / "page_crop.png"
+    Image.new("RGB", (400, 200), color=(255, 0, 0)).save(original_path)
+    Image.new("RGB", (400, 200), color=(0, 0, 255)).save(crop_path)
+    page = PageOCR(
+        image_path=original_path,
+        ocr_input_path=crop_path,
+        image_size=(400, 200),
+        raw_text="",
+        text_lines=[line for column in _layout().columns for line in column],
+    )
+
+    refined = await rerun_column_ocr(
+        page,
+        _layout(),
+        FakeColumnOCREngine(),
+        tmp_path / "out",
+        ColumnOCRConfig(
+            enabled=True,
+            scale=1,
+            grayscale=False,
+            contrast=1.0,
+            sharpness=1.0,
+        ),
+    )
+
+    first_column = tmp_path / "out" / ".code_column_ocr" / "page" / "column_0.png"
+    with Image.open(first_column) as image:
+        pixel = image.getpixel((image.width // 2, image.height // 2))
+    assert isinstance(pixel, tuple)
+    red, green, blue = pixel
+    assert blue > 240
+    assert red < 15
+    assert green < 15
+    # secondary crop 坐标回映射仍落在首轮 OCR 输入的 400x200 平面。
+    assert refined.columns[0][0].bbox[2] <= page.image_size[0]
+    assert refined.columns[0][0].bbox[3] <= page.image_size[1]
+
+
+@pytest.mark.asyncio
 async def test_rerun_column_ocr_survives_crop_column_count_mismatch(
     tmp_path: Path,
 ) -> None:

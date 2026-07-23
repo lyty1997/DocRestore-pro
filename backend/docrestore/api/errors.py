@@ -103,6 +103,10 @@ class APIErrorCode(StrEnum):
     # ── 处理模式（文档 / 代码 / PPT 三选一互斥）──────
     MODE_CONFLICT = "MODE_CONFLICT"
 
+    # ── OCR 业务选项 ─────────────────────────────────
+    #: 请求的 OCR 选项与 provider / pipeline / 处理模式不兼容。
+    OCR_OPTION_UNSUPPORTED = "OCR_OPTION_UNSUPPORTED"
+
     # ── 出站安全（SSRF 守卫）─────────────────────────
     #: 请求级 LLM api_base 被安全策略拒绝（私网 / 非白名单 / 非法地址）
     LLM_API_BASE_REJECTED = "LLM_API_BASE_REJECTED"

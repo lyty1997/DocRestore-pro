@@ -1,5 +1,323 @@
 # 开发进度
 
+## 2026-07-23 00:11 CST · 手动裁剪编辑态保持整图预览尺寸
+
+修复手动裁剪从无框预览进入编辑态后竖图明显缩小的问题。根因是预览图按可用宽度展示，而输入裁剪
+编辑器复用了固定 `52vh / 560px` 高度的缩放视口；`fitRegion` 为保证整高裁剪框完整可见会取宽高缩放
+的较小值并保持 `zoom=1`，因此短窗口里的竖图被高度反向压窄。现由 `CropZoomViewport` 暴露原图宽高比，
+仅 `CropPanel` 专用视口改为按该比例随宽度撑高并保留最小操作高度；插图重截对话框和代码放大镜继续
+使用固定高度，既有“框完整可见”几何也未改回曾被否决的宽度强放大。
+
+新增组件宽高比输出与竖图同尺寸几何回归测试。完整质量门禁通过 strict mypy（292 个源文件）、Ruff、
+typos、前端 typecheck/lint、Vitest `344 passed`、文档链接、密钥扫描及后端
+`1984 passed, 29 skipped`；19 项 OCR fixture 缺失零执行保持既有基线。真实 Chrome 对照页测得同一
+竖图选择前后均为 `560.0px` 宽，上下边框及 8 个手柄完整可见，截图保存为
+`screenshots/current.crop-size.png`；临时验证页面已删除。
+
+## 2026-07-22 23:06 CST · 文档 / PPT / 代码模式分离输入预处理
+
+按模式拆清照片预处理入口：文档模式提供默认开启的“自动正文裁剪”和独立手动裁剪；PPT 模式提供默认
+开启的“自动透视矫正”和独立手动裁剪；代码模式只提供手动裁剪，“代码栏二次 OCR”移入代码识别高级
+设置并默认关闭。切换模式会清掉当前手动框，新输入源会清掉手动状态并恢复各模式默认开关，避免上一批
+照片的选择串到下一批。代码/PPT 的界面、预热、状态匹配和任务提交分别锁定 Paddle basic / Paddle VL，
+文档模式继续保留用户 OCR 选择。
+
+手动框对三种模式均为逐页最高优先级，不再叠加该页自动正文检测或透视矫正；“保持整图”以全幅框作为
+显式 no-op sentinel，既不重编码图片，也不会因删除框而重新触发自动处理。“恢复自动处理”才删除该页框。
+代码/PPT 打开手动面板时以 `suggest=false` 只列图片和尺寸，不运行文档正文检测。文档自动裁剪开关写入
+`OCRConfig.enable_content_crop` 任务快照，retry/resume 保持用户选择，且不能绕过服务端总开关。
+
+代码手动裁剪同时收紧了坐标与缓存根契约：`PageOCR.ocr_input_path` 记录真实 OCR 输入，布局分析和代码栏
+二次 OCR 均使用同一像素空间；basic 页逐页发布 `input` geometry ref，`/code-layout` 对来源映射、ref
+路径/hash/OpenCV 尺寸、坐标空间和 bbox 边界全量 fail-closed，混合原图/裁剪页不再猜底图。Paddle basic
+缓存新增原子 manifest，绑定输入、正文、行级 sidecar、配置和运行时版本；worker 与主进程统一 OpenCV
+解码尺寸，修复 EXIF Orientation 手机 JPEG 导致缓存永不命中和 geometry unavailable。
+
+验证：后端新增/相关聚焦回归累计 `161 passed`，前端定向 Vitest `40 passed`；完整质量门禁通过全仓
+strict mypy（292 个源文件）、Ruff、typos、密钥扫描、文档链接、前端 typecheck/lint、Vitest
+`342 passed` 和后端 `1984 passed, 29 skipped`。19 项 OCR fixture 缺失零执行仍为既有基线，未扩大；
+ESLint 仅保留 `MarkdownWysiwygEditor.tsx` 2 条既有 Fast Refresh warning，pytest 仅有 1 条依赖弃用
+warning。已生成并逐张实看 `screenshots/current.doc.png`、`current.code.png`、`current.ppt.png`，三模式入口、
+默认值、代码高级设置和 OCR 锁定显示均符合设计。
+
+## 2026-07-22 19:24 CST · bbox identity 坐标空间零复制与权威底图引用
+
+先建立 GitHub issue #41 固化边界和验收，再实现 geometry cache schema v6。Paddle structure/VL worker
+不再依据 profile 或宽高猜测：只有运行态明确未用文档预处理，且 `output_img` 与本次 OCR 输入的 OpenCV
+解码数组在 shape、dtype、像素上完全相同，才标记 `coordinate_space=input`，直接引用输入文件；UVDoc
+或任何像素变化都走 `derived`，保留唯一一份无损 `coordinate_image.png`。manifest 同时绑定输入、正文、
+配置与适用底图 hash；旧 schema、混合字段、输入替换、裁剪页错绑等情况一律 cache miss。
+
+`PageOCR` 补齐坐标空间和 geometry hash。Pipeline 对 structure/VL 原子发布逐页
+`.ocr_geometry/{stem}.json`，原图、content crop、透视矫正图、侧栏二次裁剪图均复用已有文件，derived 图
+也只引用 OCR cache 中唯一实体，不再复制到 `.ocr_processed`。API 在权威目录存在时只按清单的路径、
+hash、尺寸读取；损坏、缺失、越界、symlink 或 unavailable 页 fail-closed，且不回退可能残留的旧处理图；
+无 `.ocr_geometry` 的历史任务继续沿用旧启发式。离线 UVDoc 评估器同步理解 input/derived，identity 不再因
+没有坐标 PNG 被误报为几何降级。basic 文字 OCR 不进入这套 geometry 契约，自动无 GPU 的 cpu/basic 与
+低显存 GPU 的 gpu_low/basic 选择行为未改变。
+
+最终安全审查补齐四个运行期边界：裁剪缓存只有先通过当前原图绑定的首遍 v6 cache 才能复用；缓存正文、
+manifest 与行级文件 symlink 在读取前拒绝；每轮在引擎初始化前清理旧 layout/PPT sidecar、全部旧页/
+孤儿页 ref 和 legacy 副本，避免首图失败、页数减少及 structure→basic 混代；API 对 original ref 重验
+当前源图 hash 与 OpenCV 解码尺寸，并核对 sidecar/ref 尺寸。图片验证统一使用 OpenCV，EXIF Orientation=6
+手机 JPEG 不会再因 Pillow 元数据宽高与 OCR 像素空间相反而误丢 layout。
+
+验证：geometry 聚焦测试 `140 passed`；Ruff 通过，13 个改动源/测试文件 strict mypy 通过；正确
+`PYTHONPATH=backend` 下全量后端 `1941 passed, 29 skipped`（19 项 OCR fixture 缺失基线未扩大）；前端
+typecheck、lint 与 329 项 Vitest、typos、密钥扫描、文档链接和 `git diff --check` 通过。完整门禁的全仓
+mypy 仍有 ngram/preprocessor/DeepSeek 既有 5 条类型错误；裸 pytest 仍受环境中指向旧 checkout 的
+editable 安装污染，已用显式 `PYTHONPATH` 完成全量替代验证。既有 5 页样本的输入约 7.48 MB，旧坐标
+PNG 共约 37.34 MB 且 Pipeline 还会再复制一轮；identity 分支现在可避免约 74.7 MB 重复 PNG，同时保留
+bbox、颜色采样、resume 和前端 overlay 所需的真实像素空间。
+
+## 2026-07-19 23:36 CST · doc-unwarping 评估器修复 + 裁剪面板手动按钮位置
+
+对 `dev` 分支未合并改动跑 xhigh 代码评审（workflow-backed），确认并修复两处正确性 bug：
+`scripts/evaluate_doc_unwarping.py` 坐标图软降级被当致命错误（`_candidate_paths` 见空坐标路径
+硬抛）、以及 `main()` 逐页循环无隔离导致单页失败丢整轮聚合。前者改为软降级返回 `None` + `[degrade]`
+留痕、`CandidateRun.coordinate_image` 可空；后者加逐页 `try/except` + `PageFailure`/`failed_pages`
+汇总 + 报告“失败页”表，聚合结果始终写盘。新增 4 项脚本用例覆盖（pytest 通过）。
+
+同轮确认的清理（行为不变，已核实指标不变）：删 `_MetricGains` 三个死字段、基线锚点只算一次线程
+传递、`_prepare_candidate_input` 复用 `rgb` 省一份全分辨率拷贝、`_sha256_file` 改用
+`hashlib.file_digest`。评审报告 #3（非四边形 polygon 倾斜）与 #4（曲面矫正风险提示删除）按用户决定不动。
+
+前端：开启正文裁剪后未检测到正文框（`box=null`）的图没有自动框选，把手动裁剪按钮从下方 stage 提示
+上移到顶部导航行、紧邻“删除此图”（`CropPanel.tsx`，复用既有 `addManualBox` 与 `crop.addBox` 文案，
+无新 key/CSS）；新增 `CropPanel.test.tsx` 三项用例 + `tests/setup.ts` 补 `scrollIntoView` 桩，前端
+全量 329 用例通过。
+
+**遗留**：`tests/ocr/test_deepseek_engine.py` 3 项因本机未配置 DeepSeek-OCR-2 python 路径失败（环境
+缺配置，与本次改动无关）。工作区另有用户进行中的 `codex-rules/` 规则重组未提交，本次未触碰。
+
+## 2026-07-19 22:09 CST · 分层固化项目规则与 Git 工作流
+
+参考项目的“根入口 + 加载索引 + 专项规则”结构，在仓库新增 `codex-rules/`：
+`global-AGENTS.md` 规定加载顺序和优先级，`topics.md` 按任务路由，`rules/` 分别承载 Codex 工作流、
+质量门禁、Python / 资源安全、TypeScript / UI、Markdown / PlantUML、测试数据和 Git 工作流。
+`AGENTS.md` 现只保留项目边界、事实源和入口，`CLAUDE.md` 与 `.codex/hooks/README.md` 改为兼容导航，
+避免三处复制同一规范。
+
+用户提供的 Git 规范完整落在 `codex-rules/rules/git-workflow.md`，包括工作区保护、默认 `codex/` 分支、
+显式 commit / push 授权、提交正文、敏感边界、`git commit -F` 和 CI 的 `completed + success` 验收闭环。
+既有 `docs/zh/known-issues.md` 继续作为唯一问题台账，未复制第二份。
+
+为使新规则参与日常质量门禁，`typos`、密钥扫描和 Markdown 链接 pre-commit 触发范围，以及完整质量门禁的
+拼写扫描范围均覆盖 `codex-rules/` 与全部规则入口（`AGENTS.md`、`CLAUDE.md`、hook 说明）。未改动
+`commit-msg` 的主题校验逻辑或 CI workflow；正文要求和 CI 观察仍由 Git 专项规则约束。工程判断：按现有
+职责拆为七份专项规则，既避免 `AGENTS.md` 继续膨胀，也不照搬参考项目的交易专用规则，属于刚刚好。遗留：无。
+
+验证：`git diff --check`、`pre-commit validate-config`、`bash -n scripts/check_quality.sh`、
+`python3 -m py_compile scripts/check_secrets.py`、规则链接检查和密钥扫描均通过；本次文件的
+`pre-commit run --files ...` 中 mypy、ruff、typos、密钥扫描和文档链接检查均通过。完整
+`bash scripts/check_quality.sh` 的 mypy、ruff、typos、前端 typecheck / lint / Vitest（40 文件、326 项）、
+密钥和链接检查通过，但裸 `pytest` 从工作区外的旧路径
+`/home/lyty/work/personal_projects/test/DocRestore/backend` 导入 `docrestore`，收集阶段报 14 个既有 ImportError。
+全量 `pre-commit run --all-files` 另受既有 OCR 模块 3 个 mypy 错误及把现有 PNG 作为文本扫描的 typos 误报
+阻断；两者均不由本次规则改动引入。
+
+## 2026-07-19 16:21 CST · 曲面矫正入口与全站滑块视觉调整
+
+将任务表单原先位于 OCR 区域、单独占栏的“曲面书页畸变矫正”移到“图片来源”标题右侧，并使用与正文
+裁剪、LLM 精修、脱敏功能一致的 checkbox 滑块。适用范围与缺字恢复说明嵌入同一个右侧纵向块，直接位于
+曲面矫正标题下方，不再从“图片来源”左侧单独起行，也不恢复独立分隔栏或告警框。不支持 UVDoc 的 OCR
+档位仍会禁用滑块，并在同一说明位置解释可用档位；简体中文、繁体中文和英文短文案同步。
+
+全站四处 `.toggle-slider` 改用独立主题色变量，不再复用浅色主题的暗黄主色。深色保留清晰的亮蓝开启态
+和蓝灰关闭态；浅色经实图二次调整为低饱和青墨蓝开启态和暖石灰关闭态，既呼应 Logo 青蓝，又融入米白
+纸张与棕金主色。滑块圆点统一为近白色，并分别提供 hover、focus、disabled 与主题化轨道描边。原先
+`display:none` 的 checkbox 改为 1px visually-hidden，补上可见焦点环；同时提高 toggle label 选择器
+优先级，确保统一的 inline-flex 间距实际生效。
+
+本次只调整入口布局与展示密度，文档模式 + PaddleOCR 的显示条件、默认关闭、切换后重置预热状态、
+预热参数和任务提交字段均未改变，也没有接入自动判断。相比保留独立配置栏会继续挤占主流程空间，
+改全局主色又会无关影响按钮、标签页和进度条，因此局部修改 TaskForm 并增加 switch 专用颜色变量属于
+刚刚好。
+
+验证：TaskForm 定向 Vitest `8 passed`；前端全量 Vitest 40 个文件 `326 passed`；TypeScript typecheck、
+ESLint 和 `git diff --check` 通过（ESLint 仅保留 `MarkdownWysiwygEditor.tsx` 2 条既有 Fast Refresh
+warning）。按 UI 规范启动 Vite，生成并实看深色桌面 `screenshots/current.png`（1440×1800）、浅色
+桌面 `screenshots/current-light.png`（1440×1800）和窄屏 `screenshots/current-narrow.png`
+（768×1000）：说明紧贴曲面矫正标题，开/关颜色清晰且不再呈暗黄，来源选择器无重叠，OCR 区不再出现
+独立曲面矫正栏。
+
+## 2026-07-19 05:51 CST · UVDoc 无感自动选择离线实测：有效但暂不接生产
+
+按“不给用户增加负担”的方向实现了独立 UVDoc off/on 评估器：复用 production CPU structure A6 与
+`content_crop`，同一 worker 逐页生成隔离候选，保存逐行 evidence、输入 SHA、正文摘要、坐标图、逐页
+决策、耗时、运行时版本和峰值 RSS。候选可增加 `5%` 背景色安全边距，避免 UVDoc 固定画布把贴边正文
+整列裁掉。worker 的 `rec_boxes/rec_polys/rec_texts/rec_scores` 证据改为显式 opt-in，正常任务不承担
+额外响应序列化和 IPC 开销；多结果或缺字段证据 fail-loud。
+
+纯规则选择器严格校验数组、有限数、bbox/polygon 和分数；联合比较字符加权均分、P10、行倾斜、高置信
+正文与边缘聚集，并新增总字符量下限、精确重复长行、内部锚点有序召回门禁，堵住“删掉低分正文后均分
+上升”“整页重复”“文字全在但顺序打乱”三类有害误选。候选独占补边时两边画布不同，edge 指标只记录、
+不参与硬拒绝或评分，避免把空白边距当改善。
+
+真实 PaddleOCR `3.7.0` / PaddleX `3.7.2` / PaddlePaddle `3.3.0`、16 CPU 线程完整复跑 5 页：2 张
+平整屏摄均保留基线（有害采用 `0/2`）；3 张人工确认 UVDoc 改善的曲面页中选中 2 张、漏选 1 张。两张
+命中页在移除 edge 信号后综合分仍为 `3.500`，漏选页为 `1.277`。基线合计 `285.6 s`，候选
+`332.3 s`，双跑约为单基线 `2.16×`；峰值 `6398 MiB`。使用大图预览技能压缩并实看坐标图，确认补边
+缓解整列首字符裁切，但双页残片和残余 OCR 错误尚未完全消失。
+
+结论：曲面矫正和补边确有实质效果，自动选择也有可用信号；但当前曲面召回仅 `2/3`、无条件 A/B 延迟
+翻倍，且规则尚未保护图片块、layout 标签和块级阅读顺序。本轮不改 API、缓存、前端或生产默认，不移除
+现有显式开关，也不增加用户操作。总字符量下限不能证明语义覆盖，等量邻页污染和轻微变体重复仍可能
+绕过，因此此时直接上线属于欠工程；保留离线实验器并以 shadow 决策积累独立
+留出集属于刚刚好；当前就训练新分类器属于过度工程。
+
+验证：真实生产同路径 A/B 5 页完成并正常 shutdown；选择器、worker 证据和评估器预处理定向 pytest
+`50 passed`；mypy strict 290 个文件、全量 Python ruff、typos、secret scan、文档链接和
+`git diff --check` 通过。完整 `check_quality.sh` 的静态检查、前端 typecheck/lint 与 326 项 Vitest 均
+通过；首次 pytest 被外部旧 checkout 的 `PYTHONPATH` 污染而收集错模块，固定到当前 `backend` 后正确
+收集 1933 项，但在既有 API 用例完成后无输出卡住，数分钟确认无进度后中止，因此不把全量 Python 测试
+冒充通过。遗留是增加低成本曲面触发门控、布局/图片一致性证据和独立留出集，再评估
+是否把显式开关降级为仅高级设置。工作区未提交、未 push。
+
+## 2026-07-18 16:17 CST · UVDoc review 三项生命周期与缓存一致性修复
+
+针对屏幕照片 UVDoc 显式开关补丁的 review，修复三处生产边界问题。第一，EngineManager 将 PaddleOCR-VL
+worker 与 ppocr-server 的复用边界拆开：UVDoc 或其它 worker-only 参数变化时只关闭并重建 worker；
+已就绪 server 按真实进程身份（resolved GPU、Python、端口、模型、backend config）复用，不再重复冷启动
+vLLM。provider、pipeline 或 server 身份变化仍完整停启；新 worker 初始化失败只清理半成品并保留可重试的
+server，应用 shutdown 仍统一回收整个进程组。空 `paddle_server_url` 在首次启动落地后会传给复用的新 worker。
+
+第二，TaskForm 切换到 DeepSeek 时显式提交 `paddle_use_doc_unwarping=false`，避免服务端默认值为 `true` 时
+`exclude_none` 合并继续继承 Paddle 专用配置、最终因非法组合返回 400；开关虽隐藏，请求语义仍完整。
+第三，几何缓存 schema 升至 5，manifest 新增必填 `coordinate_image_sha256`。worker 对 OpenCV 实际编码的
+PNG 字节取摘要，并保持 manifest 最后提交；加载端重算正文与坐标图两份 SHA-256。同尺寸、格式合法但来自
+另一页的 PNG、缺失/非法摘要及哈希阶段写盘故障均 fail-closed，不再发布错位 bbox 或颜色采样结果。
+
+最终只读审查进一步发现：若旧 `result.mmd` 尚在，而本轮 `save_to_markdown()` 没写出 `{stem}.md`，仅校验
+哈希仍可能把“旧正文 + 新几何”重新签成表面自洽的 manifest。现已补齐同轮事务边界：每轮推理前同时
+fail-loud 清理旧正文、`text_lines.jsonl`、全部 Paddle 临时 Markdown、`imgs/images` 和几何产物；symlink
+只 unlink、不递归跟随。structure/VL 只接受本轮新建的非 symlink 普通 `{stem}.md`，不再回退内存
+`res.text` 或旧结果；所有 pipeline 的失败路径都会清理正文与几何半成品。fresh 空 Markdown 仍按合法
+空页返回，保持既有“本次可交付、下次不复用空缓存”的语义。清理前新增独立目录安全阶段：拒绝
+`{stem}_OCR` 自身是 symlink，mkdir 前后都验证解析路径位于物理 `output_dir` 根内；校验失败直接返回且
+绝不进入清理，避免删除链接目标。合法的 `output_dir` 软链仍以其真实目录为根正常工作。
+
+验证：EngineManager、Paddle 主进程与 worker 联合定点 pytest 98 项通过，TaskForm Vitest 8 项通过；
+按 UI 规范重新生成并查看 `screenshots/current.png`，开关说明、风险提示和整体布局正常。完整
+最终 `scripts/check_quality.sh` 在非沙箱环境通过：mypy strict 286 个文件、ruff、typos、TypeScript
+typecheck、secret scan、文档链接检查均通过；前端 40 个文件 326 项、Python 1881 项通过，29 项按既有
+fixture/环境条件跳过（19 项 OCR fixture 零执行基线未扩大），仅保留 2 条既有 Fast Refresh warning 与
+1 条依赖弃用 warning。worker 定点 25 项通过，其中新增同轮事务与目录边界回归 8 项。受限沙箱内 pytest
+曾在首个 API 文件后停止输出，确认不是计算进度后中止，并在正常主机环境完成最终重跑；
+`git diff --check` 通过。最终只读复核未发现剩余 P1/P2，本批修复与验证已完成。
+
+## 2026-07-18 03:14 CST · 屏幕照片 UVDoc 误矫正修复与曲面书页显式开关
+
+**根因与内容证据**：PaddleX 3.7.2 的 layout parsing 在顶层预处理字段缺失时会沿用开启态，导致
+`cpu_structure` 虽未显式请求，仍对屏幕照片运行 UVDoc。使用同一 medium structure 模型与 A6 检测参数
+做受控 A/B：屏拍页关闭后保留 `README`、完整“处理流程”、1–5 条安装步骤和 9 个 bbox；开启后
+`README`/“处理流程”整段消失，第 5 步变成无意义文本，多框贴 `x=0`。反向在明显卷曲书页上，关闭时
+首段与代码块大面积乱码，开启后恢复 `force_sig_info`、`SIGSEGV`、`search_exception_table`、`good_area`
+等连贯内容。结论是按输入几何显式分流，而不是靠字数或一刀切参数。
+
+**生产实现**：新增任务字段 `paddle_use_doc_unwarping=false` 和前端“曲面书页畸变矫正”开关；屏幕拍摄、
+平整纸页、扫描件和 PDF 渲染页默认关闭，明显卷曲纸页手动开启。DeepSeek、basic、代码/PPT 模式 fail-fast
+返回 `OCR_OPTION_UNSUPPORTED`。structure 的 PaddleX 顶层配置、structure/VL 构造器和每次 `predict()`
+均显式固定方向分类为 false，并透传同一 UVDoc 值；开关变化参与 EngineManager 匹配。预热同时携带
+pipeline 与 UVDoc，防止状态/预热配置串用。
+
+**失败与能力边界**：structure/VL 初始化、PaddleX 实际运行态或几何握手不一致时会回收半初始化 worker
+并 fail-loud，禁止自动降成不产 bbox/插图的 basic 后伪装成功。HTTP 建任务/预热、OCR 工厂和 Pipeline
+模式入口都拒绝 DeepSeek/basic/代码/PPT 与 UVDoc 的非法组合。状态 API 分开返回“当前 worker pipeline”
+和“服务端文档默认 pipeline”，前端不会再因上一笔代码任务留下 basic 而错误锁死文档曲面开关。
+
+**缓存与运行态**：几何 schema 升级；配置指纹纳入首遍/二遍预处理策略，worker 再混入真实
+PaddleOCR/PaddleX/PaddlePaddle 版本并握手，缺失或非法握手 fail-loud。侧栏二次 OCR 继续固定关闭 UVDoc。
+真实运行态验证覆盖 CPU structure 和 GPU VL 的 false/true 构造：关闭时不加载 UVDoc，开启时加载，
+版本为 PaddleOCR 3.7.0 / PaddleX 3.7.2 / PaddlePaddle 3.3.0。
+
+**验证**：前端定向 Vitest 24 项、`tsc -b` 和最终 1440×1800 截图通过；Python 受影响路径 82 项、
+状态/Manager 49 项、mypy strict 286 个文件和 ruff 通过。完整 `scripts/check_quality.sh` 复跑通过：
+前端 40 个文件 326 项、Python 1854 项通过，29 项因仓库既有 fixture/环境条件跳过（零覆盖基线未扩大），
+另有 2 条既有 Fast Refresh warning。屏幕页关闭 UVDoc 在 CPU structure 与 GPU VL 上都更完整。卷曲
+双页照片出现已记录的 pipeline 跷跷板：CPU structure 开启后从大面积乱码恢复；GPU VL 关闭时主文
+首行更准但混入右页，开启时去掉右页却损伤贴边首字符，因此生产文案要求先裁正文、再 A/B，而不承诺
+卷曲页一律开启。本批尚未提交、未 push。
+
+## 2026-07-17 21:09 CST · 前端正文裁剪区域补充使用建议
+
+在任务表单的“正文裁剪”开关下新增醒目提示：拍摄的文档照片强烈建议手动裁剪至正文区域，规范的 PDF
+等电子文档无需裁剪。简中、繁中、英文文案同步，并新增组件渲染回归测试。定向 Vitest（2 项）、
+TypeScript 类型检查和 ESLint 均通过；已在真实任务表单中完成 1440×1100 截图检查，提示位置、间距与换行正常。
+
+## 2026-07-17 15:32 CST · issue #40 内容级调优与 UVDoc 几何契约落地
+
+**状态**：本条取代当天较早的“候选回退、尚未修复”中间结论。此前按输出字数选出的阈值已否决；本轮
+统一以逐页实读、字符编辑距离、三字符片段 precision/recall/F1、首尾行、幻觉、图片块和 bbox 对齐验收。
+
+**根因**：issue 对“默认文本检测参数导致正文缺失”的方向判断成立，但大框来源需修正。默认
+`box_thresh=.6` 过滤真实逐行框后，PaddleX 才用多行 layout bbox 调单行 recognizer；可视大框主要是
+layout fallback，不是 DB detector 直接黏行。参数修复后的剩余首字/页尾缺失来自 UVDoc 非线性形变把
+贴边像素推出固定画布；bbox 也属于 `doc_preprocessor_res.output_img`，不能叠到去畸变前的 crop。
+
+**联合实测**：structure 的最终共同参数为
+`det_thresh=.4 / box_thresh=.3 / unclip=1.1 / limit=3072 max`。代表集 CPU 三字符片段 F1
+从 `.7934` 提升到 `.9339`，最差页从 `.6640` 提升到 `.9034`；CPU/GPU Markdown 相同，额外验证集
+平均 F1 约 `.9512/.9508`，未发现设备跷跷板。CPU 单进程峰值约 6.4GiB，低于 16GiB 部署的
+14GiB OCR 拒绝线。整条 pipeline 降采样在纯文本页和流程图页之间出现页面类型跷跷板，因此只限制
+text detector，UVDoc/layout 保留原生输入。
+
+**路线结论**：水平投影无法稳定拆开弯曲重叠行，也会漏掉“识别高分但只吐第一行”的失败；直接用
+整页 DBNet 行替换 layout fallback 在关键缺口为空或只命中相邻行，会删除正确正文，二者均拒绝。
+`PP-OCRv5_server_det` 内容无稳定收益，CPU 峰值约 24.8–34.0GiB，超过资源线。局部多视图原型在两张
+难页继续把 F1 提升到约 `.9717/.9420`，好页字节级不变，极端峰值合计估算约 11.8GiB；但风险行、
+部分 ROI 和候选分组仍含人工/oracle 信息，暂不进入生产默认。
+
+**已落地**：worker 在最终正文完成后保存无损 `coordinate_image.png`，最后提交带配置指纹和正文 SHA-256
+的 `coordinates.json`；主进程对 hash、指纹、PNG、尺寸、目录边界和 symlink fail-closed 校验。
+`PageOCR`、颜色采样、sidecar 与前端处理图统一使用 UVDoc 坐标真相源；侧栏二次 OCR 固定使用 PNG，
+显式关闭第二次 UVDoc，resume 时还会从首遍 bbox 重放裁剪决策。basic/structure 降级、失败重跑和旧缓存
+都清理或拒绝不完整几何。架构、README、部署、OCR、已知问题和本实测报告已同步到 16GB 口径。
+
+**验证**：新增/受影响的 worker、OCR 几何缓存、发布及 API 路径安全定向用例共 31 项通过；ruff、
+Python 编译和 `git diff --check` 通过。真实 CPU/GPU worker 均产出尺寸匹配的 PNG/manifest，正文
+字节级一致；对 UVDoc 图二次识别且关闭 unwarping 后，图像和正文也字节级一致。长命令均使用硬超时；
+最终事务 schema 的真实 CPU 冒烟约 66 秒完成并正常 shutdown，manifest/result hash 完全一致；
+开发服务的正常常驻 Paddle worker 未误杀。
+仓库部分既有异步测试同进程串跑仍会在 pytest 退出阶段无输出卡住，本轮按用例拆进程并加硬超时完成相关
+验收，因此不把未完成的全量 `check_quality.sh` 冒充通过。
+
+**工程判断与遗留**：A6 参数 + UVDoc 坐标真相源与已证实根因、16GB 资源边界相称，属于刚刚好。
+把当前半人工多视图脚本直接上线属于欠工程；后续若继续，应先自动化风险触发、ROI 排序、单调行匹配、
+画布外 bbox 映射和内容接受门禁。当前工作区未提交、未 push。
+
+## 2026-07-15 · Codex bwrap loopback / CUDA 根因诊断与修复
+
+**主题**：Ubuntu 24.04 上 Codex 默认沙箱被
+`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted` 拦截；此前临时放开 bwrap 后，
+Codex 启动的本机计算又看不到 CUDA。
+
+**根因证据**：
+- 主机启用 `kernel.apparmor_restrict_unprivileged_userns=1`，但未安装 `apparmor-profiles` /
+  `apparmor-utils`，专用 `bwrap-userns-restrict` profile 不存在；`bwrap` 创建 user namespace 后转入通用
+  `unprivileged_userns` profile，而该 profile 用 `audit deny capability` 剥夺 capability。
+- 同一次最小复现对应的 kernel audit 明确拒绝 `CAP_SETPCAP` 和 `CAP_NET_ADMIN`；Codex 实际调用包含
+  `--unshare-user --unshare-net`，因此 bwrap 为新 net namespace 配置 loopback 地址时收到 `EPERM`。
+- 实际调用还包含 `--dev /dev`；bubblewrap 定义该选项为在目标挂载新的 devtmpfs，不继承宿主机
+  `/dev/nvidia0`、`/dev/nvidiactl`、`/dev/nvidia-uvm` 等节点。因此 loopback 绕过后，沙箱内 CUDA 仍不可见。
+  宿主机 `nvidia-smi` 正常识别 RTX 4070 SUPER（driver 580.95.05），设备节点和驱动库均存在，排除宿主驱动故障。
+
+**判断**：此前执行 `sysctl ...=0` 只是绕过 AppArmor userns 限制，并不会关闭 CUDA；它让 bwrap 进入
+下一阶段后，才暴露 Codex `--dev /dev` 的设备隔离。影响范围是 bwrap/Codex 沙箱子进程，不是宿主机全局。
+全局关闭 AppArmor 限制属于**欠工程**（扩大所有 unprivileged userns 的攻击面且不解决 GPU 透传）；为 bwrap
+加载专用 profile 仅解决启动问题；普通任务保留沙箱、可信 GPU worker/命令在沙箱外运行属于当前**刚刚好**的边界。
+自行维护 Codex/bwrap GPU 设备透传补丁在官方未提供设备 allowlist 前属于**过度工程**。
+
+**修复与验收**：用户安装 `apparmor-profiles` / `apparmor-utils`（AppArmor 更新至
+`4.0.1really4.0.1-0ubuntu0.24.04.7`），复制并加载专用 `bwrap-userns-restrict` profile；全局
+`kernel.apparmor_restrict_unprivileged_userns` 保持安全值 `1`。普通受限命令和宿主机直接执行
+`codex sandbox /usr/bin/true` 均通过，沙箱 profile 为 `bwrap//&unpriv_bwrap (enforce)`，loopback 地址存在，
+验收窗口无新增 bwrap AppArmor DENIED。宿主机 `nvidia-smi` 仍正常识别 RTX 4070 SUPER（driver 580.95.05，
+Default compute mode），证明修复未影响 CUDA；沙箱内 `/dev/nvidia0` 缺失符合 `--dev /dev` 的预期隔离。
+
+**遗留**：GPU worker/可信 CUDA 命令仍需在沙箱外按需运行。诊断工具曾意外把旧 GitHub PAT 带入会话输出；
+用户已撤销旧 token，随后 `gh api user` / `gh api rate_limit` 验证 keyring 凭据仍可用。后续不再输出完整环境。
+
 ## 2026-07-15 · 修复 PaddleOCR-VL server 模式 400（max_completion_tokens too large）
 
 **主题**：12GB 卡（gpu_balanced，RTX 4070 SUPER）跑 VL OCR 报

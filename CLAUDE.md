@@ -1,46 +1,35 @@
-# DocRestore 项目规范
+# DocRestore Claude Code 兼容指南
 
-## 项目信息
-- 项目名：docrestore
-- 核心功能：处理一组文档屏幕拍摄照片，还原为原文格式的 markdown 文档
-- OCR 引擎：PaddleOCR（主）/ DeepSeek-OCR-2（备用）
-- LLM 整理：可配置接口，支持云端 API 和本地 LLM
-- GPU 限制：仅够跑 OCR，LLM 走云端
+本文件为 Claude Code 提供导航，不维护独立的项目规范副本。规则冲突时始终以根目录
+[`AGENTS.md`](AGENTS.md)、已确认设计文档和 `codex-rules/` 为准。
 
-## 开发优先级
-1. 文档照片 → Markdown（第一版）
-2. IDE 代码照片 → 源文件（后续迭代）
+## 首次加载顺序
 
-## 文档结构
-- 文档索引：`docs/README.md`（双语入口）
-- 中文文档：`docs/zh/`（架构 / 部署 / 后端 / 前端 / 进度）
-- English docs：`docs/en/`（architecture / deployment / backend / frontend）
-- 开发进度：`docs/zh/progress.md`
+1. 阅读 [`AGENTS.md`](AGENTS.md)。
+2. 阅读 [`codex-rules/global-AGENTS.md`](codex-rules/global-AGENTS.md) 与
+   [`codex-rules/topics.md`](codex-rules/topics.md)，按当前任务加载专项规则。
+3. 阅读 [`docs/README.md`](docs/README.md) 和相关中文设计文档；仅在相关时读取
+   [`docs/zh/known-issues.md`](docs/zh/known-issues.md)。
 
-## 开发规范
-- 编码前查看 python-coding-rules.md 和 python-testing-rules.md
-- 架构变更前查看 `docs/zh/architecture.md` 和对应模块文档
+## 项目速览
 
-## 质量门禁
-- 完整门禁统一入口：`bash scripts/check_quality.sh`，依次跑 `mypy --strict` → `ruff check backend tests scripts` → `typos` → 前端 `npm run typecheck` + `lint` + `test`（vitest 全量）→ `scripts/check_secrets.py`（密钥扫描）→ `scripts/check_docs_links.py`（Markdown 链接与文档索引完整性）→ `pytest --tb=short`，汇总所有失败后整体返回非零。
-- 交付或提交前按改动范围跑完该脚本；缺工具视为失败必须补齐，不得跳过。
-- PlantUML 图表编译校验（`scripts/check_diagrams.sh`）不在 `check_quality.sh` 主链路里（需要本机装 Java + `plantuml.jar`），只在 CI 的 `diagrams` job 和本地手工调用时跑：`PUML_JAR=/path/to/plantuml.jar bash scripts/check_diagrams.sh`。
-- CI：`.github/workflows/ci.yml` 的 `quality` job 跑 `bash scripts/check_quality.sh`（ubuntu-latest），`diagrams` job 跑上述图表编译校验；PR 与推送 `main`/`dev` 时触发。
-- Git 提交门禁走 `.pre-commit-config.yaml`（同套检查按文件范围触发，另含 `commit-msg-format` 提交信息格式校验）：首次 `pre-commit install`，提交信息门禁需额外 `pre-commit install --hook-type commit-msg`；需要全量复查时 `pre-commit run --all-files`。
-- 编辑器实时检查由全局 PostToolUse hook 自动跑（逐文件 mypy/ruff/typos），与上面的全量门禁互补，不互相替代。
+- DocRestore 将连续拍摄的文档图片还原为 Markdown；PaddleOCR 是主 OCR，DeepSeek-OCR-2 是备用。
+- GPU 优先留给 OCR，LLM 默认经可配置云端接口运行。
+- 当前优先交付“文档照片 -> Markdown”，IDE 代码照片到源文件属于后续迭代。
+- `docs/zh/` 是当前实现设计的主要事实源，`docs/zh/progress.md` 是迭代记录而非接口契约。
 
-## 长任务规范
-- 开始复杂任务前，先把所有子任务写入任务清单
-- 每完成一个子任务立刻标记 completed
-- 被中断后恢复时，先读取任务清单确认进度，再继续未完成的任务
+## 常用质量命令
 
-## 测试数据
-- 路径：./test_images
-- 内容：.JPG .jpg等格式
+```bash
+# 与 CI 对齐的完整质量门禁
+bash scripts/check_quality.sh
 
-## 测试规则（重要）
-- 禁止在代码/测试/文档中写死特定数据集的标识符或关键字（例如相机文件名前缀 `DSC*`、文档正文关键字等），避免更换测试数据后用例失效。
-- 需要断言“输出包含关键内容”时，必须从输入派生断言：
-  - 优先从当前测试输入（如 OCR 的 `result.mmd`、README 片段、构造的 markdown）中提取关键行/关键短语；
-  - 断言输出包含该派生关键内容，而不是断言某个固定字符串。
-- 文件名后缀大小写（`.JPG`/`.jpg`）必须按大小写敏感文件系统兼容处理。
+# 全量提交前检查；提交信息 hook 需额外安装
+pre-commit run --all-files
+pre-commit install
+pre-commit install --hook-type commit-msg
+```
+
+Python、前端、Markdown、测试数据和 Git 的具体要求分别以
+[`codex-rules/rules/`](codex-rules/rules/) 下的对应规则为准。历史文档中提到“CLAUDE.md 测试规则”时，
+应按 [`test-data-rules.md`](codex-rules/rules/test-data-rules.md) 解释。

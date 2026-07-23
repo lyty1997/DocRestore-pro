@@ -255,12 +255,19 @@ CPU 上则是分钟级 + 十几 GiB（全模型常驻系统内存）——**CPU 
 
 ## 7. 推荐与决策
 
+> **2026-07-17 生产更新**：本 spike 当时的 3.1 GiB / 8 GiB 结论对应旧的
+> 736/min detector 尺度。issue #40 内容级调优后，当前 `cpu_structure` 使用
+> 3072/max detector，代表页实测峰值约 6.4 GiB；部署下限改为 **16 GiB**，
+> 并以 14 GiB 作 OCR 进程拒绝线。下文实验过程保留作为历史证据，
+> 硬件建议以本段和 `backend/ocr.md` 为准。
+
 ### 7.1 推荐方案
 
 **新增 `cpu_structure` profile = 甜点配置**：`PP-OCRv6_medium`（det+rec，现状 basic
 已在用）+ 大版面 `PP-DocLayout_plus-L` + **关**表格/公式识别 + 图表区域裁图。
-理由：峰值 RSS 仅 3.1 GiB、~71 s/页（本机）、密集插图召回 6/6，**装得进 8 GiB 机器
-且完整保留插图/图表**，直接满足"低硬件保插图"的核心诉求，且**不引入任何新依赖**
+理由：旧尺度峰值 RSS 3.1 GiB、~71 s/页（本机）、密集插图召回 6/6；当前尺度
+峰值约 6.4 GiB，**按 16 GiB 机器部署**，且完整保留插图/图表，
+直接满足"低硬件保插图"的核心诉求，且**不引入任何新依赖**
 （两个模型现状都在缓存里）。
 
 档位建议（三档，按硬件与需求递进）：
@@ -268,7 +275,7 @@ CPU 上则是分钟级 + 十几 GiB（全模型常驻系统内存）——**CPU 
 | profile | 组成 | 峰值 RSS | 保留能力 | 适用 |
 |---|---|--:|---|---|
 | `cpu`（现状，保留） | PP-OCRv6_medium text-only | 2.6 GiB | 仅文字 | 极限低配 / 纯文本 |
-| **`cpu_structure`（新增，推荐）** | 轻 OCR + 大版面 + 裁图 | 3.1 GiB | 文字 + **插图/图表裁图** | **低配保插图（≥8 GiB）** |
+| **`cpu_structure`（新增，推荐）** | 轻 OCR + 大版面 + 裁图 | ~6.4 GiB | 文字 + **插图/图表裁图** | **保插图（≥16 GiB）** |
 | `cpu_structure_full`（可选） | server OCR + table + formula | ~15 GiB | + 表→HTML + 公式→LaTeX | 仅 ≥32 GiB 或 GPU |
 
 - **是否新增 profile**：**是**，新增 `cpu_structure`（甜点）。`cpu_vl` **否**（路线 4
@@ -284,10 +291,10 @@ CPU 上则是分钟级 + 十几 GiB（全模型常驻系统内存）——**CPU 
 | 配置 | 内存门槛 | 4C/8G | 8C/16G | 16C/32G |
 |---|---|:--:|:--:|:--:|
 | `cpu`（text-only, 2.6 GiB） | 8 GiB 可 | ✅ | ✅ | ✅ |
-| **`cpu_structure`（甜点, 3.1 GiB）** | **8 GiB 可** | ✅（慢，~2–5 min/页估） | ✅ 舒适 | ✅ |
+| **`cpu_structure`（甜点, ~6.4 GiB）** | **≥16 GiB** | ❌ 不验收 | ✅ | ✅ 舒适 |
 | `cpu_structure_full`（~15 GiB） | ≥32 GiB | ❌ OOM | ❌ 紧张/swap | ⚠️ 勉强，分钟级 |
 
-即：**保插图的甜点档 4C/8G 就能跑**（内存够，只是慢）；完整结构化档实测 4C/8G、
+即：**当前保插图甜点档从 16 GiB 起验收**；8 GiB 不再作为支持配置。完整结构化档实测 4C/8G、
 8C/16G 直接 OOM，须 16C/32G 起步且仍分钟级。
 
 ### 7.3 路线 3（甜点）落地：裁剪 → sidecar → Markdown
@@ -323,4 +330,3 @@ renderer / API 契约。中等工程量，作为独立 feature issue 承接（�
 - 遗留：本机非低配机，绝对耗时为乐观下界；真实低配机需实机复测（见 issue #12
   Windows OCR 选型 spike 可一并覆盖）。
 - 遗留：路线 4 纯 CPU 的 `SiglipAttention` capability 查询崩溃，若上游修复可重估。
-

@@ -61,7 +61,12 @@ class OCRConfigRequest(BaseModel):
     gpu_id: str | None = None  # GPU 选择（CUDA_VISIBLE_DEVICES）
     #: 任务级排除的输入图（相对 image_dir，与 crop_boxes key 同空间）
     exclude_images: list[str] | None = None
-    paddle_pipeline: Literal["basic", "vl"] | None = None
+    #: 文档模式 OCR 前自动正文裁剪；None=沿用服务端默认。
+    #: 手动 crop_boxes 不受 False 影响，仍按框裁剪。
+    enable_content_crop: bool | None = None
+    paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
+    #: 明显卷曲纸页可显式开启；DeepSeek/basic/代码/PPT 模式不支持。
+    paddle_use_doc_unwarping: bool | None = None
     paddle_ocr_timeout: int | None = None
 
 
@@ -114,7 +119,7 @@ class PowerPointRestoreConfigRequest(BaseModel):
 
 
 class CropBox(BaseModel):
-    """正文裁剪框（像素坐标，原图坐标系；左上 (x0,y0) 右下 (x1,y1)）。"""
+    """手动输入裁剪框（像素坐标，原图坐标系；左上 (x0,y0) 右下 (x1,y1)）。"""
 
     x0: int
     y0: int
@@ -143,9 +148,11 @@ class CropQuad(BaseModel):
 
 
 class CropDetectRequest(BaseModel):
-    """裁剪框检测请求：对 image_dir 下每张图给建议正文区框。"""
+    """手动裁剪图片清单请求；可选计算文档正文建议框。"""
 
     image_dir: str
+    #: False 时只返回图片名和尺寸，供代码/PPT 手动裁剪使用；不运行正文检测。
+    suggest: bool = True
 
 
 class CropDetectItem(BaseModel):
@@ -197,8 +204,8 @@ class CreateTaskRequest(BaseModel):
     pii: PIIConfigRequest | None = None
     code: CodeRestoreConfigRequest | None = None
     ppt: PowerPointRestoreConfigRequest | None = None
-    #: 正文裁剪框（图名 → 框，原图坐标系）。提供时创建任务前按框预裁剪图片再跑，
-    #: content_crop 的已裁剪判据会自动跳过、不二次裁。None=不预裁、走自动检测。
+    #: 手动输入裁剪框（图名 → 框，原图坐标系）。提供时 OCR 前按框裁剪；手动框
+    #: 在文档/PPT/代码模式都独占该页预处理，None=该页按所属模式的自动链路处理。
     crop_boxes: dict[str, CropBox] | None = None
 
 
@@ -555,6 +562,8 @@ class OCRWarmupRequest(BaseModel):
 
     model: str = "paddle-ocr/ppocr-v4"
     gpu_id: str | None = None
+    paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
+    paddle_use_doc_unwarping: bool | None = None
 
 
 class OCRStatusResponse(BaseModel):
@@ -573,7 +582,11 @@ class OCRStatusResponse(BaseModel):
     ocr_acceleration_profile: str = ""
     resolved_ocr_acceleration_profile: str = ""
     ocr_acceleration_reason: str = ""
+    #: 当前 worker 的实际 pipeline。
     paddle_pipeline: str = ""
+    #: 服务端文档任务默认 pipeline；不能用上一笔代码任务的 basic 代替。
+    default_paddle_pipeline: str = ""
+    paddle_use_doc_unwarping: bool = False
     ocr_batch_size: int = 1
     ocr_cpu_threads: int = 0
     gpu_memory_utilization: float = 0.0

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 
 @dataclass
@@ -70,8 +71,12 @@ class PageOCR:
     """单张照片的 OCR 结果"""
 
     image_path: Path  # 原始照片路径
-    image_size: tuple[int, int]  # 原图尺寸 (width, height)
+    #: bbox 所属像素空间的尺寸 (width, height)；启用 UVDoc 时不是原图尺寸。
+    image_size: tuple[int, int]
     raw_text: str  # OCR 原始输出（含 grounding 标签）
+    #: 本页实际喂给 OCR 的输入图。任务级手动裁剪后 ``image_path`` 会恢复为
+    #: 原图以保留来源标识，而 bbox / ``image_size`` 仍属于此输入图坐标空间。
+    ocr_input_path: Path | None = None
     cleaned_text: str = ""  # 清洗后的纯文本（cleaner 填充）
     regions: list[Region] = field(default_factory=list)
     output_dir: Path | None = None  # {output_dir}/{image_stem}_OCR/
@@ -82,6 +87,15 @@ class PageOCR:
     #: VL 版面区域（bbox + 类型 + 内容/裁图引用）。PPT 版面定位导出专用，
     #: 不产出版面分区的 OCR 引擎留空，导出端 fail-safe 退回竖排。
     layout_regions: list[LayoutRegion] = field(default_factory=list)
+    #: bbox 所属像素空间相对该次 worker 输入的来源。``input`` 表示与该次
+    #: OCR 输入逐像素一致；``derived`` 表示 UVDoc 等预处理后的独立像素平面。
+    #: 无可信几何输出时留空；侧栏二次裁图本身是第二次 OCR 的 input。
+    coordinate_space: Literal["input", "derived"] | None = None
+    #: layout/text bbox 所属的实际像素图。UVDoc 为非线性形变，不能把其 bbox
+    #: 直接叠加到 ``image_path``；无几何输出的引擎留空。
+    geometry_image_path: Path | None = None
+    #: ``geometry_image_path`` 文件字节的 SHA-256；与 path/space 同生同灭。
+    geometry_sha256: str | None = None
 
 
 @dataclass

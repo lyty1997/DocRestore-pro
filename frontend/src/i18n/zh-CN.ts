@@ -54,20 +54,29 @@ export const zhCN = {
   "taskList.deleteFailed": "删除失败",
   "taskList.clearFinishedResult": "已删除 {ok} 个，失败 {fail} 个",
 
-  // ── 文档正文裁剪（content_crop）──
+  // ── 输入预处理与手动裁剪 ──
   "crop.title": "正文裁剪",
-  "crop.desc": "手动微调每张图的正文裁剪框（去左右栏 / 页眉）。关闭则按自动检测裁剪。",
-  "crop.hint": "点击缩略图切换图片；拖动方框移动、拖四周手柄缩放，框住正文区。",
-  "crop.detecting": "检测建议裁剪框中…",
-  "crop.detectFailed": "裁剪框检测失败，将退回自动裁剪",
-  "crop.noneToCrop": "未检测到需裁剪的图（已是正文 / 无侧栏）",
+  "crop.manualSectionTitle": "手动裁剪",
+  "crop.autoTitle": "自动正文裁剪",
+  "crop.autoDesc": "自动检测并裁掉正文外的左右侧栏；输入已经裁剪好的文档照片时请关闭。",
+  "crop.manualTitle": "手动预览与调整",
+  "crop.manualDesc": "逐张自行框选并可拖拽微调；提交的手动框会直接作为该图片的输入区域，并具有最高优先级。",
+  "crop.recommendation": "已裁剪的文档照片请关闭自动正文裁剪；带导航栏或大纲栏的完整屏摄照片可保持开启。",
+  "crop.hint": "点击缩略图切换图片；拖动方框移动、拖四周手柄缩放，框住送入 OCR 的内容区域。",
+  "crop.detecting": "加载图片与裁剪信息中…",
+  "crop.detectFailed": "图片与裁剪信息加载失败，请重试或关闭手动调整。",
+  "crop.noneToCrop": "当前没有可手动裁剪的图片。",
   "crop.prev": "上一张",
   "crop.next": "下一张",
   "crop.delete": "删除此图",
-  "crop.noBoxHint": "未检测到侧栏，此图默认不裁剪。",
+  "crop.noBoxHint": "未设置手动框，将按当前模式自动处理。",
   "crop.addBox": "手动框选裁剪",
-  "crop.removeBox": "不裁剪此图",
+  "crop.keepFullImage": "保持整图",
+  "crop.restoreAuto": "恢复自动处理",
   "crop.excludedLabel": "已排除 {count} 张，本次任务跳过（点击文件名恢复）：",
+  "pptPreprocess.title": "幻灯片矫正与裁剪",
+  "pptPreprocess.rectifyTitle": "自动透视矫正",
+  "pptPreprocess.rectifyDesc": "自动检测幻灯片四边并校正透视；输入已是正视图时可关闭。",
 
   // ── 任务表单 ──
   "taskForm.sourceLabel": "图片来源",
@@ -80,12 +89,23 @@ export const zhCN = {
   "taskForm.paddleOcrDesc": "轻量快速，适合常规文档，CPU/GPU 均可运行",
   "taskForm.deepseekOcrName": "DeepSeek-OCR-2",
   "taskForm.deepseekOcrDesc": "高精度大模型，适合复杂版面，需要 GPU",
+  "taskForm.codeOcrLockedName": "PaddleOCR basic（代码模式固定）",
+  "taskForm.codeOcrLockedHint":
+    "代码模式固定使用 PaddleOCR basic，以获得行级文字与坐标；预加载和正式任务使用同一档位。",
+  "taskForm.pptOcrLockedName": "PaddleOCR VL（PPT 模式固定）",
+  "taskForm.pptOcrLockedHint":
+    "PPT 模式固定使用 PaddleOCR VL，以保留公式、结构与阅读顺序；预加载和正式任务使用同一档位。",
   "taskForm.engineWarmup": "预加载引擎",
   "taskForm.engineWarming": "引擎加载中...",
   "taskForm.engineReady": "已就绪",
   "taskForm.engineError": "加载失败",
   "taskForm.engineDegraded":
     "已请求 PaddleOCR-VL 但将退回本地推理（paddle_server_python 未配置或路径无效），OCR 结果与 VL 模式不符，请检查配置",
+  "taskForm.docUnwarpingTitle": "曲面书页畸变矫正",
+  "taskForm.docUnwarpingDesc":
+    "仅卷曲书页开启；屏幕/PDF/扫描/平整页请关闭，页边缺字时关闭重试。",
+  "taskForm.docUnwarpingUnsupported":
+    "当前 OCR 档位不支持曲面矫正，请使用 GPU VL 或 cpu_structure。",
   "taskForm.gpuAuto": "自动选择（推荐）",
   "taskForm.gpuAutoWithHint": "自动（{hint}）",
   "taskForm.llmConfigExpanded": "▾ LLM 精修配置",
@@ -113,6 +133,11 @@ export const zhCN = {
   "taskForm.codeModeTitle": "IDE 代码模式",
   "taskForm.codeModeDesc":
     "上传 IDE 编辑器截图时启用：输出独立源文件（.cc/.h/.gn/.py/...）到 files/，不再合成单份 Markdown。",
+  "taskForm.codeAdvancedCollapsed": "▸ 代码识别高级设置",
+  "taskForm.codeAdvancedExpanded": "▾ 代码识别高级设置",
+  "taskForm.secondaryColumnOcrTitle": "代码分栏二次 OCR",
+  "taskForm.secondaryColumnOcrDesc":
+    "首轮整图 OCR 定位代码栏后，对各栏增强并重跑 OCR；会增加耗时，默认关闭。",
   // ── 处理模式三选一（文档 / 代码 / PPT 互斥）──
   "taskForm.modeLabel": "处理模式",
   "taskForm.mode_doc": "文档模式",
@@ -414,6 +439,8 @@ export const zhCN = {
 
   // ── API 业务错误（与后端 APIErrorCode 一一对应，code 小写后查 errors.api.<code>）──
   "errors.api.mode_conflict": "模式冲突：文档 / 代码 / PPT 三选一互斥",
+  "errors.api.ocr_option_unsupported":
+    "当前 OCR 配置不支持曲面书页畸变矫正，请使用 GPU VL 或 cpu_structure。",
   "errors.api.llm_api_base_rejected":
     "LLM 中转地址（api_base）被安全策略拒绝：必须是公网 http(s) 地址，" +
     "或在服务端白名单内（禁止私网 / 内网 / 链路本地地址）",
