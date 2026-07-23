@@ -32,14 +32,15 @@ content crop / 矫正图可能残留，API 若继续按目录优先级猜测，�
 输入/正文 hash 后直接引用输入图；否则用 `derived` 并保留一份无损坐标图。Pipeline 不再复制图片，
 而是原子写逐页 `.ocr_geometry` 权威清单；API 发现清单后只按其中路径/hash 取图，绝不回退旧启发式。
 任一 hash、路径、symlink、正文或空间声明不一致仍 fail-closed；旧 geometry schema 明确失效。设计与
-验收记录见 GitHub issue #41。
+验收记录见 [issue #41 identity 几何缓存验收报告](issue-41-geometry-cache-acceptance.md)。
 
 **证据**：identity、同尺寸像素漂移、runtime 预处理声明、input 无 PNG 的 fresh/cache、derived 单图、
 输入/父原图替换、旧 schema、裁剪二次 OCR、运行代次清理、孤儿页、原子引用、tombstone、EXIF 旋转图、
 API hash/path/尺寸/symlink 拒绝和旧任务兼容等 140 项聚焦回归通过；Ruff 与 13 个改动源/测试文件的
-strict mypy 通过；正确 `PYTHONPATH` 下全量后端为 `1941 passed, 29 skipped`。按已有 5 页实测产物，
-input 共约 7.48 MB，而旧流程两轮重复 PNG 各约 37.34 MB；identity 分支现在不再生成这两轮约
-74.7 MB 的副本。
+strict mypy 通过。相同 5 页在 schema v5 基线与当前 v6 重跑间，`result.mmd` 和规范化
+`label+bbox` 摘要均 `5/5` 相同，bbox 总数保持 `40`；v6 全部声明 `input` 且不生成坐标 PNG。输入共
+约 7.48 MB，旧流程两轮重复 PNG 共 `74,672,096 B`，当前为 `0 B`。仓库快照不保存相机文件名或 OCR
+正文，并由验收脚本重新校验逐页摘要、计数和零复制约束。
 
 ## 已裁剪照片仍可能被自动正文裁剪误判（2026-07-22，已修复）
 
@@ -101,7 +102,7 @@ opt-out，并把自动策略与人工覆盖建模为两个正交状态。
 锚点文本/trigram 由每对 A/B 重复算 3 次收敛为算一次并按参数线程传递；`_prepare_candidate_input`
 直接粘贴已解码的 `rgb` 省掉一份全分辨率拷贝；`_sha256_file` 改用 `hashlib.file_digest`。
 
-## #40 CPU 书页 OCR：检测召回、UVDoc 截边与 bbox 坐标（主要修复已落地，2026-07-18）
+## #40 CPU 书页 OCR：检测召回、UVDoc 截边与 bbox 坐标（已修复并验收，2026-07-18）
 
 **现象**：`cpu` profile 的 text-only basic 在卷曲书页上可产生字数接近但内容错误的
 输出，且按契约不产出 structure layout；`cpu_structure` 降低默认检测阈值后能找回大部分
@@ -147,6 +148,12 @@ UVDoc 策略覆盖所有 pipeline 和页面。
 精确重复和阅读顺序门禁后，平整页 `2/2` 保留基线，曲面页 `2/3` 采用候选、`1/3` 假阴性；双跑耗时约为单基线
 `2.16×`，峰值约 `6.4 GiB`。这证明“补边 + UVDoc”对部分曲面页有效，但自动覆盖率和成本仍不足以
 替代显式开关，因此没有改生产默认，也没有增加用户步骤。
+
+**关闭验收（2026-07-23）**：把 10 页 CPU A6 候选与 GPU VL 参考产物规范化为不含明文的 trigram 摘要，
+不提交相机文件名、正文关键词或旧乱码字面量。验收脚本从摘要重新计算门禁：候选/参考字符比
+`96.775%`，平均 trigram F1 `94.254%`，逐页最差 precision/recall 为 `91.002%/86.128%`，好页字符比
+`99.702%`；峰值 RSS `6,380 MiB`，受控口径耗时 `239/314 s`。全部满足 issue 约定的召回、幻觉、好页、
+`8 GiB` 内存和无显著耗时退化要求；人工正文内容不再是测试源码中的固定关键词。
 
 **仍有限制**：全局白边、全局降分辨率、server detector、水平投影切行和 DBNet 直出都已
 证伪为回归、超内存或无法恢复画布外像素。局部多视图实验能继续找回边缘文字且不回归好页，

@@ -1,5 +1,25 @@
 # 开发进度
 
+## 2026-07-23 11:46 CST · issue #40/#41 验收阻塞项闭环
+
+为 #40 补齐可重复执行的内容级回归：验收工具从 CPU A6 候选与 GPU VL 参考 Markdown 产物规范化生成
+不含明文的 trigram 指纹，提交的快照不包含相机文件名、OCR 正文关键词或旧乱码字面量；测试会重新计算
+逐页 precision/recall/F1、好页字符比、总字符比、RSS 与受控耗时门禁，不能靠预写 `passed` 绕过。10 页验收
+字符比 `96.775%`，逐页最差 precision/recall `91.002%/86.128%`，好页字符比 `99.702%`，峰值 RSS
+`6,380 MiB`，候选/基线耗时 `239/314 s`，全部满足 issue 约定。
+
+为 #41 使用同一批五页 schema v5 基线输入重跑当前 schema v6：逐页 `result.mmd` 和规范化
+`label+bbox` 摘要均 `5/5` 相同，bbox 总数保持 `40`，所有 manifest 均为 `coordinate_space=input`
+且不生成 `coordinate_image.png`。旧 worker 与 Pipeline 两轮共 10 个重复 PNG、`74,672,096 B`，当前
+归零；逐页尺寸、计数、存储和新旧耗时已写入独立验收报告。derived、裁剪、resume、旧 schema 失效及
+hash/path/symlink fail-closed 继续由既有聚焦测试覆盖。
+
+新增验收工具、两份脱敏快照和 6 项正反回归。#40/#41 相关聚焦测试 `154 passed`；完整质量门禁通过
+strict mypy（294 个源文件）、Ruff、typos、前端 typecheck/lint、Vitest `344 passed`、文档链接、密钥
+扫描及后端 `1990 passed, 29 skipped`。19 项 OCR fixture 缺失零执行保持既有基线；ESLint 仅有 2 条
+既有 Fast Refresh warning，pytest 仅有 1 条依赖弃用 warning。本次 9 个变更文件的 pre-commit 全部
+通过；全仓模式仍会重现既有的分批 mypy 环境误报及把两张 PNG 当文本扫描的 typos 误报。
+
 ## 2026-07-23 00:11 CST · 手动裁剪编辑态保持整图预览尺寸
 
 修复手动裁剪从无框预览进入编辑态后竖图明显缩小的问题。根因是预览图按可用宽度展示，而输入裁剪
