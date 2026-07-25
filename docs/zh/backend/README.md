@@ -62,6 +62,9 @@ backend/docrestore/
 │   ├── geometry_reference.py # bbox 底图权威引用（原图零复制 / 派生图单份）
 │   ├── renderer.py        # Markdown 渲染输出
 │   └── code_renderer.py   # 代码模式 files/ 与 files-index.json 输出
+├── storage/
+│   ├── base.py            # Storage Protocol + 错误家族 + key 词法（#9）
+│   └── local.py           # LocalFileSystemStorage（本地 FS 实现）
 ├── utils/
 │   └── paths.py           # 路径工具
 └── api/
@@ -83,6 +86,7 @@ backend/docrestore/
 | PII 脱敏 | [privacy.md](privacy.md) | `PIIGuard.redact_for_cloud()`, `PIIGuard.detect_entities()`, `PIIRedactor.redact_snippet()` |
 | Pipeline 编排 | [pipeline.md](pipeline.md) | `Pipeline.process_many()`, `TaskManager` |
 | API 层 | [api.md](api.md) | REST + WebSocket + 上传 + 鉴权 |
+| Storage 抽象 | [storage.md](storage.md) | `Storage` Protocol、`LocalFileSystemStorage`（#9 / Pro P0.1） |
 
 ## 3. 模块依赖关系
 

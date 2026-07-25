@@ -4049,3 +4049,56 @@ mypy 逐文件 hook 全绿；整包 mypy 被 numpy stub 环境问题阻断（与
 **遗留**：
 - `bench_cpu_ocr.py` 的绝对耗时仍是 48C 服务器乐观下界，真实低配机实机复测可并 Windows OCR 选型 #12。
 - 非目标（未做）：表→HTML / 公式→LaTeX 结构化（需 server OCR + 重模块 ~15 GiB，留 GPU 或高配 `cpu_structure_full`）。
+
+---
+
+## 2026-07-25 · issue #9 实现：Storage 接口定义与本地 FS 实现（Pro P0.1）
+
+**主题**：切出 Pro 版第一根平台抽象柱子 `Storage`（S-4），冻结签名 + 本地 FS 实现 + 单测证据。
+本 issue **不切任何调用点**（收口在 #10），Linux 行为零变化。
+
+**动手前的签名对齐**（issue #9 要求"与 P0.2 调用方逐字段对齐后冻结"，实测发现草案 4 处偏差）：
+- 草案六个方法**装不下子进程边界**：pandoc/weasyprint（`exporters/base.py:99` + `run_export_command`）与
+  OCR worker（`paddle_ocr_worker.py` 的 `predict(str(img_path))`）只吃真实本地路径 → 加
+  `local_workspace()` / `absorb()` 逃生口（用户 2026-07-25 决策 1）。
+- 草案缺目录级方法 → 补 `exists`/`stat`/`copy`/`delete_prefix`（决策 3；四个都有实测调用点）。
+- 草案 key 空间 `{task_id}/{kind}/{name}` 单层 `name` 装不下 `{doc_dir}/`、`.exports/`、`debug/` →
+  改 `<area>/<rel_path>` 多层；且 key **从绝对路径反算**而非按 task_id 拼（`output_dir` 请求级可指定 +
+  resume 复用父目录，拼 key 会改现行为）。
+- 只读输入 `image_dir` **不纳入** Storage（决策 2）：`path_guard.py:34` 刻意不约束它，纳管等于强制复制
+  进受管区 = 行为变化，与 #8 里程碑冲突。
+
+**完成内容**：
+- **设计文档** `docs/zh/backend/storage.md`（309 行，含组件图，已入 `docs/zh/README.md` 与
+  `backend/README.md` 索引）：冻结 13 个方法的逐方法契约、key 空间与五条校验规则、错误形态与 HTTP
+  映射、本地实现语义逐条对齐现状、#10 收口范围实测清单、工程度自评。
+- **接口层** `backend/docrestore/storage/base.py`：`Storage` Protocol、`StorageArea`（outputs/uploads
+  两个受管区 = 现实里本来就有两个根）、`StorageStat`（size + mtime_ns，不预留 etag 空字段）、
+  `StorageError` / `StorageKeyNotFoundError(+FileNotFoundError)` / `StorageKeyInvalidError(+ValueError)`、
+  `validate_key_syntax` / `make_key` 词法校验。
+- **本地实现** `backend/docrestore/storage/local.py`：key↔路径双向映射（`path_for_key` /
+  `key_for_path`，后者标注为**过渡桥**，#16 迁 DB 存 key 后删除）；越界判定吸收 `path_guard` 的
+  `resolve()` + 严格子路径 + 不等于根本身；`put` 原子写照抄 `exporters/base.py:138-148` 的
+  mkstemp+os.replace（`Path` 入参走 `copy2` 保 mtime）；`delete_prefix` 不用 `ignore_errors=True`；
+  列举时越界符号链接条目跳过但 `logger.warning` **留痕**；`absorb` 本地是 no-op 但校验入参一致性
+  （防"本地能跑、S3 期静默丢数据"）。
+
+**验收证据**：
+- 单测 `tests/storage/` **58 用例全绿**（`test_storage_keys.py` 27 + `test_local_storage.py` 31）：
+  15 条非法 key 参数化、symlink 逃逸、`delete_prefix("outputs")` 被拒、目录不算对象、并发写同 key
+  只见完整值且无 tmp 残留、`local_workspace` 零拷贝、`absorb` 拒外来目录。
+- `mypy --strict backend tests scripts`：301 文件 Success；`ruff check backend tests scripts`：passed；
+  `check_secrets` / `check_docs_links` / `check_diagrams` 全绿。
+- 全量回归 **2048 passed / 29 skipped**（改造前同环境 1990 / 29，净增 58，OCR skip 基线 19/19 未扩大）。
+
+**遗留**：
+- 环境坑（非代码问题）：本机 `docrestore` conda env 的 editable `.pth` 指向
+  `/home/lyty/work/personal_projects/test/DocRestore/backend`（**第三个**旧 checkout），裸 `pytest`
+  报 `ModuleNotFoundError: docrestore.storage`；真信号用 `PYTHONPATH=backend <env>/bin/python -m pytest`。
+  本次为排查此项往该 env 装了 `hatchling`，但 editable 重装仍缺 `editables`，**未重指 `.pth`**（会影响
+  另一个 checkout，超出本 issue 范围）。CI 全新安装不受影响。
+- 给 #10 的两条前置：① issue 正文列的直读点只有 3 个且行号已漂移，实测应为 8 个（补 `routes.py:719`
+  crop / `:2448` processed-image / `upload.py:413` upload-session-file）；② `FileResponse` →
+  `StreamingResponse` 会少 `ETag`/`Last-Modified` 响应头，属行为变化，建议 #10 先经 `path_for_key` 保留
+  `FileResponse`，等 P3 真有对象存储再切。
+- 已提交到分支 `feature/s9-storage-interface`（独立 commit），验收证据已贴 issue #9。

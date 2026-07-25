@@ -67,6 +67,7 @@ docs/zh/
 │   ├── privacy.md               # PII 脱敏
 │   ├── pipeline.md              # Pipeline 编排
 │   ├── api.md                   # REST API
+│   ├── storage.md               # Storage 抽象与本地 FS 实现（#9 / Pro P0.1）
 │   ├── performance_toolkit.md   # 性能观测与吞吐优化工具链
 │   ├── pii-unification.md       # PII 脱敏统一设计
 │   ├── pii-local-ner.md         # PII 本地 NER 详细设计（S3）
@@ -107,6 +108,7 @@ docs/zh/
 - [PPTX 输入](pptx-input.md) - 直接解析 PPTX 为 Markdown
 - [PPT 还原模式](ppt-mode.md) - PPT 精修模式设计（S1）
 - [API](backend/api.md) - REST 与 WebSocket 接口
+- [Storage 抽象](backend/storage.md) - Storage 接口冻结签名与本地 FS 实现（#9 / Pro P0.1）
 
 ### 前端开发
 - [技术栈](frontend/tech-stack.md) - TypeScript/React/Vite 规范
