@@ -4186,3 +4186,32 @@ Linux 侧对外可观察行为不变，为 P1 Windows（Job Object，#13）留�
 `TestCreateTaskCodeFlowsToManager::test_code_enable_persists_to_task` 长时间等待 event loop，未产生断言
 失败；排除首个 code-mode E2E 文件后同样停在该用例，因此本轮未把全量后端写成通过。本次修改涉及的
 两份测试文件已在门禁同一 Python 3.12 环境完整通过。本轮不改变 OCR 模型、裁剪算法或历史快照格式。
+
+## 2026-07-26 · issue #10 收口清单去漂移 + `.env_example` 补后端 LLM 变量
+
+**主题**：#11 合入后回到 #10（Storage 调用点收口）的准备工作：正文清单与实际代码已漂移，先把
+真相源校准，避免开工时按错行号改错文件。顺手补齐 `.env_example` 对后端 LLM 配置的误导。
+
+**完成内容**：
+- `.env_example`：补 `DOCRESTORE_LLM_MODEL` / `DOCRESTORE_LLM_API_BASE` / `DOCRESTORE_LLM_API_KEY`
+  三行（`api/app.py:186` `_auto_configure_llm` 实际读取的变量），并注明仓库里没有任何代码自动加载
+  `.env`（无 python-dotenv），必须 `source`；原有 `GLM_/KIMI_/GEMINI_API_KEY` 标清只服务
+  `run_e2e.py` / `bench_pipeline_parallel.py` 的 `--llm-api-key-env`，与后端配置无关。
+- `docs/zh/backend/storage.md` §8 按 `dc16e0f` 逐点重测重写，拆成 8.1 写入 / 8.2 受管区读取 /
+  8.3 `image_dir` 读取（不收口）/ 8.4 `FileResponse` 决策 / 8.5 删除，共 27 个调用点标注行号与目标方法。
+  修掉三处实质错误：①原表把 `get_crop_image` / `get_source_image` 列进收口清单，与自己的决策 2
+  和 §3 图里 `ROU -> IMG : 直读` 冲突（`image_dir` 可能是 NAS 路径或 symlink stage 目录，无法映射 key）；
+  ②漏了 8 个受管区读取点（`files-index` / `files/{path}` / `code-diagnostics` / `quality` /
+  `layout` / `code-layout` / `processed-image` / `upload-session-file`）；
+  ③删除点行号指到了编辑保存 markdown 的写守卫（`task_manager.py:817`）而非真正的 `rmtree`（`:989,1032`）。
+- 新增 §8.4 记录用户决策：**不**把 `FileResponse` 换成 `StreamingResponse`。实测 starlette 1.3.1 的
+  `FileResponse` 基于 `stat()` 自动补 `ETag` / `Last-Modified` / `Range`，`StreamingResponse` 三者都没有，
+  切换即改响应头，与 #8「Linux 行为零变化」冲突。三个端点只收口「取路径」（`path_for_key`），
+  流式读 / presigned URL 推到 P3（#16）连同响应头变化一次评估。
+- issue #10 正文按同一口径重写（两步走：先 `gh issue view --json` 落盘 + 非空校验，再
+  `gh issue edit --body-file`），并把验收项补上「三个 `FileResponse` 端点响应头改造前后一致（`curl -I` 证据）」
+  与「`image_dir` 四处直读点不应出现在 diff 里」。
+
+**遗留**：#10 尚未开工（本轮只校准清单与决策，不动任何代码）。`result.json` 端点与
+`_build_result_zip_bytes` 走 core 侧函数（吃 `Path`），归类为 core 收口而非 API 直读，实现时需确认
+`local_workspace` 是否够用。

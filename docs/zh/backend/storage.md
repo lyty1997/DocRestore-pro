@@ -262,29 +262,80 @@ S3/MinIO 实现与 DB 存 key 迁移（#16）｜`presign_upload`（无调用方�
 
 ## 8. #10 收口范围（实测清单）
 
-issue #10 正文只列了 3 个直读点、且行号已漂移。以本表为准：
+issue #10 正文只举了 3 个 API 直读点（assets / download / source-images）且行号已漂移。
+**以本表为准**（行号为 2026-07-26 实测，`dc16e0f`）。
 
-| 类别 | 位置 | 现状 | 收口后 |
-|---|---|---|---|
-| 写 | `output/renderer.py:78,88,104` | `mkdir` + aiofiles 写 `document.md` / anchored sidecar | `put` |
-| 写 | `output/renderer.py:136-137` | `exists` 判定 + `shutil.copy2` OCR 裁图 | `exists` + `copy` |
-| 写 | `output/sidecar_common.py:51-53` | `write_json_sidecar` | `put` |
-| 写 | `output/exporters/base.py:121-148` | `export_to_cache` → `.exports/` | `local_workspace` + `put` |
-| 写 | `output/code_renderer.py` | `files/` + `files-index.json` | `put` |
-| 写 | `pipeline/task_manager.py:144-147` | `debug/error.txt` | `put` |
-| 写 | `api/upload.py:354` | 上传落盘 | `put` |
-| 读 | `api/routes.py:719` `get_crop_image` | `FileResponse` | **issue 未列** |
-| 读 | `api/routes.py:1362,1386` `get_task_asset` | `FileResponse` | issue 写的 `:1241` 已漂移 |
-| 读 | `api/routes.py:1706-1751` `download_task_result` | 组 zip 字节 | `local_workspace` + `list_keys` |
-| 读 | `api/routes.py:1881,1925` `get_source_image` | `FileResponse` | issue 写的 `:1752` 已漂移 |
-| 读 | `api/routes.py:2408,2448` `get_processed_image` | `FileResponse` | **issue 未列** |
-| 读 | `api/upload.py:413` `get_upload_session_file` | `FileResponse` | **issue 未列** |
-| 删 | `pipeline/task_manager.py:817` | `output_dir_within_root` 守卫 + rmtree | `delete_prefix`（守卫内置） |
-| 删 | `api/upload.py:464,560` | `unlink` / 会话 rmtree | `delete` / `delete_prefix` |
-| 删 | `output/exporters/base.py:153-175` | 扫子树逐个删 `.exports/` | `list_keys` + `delete_prefix` |
+### 8.1 写入点
 
-`FileResponse` → `StreamingResponse(open_read_stream(...))` 的切换会改掉响应头（少 `ETag`/
-`Last-Modified`），属**行为变化**，#10 需单独确认是否保留 `FileResponse` 直到 P3 有对象存储再切。
+| 位置 | 现状 | 收口后 |
+|---|---|---|
+| `output/renderer.py:78` + `:97,105` | `images_dir.mkdir` + aiofiles 写 `document.md` / anchored sidecar | `put` |
+| `output/renderer.py:136-137` | `exists` 判定 + `shutil.copy2` OCR 裁图 | `exists` + `copy` |
+| `output/sidecar_common.py:51-57` | `write_json_sidecar` | `put` |
+| `output/exporters/base.py:121-150` | `export_to_cache`（mkstemp + `os.replace`）→ `.exports/` | `local_workspace` + `put` |
+| `output/code_renderer.py:83,106-107,185,189` | `files/` 整树 + `files-index.json` + `document.md` | `put` |
+| `pipeline/task_manager.py:145-151` | `debug/error.txt` | `put` |
+| `pipeline/task_manager.py:817,827` + `:841,844` | 编辑保存 markdown：双重 `output_dir_within_root` 写守卫（#62/#27）+ aiofiles 写 `document.md` 与 anchored 副本 | `put`（守卫内置） |
+| `api/upload.py:354` + `:243` | `target.parent.mkdir` + `_save_uploaded_file` 流式写 | `put` |
+| `api/routes.py:1591` → `:1621` `_write_code_file_and_index` | 写 `files/` 下源文件 + `files-index.json` RMW（锁串行化） | `get_bytes` + `put` |
+
+### 8.2 读取点（受管区，需收口）
+
+issue 正文举的 `assets` / `download` 两行确实在此表内（行号都已漂移），**其余 8 行 issue 都没提**；
+它举的第三行 `source-images` 反而属 §8.3 不收口：
+
+| 位置 | 现状 | 收口后 |
+|---|---|---|
+| `api/routes.py:1362,1386` `get_task_asset` | `FileResponse` | `path_for_key` + `FileResponse`（见 8.4） |
+| `api/routes.py:1408,1417` `get_task_files_index` | `read_text` 读 `files-index.json` | `get_bytes` |
+| `api/routes.py:1464,1476` `get_task_code_file` | `read_text` 读 `files/` 下源文件 | `get_bytes` |
+| `api/routes.py:1513-1527` `diagnose_task_code_file` | 读 `files/` + `files-index.json` 判语言 | `exists` + `get_bytes` |
+| `api/routes.py:1722-1747` `download_task_result` | `_build_result_zip_bytes` 扫 `output_dir` 整树组 zip | `local_workspace` + `list_keys` |
+| `api/routes.py:1828-1831` `get_task_quality_report` | `rglob(".quality_report.json")` + `read_text` | `list_keys` + `get_bytes` |
+| `api/routes.py:2219,2270` `get_task_layout` | 读 `.layout.json` / ppt layout sidecar | `get_bytes` |
+| `api/routes.py:2361` `get_task_code_layout` | 读 `.code_layout.json` | `get_bytes` |
+| `api/routes.py:2440,2448` `get_processed_image` | `_find_processed_image` 探 variant 目录 + `FileResponse` | `exists` + `path_for_key`（见 8.4） |
+| `api/upload.py:413,433` `get_upload_session_file` | `FileResponse`（`uploads` 区） | `path_for_key` + `FileResponse` |
+
+另有 `api/routes.py:1287,1315` 的 `result.json` 端点经 `_build_result_json:1253` 读
+`document.md` + `images/`，但它调的是 `output/json_export` 的 core 函数（吃 `Path`），
+属**core 侧**收口，不算 API 直读；`_build_result_zip_bytes` 内的 `_add_doc_to_zip:451`、
+`_add_subtree_to_zip:477` 同理，随 download 一行处理。
+
+### 8.3 读取点（`image_dir`，按决策 2 保持直读，**不收口**）
+
+| 位置 | 读自 |
+|---|---|
+| `api/routes.py:700-708,712-719` `get_crop_image` | 请求参数 `image_dir` |
+| `api/routes.py:667,700` `/crop/detect` | 同上 |
+| `api/routes.py:1874-1876` `list_source_images` | `task.image_dir` 扫描 |
+| `api/routes.py:1907,1925` `get_source_image` | `task.image_dir`（stage 目录含 symlink，见 #22） |
+
+这四处是 §3 图里 `ROU -right-> IMG : 直读（决策 2）` 那条边。`image_dir` 可能是上传会话目录
+（恰在 `uploads` 区）、也可能是 NAS/本地任意只读路径或 `_stage_files` 建的 symlink stage 目录 ——
+无法统一映射成 key，纳管即行为变化。**issue #10 原文把 source-images 列进收口清单是错的**，
+以本节为准。
+
+### 8.4 保留 `FileResponse`（2026-07-26 用户决策）
+
+不把 `FileResponse` 换成 `StreamingResponse(open_read_stream(...))`：切换会丢掉 `ETag` /
+`Last-Modified` / `Range`（实测 starlette 1.3.1 的 `FileResponse` 三者都基于 `stat()` 自动生成，
+`StreamingResponse` 一个都没有），前端图片预览的条件请求与断点续传行为都会变 —— 与 #8 里程碑
+「Linux 行为零变化」直接冲突。
+
+因此 #10 的三个 `FileResponse` 端点（`get_task_asset` / `get_processed_image` /
+`get_upload_session_file`）只把**取路径**这一步收口：走本地实现的 `path_for_key`（§4 标注的过渡桥），
+拿到 `Path` 后照旧 `FileResponse`。真正的流式读 / presigned URL 推到 P3（#16）有对象存储时再做 ——
+那时本地路径不复存在，响应头变化与存储后端切换一起发生、一次评估。
+
+### 8.5 删除点
+
+| 位置 | 现状 | 收口后 |
+|---|---|---|
+| `pipeline/task_manager.py:989,1032` | `output_dir_within_root` 二次守卫（#34 TOCTOU）+ 引用护栏（#20）+ `rmtree` | `delete_prefix`（守卫内置，引用护栏留在调用方） |
+| `api/upload.py:255,260,464` | 超限/失败/删文件 `unlink(missing_ok=True)` | `delete` |
+| `api/upload.py:560,594` | 会话过期 / shutdown 清理 `rmtree` | `delete_prefix` |
+| `output/exporters/base.py:167,175` | `rglob(".exports")` 逐个 `rmtree` | `list_keys` + `delete_prefix` |
 
 ## 9. 自测验收（issue #9 门槛）
 
