@@ -4102,3 +4102,53 @@ mypy 逐文件 hook 全绿；整包 mypy 被 numpy stub 环境问题阻断（与
   `StreamingResponse` 会少 `ETag`/`Last-Modified` 响应头，属行为变化，建议 #10 先经 `path_for_key` 保留
   `FileResponse`，等 P3 真有对象存储再切。
 - 已提交到分支 `feature/s9-storage-interface`（独立 commit），验收证据已贴 issue #9。
+
+## 2026-07-26 · issue #11 实现（[P0.3] ProcessSupervisor 接口与 POSIX 实现收口）
+
+**主题**：把散落在 `ocr/` 的 POSIX 进程管理收进 `ProcessSupervisor` 抽象，调用方只依赖接口；
+Linux 侧对外可观察行为不变，为 P1 Windows（Job Object，#13）留出实现位。
+
+**动手前的签名冻结**：设计文档 [`docs/zh/backend/process-supervisor.md`](backend/process-supervisor.md)
+（308 行，含真编译过的组件图），与 issue 草案有 4 处**被调用点逼出来的**差异，已逐条写进 §4.4 并经用户确认：
+- `spawn` 增 `die_with_parent`：ppocr-server 设 PDEATHSIG、两个 worker 不设，无此开关就得二选一改现状。
+- `scan_stale` 收 `StaleScanRule` 而非 `list[str]`：vLLM 孤儿判定是"cmdline 命中**且** ppid==1"。
+- 新增 `terminate_stale`：启动扫描要"扫完就杀"，否则 `killpg` 会重新漏回 `engine_manager`。
+- `terminate_tree` 内部 `finally: untrack`：把 #26 的"先杀后摘名单"不变式关进抽象，调用方无从写错。
+
+**完成内容**：
+- **接口层** `backend/docrestore/supervisor/base.py`（198 行）：`ProcessSupervisor` Protocol（6 方法）、
+  `StdioSpec`（三条流 + buffer_limit）、`SupervisedProcess`（记住 `isolate_group`，终止时无需调用方再判断）、
+  `StaleScanRule` / `StaleProcess`。刻意不出现 `pgid` / `killpg` / `SIGHUP` 等 POSIX 词汇。
+- **POSIX 实现** `backend/docrestore/supervisor/posix.py`（400 行）：四层兜底整体搬入；兜底名单是
+  **实例**状态（测试天然隔离），SIGHUP handler 是**模块级**资源 + `WeakSet` 遍历所有存活实例
+  （抽象后两个实例并存不会互相覆盖 handler，收口前是单例不存在此问题）；`DEFAULT_STDIO_LIMIT`
+  显式钉住 asyncio 的 64KB 默认值，不随上游漂移；`track_for_emergency_cleanup` 拒绝非独占进程组的句柄
+  （非组长 pid 传给 `killpg` 会误杀调用方自己的进程组）。
+- **调用点收口**：`engine_manager.py` 净减 187 行（+71 / -258），`cleanup_stale_ppocr_servers` 保留为
+  领域包装（只剩"哪些 cmdline 算 ppocr 残留"这条知识 + 按进程组去重）；`ocr/base.py` 的 worker 启停
+  统一走 supervisor，删掉抽象方法 `_terminate_process`，`_start_new_session` 改名
+  `_isolate_process_group`（去 POSIX 词汇）；`paddle_ocr.py` / `deepseek_ocr2.py` 各删一份 terminate 实现；
+  `router.create_engine` / `EngineManager` / `WorkerBackedOCREngine` 均可注入 supervisor（默认取进程级单例）。
+- **两处有意的行为收敛**（已写入设计文档 §5 对照表）：DeepSeek worker 原 `except (TimeoutError, Exception)`
+  会把编程错误伪装成"已处理"，收窄；两个 worker 的取消路径补上 SIGKILL 兜底后重抛，与 ppocr-server 对齐。
+- **不留兼容 shim**：模块级 `_track_pgid` / `_kill_pgid_sync` / `_extract_paddleocr_pgid` 等直接删除，
+  相关测试随实现迁走——留薄壳会出现"两个入口做同一件事"，属典型埋雷。
+
+**验收证据**：
+- 单测：`tests/supervisor/` **36 例**（terminate_tree 时序 / 兜底名单幂等 / SIGHUP 多实例清扫 /
+  `/proc` 扫描规则两侧）+ `engine_manager` 编排断言 **9 例**；迁走 16 例，**净增 29 例**。
+- 全量回归 **2077 passed / 29 skipped**（改造前同环境 2048 / 29，净增 29 与用例账目对得上，
+  OCR skip 基线 19/19 未扩大）。
+- `mypy --strict backend tests scripts` 304 文件 Success；`ruff` / `typos` / 前端 typecheck+lint+test /
+  `check_secrets` / `check_docs_links` / `check_diagrams` 全绿。
+- **实机等价验证**（issue 明确要求的对照证据）：`scripts/verify_supervisor_orphan.py` 用真实进程 + 真实
+  信号验证四层兜底（三层替身复现 ppocr-server 形态，cmdline 带真实匹配关键字，`/proc` 扫描命中真 cmdline）。
+  收口后与改造前（worktree 检出 `1143303`）各跑一轮，**7 条判定输出 `diff` 无差异**，两轮后 `ps` 无残留。
+
+**遗留**：
+- 替身构造坑（已修）：engine 替身原本往继承来的 stdout 管道写日志，backend 被 `kill -9` 后读端关闭 →
+  下次写吃 SIGPIPE 直接死掉，把"孤儿存活 → 靠启动扫描兜底"掩盖成"看起来自己就干净了"。改 `DEVNULL` 后稳定。
+- 本期未接管（设计文档 §7 已登记）：`privacy/ner_install.py` 的 killpg（一次性任务，生命周期语义不同）、
+  `output/exporters/base.py` 的同步 `Popen` + `communicate` 超时模型（强收会糅两套模型）、
+  worker 补 PDEATHSIG（是增强不是收口，会改现状行为）、`psutil` 替代 `/proc`（本期不引新依赖）。
+- Windows 实现（Job Object）留给 P1 #13：`default_supervisor()` 就是将来按 `sys.platform` 分派的落点。

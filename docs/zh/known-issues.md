@@ -1577,3 +1577,24 @@ PYTHONPATH=backend /home/lyty/work/ai/env/anaconda3/envs/docrestore/bin/python -
 - **data-models.md**：⑦ PipelineResult.warnings 记为 `list[str]` 且缺 error 字段，实际是结构化 `list[PipelineWarning]`（code+params，#96 i18n）+ error 部分失败占位契约；⑧ LLMConfig.timeout 记默认 600s，实际 60s + `timeout_per_1k_chars_s`/`timeout_max_s` 线性放大（偏差 10 倍，误导调参）。
 
 处理：逐条对照当前代码核实后更新文档到实现，连带修 pipeline.md §8.6 同类"MVP 错误"陈述；`scripts/check_docs_links.py` + typos 通过。本质是存量清欠——"接口变更必须同步文档"的维护规则已有，后续靠评审 checklist 执行。
+
+## 验收替身写继承管道，SIGPIPE 把"孤儿存活"掩盖成"自己就清理干净了"（#11，2026-07-26）
+
+**现象**：`scripts/verify_supervisor_orphan.py` 第一版跑出来"启动扫描命中孤儿进程组"FAIL，但紧接着的
+"启动扫描后 engine 已被清理"却 PASS —— 扫描明明返回空列表，孙进程却确实消失了，两条判定自相矛盾；
+且重复跑时结果在"存活"与"消失"之间摆动。
+
+**根因**：替身链是 verifier → backend → server → engine，engine 的 stdout 是**从 server 继承来的管道**，
+读端在 backend 手里。engine 启动时 `print("engine ready", flush=True)`；如果 `kill -9 backend` 发生在
+这次写之前（Python 解释器启动约几十毫秒，是个真实竞态），读端已关闭 → 写触发 **SIGPIPE，默认动作直接终止**。
+于是 engine 自己死了，看上去像"根本不需要启动扫描兜底"，把本来要验的性质（孤儿存活 → 靠 D 层清理）
+整条掩盖掉。
+
+**修复**：engine 替身不再写继承管道，`Popen(..., stdout=DEVNULL, stderr=DEVNULL)`；顺带消掉
+engine 与 server 抢同一条 stdout 导致 backend `json.loads` 解析到错行的隐患。
+
+**教训**：
+- 验收脚本里的替身进程**不要往继承来的管道写日志**——父进程一死，替身会因 SIGPIPE 自杀，
+  而自杀的表现常常与"被正确清理"难以区分，属于会给出假绿/假红的观测装置缺陷。
+- 两条判定互相矛盾（一条说没清理、一条说清理了）时，先怀疑**观测装置**而不是被测实现；
+  这里正是"扫描没命中"与"进程消失了"同时成立，指向第三方原因。
