@@ -20,12 +20,9 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import logging
 import os
 import re
-import signal
 from collections.abc import Callable
 from pathlib import Path
 
@@ -116,8 +113,8 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
         logger.info("DeepSeek worker GPU: %s", gpu_id)
         return env
 
-    def _start_new_session(self) -> bool:
-        # 独立进程组，方便 killpg 清理 vLLM 子进程
+    def _isolate_process_group(self) -> bool:
+        # worker 内的 vLLM 会 fork 子进程，必须独占进程组才能整树终止
         return True
 
     def _build_init_cmd(self) -> dict[str, object]:
@@ -181,24 +178,8 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
         finally:
             self._stderr_line_hook = None
 
-    async def _terminate_process(self) -> None:
-        """向整个进程组发送信号，清理 vLLM 子进程。"""
-        if self._process is None:
-            return
-        pid = self._process.pid
-        try:
-            os.killpg(pid, signal.SIGTERM)
-            await asyncio.wait_for(
-                self._process.wait(),
-                timeout=self._config.worker_terminate_timeout,
-            )
-        except ProcessLookupError:
-            pass
-        except (TimeoutError, Exception):
-            if self._process.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(pid, signal.SIGKILL)
-                await self._process.wait()
+    # worker 终止（整组 SIGTERM → grace → SIGKILL，清理 vLLM 子进程）由基类经
+    # ProcessSupervisor 统一处理，本类只需上面的 _isolate_process_group 声明。
 
     # _read_response：跳过 worker stdout 混入的 vLLM/transformers 日志，
     # 已上提到 ``base.WorkerBackedOCREngine._read_response``，DeepSeek 与

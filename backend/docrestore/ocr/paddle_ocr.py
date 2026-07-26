@@ -54,6 +54,7 @@ from docrestore.ocr.region_color import (
     sample_region_color,
 )
 from docrestore.pipeline.config import OCRConfig
+from docrestore.supervisor.base import ProcessSupervisor
 
 logger = logging.getLogger(__name__)
 
@@ -312,8 +313,12 @@ class PaddleOCREngine(WorkerBackedOCREngine):
     engine_name = "PaddleOCR"
     worker_script_path = "scripts/paddle_ocr_worker.py"
 
-    def __init__(self, config: OCRConfig) -> None:
-        super().__init__(config)
+    def __init__(
+        self,
+        config: OCRConfig,
+        supervisor: ProcessSupervisor | None = None,
+    ) -> None:
+        super().__init__(config, supervisor)
         self._ocr_count = 0  # 已处理图片计数（重启阈值依据）
         # 配置指纹由主进程生成；最终指纹还要由 worker 混入真实运行时版本。
         # 两者分开保存，worker 重启时始终发送配置指纹，避免重复哈希。
@@ -464,19 +469,8 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             await self.shutdown(force=True)
             raise
 
-    async def _terminate_process(self) -> None:
-        if self._process is None:
-            return
-        try:
-            self._process.terminate()
-            await asyncio.wait_for(
-                self._process.wait(),
-                timeout=self._config.worker_terminate_timeout,
-            )
-        except (TimeoutError, ProcessLookupError, OSError):
-            if self._process.returncode is None:
-                self._process.kill()
-                await self._process.wait()
+    # worker 终止（terminate → grace → kill）已由基类经 ProcessSupervisor 统一
+    # 处理，本引擎的 worker 不 fork 子进程，因此沿用基类默认的"不独占进程组"。
 
     async def _restart_worker(self) -> None:
         """重启 worker 并重置 _ocr_count。"""

@@ -65,6 +65,9 @@ backend/docrestore/
 ├── storage/
 │   ├── base.py            # Storage Protocol + 错误家族 + key 词法（#9）
 │   └── local.py           # LocalFileSystemStorage（本地 FS 实现）
+├── supervisor/
+│   ├── base.py            # ProcessSupervisor Protocol + 进程句柄/扫描规则类型（#11）
+│   └── posix.py           # PosixProcessSupervisor（进程组 + 四层兜底）
 ├── utils/
 │   └── paths.py           # 路径工具
 └── api/
@@ -87,6 +90,7 @@ backend/docrestore/
 | Pipeline 编排 | [pipeline.md](pipeline.md) | `Pipeline.process_many()`, `TaskManager` |
 | API 层 | [api.md](api.md) | REST + WebSocket + 上传 + 鉴权 |
 | Storage 抽象 | [storage.md](storage.md) | `Storage` Protocol、`LocalFileSystemStorage`（#9 / Pro P0.1） |
+| ProcessSupervisor 抽象 | [process-supervisor.md](process-supervisor.md) | `ProcessSupervisor` Protocol、`PosixProcessSupervisor`（#11 / Pro P0.3） |
 
 ## 3. 模块依赖关系
 

@@ -123,6 +123,8 @@ class MockProcess:
     """模拟 asyncio.subprocess.Process。"""
 
     def __init__(self) -> None:
+        # supervisor 的终止路径要读 pid（日志与非独占进程组判定都用它）
+        self.pid = 12345
         # stdin: write/close 是同步方法，drain/wait_closed 是异步方法
         self.stdin = MagicMock()
         self.stdin.drain = AsyncMock()
