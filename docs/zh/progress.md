@@ -4152,3 +4152,37 @@ Linux 侧对外可观察行为不变，为 P1 Windows（Job Object，#13）留�
   `output/exporters/base.py` 的同步 `Popen` + `communicate` 超时模型（强收会糅两套模型）、
   worker 补 PDEATHSIG（是增强不是收口，会改现状行为）、`psutil` 替代 `/proc`（本期不引新依赖）。
 - Windows 实现（Job Object）留给 P1 #13：`default_supervisor()` 就是将来按 `sys.platform` 分派的落点。
+
+---
+
+## 2026-07-26 · OCR review 修复：cropped 缓存串代与几何验收清单串页
+
+**主题**：修复 review 指出的两处静默数据错误风险，使侧栏二次 OCR cache 与 identity 几何验收继续
+遵守“输入像素 + 正文 + bbox 同代绑定、任一不一致 fail-closed”的既有契约。
+
+**完成内容**：
+- cropped cache 不再只凭当前 base cache 有效和旧 `{stem}_cropped.png` 自身有效就直接复用。resume
+  先从绑定当前源图的 base bbox 重放侧栏决策：当前无需裁剪时只返回 base；仍需裁剪时逐像素比较当前
+  坐标图按当前裁剪框所得区域与稳定 cropped PNG，匹配后才继续用 v6 manifest 校验正文/bbox，不匹配则
+  重建裁剪输入并二次 OCR。空文件、坏图、symlink、非普通文件或 OpenCV 解码错误均按 cache miss 处理。
+- `verify_ocr_acceptance.py create-geometry` 的清单投影补回 `input_sha256` / `result_sha256`。构建快照前
+  对每份 schema v6 manifest 核对实际输入与对应 before/after Markdown；字段缺失、格式错误或摘要串页
+  均在写快照前失败。schema v5 的优化前基线继续兼容，几何摘要仍只含 `label+bbox`。
+- 同步更新 OCR 架构、模块设计、issue #41 验收报告和已知问题经验；没有读取或修改真实 OCR 样本、
+  用户任务产物及外部状态。
+
+**回归与验证**：
+- `PYTHONPATH=backend python -m pytest tests/ocr/test_paddle_ocr.py
+  tests/scripts/test_verify_ocr_acceptance.py -q`：Python 3.12 环境下 `69 passed`。
+- issue #41 仓库 fixture 复验：5 页、40 bbox、正文/几何精确非回归与零重复 PNG 门禁继续通过。
+- 改动 Python 文件 `ruff check`、`mypy --strict` 通过；文档 `typos`、链接检查、密钥扫描及
+  `git diff --check` 通过。
+- 完整 `check_quality.sh` 已通过 310 个 Python 源文件 strict mypy、Ruff、全仓拼写、前端
+  typecheck/lint 与 `344 passed`、密钥及文档链接检查；后端全量 pytest 见下述环境遗留。
+
+**遗留**：本机裸门禁的 pytest 先受已登记的旧 editable `.pth` 影响而误导入另一 checkout；显式
+`PYTHONPATH=backend` 后可收集当前仓库 `2115` 项，但停在与本轮无关的 code-mode API 异步用例。单独用
+45 秒 watchdog 复现为
+`TestCreateTaskCodeFlowsToManager::test_code_enable_persists_to_task` 长时间等待 event loop，未产生断言
+失败；排除首个 code-mode E2E 文件后同样停在该用例，因此本轮未把全量后端写成通过。本次修改涉及的
+两份测试文件已在门禁同一 Python 3.12 环境完整通过。本轮不改变 OCR 模型、裁剪算法或历史快照格式。

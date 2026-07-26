@@ -32,7 +32,9 @@ production A6、16 CPU 线程、`use_doc_unwarping=false` 重跑 schema v6。逐
 
 提交到仓库的快照只包含摘要、计数和耗时，不包含相机文件名或 OCR 正文。自动化入口为
 `scripts/verify_ocr_acceptance.py`，快照为
-`tests/ocr/fixtures/issue_41_geometry_acceptance.json`。
+`tests/ocr/fixtures/issue_41_geometry_acceptance.json`。`create-geometry` 在生成脱敏快照前必须先重算实际
+输入与 Markdown 的 SHA-256，并核对 schema v6 manifest 的 `input_sha256` / `result_sha256` 绑定；
+陈旧或串页清单直接拒绝，不能把各文件独立取摘要后重新组合成表面自洽的快照。
 
 ## 2. 五页逐页结果
 

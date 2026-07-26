@@ -221,8 +221,11 @@ PP-StructureV3 / PaddleOCR-VL 的 layout、文本检测和识别实际运行在
   OCR 输入 hash/尺寸匹配，`derived` 要求 OCR 目录内固定坐标图及 hash 匹配；缺任一项时重跑。侧栏
   cropped cache 必须绑定确定的 `{stem}_cropped.png`，不能拿首遍输入代验。basic 行级 OCR 不使用
   geometry cache schema v6，但必须遵守下述独立缓存清单契约。
-- 启用侧栏过滤时，合法 cropped cache 可直接复用；cropped cache 缺失/损坏则必须从首遍缓存 bbox
-  重放侧栏决策，需要裁剪时补跑第二遍 OCR，不能静默退回未裁首遍结果。
+- 启用侧栏过滤时，必须先确认首遍 cache 绑定当前源图，再从首遍 bbox 重放当前侧栏决策。当前已无需
+  裁剪时直接使用首遍结果，不读取稳定路径上残留的 cropped cache；仍需裁剪时，只有
+  `{stem}_cropped.png` 是非 symlink 普通文件，且解码像素等于当前坐标图按当前裁剪框所得像素，才可
+  继续用该 PNG 校验并复用 cropped cache。cropped cache 缺失、损坏或输入像素不一致时补跑第二遍
+  OCR，不能静默返回旧 cropped 正文，也不能退回仍含侧栏的首遍结果。
 - pipeline 不再复制 geometry image，而是为每个原始页原子写 `.ocr_geometry/{original_stem}.json`，记录
   原图或任务输出内实际底图的相对路径、坐标空间、SHA-256 和尺寸。API 发现 `.ocr_geometry` 后只信该
   清单：原图页在返回 layout 前重验任务当前源图字节与 OpenCV 解码尺寸，并返回 404 让前端使用 source

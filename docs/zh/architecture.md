@@ -159,7 +159,10 @@ docrestore/
   manifest，禁止给旧 `result.mmd` 重新签名。Paddle basic 不伪装成 geometry schema，而使用独立
   `basic_cache.json` commit marker，绑定实际输入、`result.mmd`、`text_lines.jsonl`（含明确不存在状态）、
   输入尺寸和 basic 配置/真实运行时版本指纹；缺清单或任一哈希不符即重跑。这样手动裁剪或代码栏增强即使
-  复用稳定文件名，也不会把旧行级 bbox 重新签给新底图。Pipeline 原子写逐页 geometry reference，前端处理图 API
+  复用稳定文件名，也不会把旧行级 bbox 重新签给新底图。侧栏二次 OCR 的 cropped cache 是首遍 cache 的
+  从属事务：resume 必须先用绑定当前源图的首遍 bbox 重放当前裁剪决策；当前页已无需裁剪时直接返回首遍
+  结果，需要裁剪时还必须确认稳定路径上的 cropped PNG 确由当前首遍坐标图和当前裁剪框生成，之后才可复用
+  cropped 正文与 bbox。Pipeline 原子写逐页 geometry reference，前端处理图 API
   只按该清单读取本轮的原图/content crop/矫正图/UVDoc 图/侧栏裁剪图，不再复制图片；没有清单的旧任务
   才沿用目录探测。每轮 OCR 在引擎初始化前先失效旧 layout/PPT/code sidecar、全部旧页/孤儿页 ref 和
   legacy 坐标副本；structure/VL 随即建立空权威目录，basic/其他引擎则移除该目录，避免首图失败、页数减少或

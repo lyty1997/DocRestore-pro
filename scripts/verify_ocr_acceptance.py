@@ -198,7 +198,17 @@ class GeometryManifest(BaseModel):
     schema_version: int | None = None
     coordinate_space: str | None = None
     image_size: tuple[int, int]
+    input_sha256: str | None = None
+    result_sha256: str | None = None
     coordinates: list[GeometryCoordinate]
+
+    @field_validator("input_sha256", "result_sha256")
+    @classmethod
+    def validate_binding_sha256(cls, value: str | None) -> str | None:
+        """存在的清单绑定摘要必须是规范 SHA-256。"""
+        if value is not None and _SHA256_RE.fullmatch(value) is None:
+            raise ValueError("清单绑定摘要必须是 64 位小写十六进制")
+        return value
 
 
 class GeometryPageSnapshot(BaseModel):
@@ -489,6 +499,29 @@ def _geometry_sha256(manifest: GeometryManifest) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _validate_v6_geometry_bindings(
+    manifest: GeometryManifest,
+    *,
+    page_id: str,
+    stage: str,
+    input_sha256: str,
+    result_sha256: str,
+) -> None:
+    """校验 schema v6 清单确实绑定本页输入与对应正文。"""
+    if manifest.schema_version != 6:
+        return
+    if manifest.input_sha256 != input_sha256:
+        raise ValueError(
+            f"{page_id}: {stage} schema v6 清单 input_sha256 "
+            "与实际输入不一致",
+        )
+    if manifest.result_sha256 != result_sha256:
+        raise ValueError(
+            f"{page_id}: {stage} schema v6 清单 result_sha256 "
+            "与实际 Markdown 不一致",
+        )
+
+
 def build_text_snapshot(spec: TextSnapshotSpec) -> TextAcceptanceSnapshot:
     """从真实 Markdown 对生成脱敏内容快照。"""
     pages = [
@@ -538,6 +571,24 @@ def build_geometry_snapshot(
         ):
             raise ValueError(f"{page.page_id}: 优化前坐标 PNG 无效")
 
+        input_sha256 = _sha256_file(page.input_path)
+        before_result_sha256 = _sha256_file(page.before_markdown)
+        after_result_sha256 = _sha256_file(page.after_markdown)
+        _validate_v6_geometry_bindings(
+            before_manifest,
+            page_id=page.page_id,
+            stage="优化前",
+            input_sha256=input_sha256,
+            result_sha256=before_result_sha256,
+        )
+        _validate_v6_geometry_bindings(
+            after_manifest,
+            page_id=page.page_id,
+            stage="优化后",
+            input_sha256=input_sha256,
+            result_sha256=after_result_sha256,
+        )
+
         input_total_bytes += page.input_path.stat().st_size
         before_png_bytes = page.before_coordinate_png.stat().st_size
         after_worker_png = page.after_manifest.parent / "coordinate_image.png"
@@ -552,10 +603,10 @@ def build_geometry_snapshot(
         pages.append(
             GeometryPageSnapshot(
                 page_id=page.page_id,
-                input_sha256=_sha256_file(page.input_path),
+                input_sha256=input_sha256,
                 image_size=after_manifest.image_size,
-                before_result_sha256=_sha256_file(page.before_markdown),
-                after_result_sha256=_sha256_file(page.after_markdown),
+                before_result_sha256=before_result_sha256,
+                after_result_sha256=after_result_sha256,
                 before_geometry_sha256=_geometry_sha256(before_manifest),
                 after_geometry_sha256=_geometry_sha256(after_manifest),
                 before_bbox_count=len(before_manifest.coordinates),

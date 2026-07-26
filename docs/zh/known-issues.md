@@ -42,6 +42,16 @@ strict mypy 通过。相同 5 页在 schema v5 基线与当前 v6 重跑间，`r
 约 7.48 MB，旧流程两轮重复 PNG 共 `74,672,096 B`，当前为 `0 B`。仓库快照不保存相机文件名或 OCR
 正文，并由验收脚本重新校验逐页摘要、计数和零复制约束。
 
+**后续评审补强（2026-07-26）**：稳定的 cropped 路径本身不能证明它仍属于当前源图。源图替换后的
+首轮重跑可能写出“不再需要侧栏裁剪”的新 base cache，却留下上一代 cropped PNG/OCR；旧实现下一次
+resume 只分别校验新 base 与旧 cropped 自身，仍会返回上一页正文和 bbox。现改为先从绑定当前源图的
+base bbox 重放裁剪决策：无需裁剪就只返回 base；仍需裁剪时，还要逐像素确认 cropped PNG 等于当前
+坐标图按当前裁剪框所得结果，之后才校验并复用 cropped manifest，否则重建第二遍输入与 OCR。
+同轮发现 `create-geometry` 虽会对输入和 Markdown 独立取摘要，却丢弃 v6 manifest 自带的
+`input_sha256` / `result_sha256`，串页清单也能被重组为表面自洽的快照；现对每份 v6 清单先核对实际
+输入与对应 before/after Markdown，缺字段或摘要不一致均在写快照前 fail-closed，旧 schema 基线仍只作
+兼容读取。
+
 ## 已裁剪照片仍可能被自动正文裁剪误判（2026-07-22，已修复）
 
 **现象**：文档模式默认运行 `content_crop`。它虽有“正文占满宽度则原样放行”的启发式，但已裁剪照片

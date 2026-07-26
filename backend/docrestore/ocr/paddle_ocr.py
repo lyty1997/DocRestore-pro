@@ -906,24 +906,18 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             return None
         return cached
 
-    async def _reuse_base_cache_or_recrop(
+    def _cached_sidebar_crop_box(
         self,
         cached: PageOCR,
-        image_path: Path,
-        output_dir: Path,
-    ) -> PageOCR:
-        """复用首遍缓存前重算侧栏决策；需要裁剪时补跑第二遍 OCR。
-
-        首遍 structure/VL 会先落 base cache，再判断是否需要侧栏裁剪。若第二遍
-        OCR 失败或进程被杀，resume 不能把这个 base cache 当最终结果直接返回；
-        必须用缓存 bbox 重放同一决策，直到 cropped cache 真正完整。
-        """
+        image_name: str,
+    ) -> tuple[int, int, int, int] | None:
+        """用当前首遍缓存重放侧栏决策，返回需要重跑的裁剪框。"""
         if (
             self._column_filter is None
             or cached.geometry_image_path is None
             or not cached.layout_regions
         ):
-            return cached
+            return None
         coordinates: list[dict[str, object]] = [
             {
                 "label": region.label,
@@ -937,12 +931,78 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             cached.image_size,
         )
         if not normalized:
-            return cached
+            return None
         has_sidebar, crop_box_norm = self._detect_sidebar(
             normalized,
+            image_name,
+        )
+        if not has_sidebar:
+            return None
+        return crop_box_norm
+
+    def _cropped_input_matches_base(
+        self,
+        geometry_source_path: Path,
+        cropped_input_path: Path,
+        image_size: tuple[int, int],
+        crop_box_norm: tuple[int, int, int, int],
+    ) -> bool:
+        """确认稳定 cropped 路径的像素仍是当前首遍几何图的裁剪结果。"""
+        import cv2  # noqa: PLC0415
+
+        try:
+            if (
+                geometry_source_path.is_symlink()
+                or not geometry_source_path.is_file()
+                or cropped_input_path.is_symlink()
+                or not cropped_input_path.is_file()
+            ):
+                return False
+            source_encoded = np.frombuffer(
+                geometry_source_path.read_bytes(),
+                dtype=np.uint8,
+            )
+            cropped_encoded = np.frombuffer(
+                cropped_input_path.read_bytes(),
+                dtype=np.uint8,
+            )
+            source = cv2.imdecode(source_encoded, cv2.IMREAD_COLOR)
+            existing = cv2.imdecode(cropped_encoded, cv2.IMREAD_COLOR)
+        except (OSError, cv2.error):
+            return False
+        if source is None or existing is None:
+            return False
+
+        width, height = image_size
+        coord_range = self._config.column_filter_thresholds.coord_range
+        x1 = int(crop_box_norm[0] * width / coord_range)
+        y1 = int(crop_box_norm[1] * height / coord_range)
+        x2 = int(crop_box_norm[2] * width / coord_range)
+        y2 = int(crop_box_norm[3] * height / coord_range)
+        expected = source[y1:y2, x1:x2]
+        return (
+            expected.size > 0
+            and expected.shape == existing.shape
+            and np.array_equal(expected, existing)
+        )
+
+    async def _reuse_base_cache_or_recrop(
+        self,
+        cached: PageOCR,
+        image_path: Path,
+        output_dir: Path,
+    ) -> PageOCR:
+        """复用首遍缓存前重算侧栏决策；需要裁剪时补跑第二遍 OCR。
+
+        首遍 structure/VL 会先落 base cache，再判断是否需要侧栏裁剪。若第二遍
+        OCR 失败或进程被杀，resume 不能把这个 base cache 当最终结果直接返回；
+        必须用缓存 bbox 重放同一决策，直到 cropped cache 真正完整。
+        """
+        crop_box_norm = self._cached_sidebar_crop_box(
+            cached,
             image_path.name,
         )
-        if not has_sidebar or crop_box_norm is None:
+        if crop_box_norm is None or cached.geometry_image_path is None:
             return cached
         restart_interval = self._config.paddle_restart_interval
         if restart_interval > 0 and self._ocr_count >= restart_interval:
@@ -983,17 +1043,38 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                     ocr_dir,
                 )
             if base_cached is not None:
-                cropped_cached = await self._load_reusable_cache(
-                    image_path,
-                    cropped_ocr_dir,
-                    geometry_input_path=cropped_input_path,
+                crop_box_norm = self._cached_sidebar_crop_box(
+                    base_cached,
+                    image_path.name,
                 )
-                if cropped_cached is not None:
+                cropped_input_matches = (
+                    crop_box_norm is not None
+                    and base_cached.geometry_image_path is not None
+                    and await asyncio.to_thread(
+                        self._cropped_input_matches_base,
+                        base_cached.geometry_image_path,
+                        cropped_input_path,
+                        base_cached.image_size,
+                        crop_box_norm,
+                    )
+                )
+                if cropped_input_matches:
+                    cropped_cached = await self._load_reusable_cache(
+                        image_path,
+                        cropped_ocr_dir,
+                        geometry_input_path=cropped_input_path,
+                    )
+                    if cropped_cached is not None:
+                        logger.info(
+                            "跳过已有OCR结果(cropped): %s",
+                            image_path.name,
+                        )
+                        return cropped_cached
+                elif crop_box_norm is not None:
                     logger.info(
-                        "跳过已有OCR结果(cropped): %s",
+                        "裁剪输入与当前首遍决策不一致，将重新生成并识别: %s",
                         image_path.name,
                     )
-                    return cropped_cached
             else:
                 logger.info(
                     "裁剪 OCR 缓存缺少绑定当前原图的首遍缓存，将重新识别: %s",

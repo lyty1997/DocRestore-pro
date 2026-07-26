@@ -1768,7 +1768,7 @@ async def test_result_symlink_is_rejected_before_cached_text_is_read(
 async def test_cropped_cache_uses_cropped_image_as_geometry_input(
     tmp_path: Path,
 ) -> None:
-    """cropped resume 必须把确定的裁剪 PNG 传给 v6 input hash 校验。"""
+    """当前首遍决策仍匹配时，cropped resume 才校验并复用裁剪缓存。"""
     from PIL import Image
 
     original = tmp_path / "page.jpg"
@@ -1792,6 +1792,12 @@ async def test_cropped_cache_uses_cropped_image_as_geometry_input(
         image_size=(20, 20),
         raw_text="首遍缓存",
         output_dir=base_ocr_dir,
+        geometry_image_path=original,
+        layout_regions=[LayoutRegion(
+            bbox=(0, 0, 10, 20),
+            label="text",
+            content="首遍缓存",
+        )],
     )
     cached = PageOCR(
         image_path=original,
@@ -1802,12 +1808,20 @@ async def test_cropped_cache_uses_cropped_image_as_geometry_input(
         geometry_image_path=cropped_input,
         geometry_sha256=hashlib.sha256(cropped_input.read_bytes()).hexdigest(),
     )
-    engine = PaddleOCREngine(OCRConfig(paddle_pipeline="structure"))
+    engine = PaddleOCREngine(OCRConfig(
+        paddle_pipeline="structure",
+        enable_column_filter=True,
+    ))
     load_cache = AsyncMock(side_effect=[base_cached, cached])
 
     with (
         patch.object(engine, "_resync_if_needed", new=AsyncMock()),
         patch.object(engine, "_load_reusable_cache", load_cache),
+        patch.object(
+            engine,
+            "_detect_sidebar",
+            return_value=(True, (0, 0, 500, 1000)),
+        ),
     ):
         result = await engine.ocr(original, tmp_path)
 
@@ -1819,6 +1833,186 @@ async def test_cropped_cache_uses_cropped_image_as_geometry_input(
             {"geometry_input_path": cropped_input},
         ),
     ]
+
+
+@pytest.mark.asyncio
+async def test_stale_cropped_cache_is_ignored_when_current_base_needs_no_crop(
+    tmp_path: Path,
+) -> None:
+    """源图替换后当前首遍不再裁剪时，后续 resume 必须返回当前正文。"""
+    from PIL import Image
+
+    original = tmp_path / "page.jpg"
+    Image.new("RGB", (20, 20), "white").save(original)
+    base_ocr_dir = tmp_path / "page_OCR"
+    base_ocr_dir.mkdir()
+    (base_ocr_dir / OCR_RESULT_FILENAME).write_text(
+        "当前首遍正文",
+        encoding="utf-8",
+    )
+    cropped_ocr_dir = tmp_path / "page_cropped_OCR"
+    cropped_ocr_dir.mkdir()
+    (cropped_ocr_dir / OCR_RESULT_FILENAME).write_text(
+        "上一张图的裁剪正文",
+        encoding="utf-8",
+    )
+    base_cached = PageOCR(
+        image_path=original,
+        image_size=(20, 20),
+        raw_text="当前首遍正文",
+        output_dir=base_ocr_dir,
+        geometry_image_path=original,
+        layout_regions=[LayoutRegion(
+            bbox=(0, 0, 20, 20),
+            label="text",
+            content="当前首遍正文",
+        )],
+    )
+    engine = PaddleOCREngine(OCRConfig(
+        paddle_pipeline="structure",
+        enable_column_filter=True,
+    ))
+    load_cache = AsyncMock(side_effect=[
+        base_cached,
+        AssertionError("不得读取上一张图的 cropped cache"),
+    ])
+
+    with (
+        patch.object(engine, "_resync_if_needed", new=AsyncMock()),
+        patch.object(engine, "_load_reusable_cache", load_cache),
+        patch.object(
+            engine,
+            "_detect_sidebar",
+            return_value=(False, None),
+        ) as detect_sidebar,
+    ):
+        result = await engine.ocr(original, tmp_path)
+
+    assert result is base_cached
+    load_cache.assert_awaited_once_with(original, base_ocr_dir)
+    assert detect_sidebar.called
+
+
+@pytest.mark.asyncio
+async def test_stale_cropped_input_is_rebuilt_from_current_base(
+    tmp_path: Path,
+) -> None:
+    """当前裁剪像素变化时，不得读取旧 cropped 正文，必须重建第二遍输入。"""
+    from PIL import Image
+
+    original = tmp_path / "page.jpg"
+    Image.new("RGB", (20, 20), "white").save(original)
+    base_ocr_dir = tmp_path / "page_OCR"
+    base_ocr_dir.mkdir()
+    (base_ocr_dir / OCR_RESULT_FILENAME).write_text(
+        "当前首遍正文",
+        encoding="utf-8",
+    )
+    cropped_input = tmp_path / "page_cropped.png"
+    Image.new("RGB", (10, 20), "black").save(cropped_input)
+    cropped_ocr_dir = tmp_path / "page_cropped_OCR"
+    cropped_ocr_dir.mkdir()
+    (cropped_ocr_dir / OCR_RESULT_FILENAME).write_text(
+        "上一张图的裁剪正文",
+        encoding="utf-8",
+    )
+    base_cached = PageOCR(
+        image_path=original,
+        image_size=(20, 20),
+        raw_text="当前首遍正文",
+        output_dir=base_ocr_dir,
+        geometry_image_path=original,
+        layout_regions=[LayoutRegion(
+            bbox=(0, 0, 10, 20),
+            label="text",
+            content="当前首遍正文",
+        )],
+    )
+    rebuilt = PageOCR(
+        image_path=original,
+        image_size=(10, 20),
+        raw_text="当前裁剪正文",
+    )
+    engine = PaddleOCREngine(OCRConfig(
+        paddle_pipeline="structure",
+        enable_column_filter=True,
+    ))
+    load_cache = AsyncMock(side_effect=[
+        base_cached,
+        AssertionError("不得读取像素已过期的 cropped cache"),
+    ])
+    crop_and_reocr = AsyncMock(return_value=rebuilt)
+
+    with (
+        patch.object(engine, "_resync_if_needed", new=AsyncMock()),
+        patch.object(engine, "_load_reusable_cache", load_cache),
+        patch.object(
+            engine,
+            "_detect_sidebar",
+            return_value=(True, (0, 0, 500, 1000)),
+        ),
+        patch.object(engine, "_crop_and_reocr", crop_and_reocr),
+    ):
+        result = await engine.ocr(original, tmp_path)
+
+    assert result is rebuilt
+    load_cache.assert_awaited_once_with(original, base_ocr_dir)
+    crop_and_reocr.assert_awaited_once_with(
+        original,
+        original,
+        tmp_path,
+        (20, 20),
+        (0, 0, 500, 1000),
+    )
+
+
+def test_corrupt_cropped_input_is_treated_as_cache_miss(
+    tmp_path: Path,
+) -> None:
+    """空 cropped PNG 解码异常时应 fail-closed 重建，不能让 resume 崩溃。"""
+    from PIL import Image
+
+    geometry_source = tmp_path / "page.jpg"
+    Image.new("RGB", (20, 20), "white").save(geometry_source)
+    cropped_input = tmp_path / "page_cropped.png"
+    cropped_input.write_bytes(b"")
+    engine = PaddleOCREngine(OCRConfig(
+        paddle_pipeline="structure",
+        enable_column_filter=True,
+    ))
+
+    assert not engine._cropped_input_matches_base(
+        geometry_source,
+        cropped_input,
+        (20, 20),
+        (0, 0, 500, 1000),
+    )
+
+
+def test_non_regular_cropped_input_is_treated_as_cache_miss(
+    tmp_path: Path,
+) -> None:
+    """cropped 输入为目录或 symlink 时不得进入可能阻塞的读取。"""
+    from PIL import Image
+
+    geometry_source = tmp_path / "page.jpg"
+    Image.new("RGB", (20, 20), "white").save(geometry_source)
+    engine = PaddleOCREngine(OCRConfig(
+        paddle_pipeline="structure",
+        enable_column_filter=True,
+    ))
+    cropped_directory = tmp_path / "cropped-directory"
+    cropped_directory.mkdir()
+    cropped_symlink = tmp_path / "page_cropped.png"
+    cropped_symlink.symlink_to(geometry_source)
+
+    for cropped_input in (cropped_directory, cropped_symlink):
+        assert not engine._cropped_input_matches_base(
+            geometry_source,
+            cropped_input,
+            (20, 20),
+            (0, 0, 500, 1000),
+        )
 
 
 @pytest.mark.asyncio
