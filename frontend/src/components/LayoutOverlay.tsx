@@ -1,8 +1,17 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ */
+
 /**
  * 版面全览叠加层（Epic E · E8/#92，设计 §17）。
  *
  * 把整页**全部**版面块按 bbox 画成彩色分类框（``label`` → 色）+ 左上角阅读序角标
- * （``index+1``），铺在源图上作可开关的「版面全览」，达 mineru.net 版面图效果。
+ * （``index+1``），铺在源图上作可开关的“版面全览”。
  * 复用 {@link BlockHighlightOverlay} 同款 bbox→% 换算（同分母 ``image_size``，不依赖
  * ``<img>`` 解码尺寸避 decode race）。与单块橙色高亮共存：全览框在下、命中橙框在上。
  * 纯展示、``aria-hidden``。``image_size`` 非法 → 不渲染（上层自然无框）。

@@ -13,15 +13,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """把 benchmark 输入统一渲染成逐页 PNG。
 
-两类输入收敛到同一种「逐页 PNG」契约，保证 MinerU 与 PaddleOCR-VL 吃完全
-相同的像素输入、且天然逐页对齐：
+两类输入收敛到同一种“逐页 PNG”契约，供 PaddleOCR-VL 质量评测使用：
   - 公式 PDF：pypdfium2 按 DPI 渲染每页 → p{NN}.png
   - 屏摄照片：EXIF 转正 + 限长边降采样 → 原名.png
 
-用法（在带 pypdfium2 的环境里跑，例如 mineru env）：
-    conda run -n mineru python scripts/bench_quality/render_inputs.py
+用法（在已安装项目运行依赖的环境中执行）：
+    python scripts/bench_quality/render_inputs.py
 """
 
 from __future__ import annotations
@@ -36,9 +42,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 OUT_ROOT = PROJECT_ROOT / "output" / "bench" / "quality" / "inputs"
 
 PDF_DPI = 200
-PHOTO_MAX_SIDE = 2200  # 屏摄原图过大时限长边，控制后续 judge 图片体积
+PHOTO_MAX_SIDE = 2200  # 屏摄原图过大时限长边，控制 OCR 输入和评测产物体积
 
-# 公式密集学术 PDF（MinerU 主场）
+# 公式密集学术 PDF，用于验证公式页 OCR 质量
 FORMULA_PDF = (
     PROJECT_ROOT / "vendor" / "DeepSeek-OCR-2" / "DeepSeek_OCR2_paper.pdf"
 )

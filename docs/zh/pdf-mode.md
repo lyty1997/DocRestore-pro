@@ -1,3 +1,12 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # PDF 输入支持设计（Epic A）
 
 > 真相源：本文件。涉及接口/数据模型变更需同步 `docs/zh/backend/data-models.md`，
@@ -13,9 +22,7 @@ DocRestore 当前只接受文档屏摄照片（jpg/png/...）。Epic A 让用户
 
 - 一批输入**要么全是图片，要么全是 PDF**，不做混合批。
 - **一个 PDF = 一篇文档 = 一个 `PipelineResult`**；不做 PDF 内章节自动拆分。
-- 维持 **PaddleOCR-VL** 为唯一 OCR 引擎，**不引入 MinerU**（结论见
-  `progress.md` 2026-06-17「Epic A（PDF 输入）设计定稿」条目：MinerU 公式增量狭窄、屏摄场景更差、
-  ~20× 慢；原始 benchmark 报告 `output/bench/quality/report.md` 是本地生成产物，未入库）。
+- 维持 **PaddleOCR-VL** 为唯一 OCR 引擎；PDF 渲染后直接复用现有 OCR 与精修链路，不引入额外解析器。
 - PDF 是**输入源维度**，正交于文档/代码/PPT 三种**精修模式**——渲染出页图后仍可走任一模式，
   **不引入第四个互斥模式**。
 
@@ -34,7 +41,6 @@ DocRestore 当前只接受文档屏摄照片（jpg/png/...）。Epic A 让用户
 | **pypdfium2** | PDFium（Chromium）绑定，Apache/BSD 许可、无 GPL 传染，纯 wheel 依赖面小；bench `scripts/bench_quality/render_inputs.py` 已用它跑通同一像素契约 | **选用**，新增运行时依赖 |
 | PyMuPDF (fitz) | **AGPL** 许可对商用不友好；虽在 `vendor/DeepSeek-OCR-2` requirements 但属第三方 env，非主项目 | 否决 |
 | pdf2image + poppler | 需系统级 poppler 二进制，部署复杂 | 否决 |
-| MinerU `read_fn` | 已决策不引入 MinerU | 否决 |
 
 渲染参数：**DPI 200**（`render_inputs.py` 已验证与 PaddleOCR-VL 同像素契约），
 `page.render(scale=dpi/72.0).to_pil()`，输出 RGB PNG。

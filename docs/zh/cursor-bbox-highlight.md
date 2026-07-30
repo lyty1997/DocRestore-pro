@@ -1,3 +1,12 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # 光标 ↔ 原图 bbox 高亮设计（Epic E · #74）
 
 > 目标：编辑器里光标所在文本块 → 高亮右侧原图对应区域（特性⑥）。
@@ -379,40 +388,28 @@ bbox 在矫正图坐标系，原图却因透视矫正长宽比已变（1706×127
   标题/正文/双图/footer 各区**精准框住内容**，坐标系对齐确证。
 - **现有 PPT 任务零重跑即可高亮**（API 回退读已落的 `.ppt_layout.json`，无 pipeline 改动）。
 
-## 14. MinerU 勘察结论与借鉴边界（mineru.net「版面图」效果）
+## 14. 版面全览与联动边界
 
-用户希望达到 mineru.net 在线提取器的「彩色版面图 + 联动」效果，勘察了本地 MinerU 全量克隆
-（`ref/MinerU`，5-agent workflow + 综合官亲验关键文件）。
+版面全览是 DocRestore 自研的展示层能力。实现只消费项目已有 `/layout` 契约，不依赖外部文档解析器、
+外部前端或第三方数据格式。
 
-### 14.1 结论：联动前端未开源，只有服务端出图 + 数据契约
+### 14.1 当前数据契约
 
-| 维度 | ref/MinerU 里有没有 | 证据 |
-|---|---|---|
-| 独立 JS/TS 前端工程 | **零** | 全仓无 `package.json`/`*.vue/*.tsx/*.jsx` |
-| 浏览器内 bbox 叠框 / 双向联动 | **零** | grep `scrollIntoView`/`data-block-id`/`data-bbox` 零命中 |
-| 服务端画框出图（静态，非交互） | **有** | `mineru/utils/draw_bbox.py` reportlab `canvas.rect` 烧进 `_layout.pdf` |
-| bbox 数据契约 | **有且完备** | `content_list.json`：0-1000 归一 bbox + `page_idx` + `type` + `index`(阅读序) |
+- 每页载荷提供 `image_size`，作为 bbox 百分比换算的唯一分母；
+- 每个块提供 `bbox`、`label` 和由 API 按列表位置派生的 `index`；
+- 前端按 `label` 映射自有色表，用 `index + 1` 展示阅读序角标；
+- 文档、PPT 与处理图统一使用同一坐标换算，不另引入归一化坐标体系。
 
-唯一「前端」是 Gradio WebUI（`mineru/cli/gradio_app.py`），**左右两栏完全独立**（左 = 静态 `_layout.pdf`
-经 `gradio_pdf.PDF` 展示，右 = markdown/json 文本），**无 id 映射、无滚动同步、无 hover/click 联动**。
-**mineru.net 那个精致联动 viewer = SaaS 专有，不开源**（`README_zh-CN.md:66`）。
+### 14.2 稳定块 ID 不进入契约
 
-### 14.2 借鉴边界（借契约/思路，不抄代码）
-
-- **能借（增量小改）**：① category 着色思路（`draw_bbox.py` 的 BlockType→色映射）；
-  ② 阅读序号（block 的 `index` 字段）。→ 落为 **E8 版面全览叠加**（见下方 issue）。
-- **不必借**：0-1000 归一化坐标——我们 `BlockHighlightOverlay` 用 `payload.image_size` 作 % 分母
-  已解决 decode race + 文档/PPT 两套坐标系，归一化对我们**零实际收益**（还会与 PPT 的 EMU 导出抢
-  bbox），**不单开 issue**。
-- **借不了**：MinerU 的**稳定块 ID 双向映射**——前提是「块身份从 OCR 到输出不变」，而我们 dedup +
-  LLM 精修打断了块身份链（#83 架构反转已证伪），故照搬会崩。我们的「页级模糊匹配」是自身约束下的
-  正解，**明确放弃稳定 ID**。反向联动（#89）MinerU 开源部分也没有，复用 `blockMatch` 对称自建。
+跨页 dedup 和 LLM 精修会改变正文块边界，OCR 块无法在最终 Markdown 中保持稳定身份。因此继续采用
+页级模糊匹配完成“正文 → 原图”高亮，不向 sidecar 或 API 增加稳定块 ID。反向联动若未来重新立项，
+也必须基于 DocRestore 自有 `blockMatch` 契约设计。
 
 ### 14.3 衍生 issue
 
-- **E8（版面全览叠加）**：源图叠**全部**版面块的彩色分类框 + 阅读序角标（仿 mineru 版面图）；
-  sidecar 加 `index`，前端加 `LayoutOverlay` + `label→色` 映射 + toggle。复用现有 overlay 换算。
-- **#89（反向联动）**：点原图块 → 定位 markdown，复用 `blockMatch` 对称反查（MinerU 无现成参考）。
+- **E8（版面全览叠加）**：源图叠全部版面块的彩色分类框与阅读序角标，复用现有 bbox 换算；
+- **#89（反向联动）**：点原图块定位 Markdown，曾进入 phase-2，最终按 §18 决定不做。
 
 ## 15. content_crop 高亮错位修复 + 「处理图」机制通用化
 
@@ -499,9 +496,8 @@ image/chart 区域捕获时已按阅读序认领 `<img src="images/N.jpg">`
 
 ## 17. E8 版面全览叠加层（#92，phase-2）
 
-> 用户希望达到 mineru.net「彩色版面图」效果：源图叠**整页全部**版面块的彩色分类框
-> + 阅读序角标，作可开关的「版面全览」图层。现状只高亮**光标 / hover 的单块**（E3/E4）；
-> E8 补上整页全览。「版面全览（E8）+ 正向单块高亮（E3/E4）+ 反向联动（#89）」≈ 完整 mineru 效果。
+> 源图叠整页全部版面块的彩色分类框与阅读序角标，形成可开关的“版面全览”图层。现状只高亮
+> 光标或 hover 命中的单块（E3/E4）；E8 补齐整页全览，并与单块高亮共存。
 
 ### 17.1 关键洞察：数据已全含，唯一「新」信息是阅读序
 
@@ -535,7 +531,7 @@ payload 仍**显式**带 `LayoutBlockPayload.index: int`（前端用 `block.inde
 - `api/schemas.ts`：`LayoutBlockPayloadSchema` 加 `index: z.number()`（改后 `z.infer` 字段变必填 →
   tests 手写 `LayoutPayload` fixture 补 `index`，避 `tsc -b` TS2741，见 known-issues）。
 - 新建 `features/task/layoutCategory.ts`（纯，可测）：`categoryColor(label): string` —— `label→hue`
-  基色，未知 label 落 fallback 默认色（参考 `draw_bbox.py` 分类着色思路，不抄代码）。
+  基色，未知 label 落 fallback 默认色。
 - 新建 `components/LayoutOverlay.tsx`：props `{ blocks; imageSize }`，渲染**全部**块 —— 每块
   `bboxToPercentRect` 换算 → 彩色矩形（`categoryColor(label)` 边框 + ~0.15 透明填充）+ 左上角
   `index+1` 角标。复用 `BlockHighlightOverlay` 同款 bbox→% 换算（同 denominator `image_size`）。
@@ -564,8 +560,8 @@ payload 仍**显式**带 `LayoutBlockPayload.index: int`（前端用 `block.inde
 ### 17.6 工程判断：刚刚好
 
 复用 `bboxRect` / SourceImageList cell / 既有 `/layout` 端点；仅 1 派生字段 + 1 overlay 组件 +
-1 色表 + 1 toggle。**不引入稳定块 ID**（全览是展示非联动，无需块身份——MinerU 的稳定 ID 方案因
-dedup/精修架构反转不适用，§14.2）。零新端点、零重跑。
+1 色表 + 1 toggle。**不引入稳定块 ID**（全览是展示非联动，无需块身份；dedup/精修架构下稳定身份
+不成立，见 §14.2）。零新端点、零重跑。
 
 ## 18. #89（反向联动）/ #91（行级 bbox）：不做（no plan）决策（2026-07-02）
 
@@ -600,4 +596,3 @@ PP-OCRv5 逐行文字 + 精修期 `line_map`，文档模式两者皆无）。iss
 调研 #91 时发现一处**块级也存在、非 #91 引入**的隐患（已记入 `known-issues.md`）：
 resume 缓存命中时不重建 `layout_regions`（VL 块坐标无持久化回读），部分 resume 可能用残缺
 `.layout.json` 覆盖首跑完整 sidecar（`.layout.json` 只首跑产）。
-

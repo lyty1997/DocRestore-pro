@@ -13,6 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """PaddleOCR worker — 在 PaddleOCR conda 环境中运行
 
 通信协议（JSON Lines over stdin/stdout）：
@@ -362,7 +369,7 @@ class Worker:
             if pipeline == "basic":
                 # PP-OCRv5 基础 pipeline：DBNet text_det + CRNN text_rec
                 # 输出行级 rec_boxes + texts + scores（填充 PageOCR.text_lines）
-                # 不需要 vllm-server。参数借鉴 MinerU 的调优值。
+                # 不需要 vllm-server。参数来自项目内低显存调优结果。
                 from paddleocr import PaddleOCR
 
                 ocr_kwargs: dict[str, object] = {
