@@ -1,7 +1,17 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+-->
+
 # ProcessSupervisor 抽象与 POSIX 实现（#11 / Pro P0.3）
 
 > 状态：已实现（2026-07-26，签名与本文一致）
-> 关联：[pro-architecture.md](../pro-architecture.md) §5.1、issue #11（父 issue #8）、[ocr.md](ocr.md)
+> 关联：[pro-architecture.md](../pro-architecture.md) §5.1、issue #11（父 issue #8）、[ocr.md](ocr.md)、
+> [Windows/WSL2 产品架构](../windows-wsl2-product-architecture.md)
+>
+> Windows 首版的 FastAPI/Pipeline/OCR 全部运行在 WSL2 内，因此直接复用本文已实现的 POSIX
+> Supervisor。Windows Launcher 对 `wsl.exe` 和产品发行版的管理属于外层生命周期，不扩进本 Protocol；
+> Job Object 仅保留给未来 Windows 原生兼容轨。
 
 ## 1. 范围与目标
 
@@ -9,7 +19,8 @@
 
 - **收口对象**：`engine_manager.py` 模块级四层兜底、ppocr-server 启停、两个 OCR worker 的启动与终止。
 - **不改行为**：Linux 侧对外可观察行为不变（信号时序、兜底覆盖面、日志语义），这是本期唯一的硬验收线。
-- **为 Windows 留形状**：接口不出现 `pgid` / `killpg` / `SIGHUP` 等 POSIX 词汇；Windows Job Object 实现在 P1（#13），本期不写。
+- **保留跨平台形状**：接口不出现 `pgid` / `killpg` / `SIGHUP` 等 POSIX 词汇；未来若落 Windows
+  原生进程树，可增加 Job Object 实现，但它不是 WSL 首版前置。
 
 非目标：不做进程池、不做重启策略、不接管 `privacy/ner_install.py` 与 `output/exporters/base.py`（见 §7）。
 
@@ -55,7 +66,7 @@ package "docrestore.supervisor" {
   interface "ProcessSupervisor\n(Protocol)" as SUP
   [SupervisedProcess / StdioSpec\nStaleScanRule / StaleProcess] as TYPES
   [PosixProcessSupervisor] as POSIX
-  [WindowsProcessSupervisor\n(P1 / #13，本期不写)] as WIN
+  [WindowsProcessSupervisor\n(原生兼容轨，未排期)] as WIN
 }
 
 package "OS 原语（仅实现类可见）" {
@@ -230,7 +241,7 @@ atexit 与信号处理天然是进程级的，但 Protocol 是实例方法。取
 
 | 项 | 原因 |
 |---|---|
-| Windows Job Object 实现 | P1 #13；本期只保证接口形状能容纳 |
+| Windows Job Object 实现 | WSL 首版不需要；留给 Windows 原生兼容轨，本文只保证接口形状能容纳 |
 | `privacy/ner_install.py` 的 killpg | issue #11 未列入；它是 pip 安装子进程，生命周期语义不同（一次性任务 vs 常驻服务），单独评估 |
 | `output/exporters/base.py` `_kill_export_group` | 同步 `subprocess.Popen` + `communicate` 超时模型，与 async Protocol 形状不匹配，强收会把两套模型糅在一起 |
 | worker 补 PDEATHSIG | 是增强不是收口，会改变现状行为，另开 issue |
@@ -303,7 +314,9 @@ backend 被 `kill -9` 后读端关闭 → 下一次写吃 SIGPIPE 直接死掉�
 
 ## 10. 相关文档
 
-- [pro-architecture.md](../pro-architecture.md) §5.1 —— ProcessSupervisor 在 Pro 路线里的位置与 Windows 对照表
+- [pro-architecture.md](../pro-architecture.md) §5.1 —— ProcessSupervisor 在 Pro 路线里的位置
+- [Windows/WSL2 产品架构](../windows-wsl2-product-architecture.md) —— WSL 内 POSIX 与 Windows 外壳的
+  生命周期边界
 - [storage.md](storage.md) —— 同批 P0 平台抽象（#9），注入套路与文档结构对齐
 - [ocr.md](ocr.md) —— 引擎生命周期与 worker 协议现状
 - [known-issues.md](../known-issues.md) —— #26（先杀后摘名单）、#38（stdout drain 时机）

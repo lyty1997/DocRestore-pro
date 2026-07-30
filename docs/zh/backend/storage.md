@@ -1,17 +1,6 @@
 <!--
-Copyright 2026 @lyty1997
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 -->
 
 # Storage 抽象与本地文件系统实现
@@ -33,6 +22,11 @@ limitations under the License.
 
 **硬约束：Linux 行为零变化。**本地实现是对现有磁盘行为的**封装**，不是重写——落点路径、
 原子性、幂等性、mkdir 时机都与现状逐条对齐（§6 逐项标注抄自哪里）。
+
+Windows 商业首版仍使用 `LocalFileSystemStorage`，但整个后端位于 WSL2，数据根必须落 WSL ext4。
+Windows 原图通过 loopback 上传一次，结果通过下载 API 返回一次；`/mnt/c` 与 `\\wsl$` 不作为 OCR、
+SQLite、模型或缓存工作目录。该目标依赖 #10 完成生产调用点收口，目前尚未实现，详细边界见
+[Windows/WSL2 产品架构](../windows-wsl2-product-architecture.md)。
 
 ## 2. 决策记录（2026-07-25 用户确认）
 
@@ -365,5 +359,6 @@ issue 正文举的 `assets` / `download` 两行确实在此表内（行号都已
 ## 11. 相关文档
 
 - [Pro 版架构草案](../pro-architecture.md) §2 / §7.2
+- [Windows/WSL2 产品架构](../windows-wsl2-product-architecture.md) —— WSL ext4 数据根与跨边界传输
 - [Pro 版阻碍点评审](../pro-blockers-review.md) S-4
 - [Pipeline](pipeline.md)｜[API](api.md)｜[后端架构总览](README.md)

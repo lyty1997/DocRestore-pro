@@ -1,23 +1,20 @@
 <!--
-Copyright 2026 @lyty1997
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 -->
 
 # DocRestore Pro 版架构草案
 
 > 状态：**已确认（2026-07-11，决策记录见 §11），可立项拆解**（按 issue-workflow 规范逐子 issue 推进，P0 先行）。
 > 前置阅读：[pro-blockers-review.md](pro-blockers-review.md)（现状阻碍点评审，本文编号 W-*/M-*/S-*/O-* 均引用该报告）。
+>
+> 商业许可边界已于 2026-07-30 重新确认：本仓库采用“历史开源版冻结 + 全闭源商业后继”，不再按
+> feature 向公版同步。仓库级许可证和文件头已完成工程迁移，但正式 EULA、依赖/模型审计、SBOM 与
+> 真实安装包复核仍阻塞外部发行 `C0`，详见 [commercial-boundary.md](commercial-boundary.md)。
+>
+> Windows 首版产品路线已于 2026-07-30 收敛为“Windows 外壳 + 托管 WSL2 Linux 运行时”，其详细
+> 契约以 [windows-wsl2-product-architecture.md](windows-wsl2-product-architecture.md) 为准；本文
+> 只保留总体目标、部署形态和演进关系。
 
 ## 1. 背景与目标
 
@@ -25,7 +22,7 @@ limitations under the License.
 
 | # | 能力 | 一句话目标 |
 |---|---|---|
-| G1 | Windows 部署 | Windows 本地跑通 Linux 上全部现有功能，支持各种硬件规格，自检测智能配置性能 |
+| G1 | Windows 部署 | 以 Windows 桌面体验交付托管 WSL2 Linux Core/OCR；完整功能按认证硬件矩阵支持，其他环境走显式兼容档或远程 Linux |
 | G2 | 移动 App | Android/iOS App 配对连接 Linux/Windows 自部署服务，实时拍照 → 远程处理 → 移动端渲染 |
 | G3 | SaaS 服务 | 多租户，7×24 高并发稳定运行 |
 | G4 | 开放接口 | 对接知识库、图书馆系统等外部系统 |
@@ -95,101 +92,54 @@ Infra --> Pipeline : worker 领取任务执行
 
 | 维度 | D1 桌面 Linux（现状） | D2 桌面 Windows（G1） | D3 家庭服务器 + 移动端（G2） | D4 SaaS（G3/G4） |
 |---|---|---|---|---|
-| 存储 | 本地 FS | 本地 FS | 本地 FS | S3/MinIO |
-| 持久化 | SQLite | SQLite | SQLite | PostgreSQL |
-| 任务执行 | API 进程内 | API 进程内 | API 进程内 | 队列 + worker 池 |
-| 进度推送 | 进程内 WS | 进程内 WS | 进程内 WS | Redis pub/sub → WS |
-| OCR 推理 | 本机 GPU（vl/basic） | 本机 basic，VL 走远程/WSL2 | 本机 GPU | GPU 节点池 |
-| 鉴权 | device token | device token | device token + 配对 QR + TLS | 租户 API key |
-| 进程管理 | POSIX（killpg 等四层兜底） | Windows Job Object | 按宿主平台 | 容器编排托管 |
+| 存储 | 本地 FS | WSL ext4 LocalFS；Windows 输入/输出经 API 单次跨界 | 本地 FS | S3/MinIO |
+| 持久化 | SQLite | WSL 内 SQLite | SQLite | PostgreSQL |
+| 任务执行 | API 进程内 | WSL 内 API 进程执行 | API 进程内 | 队列 + worker 池 |
+| 进度推送 | 进程内 WS | Windows UI ↔ WSL loopback WS | 进程内 WS | Redis pub/sub → WS |
+| OCR 推理 | 本机 GPU（vl/basic） | WSL2 本机 CUDA 为主；远程 Linux/显式 basic 为兼容档 | 本机 GPU | GPU 节点池 |
+| 鉴权 | device token | loopback token + 一次性 UI bootstrap | device token + 配对 QR + TLS | 租户 API key |
+| 进程管理 | POSIX（killpg 等四层兜底） | WSL 内 POSIX Supervisor + Windows 发行版生命周期管理 | 按宿主平台 | 容器编排托管 |
 | 多租户 | 无（单用户） | 无 | 无 | tenant_id 贯穿 |
-| 桌面语义端点（/filesystem 等） | 开 | 开 | 开 | **禁用** |
+| 桌面语义端点（/filesystem 等） | 开 | **禁用服务端文件浏览**，统一上传/下载 | 开 | **禁用** |
 
-形态由启动配置决定（如 `DOCRESTORE_DEPLOYMENT=desktop|server|saas`），装配层据此选择抽象实现；core 不感知形态。
+形态最终由启动装配决定（规划值如 `desktop|windows_wsl|server|saas`）；当前代码尚未实现统一
+`DOCRESTORE_DEPLOYMENT` 装配开关，不能把上表写成现有运行能力。core 的业务契约不感知形态。
 
 ## 5. G1：Windows 支持设计
 
-### 5.1 ProcessSupervisor 抽象（解 W-1）
+> 详细设计：[DocRestore Pro Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md)。
 
-现状进程管理逻辑集中在 `ocr/engine_manager.py`（ppocr-server 进程组）与 `ocr/base.py` + 两个引擎子类（worker 进程），切点收敛、适合抽接口：
+### 5.1 首版运行边界
 
-```python
-class ProcessSupervisor(Protocol):
-    async def spawn(self, argv, *, env, stdio) -> SupervisedProcess: ...
-    async def terminate_tree(self, proc, *, grace_seconds: float) -> None: ...
-    def track_for_emergency_cleanup(self, proc) -> None: ...   # atexit/信号兜底
-    def scan_stale(self, patterns: list[str]) -> list[StaleProc]: ...  # 启动扫描
-```
+- Windows：签名安装器/更新器、Launcher、授权、健康检查、诊断、WebView2/浏览器和文件导入/导出。
+- WSL2：FastAPI、Pipeline、SQLite、OCR Worker、PaddleOCR-VL/vLLM、模型、缓存和任务数据。
+- Windows 原图通过 loopback API 单次进入 WSL ext4；最终结果通过下载 API 单次返回。禁止把
+  `/mnt/c` 或 `\\wsl$` 作为 OCR 工作目录。
+- WSL 内继续使用已实现的 POSIX `ProcessSupervisor`；Windows 只管理指定 `wsl.exe` 和
+  `DocRestoreProRuntime` 发行版生命周期。
+- Windows Job Object 与原生 basic/VL 属于后续兼容路线，不是首版依赖。
 
-| 能力 | POSIX 实现（现有逻辑收口） | Windows 实现（新增） |
-|---|---|---|
-| 进程树整体终止 | `start_new_session` + `killpg`（TERM→grace→KILL） | **Job Object**：子进程挂入 job，`TerminateJobObject` 一击全灭 |
-| 父死子亡兜底 | `prctl(PR_SET_PDEATHSIG, SIGKILL)` | Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`（父进程句柄关闭即全杀，天然覆盖 kill -9 场景） |
-| 终端断开兜底 | SIGHUP handler | 不适用（Windows 无 SIGHUP；控制台关闭事件由 Job Object 兜底） |
-| 残留扫描 | 遍历 `/proc` 匹配 cmdline | `psutil.process_iter` 匹配 cmdline（跨平台库，Linux 侧也可顺势统一） |
+### 5.2 支持口径
 
-实现要点：
-- Windows 侧依赖 `pywin32`（或 ctypes 直调 kernel32），作为 `sys.platform == "win32"` 条件依赖。
-- `engine_manager.py` 模块级四层兜底函数（`_kill_pgid_sync`/`_prctl_set_pdeathsig`/`_sighup_handler`/`cleanup_stale_ppocr_servers`）全部收进 POSIX 实现类，模块只依赖接口——这是 P0 的回归验收点：**Linux 行为逐字节不变**。
-- `asyncio` 子进程在 Windows 用 Proactor 事件循环（Python 3.8+ 默认），stdio PIPE 协议不变。
+首版完整能力只认证 Windows 11 x64、WSL2、RTX 30/40 和锁定驱动/runtime 组合。RTX 50/Blackwell、
+RTX 20、AMD/Intel、CPU basic、DeepSeek-OCR-2 与远程 Linux 分别按专项矩阵验收，不从“上游理论可用”
+推导为产品承诺。任何完整 VL → basic/远程切换都必须由用户明确选择并透出 `degraded_reason`，不得静默。
 
-### 5.2 启动与安装（解 W-3 / W-4）
+### 5.3 当前实现状态
 
-- 新增跨平台启动器 `scripts/start.py`：argparse 模式（backend/frontend/all）、uvicorn 编程式启动、前端 dev server 子进程经 ProcessSupervisor 托管；`start.sh` 保留为 Linux 兼容入口（内部转调或并存过渡）。
-- conda 探测修复：`conda run -n <env> which python` → `conda run -n <env> python -c "import sys;print(sys.executable)"`（`api/app.py:82`，同时提升 Linux 侧可靠性）。
-- 安装：`setup_backend.ps1` + `setup_paddle_ocr.ps1`（basic/client 部分）；conda Windows 版成熟，脚本逻辑与 bash 版一一对应。DeepSeek 安装脚本不移植（见 5.3）。
-- 数据目录显式化：`db_path` 与工作根默认落 `%LOCALAPPDATA%\docrestore`（POSIX 落 `~/.local/share/docrestore`），替代相对路径 `data/` 与 `tempfile` 语义（W 需增强项）。
+- 已完成：Linux Core/OCR、JSON Lines Worker 协议、POSIX `ProcessSupervisor`、Storage Protocol 与
+  LocalFS 实现、现有 Linux hardware profile。
+- 未完成：Windows 外壳、托管 `.wsl` 发行版、生产启动入口、Storage 调用点收口、固定 WSL 数据根、
+  GPU/性能认证、更新回滚、备份卸载、Windows CI 和 `C0` 发行。
 
-### 5.3 OCR 能力档位策略（解 W-2）
+### 5.4 验收
 
-vLLM 无 Windows 原生支持是**上游硬约束，不移植、只绕行**。但绕行不等于只剩降级——Windows 上的加速选型分两层：**保底三档**（现有能力，零验证风险）与**原生加速候选**（P1 先跑选型 spike 再定型，用户已确认要求探索原生加速而非接受降级，见 §11 Q3）。
+Windows 首版必须覆盖安装/重启、WSL 前置失败、GPU 真实模型 smoke、三模式任务、导出、定向
+`wsl --terminate`、数据备份、更新回滚、完整卸载和企业策略阻断。热机 20 页吞吐要求不低于同机原生
+Linux 的 90%，热机单页 P95 不高于原生 Linux 的 1.15 倍；详细矩阵见专项设计 §11/§12。
 
-**保底三档**（接入现有 `hardware_profile.py` 的 auto 决策链）：
-
-| 档位 | 内容 | 能力 |
-|---|---|---|
-| ① 原生 basic | PP-OCRv5（paddlepaddle Windows 版，CPU/GPU 均可） | 代码模式**完整**（本就用 basic）；文档/PPT 模式**降级**（无 VL 版面识别，精度下降，任务 warnings 透出降级原因——复用 #96 机制） |
-| ② 远程 VL | `paddle_server_url` 指向 Linux 机器 / WSL2 里的 ppocr-server（**现有能力**，`setup_paddle_ocr.sh --client-only` 已支持异机部署） | 全功能，需一台 Linux GPU 机或本机 WSL2 |
-| ③ WSL2 全栈 | 整个后端跑 WSL2，Windows 只跑浏览器 | 全功能，文档化部署路径，不改代码 |
-
-**Windows 原生加速候选**（P1.0 选型 spike 逐项实测，按优先级）：
-
-| 候选 | 原理 | 硬件覆盖 | 状态与风险 |
-|---|---|---|---|
-| A. VL paddle 原生推理 | 不经 vllm server，paddle inference 直跑 VL-0.9B——代码里已有"退回 worker 内本地推理"分支雏形（`engine_manager.py:510` 降级路径），paddlepaddle-gpu 官方支持 Windows CUDA | NVIDIA | **首选**。无 continuous batching 吞吐低于 vLLM，但单用户桌面场景大概率够用；需实测 Windows 上 VL 算子完整性与单页耗时 |
-| B. llama.cpp GGUF 跑 VL-0.9B | 社区已有 PaddleOCR-VL 的 GGUF 转换与 llama.cpp 支持（以 spike 实测为准）；CUDA / **Vulkan** / CPU 三后端 | NVIDIA + **AMD/Intel（Vulkan）**——最契合"支持各种硬件规格" | 需验证量化后版面识别精度与 grounding 输出完整性；worker 协议需加 llama.cpp 适配 |
-| C. DeepSeek-OCR-2 transformers 原生 worker | 绕开 vLLM，torch Windows CUDA + transformers 直跑 | NVIDIA ≥16G 显存 | flash-attn 在 Windows 构建困难，需关闭（更慢）；仅作高显存机备选 |
-| D. ONNX Runtime DirectML / OpenVINO | PP-OCRv5 det/rec 模型经 Paddle2ONNX 转 ONNX（RapidOCR 有成熟先例） | **任意 DX12 GPU（AMD/Intel/NVIDIA）**、Intel iGPU/NPU | 只加速 basic 管线，不解决 VL；给无 N 卡机器的①档提速，独立推进不阻塞主线 |
-
-- **P1.0 选型 spike**（P1 的首个子 issue）：Windows 实机按 A→B 顺序验证两条硬标准——单页耗时 ≤ 可接受阈值、输出与 Linux VL 结果逐字段对齐（含版面块与 grounding）。任一候选通过即定为 Windows 原生 VL 档；全不通过才落回保底①+②组合。D 作为 basic 档增强独立立项。
-- auto profile 在 Windows 上的落点：NVIDIA GPU → 原生 VL 档（spike 定型后）或①(GPU)；无 NVIDIA 但有 DX12 GPU → D 加速的①；纯 CPU → ①(CPU)。`gpu_detect.py` 的 pynvml/nvidia-smi 双路径 Windows 原生可用，无需改造；非 NVIDIA 卡探测（DXGI/OpenVINO 设备枚举）随 D 落地。
-- **不埋雷**：任何 VL→basic 降级必须走 `degraded_reason` + 任务 warnings 显式透出（机制已有），绝不静默。
-
-### 5.4 硬件自检测智能配置扩展
-
-现有 `auto` 档位（GPU 显存/算力 → gpu_server/gpu_balanced/gpu_low/cpu 自动调参）保留为核心。Pro 版扩展：
-- 探测维度补 **系统内存、磁盘可用量、CPU 型号/核数**，启动时输出一份"体检报告"（新增 `GET /system/profile`），前端设置页可视化展示落档理由（`ocr_acceleration_reason` 已有，补齐展示面）。
-- LLM 并发（`max_concurrent_requests`）、OCR batch、上传大小限制按内存档位联动建议值。
-- 探测失败 fail-safe 到 cpu 档并 warning（现有行为，保持）。
-
-### 5.5 验收口径
-
-- Windows 11 实机跑通：安装 → 启动 → 上传 → 三模式任务 → 导出（docx/xlsx/pptx；PDF 视 GTK 依赖 fail-closed 可接受）→ 关闭无孤儿进程（任务管理器验证 + 强杀后端后 GPU 进程被 Job Object 带走）。"无 GPU 机"验收项用同一台禁用 CUDA 或虚拟机覆盖。
-- CI 增加 `windows-latest` job：单测全量（POSIX-only 用例平台标记 skip）+ mypy/ruff。
-- 现有 Linux CI 全绿不回归。
-
-### 5.6 开发环境与验证策略（已确认 2026-07-11）
-
-Windows 支持的开发**不整体迁移到 Windows 环境**，按三层分工：
-
-| 层 | 覆盖内容 | 环境 |
-|---|---|---|
-| Linux 主开发 | 全部代码编写（含 Windows 分支代码，配 `sys.platform` 守卫与平台标记单测）、P0.3 POSIX 实现、启动器/conda 探测/数据目录主体逻辑、mypy/ruff/全量门禁 | 现有 Linux 工作机，工具链不动 |
-| Windows CI（windows-latest） | 单测全量（POSIX 用例平台标记 skip）、Job Object 哑子进程树行为验证（spawn → 强杀 → 无孤儿，无需 GPU）、启动器冒烟——无 GPU 可覆盖的全部验证 | GitHub Actions，随 push 自动跑 |
-| Windows 实机（仅两个节点） | ① P1.0 加速选型 spike（#12）：paddle 原生 VL / llama.cpp 的速度与精度必须实卡；② P1 最终验收（§5.5）：端到端安装 → 三模式 → 导出 → 强杀无孤儿 | Windows 11 + NVIDIA 独显；无实机时租云 GPU Windows（AWS g4dn / Azure NV 系列）短时验证 |
-
-- 实机验证方式：靶机装 OpenSSH Server，从 Linux 侧 SSH / VS Code Remote 执行验证命令，不切换主工作环境；spike 阶段到真机前看一次端到端体验即可。
-- 排期含义：#9（Storage）→ #11（ProcessSupervisor POSIX 侧）**不等 Windows 机器即可开工**；实机需求只锁定在 #12 与 P1 收尾两个时点，届时无实机则按云 GPU 方案执行、不阻塞排期。
+开发继续以 Linux 为主，Windows CPU CI 覆盖安装器/启动器/状态机与无 GPU 行为；GPU 正确性、性能和
+显存稳定性必须在 Windows 11 实机或可复现的 Windows GPU 节点验收。
 
 ## 6. G2：移动 App 设计
 
@@ -334,17 +284,30 @@ PW --> GPUSVC : HTTP OCR 调用
 
 ## 9. 演进路线
 
-```
-P0 平台抽象双柱 ──┬── P1 Windows 单机（依赖 ProcessSupervisor）
-（Storage +       ├── P2 移动配对 + App MVP（依赖 TLS/QR，不依赖 P1/P3）
- ProcessSupervisor）├── P2.5 开放 API 自部署版（webhook + /convert + schema 版本，不依赖 P3）
-                  └── P3 队列化 + Repository（依赖 Storage）── P4 SaaS 多租户 + 计量计费 + 门户
+```plantuml
+@startuml
+left to right direction
+skinparam componentStyle rectangle
+
+[P0 平台抽象双柱\nStorage + ProcessSupervisor] as P0
+[P1 Windows + WSL2 单机\n依赖 Storage 收口] as P1
+[P2 移动配对 + App MVP\n依赖 TLS / QR] as P2
+[P2.5 开放 API 自部署版\nwebhook + convert + schema] as P25
+[P3 队列化 + Repository\n依赖 Storage] as P3
+[P4 SaaS 多租户\n计量 + 计费 + 门户] as P4
+
+P0 --> P1
+P0 --> P2
+P0 --> P25
+P0 --> P3
+P3 --> P4
+@enduml
 ```
 
 | 阶段 | 内容 | 关键验收 | 量级 |
 |---|---|---|---|
-| P0 | Storage + ProcessSupervisor 接口化，行为不变 | 全量回归绿（1700+ 用例）；Linux 行为零变化 | 中 |
-| P1 | Windows：**P1.0 加速选型 spike** + 启动器/安装脚本/Job Object/OCR 档位/数据目录/Windows CI | §5.5 + spike 实测报告 | 中 |
+| P0 | Storage + ProcessSupervisor 接口化，行为不变 | ProcessSupervisor 已完成；Storage 接口/LocalFS 已完成，生产调用点 #10 待收口 | 中 |
+| P1 | Windows：WSL GPU/性能 spike + 生产运行时 + 托管 `.wsl` + Windows 外壳 + 更新/回滚/卸载 + 认证 | [Windows/WSL2 专项设计](windows-wsl2-product-architecture.md) §11–§14 | 大 |
 | P2 | 移动：TLS + 配对 QR + RN App MVP | §6.5 | 大（App 从零） |
 | P2.5 | 开放 API：webhook + /convert + schema_version + 多 token | 外部系统集成 e2e demo（mock 知识库收 webhook） | 小 |
 | P3 | 队列化 + PostgreSQL + Redis + S3 实现 + EventBus | §7.3 压测 | 大 |
@@ -354,9 +317,13 @@ P1/P2/P2.5 三条线在 P0 之后可按优先级任意排序或穿插；P3→P4 
 
 ## 10. 工程度自评
 
-- **刚刚好**：P0 只切两个接口，且切点都在现有代码的天然收敛处（进程管理集中在 engine_manager/base，文件读写集中在 renderer/exporters/routes 的少数入口）；core 零改动；抽象数量刻意压到最少（Repository/TaskQueue/EventBus 推迟到用得上的 P3）。
-- **过度工程风险与规避**：① 不上 K8s/微服务化 core——SaaS 初期 docker-compose 三件套（PG/Redis/MinIO）+ 裸 worker 进程即可撑目标并发，编排升级留到有真实规模数据后；② 不做设备管理/推送服务/mDNS——单用户自部署场景二维码闭环足够；③ 不移植 vLLM 到 Windows——用部署形态绕过上游硬约束。
-- **欠工程风险与规避**：① Windows 若只给 WSL2 文档路径则"支持各种硬件规格"落空——必须交付原生 basic 档位（§5.3 ①）；② SaaS 若跳过 Storage 抽象直接堆机器，本地路径语义会在多机下炸成事故——P0 前置不可省；③ 移动端跳过 TLS 直接上架会被 iOS ATS 卡住——P2 内置自签 + pinning 不可砍。
+- **刚刚好**：平台抽象仍只保留已有真实调用方的 Storage 与 ProcessSupervisor；Windows 首版把整个
+  Linux Core 放进 WSL，避免再造 Windows 原生后端和远程 OCR 传输层。
+- **过度工程风险与规避**：① 不上 K8s/微服务化 core；② 不做设备管理/推送服务/mDNS；③ 不移植
+  vLLM 到 Windows 原生；④ 不强制 Docker Desktop；⑤ 不同时维护两套完整桌面后端。
+- **欠工程风险与规避**：① WSL 不是一页安装说明，必须交付签名安装、健康检查、更新回滚、备份卸载和
+  企业失败形态；② Storage 调用点与 WSL ext4 数据根未收口前不得封装发行物；③ 移动端跳过 TLS 直接
+  上架会被 iOS ATS 卡住——P2 内置自签 + pinning 不可砍。
 
 ## 11. 决策记录（2026-07-11 用户确认）
 
@@ -364,13 +331,16 @@ P1/P2/P2.5 三条线在 P0 之后可按优先级任意排序或穿插；P3→P4 
 |---|---|---|
 | Q1 | 移动 App 技术栈 | **React Native + Expo**（接受推荐） |
 | Q2 | SaaS 规模与节奏 | **本机 docker-compose 自测先行**，后期迁更高算力云服务；架构按云就绪设计（§7.2 演进节奏） |
-| Q3 | Windows 加速 | **不接受只有 basic 降级**——扩充原生加速候选矩阵（§5.3：VL paddle 原生推理为首选，llama.cpp/Vulkan 次之，DirectML/OpenVINO 增强 basic 档），P1.0 选型 spike 定型 |
+| Q3 | Windows 加速 | **历史决策，已由 Q6 覆盖主路径**：仍不接受无提示 basic 降级；原生候选保留为后续兼容研究，不阻塞 WSL 商业首版 |
 | Q4 | 开放 API 计费 | **含计费**：计量事件 + 计费网关入 P4（§8.4） |
-| Q5 | 仓库策略 | **本仓库（DocRestore-pro）即私有 Pro 版**；公版在另一仓库作 upstream，按 feature 粒度同步 |
+| Q5 | 仓库策略 | **2026-07-30 决策覆盖原同步方案**：本仓库是私有商业后继；公版冻结在 `19ca6b1` 历史基线，不自动回流 feature/修复；任何主动公开须经 `OSS_EXPORT` 审批 |
+| Q6 | Windows 首版形态 | **Windows 外壳 + 托管 WSL2 Linux Core/OCR**：RTX 30/40 先认证；Windows 原生档和其他 GPU 后端不进入首版关键路径 |
 
 ## 12. 相关文档
 
 - [阻碍点评审报告](pro-blockers-review.md)
+- [Windows 外壳与 WSL2 运行时详细设计](windows-wsl2-product-architecture.md)
+- [开源基线与商业闭源边界](commercial-boundary.md)
 - [现有系统架构](architecture.md)
 - [部署指南](deployment.md)
 - [结构化 JSON 导出](json-export.md)

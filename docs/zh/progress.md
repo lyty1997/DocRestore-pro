@@ -1,3 +1,12 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # 开发进度
 
 ## 2026-07-23 11:46 CST · issue #40/#41 验收阻塞项闭环
@@ -4215,3 +4224,186 @@ Linux 侧对外可观察行为不变，为 P1 Windows（Job Object，#13）留�
 **遗留**：#10 尚未开工（本轮只校准清单与决策，不动任何代码）。`result.json` 端点与
 `_build_result_zip_bytes` 走 core 侧函数（吃 `Path`），归类为 core 收口而非 API 直读，实现时需确认
 `local_workspace` 是否够用。
+
+## 2026-07-30 · 历史开源基线与商业闭源边界
+
+**主题**：用户确认前身 `lyty1997/DocRestore` 保持历史开源，`DocRestore-pro` 后续走全闭源商业后继；
+先固定不可撤回的公开边界和商业许可生效门，不把“仓库 private”误当成已经完成换证。
+
+**完成内容**：
+
+- 新增 [`docs/zh/commercial-boundary.md`](commercial-boundary.md)，采用“历史开源版冻结 + 全闭源商业
+  后继”，明确不走持续回流的 Open Core。按 O（已公开）、P（商业）、T（第三方）、C（客户）四类资产
+  划界，并覆盖源码、prompt、测试、文档、接口、品牌、模型、客户定制和发行物。
+- 通过 GitHub 只读 API 与本地历史交叉确认：公开 `main=19ca6b1`、`dev=a9fd935`（两者 tree 相同）、
+  `v1.0.0=477e13e`；第一条私有后继提交为 `fffb3d5`。公开基线至审计 HEAD `9f2601c` 有 65 个提交、
+  258 个变更文件，文本约 `+45,792/-2,333` 行；当前私仓 collaborator API 只返回所有者本人，
+  但历史访问和离线副本仍需本人确认。
+- 明确 `fffb3d5` 不是商业许可自动生效点：当前根 LICENSE、README、Sidebar 和数百个文件头仍指向
+  Apache-2.0。将 `19ca6b1..C0^` 定为待换证区，只有完成权属、依赖、许可文本、provenance 和发行物
+  审计后，才以显式 `C0` 提交建立商业许可边界。
+- 将 `pro-architecture.md` 原“按 feature 向公版同步”的 Q5 决策更新为“公版冻结、默认不回流，
+  主动公开须经 `OSS_EXPORT` 审批”；同步更新根 README 许可状态、两级文档索引、`AGENTS.md` 项目边界
+  与 `codex-rules/topics.md` 规则路由，确保后续任务不会继续套用 Apache 前提。
+- 登记即时供应链阻塞：`setup_mineru.sh` 无版本固定地安装当前 MinerU，自定义许可含收入/MAU 门槛与
+  在线服务署名义务；商业发行默认限定为开发/benchmark-only 并排除，除非锁版本后通过法务审核。
+
+**验证与遗留**：
+
+- Git 祖先关系、公开/私有 SHA、tree 一致性、diff 统计和文件头数量均已只读复核；公开仓未修改，
+  未创建 tag、Release 或外部交付物。
+- 文档门禁见本轮验证记录。实际换证、批量文件头迁移、EULA、第三方通知、SBOM 和 CI 许可门禁均未
+  实施；开始前仍需确认商业持权主体法定全称、私仓历史接收人、公开仓运营方式与主要签约法域。
+
+## 2026-07-30 · 仓库级商业许可证迁移
+
+**主题**：用户确认当前持权主体为个人、未来可能转公司，并确认 `DocRestore-pro` 从未向其他人开放、
+共享或交付；据此实施仓库级专有许可迁移，同时保留历史 Apache-2.0 权利，不把本轮伪装成已可外发的
+正式 EULA / `C0`。
+
+**完成内容**：
+
+- 根 `LICENSE` 改为混合许可路由：除明确的开源/第三方材料外，私有期自研材料适用
+  `LicenseRef-DocRestore-Commercial`。商业声明采用 no standalone grant，取得仓库或源码本身不自动
+  获得专有材料的使用、复制、修改或分发权。
+- 原根 Apache-2.0 全文逐字节保存在 `LICENSES/Apache-2.0.txt`；新增商业许可文本、`COPYRIGHT.md`、
+  `OPEN_SOURCE_PROVENANCE.md`、阻塞式 `THIRD_PARTY_NOTICES.md`、`TRADEMARKS.md` 与
+  `legal/drafts/EULA.template.txt`。EULA 文件明确是不可随产品分发的草案，法定姓名、联系信息、法域、
+  授权计量和责任条款补齐前不生成正式 `EULA.txt`。
+- 按公开基线 `19ca6b1` 做逐路径迁移：公开未改文件继续 Apache-2.0；公开后修改文件和保守识别的复制
+  派生文件保留原 Apache 头并增加
+  `Apache-2.0 AND LicenseRef-DocRestore-Commercial` 显著修改声明；仅私有期全新且无第三方来源迹象
+  的文件改用纯商业 SPDX。未对 JSON/图片硬塞非法注释。
+- 单列 11 张公开基线路径迁移图片、10 张书页实拍、2 份 OCR fixture 与派生 Paddle 配置；书页照片和
+  fixture 权利未核验，默认禁止进入商业发行物。记录完整 Git 历史仍含迁移前带 Apache 头的私有 blob，
+  因此客户交付和未签协议的协作均不得包含 `.git`。
+- 中英文 README、`pyproject.toml`、前端 `package.json` / lock 与 Sidebar 统一为商业产品口径；
+  Sidebar 去除把整个产品标成 Apache-2.0 的旧文案，并移除未经确认的个人法定姓名展示。
+- 新增 `scripts/check_license_boundary.py` 及纯逻辑测试，校验公开基线可达、Apache 正文逐字节保留、
+  商业/混合文件头、provenance 例外、包元数据、Sidebar 和 EULA/第三方声明的阻塞状态；接入完整质量
+  门禁、pre-commit 和 CI，CI 使用完整历史复现公开基线。
+- Python 包元数据升级为 PEP 639：
+  `Apache-2.0 AND LicenseRef-DocRestore-Commercial`，并固定 `hatchling>=1.27`。实际构建 wheel 后确认
+  `.dist-info/licenses/` 同时包含根许可、Apache 全文、商业 LicenseRef、版权、开源来源、第三方声明和
+  商标政策；EULA 草案未进入 wheel。
+- 同步更新 `commercial-boundary.md`、Pro 架构状态、规则入口和文档索引；没有改动公开仓、没有创建
+  commit/tag/Release，也没有对外发送任何文件。
+
+**验证与遗留**：
+
+- `python3 scripts/check_license_boundary.py` 已通过，检查相对公开基线的 264 条当前路径变化；新增门禁
+  测试 `3 passed`，严格 mypy（312 个源文件）、Ruff、typos、前端 typecheck/lint、Vitest
+  `344 passed`、密钥扫描、文档链接和 `git diff --check` 均通过。
+- 完整 pytest 未得到终态：收集 `2119` 项（另 2 项环境 skip）后，现有
+  `tests/api/test_code_mode_e2e.py` 首项超过其声明超时时间仍空等；faulthandler 显示事件循环停在
+  selector，排除该文件后的套件也在早期 API 测试停止推进。本轮未修改这些业务测试逻辑，不把中断写成
+  通过；新增许可证门禁的聚焦测试已单独通过。
+- 外部发行 `C0` 仍被以下事项阻塞：个人法定姓名与签约法域、律师审核后的正式 EULA、锁定的依赖/模型
+  清单、第三方许可证与再分发审计、SBOM、发行 allowlist、安装器/容器许可表面和真实交付物逐文件复核。
+
+## 2026-07-30 · 第三方许可开发期审计
+
+**主题**：在商业安装包尚未启动、产品仍需继续开发的前提下，先扫描 Python/npm、OCR/NER 模型、
+GPU/外部工具、Logo/图标和测试素材，区分“可以闭源商用”“可以使用但交付有条件”和“当前不得进入
+商业发行物”，不提前创建 `C0`。
+
+**完成内容**：
+
+- 新增 [`docs/zh/third-party-license-audit.md`](third-party-license-audit.md)，明确本轮是源码树和
+  manifest 的开发期审计，不是最终安装包 notice/SBOM。Python 依赖大多使用 `>=`，Paddle/DeepSeek
+  模型和部分安装命令仍动态解析，因此本机 Conda 环境、模型缓存和当前解析样本均不得当成发行清单。
+- 轻量 Python 主运行时总体使用 MIT/BSD/Apache 等兼容许可；NumPy、OpenCV、PDFium 等二进制 wheel
+  必须从最终 artifact 原样收集完整第三方许可证。`easydict` 为 LGPL-3.0，首版商业包建议替换；DeepSeek
+  上游列出的 PyMuPDF 不在当前项目安装路径中，维持未批准状态。
+- PaddlePaddle/PaddleOCR/PaddleX、DeepSeek-OCR-2 主体与已核模型卡原则上兼容商用，但当前 PaddleX
+  解析样本中的 `aistudio-sdk` 未找到明确再分发许可；OCR/GPU 环境在解决该问题、锁版本/hash、逐项
+  审 NVIDIA redistributable 范围前不得整体随包交付。MinerU 继续限定为开发/评测并排除。
+- 前端 lock 共 650 个非根路径条目、643 个唯一规格；运行图 199 个唯一版本全部为
+  MIT/BSD-2-Clause/ISC，未发现 GPL/AGPL/LGPL/MPL/未知。登记 `@arnog/colors@0.5.0` notice 缺口、
+  KaTeX 字体/OFL-1.1、Marked 附加通知和禁止交付 `node_modules` 等条件。
+- spaCy 与官方中英文 `*_core_web_md` 3.8.0 模型包均标记 MIT，同时要求保留官方来源清单；正式构建
+  不得使用 `spacy download latest`，改为固定 wheel/hash。
+- 本地核对 `logo_light.png` 的 C2PA 声明确认为 Google Generative AI/SynthID 产物；当前 Logo 可作
+  开发占位，但不视为权属清晰、可独占的正式商业品牌。书页/屏幕照片、相关 fixture、未使用的第三方
+  社交图标和模型缓存全部排除商业发行。
+- 扩充根 `THIRD_PARTY_NOTICES.md` 的当前发现和阻塞清单；在商业边界文档中增加“权属—仓库许可—
+  客户合同—订单—技术授权—第三方 carve-out—收款税务”的分工，并明确个人法定姓名只进入最终
+  EULA/合同、订单和凭证，不写入源码文件头或提交身份证号。
+
+**验证与遗留**：
+
+- 本轮只修改许可/设计文档，没有生成、打包或对外发送安装器、容器、wheel、模型或前端 bundle；
+  `C0` 保持暂缓。
+- `python3 scripts/check_license_boundary.py`、文档链接、敏感信息扫描、typos 和 `git diff --check`
+  均通过；许可证门禁聚焦测试 `3 passed`。测试需显式使用仓库 `backend` 作为 import path，未运行与
+  本轮文档改动无关的完整业务测试。
+- 发行路线启动后仍须按 Windows/Linux、CPU/GPU 建精确 lock/hash，生成真实 artifact 的 SBOM 和
+  notice，解决 `aistudio-sdk`、`easydict`、`@arnog/colors`、NVIDIA runtime 和正式 Logo，再执行
+  逐文件 allowlist 审计。
+
+## 2026-07-30 · 移除弃用的第三方文档解析链
+
+**主题**：按产品决策彻底停止使用 MinerU，删除仓库内的安装、执行和成对评测入口；保留与该组件无关、
+仍可独立验证 PaddleOCR-VL 产品链路的通用 benchmark 工具。历史进度与冻结归档继续保留已经发生过的
+选型事实，不把历史记录改写成“从未评测”。
+
+**完成内容**：
+
+- 删除 `scripts/setup_mineru.sh`、`scripts/bench_quality/run_mineru.py`、仅用于双系统盲评的
+  `judge.py` 和对比报告 `report.py`，同时移除仓库内相应 mypy 生成缓存。
+- 保留 `render_inputs.py` 与 `run_paddle.py`，将输入渲染说明改为 PaddleOCR-VL 单引擎质量评测契约，
+  不再要求已弃用组件的环境或产物。
+- 清理当前商业边界、第三方许可审计和 notices 中的组件条目；PDF/PPT 与 bbox 高亮设计改为
+  “PaddleOCR-VL 唯一主链 + DocRestore 自研展示层”的独立契约，源码注释不再声明第三方实现参考。
+- 许可证边界门禁新增删除状态处理及单元测试：删除公开基线文件不需要读取不存在的文件头，但其他新增、
+  修改、复制和重命名路径仍执行原有商业/混合许可检查。
+
+**验证与遗留**：
+
+- 活跃代码、配置、当前设计与许可文档中对 `MinerU` / `magic-pdf` / `magic_pdf` 零命中；剩余命中仅在
+  `docs/zh/progress.md` 和冻结 `docs/progress.archive.md` 的历史记录中。
+- `python3 scripts/check_license_boundary.py` 通过（相对公开基线检查 272 条路径变化）；Ruff 与严格
+  mypy 对受影响 Python 脚本通过；许可证门禁和 Paddle worker 聚焦测试 `36 passed`。
+- 前端 typecheck、lint 通过（lint 保留 2 条与本轮无关的 Fast Refresh warning）；版面色表与 overlay
+  聚焦测试 `2 files / 9 tests passed`。
+- typos、Markdown 链接、敏感信息扫描和 `git diff --check` 均通过。未删除仓库外的 Conda 环境、
+  用户级模型缓存或其他主机资源，也未生成或对外分发安装包、模型或 benchmark 产物。
+
+## 2026-07-30 · Windows 外壳 + 托管 WSL2 产品架构
+
+**主题**：在 Windows 用户需要完整 OCR、vLLM 又不支持 Windows 原生的前提下，将首版商业桌面形态
+收敛为“Windows 安装器/Launcher/WebView2 + 托管 WSL2 Linux Core/OCR + 本机 NVIDIA GPU”，并把
+可安装、可更新、可诊断、可安全卸载的产品契约写成专项设计，而不是只给开发者一组 WSL 命令。
+
+**完成内容**：
+
+- 新增
+  [`docs/zh/windows-wsl2-product-architecture.md`](windows-wsl2-product-architecture.md)，作为
+  Windows 控制面、托管发行版、GPU 认证、loopback 网络、跨边界数据流和完整生命周期的设计真相源。
+  主路线已经确认；随机端口、租约、更新和删除等详细取舍仍待评审，文档不冒充已实现。
+- 首版只认证仍受支持的 Windows 11 x64、WSL2 ≥2.4.4 与 RTX 30/40 候选机型；RTX 50 单独认证，
+  RTX 20/低显存/无 NVIDIA GPU 显式进入 basic 或远程候选，不静默伪装成完整 VL。发布性能门禁固定为
+  同机对照：热机 20 页吞吐不低于原生 Linux 90%，热机单页 P95 不高于原生 Linux 1.15 倍。
+- 冻结 Windows/WSL 所有权边界：FastAPI、Pipeline、SQLite、OCR、模型和工作区全部留在 WSL ext4；
+  Windows 只做安装、授权、启停、健康检查、文件导入导出、UI 和诊断。禁止用 `/mnt/c`、`\\wsl$`、
+  全局 `.wslconfig` 或 `wsl --shutdown` 走捷径。
+- 补全 `.wsl` 构建与注册、`wsl-distribution.conf`、前台 `runtime-host`、框架/模型级 GPU smoke、
+  定向终止和结构化错误码。Launcher 与 runtime 使用租约回收崩溃/注销后的残留进程，避免 vLLM
+  无主占用 GPU。
+- 生产 SPA 改为由 WSL FastAPI 同源提供，明确 Host/Origin、CSP、CSRF、WebSocket 和短期 session
+  契约；登记当前 query token 实现差距。WSL/VHDX 不是可信或源码保护边界，静态数据依赖 ACL 与
+  BitLocker，本机管理员、同用户进程和 WSL root 不在防护范围。
+- 更新流程增加 maintenance lock、停写、SQLite WAL checkpoint/close、DB 副本迁移、单写者和
+  release/DB generation 原子切换；新版本开始接单后禁止回滚到旧快照丢弃新任务。完整卸载前的有效
+  备份必须位于产品删除根之外并完成 hash、可读和恢复抽检。
+- 同步修订 Pro 总体架构、部署、OCR、Storage、ProcessSupervisor、历史阻碍报告、商业边界和中英文
+  文档索引，Windows 原生 Job Object/basic 保留为未来兼容轨，不再阻塞首版主路径。
+
+**验证与遗留**：
+
+- 新设计 3 个、Pro 总体架构 4 个、ProcessSupervisor 1 个 PlantUML 块均完成提取、编译、写回和
+  再编译；全仓图表门禁通过。
+- Markdown 链接、typos、敏感信息扫描、许可证边界门禁与 `git diff --check` 均通过。本轮是纯设计
+  变更，没有修改运行代码，也没有生成安装器、rootfs、模型包或外部交付物。
+- W0 Windows 实机/GPU 性能 spike、生产 runtime、同源 session、租约、签名发行版、更新回滚和
+  Windows CI 均尚未实现；正式 EULA、依赖/模型再分发、SBOM、代码签名和外部发行 `C0` 继续阻塞。

@@ -14,6 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # OCR 层（ocr/）
 
 ## 1. 职责
@@ -94,10 +103,13 @@ DeepSeek/Paddle 两类引擎都通过独立 conda 环境的 subprocess worker �
 
 - worker 脚本定位（`_find_worker_script` 支持绝对路径 + 仓库相对回退）
 - subprocess 启动（使用 `OCRConfig.worker_stdio_buffer_bytes` 作为 stdio 缓冲上限，默认 16MB，避免大图 grounding JSON 触发 `LimitOverrunError`）
-- JSON Lines 命令往返（`_send_command`）与协议失步恢复（`_desync` 标志）
+- JSON Lines 命令往返（`_send_command`）与协议失步恢复（`_pending_resync` /
+  `_pending_seq` 状态）
 - `ocr_batch` / `shutdown` / `_restart_worker` 默认实现
 
-子类必须实现：`engine_name` / `worker_script_path` 类属性、`_get_python_path` / `_get_timeout` / `_build_subprocess_env` / `_build_init_cmd` / `_terminate_process` / `ocr`。
+子类必须实现：`engine_name` / `worker_script_path` 类属性、`_get_python_path` / `_get_timeout` /
+`_build_subprocess_env` / `_build_init_cmd` / `ocr`。进程启动与终止统一走
+[ProcessSupervisor](process-supervisor.md)，子类不再实现 `_terminate_process`。
 
 ## 4. 依赖的接口
 
@@ -269,9 +281,9 @@ Pipeline 的 OCR producer 会按 `OCRConfig.ocr_batch_size` 分块调用 `engine
 class DeepSeekOCR2Engine:
     def __init__(self, config: OCRConfig) -> None:
         self._config = config
-        self._process: asyncio.subprocess.Process | None = None
+        self._process: SupervisedProcess | None = None
         self._ready = False
-        self._desync = False  # 协议失步标志
+        self._pending_resync = False  # 上一响应待 drain
 
     async def initialize(self) -> None:
         """启动 worker 子进程（deepseek_ocr conda 环境），发送 initialize 命令"""
@@ -406,7 +418,7 @@ class ColumnFilter:
 class PaddleOCREngine:
     def __init__(self, config: OCRConfig) -> None:
         self._config = config
-        self._process: asyncio.subprocess.Process | None = None
+        self._process: SupervisedProcess | None = None
 
     async def initialize(self) -> None:
         """启动 worker 子进程，传递 server 配置（scripts/paddle_ocr_worker.py）"""
@@ -512,5 +524,12 @@ def create_engine(model: str, config: OCRConfig) -> OCREngine:
 
 ### 7.4 协议失步恢复
 - 取消操作（asyncio.CancelledError）可能导致 JSON Lines 协议失步（写了请求但没读响应）
-- `_desync` 标志位记录失步状态，下次调用前自动重启 worker 恢复同步
+- `_pending_resync` / `_pending_seq` 记录待消费响应；下次调用先按序号 drain，drain 超时才重启 worker
 - 适用于 DeepSeek 和 PaddleOCR 两个引擎
+
+### 7.5 Windows/WSL2 产品复用
+
+Windows 商业首版把 FastAPI、Pipeline 和 OCR 全部运行在托管 WSL2 发行版中，因此本章的 Linux
+EngineManager、Worker 协议和 POSIX ProcessSupervisor 继续作为运行事实源。Windows 外壳不直接启动
+OCR Worker；GPU 预检、发行版生命周期和跨边界数据路径见
+[Windows 外壳与 WSL2 运行时架构](../windows-wsl2-product-architecture.md)。

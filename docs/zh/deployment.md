@@ -14,12 +14,27 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # DocRestore 部署指南
+
+> 本文描述当前 Linux 源码/开发部署。Windows 商业安装包尚未实现；其已确认目标架构、支持矩阵和
+> 安装/更新/卸载契约见
+> [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md)。本文中的 bash、Conda
+> 和 Vite 命令不能作为 Windows 产品安装说明。
 
 ## 1. 环境要求
 
 ### 1.1 硬件
-- GPU：NVIDIA GPU（显存 ≥ 8GB，PaddleOCR；≥ 16GB，DeepSeek-OCR-2）
+- GPU：NVIDIA GPU；完整 PaddleOCR-VL auto 档候选要求总显存 ≥12GB 且启动前空闲 ≥8GB，低于该
+  阈值走 basic/低显存档；DeepSeek-OCR-2 当前按 ≥16GB 候选评估
 - CPU：4 核以上
 - 内存：16GB 以上
 - 磁盘：50GB 以上（模型 + 数据）
@@ -666,3 +681,4 @@ tail -f logs/docrestore.log
 - [系统架构](architecture.md)
 - [后端架构](backend/README.md)
 - [前端架构](frontend/README.md)
+- [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md)

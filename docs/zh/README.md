@@ -14,6 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # DocRestore 文档索引
 
 ## 项目概述
@@ -56,8 +65,11 @@ docs/zh/
 ├── export-mode.md               # 输出导出设计（Epic D）
 ├── json-export.md               # JSON 结构化导出（#5）
 ├── ppt-layout-export.md         # PPT 版面位置导出（Epic D Phase-2b）
+├── commercial-boundary.md       # 历史开源基线与商业闭源边界
+├── third-party-license-audit.md # Python/npm/模型/工具/素材的开发期许可审计
 ├── pro-blockers-review.md       # Pro 版能力阻碍点评审
 ├── pro-architecture.md          # Pro 版架构草案（Windows/移动/SaaS/开放 API）
+├── windows-wsl2-product-architecture.md # Windows 外壳 + 托管 WSL2 运行时详细设计
 ├── backend/                     # 后端文档
 │   ├── README.md                # 后端架构总览
 │   ├── data-models.md           # 数据模型与配置
@@ -127,8 +139,14 @@ docs/zh/
 - [PPT 版面位置导出](ppt-layout-export.md) - Epic D Phase-2b · 关联 #74
 
 ### Pro 版规划
+- [开源基线与商业闭源边界](commercial-boundary.md) - 公开 SHA、仓库级许可证迁移、商业资产范围与
+  外部发行 C0 生效门
+- [第三方许可审计](third-party-license-audit.md) - Python/npm、OCR 模型、GPU/外部工具和素材的
+  开发期商用与再分发核对
 - [Pro 版能力阻碍点评审](pro-blockers-review.md) - Windows/移动/SaaS/开放 API 四大目标的现状 block 点
 - [Pro 版架构草案](pro-architecture.md) - 部署形态矩阵、平台抽象层与演进路线（已确认 2026-07-11）
+- [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md) - Windows 首版运行边界、
+  GPU 认证、安装更新、数据路径和性能门禁（设计已确认，尚未实现）
 
 ### PII / 隐私专题
 - [PII 脱敏统一设计](backend/pii-unification.md) - PIIGuard + 本地 NER

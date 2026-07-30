@@ -1,17 +1,6 @@
 <!--
-Copyright 2026 @lyty1997
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 -->
 
 # Pro 版能力阻碍点评审（现状 → 四大目标）
@@ -23,6 +12,10 @@ limitations under the License.
 > 2. **移动 App**（Android/iOS）：配对连接自部署服务、实时拍照、远程处理、移动端渲染
 > 3. **SaaS 服务**：7×24 高并发稳定运行
 > 4. **开放接口**：对接知识库、图书馆系统等外部系统
+>
+> 本文保留立项时的阻碍证据和备选路线。Windows 首发路线现已确定为“Windows 外壳 + 托管 WSL2
+> 运行时”；当前产品边界和验收条件以
+> [windows-wsl2-product-architecture.md](windows-wsl2-product-architecture.md) 为准。
 
 ## 0. 总览
 
