@@ -4407,3 +4407,26 @@ GPU/外部工具、Logo/图标和测试素材，区分“可以闭源商用”�
   变更，没有修改运行代码，也没有生成安装器、rootfs、模型包或外部交付物。
 - W0 Windows 实机/GPU 性能 spike、生产 runtime、同源 session、租约、签名发行版、更新回滚和
   Windows CI 均尚未实现；正式 EULA、依赖/模型再分发、SBOM、代码签名和外部发行 `C0` 继续阻塞。
+
+## 2026-07-30 · 工作区分批提交与许可证迁移锚点
+
+**主题**：按许可迁移、MinerU 清理和 Windows/WSL2 架构三个独立责任边界提交现有工作区，并在提交后
+回填不可预先生成的许可证迁移 SHA。
+
+**完成内容**：
+
+- `913ad442f22e653757ab5cc228b1531c5307d65c` 固化仓库级商业许可、第三方审计、文件头、产品许可表面
+  与许可门禁，作为正式 `LICENSE_MIGRATION_SHA`。
+- `a18e962` 独立删除 MinerU 安装/评测链及当前引用；`6736a71` 独立提交 Windows 外壳 + 托管 WSL2
+  产品架构和同步文档。
+- `OPEN_SOURCE_PROVENANCE.md`、商业边界事实源和许可证检查器改为校验真实迁移 SHA 是当前 `HEAD`
+  的祖先；外部发行 `C0_SHA` 继续保持 pending。
+
+**验证与遗留**：
+
+- 每批提交前均完成 staged diff/路径边界检查；许可聚焦测试、Ruff、聚焦 mypy、前端
+  typecheck/lint、文档链接、PlantUML、敏感信息和许可门禁按改动范围通过。
+- 全量 pre-commit 的 Ruff、前端 typecheck/lint/Vitest、敏感信息、文档和许可门禁通过；全量 mypy
+  仍被既有 OCR 类型错误阻塞，`typos --all-files` 仍会把未改 PNG Logo 当文本扫描。二者未用放宽门禁
+  或修改无关业务代码掩盖。
+- 本轮只在本地 `dev` 分支创建提交，未 push、未创建 tag/Release，也未对外分发源码或发行物。

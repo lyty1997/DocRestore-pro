@@ -16,6 +16,7 @@ from typing import Literal, cast
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = "19ca6b1444758d076d5c3e66b78f68d0066a4694"
+LICENSE_MIGRATION_SHA = "913ad442f22e653757ab5cc228b1531c5307d65c"
 
 COMMERCIAL_MARKER = (
     "SPDX-License-Identifier: LicenseRef-DocRestore-Commercial"
@@ -229,15 +230,30 @@ def check_repository_contract() -> list[str]:
     provenance = (
         ROOT / "OPEN_SOURCE_PROVENANCE.md"
     ).read_text(encoding="utf-8")
-    for pending_anchor in (
-        "LICENSE_MIGRATION_SHA = pending",
-        "C0_SHA = pending",
-    ):
-        if pending_anchor not in provenance:
-            errors.append(
-                "OPEN_SOURCE_PROVENANCE.md is missing pending anchor: "
-                f"{pending_anchor}",
-            )
+    migration_anchor = f"LICENSE_MIGRATION_SHA = {LICENSE_MIGRATION_SHA}"
+    if migration_anchor not in provenance:
+        errors.append(
+            "OPEN_SOURCE_PROVENANCE.md is missing frozen migration anchor: "
+            f"{migration_anchor}",
+        )
+    try:
+        _run_git(
+            "merge-base",
+            "--is-ancestor",
+            LICENSE_MIGRATION_SHA,
+            "HEAD",
+        )
+    except subprocess.CalledProcessError:
+        errors.append(
+            "LICENSE_MIGRATION_SHA is not an ancestor of the current HEAD: "
+            f"{LICENSE_MIGRATION_SHA}",
+        )
+
+    if "C0_SHA = pending" not in provenance:
+        errors.append(
+            "OPEN_SOURCE_PROVENANCE.md is missing pending release anchor: "
+            "C0_SHA = pending",
+        )
 
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     if (
