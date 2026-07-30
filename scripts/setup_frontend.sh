@@ -14,6 +14,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 # DocRestore 前端环境配置脚本
 #
 # 把 Node.js/npm 装进后端 conda 环境（默认 docrestore），再安装前端依赖。

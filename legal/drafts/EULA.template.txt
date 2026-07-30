@@ -1,0 +1,155 @@
+DRAFT TEMPLATE — NOT AN AGREEMENT — DO NOT DISTRIBUTE WITH THE PRODUCT
+Unresolved fields are enclosed in brackets.
+
+DOCRESTORE PRO END-USER LICENSE AGREEMENT
+Draft version: 0.1
+
+This template must be reviewed under the intended sales jurisdiction and
+converted to an approved EULA.txt before any external product delivery.
+
+1. Parties
+
+Licensor: [LEGAL NAME], an individual also known as "lyty1997", with
+notice address [ADDRESS] and email [EMAIL].
+
+Customer: the individual or legal entity identified in the accepted order
+form, entitlement, or purchase record.
+
+2. Acceptance and effective date
+
+[DEFINE CLICKWRAP OR SIGNATURE FLOW]. The customer must be able to review,
+save, and reject the agreement before installation or first use. The
+agreement becomes effective on [EVENT].
+
+3. Order and license scope
+
+The order or entitlement must define:
+
+- product edition and version;
+- evaluation or production use;
+- subscription or perpetual term;
+- permitted users, devices, servers, or processing capacity;
+- deployment locations and affiliates, if any;
+- purchased support and update rights.
+
+4. Proprietary software license
+
+Subject to payment and continued compliance, Licensor grants Customer a
+limited, non-exclusive, non-sublicensable, non-transferable right during
+the licensed term to install and use the proprietary DocRestore Pro
+materials solely for Customer's internal business purposes and only
+within the purchased scope.
+
+[LAWYER: DEFINE BACKUP, DISASTER RECOVERY, VIRTUALIZATION, AND AFFILIATE
+RIGHTS.]
+
+5. Evaluation use
+
+Evaluation rights exist only when the entitlement expressly identifies an
+evaluation. Define the evaluation period, permitted data, production-use
+restriction, and deletion requirement in the order.
+
+6. Restrictions
+
+Except where the order expressly permits it, Customer may not redistribute,
+resell, sublicense, publish, disclose, provide the software as a service to
+third parties, bypass licensing controls, remove rights notices, or derive
+source code from proprietary object code.
+
+Any reverse-engineering restriction applies only to the maximum extent
+allowed by mandatory applicable law.
+
+7. Open-source and third-party components
+
+Open-source and third-party components are governed by their own licenses.
+Nothing in this agreement restricts rights granted directly under
+Apache-2.0 or another applicable third-party license. The release must
+include the applicable provenance, notices, license texts, and SBOM.
+
+8. Customer content and output
+
+As between the parties, Customer retains rights in its input documents,
+customer-specific configuration, and output, subject to third-party rights.
+Customer represents that it has authority to process the input.
+
+Licensor receives only the limited rights necessary to provide the
+licensed functionality and support. Customer content may not be used for
+training or unrelated product development without a separate, explicit
+agreement.
+
+9. External services
+
+Customer-selected LLM, OCR, storage, or other external services are
+governed by their providers' terms. The final agreement and privacy notice
+must accurately describe the product's real network, activation,
+telemetry, crash-reporting, and support behavior.
+
+10. Output review and high-risk use
+
+OCR and LLM output may be incomplete or incorrect. Customer is responsible
+for human review. [LAWYER: DEFINE OR EXCLUDE MEDICAL, LEGAL, FINANCIAL,
+SAFETY-CRITICAL, AND OTHER HIGH-RISK USE.]
+
+11. Updates, maintenance, and support
+
+Only the accepted order creates update, maintenance, response-time, or
+service-level obligations. This template creates none.
+
+12. Confidentiality and source access
+
+If Customer receives proprietary source code, diagnostics, or non-public
+documentation, define confidentiality, access control, permitted
+modification, audit, return, and destruction terms in a signed source-code
+addendum.
+
+13. Ownership and feedback
+
+Licensor and its suppliers retain their respective rights in the software.
+[LAWYER: DEFINE PATENT GRANT, FEEDBACK RIGHTS, CUSTOMER CUSTOMIZATION, AND
+MORAL-RIGHTS TREATMENT.]
+
+14. Fees and taxes
+
+[ORDER CONTROLS FEES, CURRENCY, TAXES, PAYMENT DATE, RENEWAL, REFUNDS, AND
+LATE PAYMENT.]
+
+15. Warranty, remedies, indemnity, and liability
+
+[LAWYER: DRAFT FOR THE SELECTED JURISDICTION, CUSTOMER TYPE, INSURANCE, AND
+COMMERCIAL MODEL. DO NOT SHIP THIS PLACEHOLDER.]
+
+16. Term and termination
+
+[DEFINE EXPIRY, MATERIAL BREACH, CURE PERIOD, INSOLVENCY, EFFECT OF
+TERMINATION, UNINSTALLATION, AND DATA EXPORT.] Termination of proprietary
+rights does not terminate independently granted open-source rights.
+
+17. Compliance
+
+[DEFINE EXPORT, SANCTIONS, ANTI-BRIBERY, RECORDS, AND AUDIT TERMS ONLY AS
+APPLICABLE.]
+
+18. Governing law and disputes
+
+Governing law: [JURISDICTION].
+Forum or arbitration institution: [COURT OR ARBITRATION].
+Language and controlling version: [LANGUAGE].
+
+19. Assignment and future company
+
+[DEFINE ASSIGNMENT AND CHANGE-OF-CONTROL.] Moving the business to a future
+company requires a written IP transfer and any necessary assignment or
+novation of existing customer agreements; changing a copyright notice
+alone is insufficient.
+
+20. Agreement priority
+
+The signed agreement and accepted order take priority over this EULA for
+proprietary materials to the extent of a conflict. No commercial document
+may alter rights granted directly by an open-source or third-party license.
+
+21. Notices and contact
+
+[LEGAL NAME]
+[ADDRESS]
+[EMAIL]

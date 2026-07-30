@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+
 # 统一换行策略，避免跨平台漂移，覆盖各机器上不同的 core.autocrlf 设置。
 
 # 默认：仓库内一律以 LF 存储；文本/二进制由 git 自动判定。

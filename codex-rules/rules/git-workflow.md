@@ -1,4 +1,9 @@
 <!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+-->
+
+<!--
 作者：lyty1997（Vincent-lu）
 GitHub：https://github.com/lyty1997
 文件摘要：规定工作区保护、提交信息、push 权限和 CI 成功验收要求。

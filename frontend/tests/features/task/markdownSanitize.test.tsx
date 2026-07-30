@@ -1,3 +1,12 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ */
+
 /**
  * 预览渲染管线测试（#46 sanitize + 数学公式渲染）：
  * - 剥离不可信 HTML 的 XSS 载荷（事件处理器 / javascript: 协议）

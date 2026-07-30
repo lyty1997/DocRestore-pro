@@ -3,6 +3,15 @@ Copyright 2026 @lyty1997
 Licensed under the Apache License, Version 2.0 (the "License").
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # PII 脱敏统一设计（PIIGuard + 本地 NER）
 
 > 状态：**S1–S4 已落地**（S4 于 2026-06-15 删除云端 detect 死路代码，全门禁绿，§6）。
@@ -112,7 +121,9 @@ producer 在 `cleaner.clean(page)` 后、入队前，对 `page.cleaned_text` 调
 
 ### 5.1 为什么不是造轮子
 
-人名/机构名识别是成熟的 NER 任务，**先选开源**（第一性原理）。候选对比（约束：CPU 优先——GPU 留给 OCR；许可证须宽松，本项目 Apache-2.0；中文 PER/ORG 为主，代码注释含英文名需兼顾）：
+人名/机构名识别是成熟的 NER 任务，**先选开源**（第一性原理）。候选对比（约束：CPU 优先——GPU 留给
+OCR；依赖许可证须允许商业使用与再分发；公开基线适用 Apache-2.0，DocRestore Pro 自研修改适用商业
+许可；中文 PER/ORG 为主，代码注释含英文名需兼顾）：
 
 | 方案 | 许可证 | 中文 PER/ORG | 体量 / 速度 | 与本项目契合 |
 |---|---|---|---|---|

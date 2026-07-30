@@ -1,3 +1,12 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ */
+
 /**
  * English translations
  *
@@ -44,6 +53,9 @@ export const en: Record<TranslationKey, string> = {
   "sidebar.apiTokenSettings": "API Token Settings",
   "sidebar.apiToken": "API Token",
   "sidebar.resizeSidebar": "Resize sidebar",
+  "sidebar.copyright": "© 2026 DocRestore Pro",
+  "sidebar.licenseSummary":
+    "Commercial license · Includes open-source components",
 
   // ── Task list ──
   "taskList.title": "Tasks",

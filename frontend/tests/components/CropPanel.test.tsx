@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+ */
+
 /**
  * CropPanel 手动裁剪按钮位置回归测试。
  *

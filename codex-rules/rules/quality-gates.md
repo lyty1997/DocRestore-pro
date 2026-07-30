@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+-->
+
 # 质量门禁
 
 ## 基本要求

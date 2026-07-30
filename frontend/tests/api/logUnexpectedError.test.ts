@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+ */
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError, logUnexpectedError } from "../../src/api/client";

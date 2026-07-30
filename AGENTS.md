@@ -1,3 +1,12 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # DocRestore Codex 工作流
 
 本文件定义项目边界和规则入口。详细执行规范按主题维护在 `codex-rules/`，避免在多个入口重复并漂移。
@@ -15,6 +24,11 @@
 - OCR 引擎：PaddleOCR 为主，DeepSeek-OCR-2 作为备用。
 - LLM 整理：可配置接口，支持云端 API 和本地 LLM；当前 GPU 主要留给 OCR，LLM 默认走云端。
 - 开发优先级：先完成“文档照片 -> Markdown”，后续再迭代“IDE 代码照片 -> 源文件”。
+- 商业边界：公开前身冻结在 `19ca6b1`；本仓采用全闭源商业后继，仓库级许可证和文件头已完成工程迁移，
+  但对外发行 `C0` 仍受正式 EULA、依赖/模型审计、SBOM 与真实安装包复核阻塞。新功能开发或许可/发行
+  改动前必须先读取 `docs/zh/commercial-boundary.md`；新文件默认使用
+  `LicenseRef-DocRestore-Commercial`，修改公开基线文件时必须保留 Apache 来源和显著修改声明，不得
+  向公开仓自动同步。
 
 ## 执行流程
 
@@ -31,6 +45,8 @@
 - 架构变更前必须查看 `docs/zh/architecture.md` 和对应模块文档。
 - 当前已知问题的唯一台账为 `docs/zh/known-issues.md`；执行前先按任务关键词检索相关条目，修复沉淀出
   可复用经验时更新相关条目，不另建重复台账。
+- 开源基线、商业资产、第三方/客户资产与商业许可生效门的唯一事实源为
+  `docs/zh/commercial-boundary.md`。
 - 冲突优先级：系统 / 开发者 / 用户显式指令 → 本文件 → 已确认的专项设计 → `codex-rules/rules/` 专项
   规则 → 已知问题经验。冲突时采用更保守、对用户数据和外部状态影响更小的方案。
 

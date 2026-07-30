@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+
 name: CI
 
 on:
@@ -21,6 +24,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          # 许可证边界门禁需读取冻结的公开基线 19ca6b1。
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5

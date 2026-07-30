@@ -1,3 +1,12 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # DocRestore
 
 Restore a set of document screen-capture photos (or PDFs) into Markdown documents in the original format, with optional export to docx / pdf / xlsx / pptx.
@@ -315,4 +324,19 @@ docrestore/
 
 ## License
 
-Apache License 2.0
+DocRestore Pro is closed-source commercial software with mixed licensing.
+Except for the Apache-2.0 baseline and third-party components expressly
+identified by file-level notices, the
+[open-source provenance](OPEN_SOURCE_PROVENANCE.md), or the
+[third-party notices](THIRD_PARTY_NOTICES.md), private-period first-party
+code and modifications are proprietary and governed by
+[`LicenseRef-DocRestore-Commercial`](LICENSES/LicenseRef-DocRestore-Commercial.txt).
+Merely obtaining this repository or a source copy grants no right to use,
+copy, modify, or distribute the proprietary materials.
+
+The historical public version through
+[`19ca6b1`](https://github.com/lyty1997/DocRestore/tree/19ca6b1444758d076d5c3e66b78f68d0066a4694)
+remains available under Apache License 2.0; rights already granted for that
+version are unaffected. See the root [`LICENSE`](LICENSE) for the governing
+scope. External distribution remains blocked until the release has complete
+third-party notices, an artifact SBOM, and a lawyer-approved EULA.

@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+-->
+
 # TypeScript / JavaScript 与前端验证
 
 ## TypeScript / JavaScript

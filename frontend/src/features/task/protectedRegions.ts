@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+ */
+
 /**
  * 受保护区间工具：识别 markdown 里的"代码区"（围栏代码块 + 行内代码），
  * 只对这些区间**之外**的文本做变换，区间内部逐字节原样保留。

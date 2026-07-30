@@ -1,0 +1,67 @@
+DocRestore Commercial Proprietary License Notice
+Version 1.0 — 2026-07-30
+
+Copyright (c) 2026 lyty1997. All rights reserved.
+
+1. Proprietary Materials
+
+"Proprietary Materials" means DocRestore Pro source code, object code,
+documentation, configuration, prompts, assets, build materials, and
+modifications that are identified as governed by
+LicenseRef-DocRestore-Commercial.
+
+2. No Standalone License Grant
+
+This notice does not grant any license merely because a person obtains,
+accesses, downloads, or possesses the Proprietary Materials.
+
+A person or entity may exercise rights in the Proprietary Materials only
+to the extent expressly granted by a separate written agreement, valid
+order form, entitlement document, or finalized end-user license agreement
+issued or accepted by the copyright holder.
+
+3. Reserved Rights
+
+Unless separately authorized, no person may use, reproduce, modify,
+distribute, sublicense, sell, host for third parties, disclose, publish,
+reverse engineer, remove rights notices from, or create derivative works
+of the Proprietary Materials.
+
+Restrictions on reverse engineering apply only to the maximum extent
+permitted by mandatory applicable law.
+
+4. Source Code and Confidentiality
+
+Any authorized access to proprietary source code is confidential unless
+a separate written agreement expressly states otherwise. Source access
+does not include a right to redistribute source code or repository
+history.
+
+5. Open-Source and Third-Party Exclusion
+
+This notice does not apply to portions governed by Apache-2.0 or another
+third-party license. Nothing in this notice limits any right granted
+directly by such a license.
+
+See OPEN_SOURCE_PROVENANCE.md, THIRD_PARTY_NOTICES.md, and the LICENSES
+directory.
+
+6. Ownership
+
+All rights not expressly granted are reserved by their respective
+copyright holders. No trademark, patent, service, support, update, or
+maintenance right is granted by this notice.
+
+7. Disclaimer
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE PROPRIETARY
+MATERIALS ARE PROVIDED WITHOUT WARRANTIES UNDER THIS NOTICE. ANY
+WARRANTY, SUPPORT OBLIGATION, LIABILITY LIMIT, OR REMEDY MUST BE SET OUT
+IN THE APPLICABLE COMMERCIAL AGREEMENT.
+
+8. Contact and Legal Identity
+
+The copyright holder is the individual publicly known as "lyty1997".
+The holder's legal identity and contact details must be stated in the
+applicable commercial agreement before external licensing or
+distribution.
