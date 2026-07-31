@@ -4589,3 +4589,51 @@ conda run -n docrestore python scripts/bench_ocr.py \
   本轮保留该真实产品成本。后续 W0 runner 应同时区分纯热推理与含生命周期策略的端到端指标。
 - 现有脚本尚未自动采集 CPU/主机内存/磁盘、分阶段时间、环境清单、导出正确性和 50 个连续任务稳定性；
   本轮只完成一个初始性能分母，不代表 §11 的 W0 发布门禁已经通过。
+
+## 2026-07-31 · issue #10：Storage 生产调用点收口
+
+**结论**：本地 LocalFS 形态的生产调用点已经收口，达到 #10 的代码验收口径；这不等于已经可以直接
+替换 S3/MinIO，SQLite 从绝对路径迁到 key 与对象存储实现仍属于 #16。
+
+**完成内容**：
+
+- `create_app()` 每个应用只创建一个 `LocalFileSystemStorage`，同一实例挂到 app state，并注入
+  `TaskManager` 与应用级 `UploadRuntime`；上传会话不再使用模块全局表，双 app 相互隔离，启动回滚和
+  shutdown 均清除旧 manager。
+- `TaskManager` 成为完整输出工作区 owner：文档、代码、PPT 三模式都在
+  `local_workspace(prefix)` 内运行 Pipeline，正常、异常和取消路径均在终态提交前 `absorb`；默认
+  output_dir 也从注入 Storage 的 outputs 根生成。DB 水合与 Markdown 编辑改走 Storage，并拒绝
+  跨任务 prefix 的历史/篡改结果路径。
+- API 的 assets、files-index、代码读写与诊断、quality、layout/code-layout、result.json、download
+  和 processed image 已按简单对象或短工作区接入 Storage；`FileResponse` 保留 GET/HEAD、ETag、
+  Last-Modified、Accept-Ranges 和 Range 206。crop/source 四条外部 `image_dir` 读取保持排除项。
+- 上传继续按 64 KiB 流式写工作区，预览/单删/TTL/shutdown 分别使用路径桥、对象删除和 prefix 删除；
+  upload/complete/delete 统一会话锁，拿锁后重验 completed。清理失败保留记录可重试，取消清理等待
+  物理删除完成，任务引用按 canonical 路径识别 `dir/.` 与目录软链别名。上传请求取消、异常或 absorb
+  失败会回滚当前半文件和本请求所有尚未登记的已完成文件；创建任务在 session lock 内完成认领，TTL
+  清理拿锁后重新收集引用，关闭旧 snapshot 误删窗口。
+- shutdown 将预热、NER、TaskManager、上传清理、Pipeline 和 DB 拆为隔离步骤：前序失败不阻断后续
+  资源释放，最后传播首个异常，并始终清除迁移期全局 manager 引用。
+- 任务删除改为 canonical prefix 协调与 Storage → DB → 内存事务；共享 prefix 不删产物，Storage
+  失败不动元数据，DB 失败可幂等重试。取消任务先等失败产物 absorb，取消删除先等实际 rmtree 收尾，
+  active/resume/delete/create 不再并发复用同一工作区。
+- `LocalFileSystemStorage.list_keys(prefix)` 只返回规范 prefix 自身或子 key；同受管根内指向兄弟任务
+  的叶子软链会跳过并留痕。质量报告只降级 JSON/编码损坏，权限、磁盘等 I/O 错误不再伪装成空报告。
+
+**验证证据**：
+
+- 专项：TaskManager `85 passed`，upload `35 passed`，Storage routes `12 passed`、wiring
+  `2 passed`、output boundary `17 passed`；最新 upload + Storage route 定向组合 `47 passed`；
+  API + Pipeline + Storage 合并回归 `834 passed / 17 skipped`。
+- 完整 `PYTHONPATH=backend bash scripts/check_quality.sh` 通过：Python
+  `2162 passed / 27 skipped`（OCR fixture 19/19 基线未扩大）、前端
+  `42 files / 344 tests passed`，mypy strict 313 文件、ruff、typos、密钥扫描、文档链接和许可边界
+  全绿。前端 lint 仅有既有 Fast Refresh 2 条 warning，无 error。
+- `docs/zh/backend/storage.md` 的 PlantUML 在最终文档写回后重新提取编译通过。
+
+**边界与遗留**：
+
+- `image_dir` 仍可指向 NAS/stage/上传目录，不强制复制进 outputs；PDF/PPTX ingest 的派生 PNG 写入是
+  既有例外。输入全量纳管、多租户 prefix 和 S3/MinIO 留 #16/#17。
+- 19 条真实 OCR fixture 用例在本机无对应数据而按已登记基线 skip；本轮没有把 skip 当作真跑证据。
+- 未修改远端 issue、未 commit、未 push，也未开始 Windows/WSL benchmark。

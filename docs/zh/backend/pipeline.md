@@ -136,6 +136,7 @@ class TaskManager:
         pipeline: Pipeline,
         scheduler: PipelineScheduler | None = None,
         db: TaskDatabase | None = None,
+        storage: LocalFileSystemStorage | None = None,
     ) -> None: ...
 
     @property
@@ -167,6 +168,12 @@ class TaskManager:
 - **无父子任务**：每个 `Task` 对应一次 `Pipeline.process()`。
 - `run_task()` 状态流转：
   - PENDING → PROCESSING →（调用 `pipeline.process_tree(...)`）→ COMPLETED/FAILED
+- **Storage 工作区 owner**：`TaskManager` 把 `output_dir` 映射成 `outputs/...` prefix，
+  在 `storage.local_workspace()` 返回的真实路径内调用 `process_tree()`，正常、失败和取消路径均按
+  `docs/zh/backend/storage.md` §8.2 执行 `absorb`。Pipeline 与 Renderer 保持 `Path` 契约，不直接
+  依赖 Storage。
+- **默认输出根**：未显式传 `output_dir` 时，从同一 Storage 的 outputs 根生成
+  `docrestore_<task_id>`，确保 `DOCRESTORE_WORK_ROOT` 同时约束创建、处理和删除。
 - **WS 进度推送**：采用 `subscribe → publish → unsubscribe` 模式。
   - 每个订阅队列 `Queue(maxsize=1)`，用于背压；慢消费者会丢弃中间进度，只保留最新一条。
 

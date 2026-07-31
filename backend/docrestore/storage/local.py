@@ -200,16 +200,25 @@ class LocalFileSystemStorage:
         """递归列出 ``prefix`` 下对象 key，已排序；不存在返回空列表。
 
         ``prefix`` 指向单个对象时返回它自己（对齐对象存储的前缀命中语义，避免"明明有
-        东西却返回空列表"这种静默错答）。
+        东西却返回空列表"这种静默错答）。目录内的符号链接即使仍落在同一受管根，
+        解析后也必须属于规范化 prefix；指向兄弟 prefix 的条目跳过并留 warning。
         """
         area, _ = validate_key_syntax(prefix)
         base = self.path_for_key(prefix)
-        return await asyncio.to_thread(self._list_sync, area, base)
+        normalized_prefix = self.key_for_path(area, base)
+        return await asyncio.to_thread(
+            self._list_sync, area, base, normalized_prefix,
+        )
 
-    def _list_sync(self, area: StorageArea, base: Path) -> list[str]:
+    def _list_sync(
+        self,
+        area: StorageArea,
+        base: Path,
+        normalized_prefix: str,
+    ) -> list[str]:
         """遍历目录树取 key（阻塞，由 ``list_keys`` 放进线程）。"""
         if base.is_file():
-            return [self.key_for_path(area, base)]
+            return [normalized_prefix]
         if not base.is_dir():
             return []
         keys: list[str] = []
@@ -217,11 +226,26 @@ class LocalFileSystemStorage:
             if not path.is_file():
                 continue
             try:
-                keys.append(self.key_for_path(area, path))
+                key = self.key_for_path(area, path)
             except StorageKeyInvalidError:
                 # 目录内有指向根外的符号链接（篡改/历史残留）：跳过但**留痕**，
                 # 不让一个坏条目炸掉整次列举，也不静默把它当不存在。
                 logger.warning("列举时跳过越界条目: %s", path)
+                continue
+            if not (
+                key == normalized_prefix
+                or key.startswith(f"{normalized_prefix}/")
+            ):
+                # 最终级文件软链可仍落在受管根内，却解析到请求 prefix 的兄弟
+                # 子树；它不是根越界，但同样不能借列举泄漏兄弟对象。
+                logger.warning(
+                    "列举时跳过规范 prefix 外条目: path=%s key=%s prefix=%s",
+                    path,
+                    key,
+                    normalized_prefix,
+                )
+                continue
+            keys.append(key)
         return sorted(keys)
 
     async def delete_prefix(self, prefix: str) -> int:

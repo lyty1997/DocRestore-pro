@@ -181,6 +181,10 @@ docrestore/
   引擎仍移除权威目录。API 对 `original` ref 还必须重验任务当前源图 hash 与 OpenCV
   解码尺寸，并要求 sidecar 页尺寸等于 ref 尺寸。清理前必须拒绝 OCR 目录自身的 symlink，并确认解析
   路径仍位于请求的 `output_dir` 内，不能沿目录链接删除输出根之外的同名文件。
+- **Storage 边界**：#10 以应用级 `LocalFileSystemStorage` 单实例承接受信工作根；`TaskManager`
+  是整次 Pipeline 输出工作区的 owner，API/upload 在受管对象边界访问同一实例。Pipeline/Renderer
+  继续使用工作区 `Path`，外部 `image_dir`（NAS、stage 软链或上传完成目录）不强行映射成 outputs key；
+  完整契约见 [Storage 专项设计](backend/storage.md) §8。
 
 ### 5.2 去重算法
 - 使用 `difflib.SequenceMatcher` 做模糊行匹配

@@ -16,7 +16,7 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 | `Storage` 接口定义 | ✅ 冻结签名 | — |
 | 本地 FS 实现 | ✅ 现行为封装 | — |
 | 单测 + 越界正负路径证据 | ✅ | — |
-| 调用点切换 | ❌ 一个都不切 | #10 |
+| 调用点切换 | ✅ 本地生产收口 | #10 |
 | S3/MinIO 实现、DB 存 key 的 schema 迁移 | ❌ | #16 |
 | 多租户 key 前缀 | ❌ | #17 |
 
@@ -35,10 +35,11 @@ SQLite、模型或缓存工作目录。该目标依赖 #10 完成生产调用点
    `export(doc_md: Path, assets_dir: Path, out_path: Path)` + `run_export_command`）与 OCR worker
    （`scripts/paddle_ocr_worker.py` 的 `predict(str(img_path))`，且自己往盘上写裁图）**只吃真实本地路径**，
    不可能经 `get_bytes` / stream 中转。把"这里必须有本地盘"写进接口，而不是藏在实现里靠巧合工作。
-2. **只读输入 `image_dir` 不纳入 Storage**：[`path_guard.py:34`](../../../backend/docrestore/pipeline/path_guard.py)
-   已明确 `image_dir` 刻意不受守卫约束（合法指向 NAS 等外部只读路径，加边界会误杀正常用法）。纳入
+2. **输入 `image_dir` 不纳入 Storage**：[`path_guard.py:34`](../../../backend/docrestore/pipeline/path_guard.py)
+   已明确 `image_dir` 刻意不受守卫约束（合法指向 NAS 等外部路径，加边界会误杀正常用法）。纳入
    Storage 就得在建任务时强制复制进受管区 = 行为变化 + 多一份全量拷贝，与 #8 里程碑「Linux 行为零变化 +
-   产物逐字节一致」直接冲突。SaaS 形态靠"上传即入 Storage"这条既有路径解决，留 #17。
+   产物逐字节一致」直接冲突。照片输入与源图 API 保持直读；PDF / PPTX 输入当前会在该目录旁生成派生 PNG，
+   因而不能再笼统称整个 `image_dir` 为“只读”。这项既有例外不在 #10 扩张，输入全量纳管留 #17。
 3. **目录级方法现在补齐**：`exists` / `stat` / `copy` / `delete_prefix` 进冻结签名。四个都有实测调用点
    （§8），#10 明确要求"与冻结签名零偏差，有偏差先回 #9 改签名"，不补等于预定一次返工。
 
@@ -56,15 +57,18 @@ skinparam packageStyle rectangle
 skinparam nodesep 14
 skinparam ranksep 28
 
-package "调用方（#10 收口）" {
-  [output/renderer.py] as REN
-  [output/exporters/*] as EXP
-  [api/routes.py] as ROU
-  [api/upload.py] as UPL
-  [pipeline/task_manager.py] as TM
+package "FastAPI 应用级生命周期" {
+  [app.state.storage\nLocalFileSystemStorage 单实例] as APP
+  [TaskManager] as TM
+  [API routes] as ROU
+  [UploadRuntime\n会话表 + Storage] as UPL
 }
 
-package "抽象层（#9 本期）" {
+package "处理工作区" {
+  [Pipeline / Renderer / Exporter\n继续使用 Path] as PIPE
+}
+
+package "抽象层（#9 冻结）" {
   interface Storage <<Protocol>> as API
   [StorageError 家族\nStorageStat / StorageArea] as ERR
 }
@@ -79,13 +83,17 @@ package "受管区（本地）" {
   database "uploads\ntempdir/docrestore_upl_*" as UPD
 }
 
-database "image_dir\n外部只读输入\n不纳入 Storage" as IMG
+database "image_dir\n照片直读；PDF/PPTX 有派生写例外\n不纳入 Storage" as IMG
 
-REN -down-> API
-EXP -down-> API
-ROU -down-> API
-UPL -down-> API
-TM -down-> API
+APP -down-> TM : 注入同一实例
+APP -down-> UPL : 注入同一实例
+TM -down-> API : 输出工作区 / 对象操作
+ROU -down-> TM : 取 Storage
+ROU -down-> API : 受管读写
+UPL -down-> API : 上传流式工作区 / 删除
+TM -right-> PIPE : local_workspace(Path)
+PIPE -down-> OUT : 工作区内 Path I/O
+TM -down-> API : absorb 后退出
 
 API .down.> ERR : 错误形态
 API <|.down. LOC
@@ -93,13 +101,13 @@ API <|.down. S3
 LOC -down-> OUT : key <-> 路径双向映射
 LOC -down-> UPD
 ROU -right-> IMG : 直读（决策 2）
+PIPE -right-> IMG : 输入读取 / 既有派生写
 
 note right of API
-  子进程边界逃生口
+  TaskManager 是输出工作区 owner
   local_workspace() -> Path
-  absorb(local_dir, prefix)
-  pandoc / weasyprint / OCR worker
-  只吃真实本地路径
+  Pipeline 完成或失败后 absorb()
+  API 复杂同步 helper 使用短工作区
 end note
 
 note right of LOC
@@ -219,8 +227,9 @@ class Storage(Protocol):
 | `presign_download` | 直链 | `StorageKeyNotFoundError` | 本地恒返回 `None` → 调用方回退流式读。仍校验 `ttl_seconds > 0`（否则 `ValueError`）与 key 存在性，避免"反正返回 None"掩盖调用方错用 |
 
 **`absorb` 为什么不能省**：本地实现下它是空操作，写完不调也照样能跑；但 S3 实现里不调就**丢数据**。
-这是典型的"本地能跑、生产静默丢"埋雷。因此：① 它进接口而不是留在实现里；② #10 的每个写路径都要显式
-调用（本地是语义占位）；③ 本地实现对入参做一致性校验，让错用在开发期就炸出来，而不是等到 P3。
+这是典型的"本地能跑、生产静默丢"埋雷。因此：① 它进接口而不是留在实现里；② #10 由工作区 owner
+（任务输出为 `TaskManager`，API 短工作区为对应路由）在边界退出前调用一次，不要求工作区内部每个
+Renderer / Exporter 重复调用；③ 本地实现对入参做一致性校验，让错用在开发期就炸出来，而不是等到 P3。
 
 ### 5.3 错误形态与 HTTP 映射
 
@@ -251,103 +260,134 @@ class StorageKeyInvalidError(StorageError, ValueError): ...
 ## 7. 不在本期
 
 S3/MinIO 实现与 DB 存 key 迁移（#16）｜`presign_upload`（无调用方）｜`image_dir` 纳管（决策 2）｜
-`tenant_id` key 前缀（#17）｜任何调用点切换（#10）｜`Repository`/`TaskQueue`/`EventBus`
+`tenant_id` key 前缀（#17）｜`Repository`/`TaskQueue`/`EventBus`
 （pro-architecture §2 原则 4，推迟到 #16）。
 
-## 8. #10 收口范围（实测清单）
+## 8. #10 生产调用点收口设计（2026-07-31 校准）
 
-issue #10 正文只举了 3 个 API 直读点（assets / download / source-images）且行号已漂移。
-**以本表为准**（行号为 2026-07-26 实测，`dc16e0f`）。
+issue #10 原始“27 个调用点”表是审计起点，不是完整边界：它漏了 DB 水合读取、质量/几何/profile/debug
+产物和 Pipeline 内部大量 `Path` I/O，还把 `source-images` 这类外部输入误列为 Storage 对象。
+若逐行机械替换，既会漏真实写入，又会把 Storage 侵入所有处理模块。本期改以以下不变量验收。
 
-### 8.1 写入点
+### 8.1 应用级实例与依赖注入
 
-| 位置 | 现状 | 收口后 |
-|---|---|---|
-| `output/renderer.py:78` + `:97,105` | `images_dir.mkdir` + aiofiles 写 `document.md` / anchored sidecar | `put` |
-| `output/renderer.py:136-137` | `exists` 判定 + `shutil.copy2` OCR 裁图 | `exists` + `copy` |
-| `output/sidecar_common.py:51-57` | `write_json_sidecar` | `put` |
-| `output/exporters/base.py:121-150` | `export_to_cache`（mkstemp + `os.replace`）→ `.exports/` | `local_workspace` + `put` |
-| `output/code_renderer.py:83,106-107,185,189` | `files/` 整树 + `files-index.json` + `document.md` | `put` |
-| `pipeline/task_manager.py:145-151` | `debug/error.txt` | `put` |
-| `pipeline/task_manager.py:817,827` + `:841,844` | 编辑保存 markdown：双重 `output_dir_within_root` 写守卫（#62/#27）+ aiofiles 写 `document.md` 与 anchored 副本 | `put`（守卫内置） |
-| `api/upload.py:354` + `:243` | `target.parent.mkdir` + `_save_uploaded_file` 流式写 | `put` |
-| `api/routes.py:1591` → `:1621` `_write_code_file_and_index` | 写 `files/` 下源文件 + `files-index.json` RMW（锁串行化） | `get_bytes` + `put` |
+- 每次 `create_app()` 创建一个 `LocalFileSystemStorage(default_roots())`，同一实例挂
+  `app.state.storage`，并注入 `TaskManager` 与应用级 `UploadRuntime`。
+- 生产代码不设模块级 Storage setter。上传会话表归 `UploadRuntime` 所有，路由从 `Request.app.state`
+  取运行时，两个 FastAPI app / 两个测试 client 不共享会话。
+- `routes.py` 迁移期仍保留 TaskManager setter，但启动失败回滚和正常 shutdown 都必须
+  `set_task_manager(None)`，不能把已关闭 app 的 manager 泄漏给下一个 app。
+- shutdown 按“预热任务 → NER → TaskManager → 上传清理循环 → 被引用上传会话 → Pipeline → DB”
+  逐项尝试释放；任一步失败只记录并继续，全部步骤结束后再抛最早异常。`set_task_manager(None)` 位于
+  最外层 `finally`，不能因前序资源关闭失败而跳过。
+- `LocalFileSystemStorage.key_for_path()` / `path_for_key()` 是 #10 的 `LocalPathStorage` 过渡桥；
+  P0 仍由 SQLite 存绝对路径，所以本期**不是 S3-ready 完成态**。#16 改 DB 存 key 后删除该桥。
 
-### 8.2 读取点（受管区，需收口）
+### 8.2 任务输出：一个有 owner 的工作区
 
-issue 正文举的 `assets` / `download` 两行确实在此表内（行号都已漂移），**其余 8 行 issue 都没提**；
-它举的第三行 `source-images` 反而属 §8.3 不收口：
+- `TaskManager.run_task()` 把 `task.output_dir` 映射为 `outputs/...` prefix，进入
+  `storage.local_workspace(prefix)` 后才调用 `Pipeline.process_tree()`。Pipeline、Renderer、
+  exporter、质量报告、几何 sidecar、profile/debug 继续拿真实 `Path`，但所有输出都被该工作区包住。
+- 正常返回时 `absorb(local_dir, prefix)` 成功后才提交任务终态；Pipeline 抛异常或任务取消时也尽力
+  `shield` 一次 `absorb` 以收回部分产物，`absorb` 失败只留痕、不得覆盖原始异常/取消。
+- 工作区之外的显式补写（`debug/error.txt`、编辑保存两份 Markdown）直接走 `put`。
+- `load_persisted_tasks()` 的 `document.md` / `.document.anchored.md` 水合读取走 Storage；
+  缺 anchored 时仍按既有语义回退 document，读取失败留 warning、不阻断其它历史任务水合。
+- 默认输出目录从 Storage 的 `outputs` 根生成，不再直接拼 `tempfile.gettempdir()`；设置
+  `DOCRESTORE_WORK_ROOT` 后，新任务、工作区和删除必须使用同一根。
 
-| 位置 | 现状 | 收口后 |
-|---|---|---|
-| `api/routes.py:1362,1386` `get_task_asset` | `FileResponse` | `path_for_key` + `FileResponse`（见 8.4） |
-| `api/routes.py:1408,1417` `get_task_files_index` | `read_text` 读 `files-index.json` | `get_bytes` |
-| `api/routes.py:1464,1476` `get_task_code_file` | `read_text` 读 `files/` 下源文件 | `get_bytes` |
-| `api/routes.py:1513-1527` `diagnose_task_code_file` | 读 `files/` + `files-index.json` 判语言 | `exists` + `get_bytes` |
-| `api/routes.py:1722-1747` `download_task_result` | `_build_result_zip_bytes` 扫 `output_dir` 整树组 zip | `local_workspace` + `list_keys` |
-| `api/routes.py:1828-1831` `get_task_quality_report` | `rglob(".quality_report.json")` + `read_text` | `list_keys` + `get_bytes` |
-| `api/routes.py:2219,2270` `get_task_layout` | 读 `.layout.json` / ppt layout sidecar | `get_bytes` |
-| `api/routes.py:2361` `get_task_code_layout` | 读 `.code_layout.json` | `get_bytes` |
-| `api/routes.py:2440,2448` `get_processed_image` | `_find_processed_image` 探 variant 目录 + `FileResponse` | `exists` + `path_for_key`（见 8.4） |
-| `api/upload.py:413,433` `get_upload_session_file` | `FileResponse`（`uploads` 区） | `path_for_key` + `FileResponse` |
+### 8.3 API：简单对象操作与短工作区
 
-另有 `api/routes.py:1287,1315` 的 `result.json` 端点经 `_build_result_json:1253` 读
-`document.md` + `images/`，但它调的是 `output/json_export` 的 core 函数（吃 `Path`），
-属**core 侧**收口，不算 API 直读；`_build_result_zip_bytes` 内的 `_add_doc_to_zip:451`、
-`_add_subtree_to_zip:477` 同理，随 download 一行处理。
+- files-index、代码文件、diagnostics、quality report 等简单读写使用
+  `get_bytes` / `put` / `exists` / `list_keys`；layout/code-layout 保留现有同步 loader，
+  由路由放进只读短工作区。
+- result.json、ZIP、导出缓存等现有同步 helper 仍以 `Path` 为契约；路由为它们打开短
+  `local_workspace`，在线程中复用 helper。只读 helper 不调用 `absorb`，写入 `.exports` 等缓存的
+  helper 在退出前调用 `absorb`。
+- API 不直接拼受管绝对路径；先由任务的 `output_dir` 得 prefix，再拼相对 key。资产路径白名单、
+  code path 校验和 endpoint 原有错误码保持不变，不能用全局“Storage invalid 一律 400”改写现有
+  404/400 差异。
 
-### 8.3 读取点（`image_dir`，按决策 2 保持直读，**不收口**）
+### 8.4 上传：应用级运行时与流式工作区
 
-| 位置 | 读自 |
+- `UploadRuntime` 持有同一个 Storage 和本 app 的 sessions；session 保存稳定 `uploads/...` prefix，
+  同时保留与现有 `image_dir` 契约兼容的本地 `upload_dir`。
+- 上传仍按 64 KiB 分块写入 `local_workspace(session.prefix)`，完成后 `absorb`；不得先把整个文件读成
+  bytes，也不得把工作区文件再 `put(Path)` 自拷贝。一次请求的元数据提交前，所有已写成功 target
+  构成同一批次；请求取消、异常或 `absorb` 失败时，先等待当前半文件和本批已完成文件从 Storage 与
+  工作区全部回滚，再原样传播主失败，不能留下未登记却会被 Pipeline 扫描的孤儿输入。
+- 预览走 `key -> path_for_key -> FileResponse`；删单文件走 `delete`；TTL 与 shutdown 走
+  `delete_prefix`。
+- upload / complete / 单文件 delete 共用会话锁，并在拿锁后重验当前 session 与 `completed`；
+  `complete` 返回后不能再有排队上传或删除提交。
+- TTL 清理必须先成功 `delete_prefix` 再从 sessions 摘记录；失败留 session 供下轮重试。shutdown
+  尝试所有会话、逐项记录失败，随后仍继续释放 manager / pipeline / DB，不因一个残留目录中断关机；
+  清理被取消时必须 `shield` 并等物理删除结束，不能提前释放 marker。任务引用与 session 目录均按
+  canonical 路径比较，`dir/.` 或目录软链别名不能绕过源图保护。
+- `POST /tasks` 若认领现存上传目录，必须在该 session lock 内完成输入校验与 TaskManager 登记；TTL
+  清理拿锁后重新收集任务引用。清理先拿锁则任务得到 404，任务先拿锁则引用在释放前可见，禁止使用
+  锁外旧 snapshot 删除刚被任务认领的输入。
+
+### 8.5 `image_dir` 排除项
+
+`/crop/detect`、`/crop/image`、`list_source_images`、`get_source_image` 继续直接访问 `image_dir`。
+它可能是 NAS、服务器 stage 的叶子软链目录或上传完成后暴露的本地目录，无法统一映射成 outputs key。
+
+`/crop/image` 保持词法边界检查且仅放行服务创建的最终级软链，不能先解析最终文件再做包含判断。
+同时明确既有例外：PDF / PPTX ingest 会向输入目录写派生 PNG，因此“照片/源图 API 直接读取”不等于
+“整个 image_dir 永远只读”。#10 不扩大或迁移该行为，后续输入纳管另立 issue。
+
+### 8.6 任务删除事务与并发
+
+对未共享 output prefix，顺序固定为：
+
+1. 把路径映射为 canonical Storage prefix，锁内登记 `_deleting_output_prefixes`；
+   `_active_output_prefixes` / `_resuming_output_prefixes` 命中时拒绝删除，resume 和显式复用同
+   prefix 的 create 同样必须拒绝；
+2. 检查除当前任务外的内存 + DB 引用；共享时跳过 Storage 删除；
+3. 未共享时先 `storage.delete_prefix(prefix)`；失败则任务内存/DB 记录均保持、错误上抛；
+4. 再删 DB 行，最后摘内存记录；DB 删除失败时产物可能已删，但记录保留，重试依靠幂等
+   `delete_prefix` 收敛；
+5. 外层删除协程被取消时，仍 `shield` 并等待实际 `delete_prefix` 结束后才清 marker；随后
+   `finally` 清除删除中标记。
+
+这比旧 #20 的“先摘记录再 rmtree”更强：删除失败不会谎报成功或留下不可见孤儿，同时 marker 关闭了
+删除期间又被 resume/create 复用的竞态窗口。
+
+### 8.7 `FileResponse` 与 HTTP 错误
+
+`get_task_asset`、`get_processed_image`、`get_upload_session_file` 保留 `FileResponse`，仅把取路径
+收口为 `path_for_key`。必须回归普通 GET/HEAD 的 `ETag`、`Last-Modified`、`Accept-Ranges`，以及
+`Range: bytes=0-0` 的 `206 + Content-Range`。真正对象存储后再统一评估 302 预签名或流式响应。
+
+`StorageKeyNotFoundError` 沿用各端点既有 404 code；`StorageKeyInvalidError` 由端点原有路径语义决定
+400 或 404；权限、磁盘满等其余 `OSError` 原样成为 500，不吞、不降级。
+
+### 8.8 #10 验收矩阵
+
+| 类别 | 必须覆盖 |
 |---|---|
-| `api/routes.py:700-708,712-719` `get_crop_image` | 请求参数 `image_dir` |
-| `api/routes.py:667,700` `/crop/detect` | 同上 |
-| `api/routes.py:1874-1876` `list_source_images` | `task.image_dir` 扫描 |
-| `api/routes.py:1907,1925` `get_source_image` | `task.image_dir`（stage 目录含 symlink，见 #22） |
+| 生产 wiring | app / manager / upload runtime 使用同一 Storage；双 app 会话隔离；shutdown 逐项清理、首错后抛、清引用 |
+| 输出工作区 | 文档、PPT、代码三模式均经 `local_workspace + absorb`；异常/取消保留主失败 |
+| 水合与默认根 | anchored 优先回退、Storage 读取、`DOCRESTORE_WORK_ROOT` 默认输出 |
+| API 受管 I/O | asset、files-index、code file/update、diagnostics、result.json、download、quality、layout/code-layout、processed image |
+| 上传 | 64 KiB 流式、取消无半文件、预览、单删、TTL/shutdown、任务认领竞态、删除失败可重试、双 app 隔离 |
+| 删除事务 | Storage 失败保记录/字节、DB 失败可重试、共享目录不删 prefix、删除中 resume/create 被拒 |
+| FileResponse | ETag / Last-Modified / Accept-Ranges / Range 206 三个端点 |
+| 排除项 | crop/source 四条保持 Storage-free；stage 最终级软链回归不退化 |
 
-这四处是 §3 图里 `ROU -right-> IMG : 直读（决策 2）` 那条边。`image_dir` 可能是上传会话目录
-（恰在 `uploads` 区）、也可能是 NAS/本地任意只读路径或 `_stage_files` 建的 symlink stage 目录 ——
-无法统一映射成 key，纳管即行为变化。**issue #10 原文把 source-images 列进收口清单是错的**，
-以本节为准。
-
-`/crop/image` 对相对名采用未跟随软链的词法边界检查：绝对路径、`..`、非图片后缀以及从根到父目录
-之间的任意 symlink 均拒绝；最终文件自身可为 symlink，以兼容 `_stage_files` 创建的 stage 输入。
-不得先解析最终文件再做包含判断，否则合法 stage 软链会因目标位于原目录而被误判为越界。
-该叶子软链例外建立在当前“鉴权后的单用户自部署 + `image_dir` 来自本服务输入流程”信任前提上；
-现有原始路径参数无法证明软链创建者。若升级为多租户服务，必须改用不透明 stage handle 与服务端清单，
-不能继续把客户端传入的任意本机目录视为租户隔离边界。
-
-### 8.4 保留 `FileResponse`（2026-07-26 用户决策）
-
-不把 `FileResponse` 换成 `StreamingResponse(open_read_stream(...))`：切换会丢掉 `ETag` /
-`Last-Modified` / `Range`（实测 starlette 1.3.1 的 `FileResponse` 三者都基于 `stat()` 自动生成，
-`StreamingResponse` 一个都没有），前端图片预览的条件请求与断点续传行为都会变 —— 与 #8 里程碑
-「Linux 行为零变化」直接冲突。
-
-因此 #10 的三个 `FileResponse` 端点（`get_task_asset` / `get_processed_image` /
-`get_upload_session_file`）只把**取路径**这一步收口：走本地实现的 `path_for_key`（§4 标注的过渡桥），
-拿到 `Path` 后照旧 `FileResponse`。真正的流式读 / presigned URL 推到 P3（#16）有对象存储时再做 ——
-那时本地路径不复存在，响应头变化与存储后端切换一起发生、一次评估。
-
-### 8.5 删除点
-
-| 位置 | 现状 | 收口后 |
-|---|---|---|
-| `pipeline/task_manager.py:989,1032` | `output_dir_within_root` 二次守卫（#34 TOCTOU）+ 引用护栏（#20）+ `rmtree` | `delete_prefix`（守卫内置，引用护栏留在调用方） |
-| `api/upload.py:255,260,464` | 超限/失败/删文件 `unlink(missing_ok=True)` | `delete` |
-| `api/upload.py:560,594` | 会话过期 / shutdown 清理 `rmtree` | `delete_prefix` |
-| `output/exporters/base.py:167,175` | `rglob(".exports")` 逐个 `rmtree` | `list_keys` + `delete_prefix` |
+验收测试以调用边界/行为为准，不再用易随重构漂移的固定“27 行”数量冒充完整覆盖。
 
 ## 9. 自测验收（issue #9 门槛）
 
 - [x] 单测覆盖 §5.1 全部方法正路径 + 边界：不存在 key、越界 key（`../` 穿越 / 绝对路径 / symlink 逃逸 /
       `prefix` 等于根本身）、非法分段（`.` / `..` / 空段 / 反斜杠 / 控制字符）、未知 area、并发写同 key
-      → `tests/storage/`（58 用例：`test_storage_keys.py` 27 + `test_local_storage.py` 31）
+      → `tests/storage/`（59 用例：`test_storage_keys.py` 27 + `test_local_storage.py` 32）
 - [x] path_guard 越界语义收进本地实现，正负路径证据贴 issue
       → 15 条非法 key 参数化 + symlink 逃逸 + `key_for_path` 反向越界 + `delete_prefix("outputs")` 被拒
-- [x] `mypy --strict backend tests scripts`（301 文件 Success）+ `ruff check backend tests scripts`
-      （All checks passed）绿；全量回归 **2048 passed / 29 skipped**（改造前 1990 passed / 29 skipped，
-      净增 58，skip 基线 19/19 未扩大）
+- [x] 截至 #10 收口，`mypy --strict backend tests scripts`（313 文件 Success）+
+      `ruff check backend tests scripts`（All checks passed）绿；全量回归
+      **2162 passed / 27 skipped**，OCR fixture skip 基线 19/19 未扩大
 
 实测环境注记：本机 `docrestore` conda env 的 editable `.pth` 指向另一个旧 checkout，裸 `pytest`
 会 `ModuleNotFoundError: docrestore.storage`。真回归信号用
@@ -356,12 +396,14 @@ issue 正文举的 `assets` / `download` 两行确实在此表内（行号都已
 
 ## 10. 工程度自评
 
-**刚刚好。**签名里 13 个方法**每一个都有实测调用点**（§8 逐行对应），没有一个是猜的；只做一个实现；
-不引入 `Repository`/`TaskQueue`/`EventBus`；`area` 只有两个、且都是现实中已存在的两个根；
-`local_workspace`/`absorb` 是**暴露约束**而非增加能力。
+**刚刚好。**#10 不把 Storage 逐层灌进 Pipeline/Renderer，而在真实边界设置一个工作区 owner；
+API / upload 只在对象操作和短工作区处依赖 Storage。不引入 `Repository`/`TaskQueue`/`EventBus`；
+`area` 只有两个、且都是现实中已存在的两个根。
 
 **欠工程风险已规避**：若不补 `delete_prefix` 而让调用方继续自己 rmtree，`path_guard` 的边界语义
 就会留在 Storage 外面 —— 等于抽象没兜住最危险的那个操作（#34 的原始事故正是 rmtree）。
+**过度承诺已规避**：绝对路径 DB + `path_for_key` 仍是 LocalFS 过渡桥，#10 只完成 P0 本地生产收口，
+不宣称当前实现可直接替换成 S3。
 
 ## 11. 相关文档
 

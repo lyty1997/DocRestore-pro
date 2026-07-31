@@ -1,6 +1,23 @@
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 """代码模式 HTTP 端到端验收：API 入口 → files-index.json + files/ 真落盘。
 
@@ -29,7 +46,7 @@ from httpx import ASGITransport, AsyncClient
 
 from docrestore.api import routes
 from docrestore.api.routes import router, set_task_manager
-from docrestore.api.upload import upload_router
+from docrestore.api.upload import UploadRuntime, upload_router
 from docrestore.pipeline.config import LLMConfig, PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
 from docrestore.pipeline.task_manager import TaskManager
@@ -118,6 +135,7 @@ async def code_api_client(
     app = FastAPI()
     app.include_router(router, prefix="/api/v1")
     app.include_router(upload_router, prefix="/api/v1")
+    app.state.upload_runtime = UploadRuntime(manager.storage)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(

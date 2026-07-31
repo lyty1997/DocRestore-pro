@@ -60,7 +60,7 @@ def create_app(config: PipelineConfig | None = None) -> FastAPI:
     """创建 FastAPI 应用。
 
     - lifespan/startup：初始化 Pipeline（可能加载 OCR 模型）
-    - shutdown：释放资源
+    - shutdown：按依赖顺序逐项释放资源；单步失败不跳过后续步骤，最终传播最早异常
     """
     app = FastAPI(title="DocRestore", version="0.1.0")
     app.include_router(router, prefix="/api/v1")
@@ -486,9 +486,9 @@ class GPUListResponse(BaseModel):
 #### GET /api/v1/tasks/{task_id}/assets/{asset_path:path} — 受限资源访问
 
 - 白名单：`document.md` / `images/**` / `{doc_dir}/document.md` / `{doc_dir}/images/**`
-- 安全策略（`_validate_asset_path` + `_resolve_asset_path`）：
+- 安全策略（`_validate_asset_path` + 当前任务 Storage prefix 归属校验）：
   - 拒绝绝对路径、`..`、`.` 等非法片段
-  - `Path.resolve()` + `is_relative_to()` 防止软链接/路径穿越
+  - key 必须在当前任务 prefix 下，解析后的本地路径也必须仍属于该 prefix，防止软链接跨任务/路径穿越
 - 用于前端预览/增量加载资源。
 
 #### 代码模式文件 API
@@ -574,7 +574,15 @@ doc-2/images/...
 | 完成 | `POST` | `/uploads/{sid}/complete` | 标记会话完成，返回 `image_dir`（临时目录）可直接喂给 `create_task` |
 
 - 会话 TTL `_SESSION_TTL_SECONDS=3600`，后台 `_CLEANUP_INTERVAL_SECONDS=1800` 轮询清理
-- app shutdown 时 `cleanup_all_sessions()` 兜底删除所有临时目录
+- 上传状态属于应用级 `UploadRuntime`（同一 app 的会话表 + `app.state.storage`），不再使用模块全局
+  `_sessions`；不同 app / 测试 client 的会话严格隔离
+- 上传写入在 `storage.local_workspace(session.prefix)` 内保持 64 KiB 流式，结束调用 `absorb`；
+  预览保留 `FileResponse`，单文件删除走 `delete`，TTL / shutdown 走 `delete_prefix`；上传请求被
+  取消、抛异常或 absorb 失败时，先回滚当前半文件与本请求所有尚未登记的已完成文件，再传播主失败
+- TTL / shutdown 清理先删 Storage prefix 再摘 session；删除失败保留记录供重试并留痕，shutdown
+  仍继续释放 TaskManager / Pipeline / DB
+- `POST /tasks` 认领上传目录与 TTL 清理共用 session lock：任务在锁内完成校验和内存登记，清理在
+  锁内重取任务引用，因此旧引用 snapshot 不能误删刚成为任务输入的目录
 
 #### GET /api/v1/ocr/status — 查询当前 OCR 引擎状态
 
@@ -607,6 +615,7 @@ doc-2/images/...
 | `pipeline/scheduler.py` | `PipelineScheduler`（在 app.py/lifespan 中注入/初始化） |
 | `pipeline/config.py` | `PipelineConfig` |
 | `models.py` | `TaskProgress`, `PipelineResult` |
+| `storage/local.py` | app 级 `LocalFileSystemStorage` 与 P0 key/path 过渡桥 |
 
 API 层不直接依赖 OCR 层、处理层、LLM 层或输出层。
 
@@ -614,8 +623,15 @@ API 层不直接依赖 OCR 层、处理层、LLM 层或输出层。
 
 - **请求级配置合成**（`create_task`）：路由是"增量字段 → 完整 Config"的唯一合成点。对每类 Config 取 `manager.pipeline.config` 默认值，用 `model_copy(update=req.xxx.model_dump(exclude_none=True))` 叠加非空字段，PII 自定义敏感词经 `_to_custom_words()` 统一转 `CustomWord`。下游 `TaskManager` / Pipeline 不再做合并。
 - **后台执行**：`asyncio.create_task(manager.run_task(...))` + `manager.register_running_task()`；取消/删除时 TaskManager 负责中断并清理 handle。
+- **Storage 生命周期**：`create_app()` 创建单个 LocalFS 实例并同时注入 `TaskManager` /
+  `UploadRuntime`；业务路由经 manager 访问同一实例。复杂的 result.json / ZIP / 导出 helper 使用短
+  `local_workspace`，简单受管读写使用对象方法；crop/source 的外部 `image_dir` 保持直接读取。
+  shutdown 的资源步骤彼此隔离，全部尝试后传播首个失败，且始终清除迁移期全局 manager 引用。
+- **任务删除事务**：未共享目录按“删除中 marker → 引用检查 → Storage prefix 删除 → DB 删除 →
+  内存摘除”提交；Storage 失败不动元数据，DB 失败保留记录并可幂等重试，共享目录只删当前记录。
 - **WebSocket 广播**：`TaskManager.subscribe_progress()` 返回单生产者多消费者的 `asyncio.Queue`（maxsize=1 背压），连接断开时 `unsubscribe_progress()`。
-- **Assets 安全**：`_validate_asset_path` + `_resolve_asset_path` 双层校验（白名单 + `is_relative_to` 防穿越），允许子目录形式以兼容多文档结构。
+- **Assets 安全**：`_validate_asset_path` 先做词法白名单，再以当前任务 Storage prefix 校验
+  `key` 的词法与解析后归属；既拒绝路径穿越，也拒绝同一 outputs 根内借软链跨到兄弟任务。
 - **Zip 组装**：`_build_result_zip_bytes` 在内存中用 `ZIP_DEFLATED` 组装；空 `doc_dir` 走根目录，非空走子目录前缀。
 - **按需引擎预热**：`lifespan` 中创建完 `EngineManager` 后，用 `asyncio.create_task` 后台调用 `engine_manager.ensure()` 预热默认引擎（不阻塞服务可用性，失败仅记 warning）；`/ocr/warmup` 也走同一条路径，但允许调用方覆盖 `model/gpu_id`。`EngineManager` 暴露 `current_gpu / is_ready / is_switching` 三个只读属性供 `/ocr/status` 直接映射。
 

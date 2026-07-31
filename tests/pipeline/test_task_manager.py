@@ -44,7 +44,13 @@ import pytest
 from docrestore.llm.credentials import ENV_LLM_API_KEY
 from docrestore.models import PipelineResult, TaskProgress
 from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME
-from docrestore.persistence.database import TaskDatabase, TaskRow
+from docrestore.persistence.database import (
+    ResultRow,
+    TaskDatabase,
+    TaskListItem,
+    TaskListResult,
+    TaskRow,
+)
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
     LLMConfig,
@@ -52,22 +58,104 @@ from docrestore.pipeline.config import (
     PowerPointRestoreConfig,
 )
 from docrestore.pipeline.task_manager import (
+    OutputDirectoryBusyError,
+    OutputDirectoryDeletingError,
     Task,
     TaskManager,
     TaskStatus,
     _norm_dir,
     _read_hydration_markdown,
 )
+from docrestore.storage.base import StorageArea
+from docrestore.storage.local import LocalFileSystemStorage
 
 
 def _make_manager(
-    *, db: TaskDatabase | None = None,
+    *,
+    db: TaskDatabase | None = None,
+    storage: LocalFileSystemStorage | None = None,
 ) -> TaskManager:
     """构造不启动 Pipeline 的 TaskManager。"""
     pipeline = MagicMock()
     # TaskManager 只在运行时读 pipeline.config.debug / process_tree，
     # 这里 MagicMock 足以。
-    return TaskManager(pipeline=pipeline, scheduler=None, db=db)
+    return TaskManager(
+        pipeline=pipeline, scheduler=None, db=db, storage=storage,
+    )
+
+
+def _make_storage(root: Path) -> LocalFileSystemStorage:
+    """构造 outputs/uploads 都隔离在 tmp_path 下的本地 Storage。"""
+    return LocalFileSystemStorage({
+        StorageArea.OUTPUTS: root / "outputs",
+        StorageArea.UPLOADS: root / "uploads",
+    })
+
+
+class _RecordingStorage(LocalFileSystemStorage):
+    """记录 TaskManager 的 Storage 边界调用，并可注入故障。"""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__({
+            StorageArea.OUTPUTS: root / "outputs",
+            StorageArea.UPLOADS: root / "uploads",
+        })
+        self.absorbed: list[tuple[Path, str]] = []
+        self.deleted_prefixes: list[str] = []
+        self.get_keys: list[str] = []
+        self.put_keys: list[str] = []
+        self.fail_absorb = False
+        self.fail_delete = False
+
+    async def absorb(self, local_dir: Path, prefix: str) -> None:
+        self.absorbed.append((local_dir, prefix))
+        if self.fail_absorb:
+            raise RuntimeError("absorb boom")
+        await super().absorb(local_dir, prefix)
+
+    async def delete_prefix(self, prefix: str) -> int:
+        self.deleted_prefixes.append(prefix)
+        if self.fail_delete:
+            raise OSError("delete boom")
+        return await super().delete_prefix(prefix)
+
+    async def put(self, key: str, data: bytes | Path) -> None:
+        self.put_keys.append(key)
+        await super().put(key, data)
+
+    async def get_bytes(self, key: str) -> bytes:
+        self.get_keys.append(key)
+        return await super().get_bytes(key)
+
+
+class _BlockingAbsorbStorage(_RecordingStorage):
+    """在 absorb 暂停，制造 resume 与 delete 的确定性交错。"""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.absorb_started = asyncio.Event()
+        self.release_absorb = asyncio.Event()
+
+    async def absorb(self, local_dir: Path, prefix: str) -> None:
+        self.absorbed.append((local_dir, prefix))
+        self.absorb_started.set()
+        await self.release_absorb.wait()
+        await LocalFileSystemStorage.absorb(self, local_dir, prefix)
+
+
+class _BlockingDeleteStorage(_RecordingStorage):
+    """让 delete_prefix 在确定点暂停，用于验证取消时 marker 生命周期。"""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.delete_started = asyncio.Event()
+        self.release_delete = asyncio.Event()
+
+    async def delete_prefix(self, prefix: str) -> int:
+        self.deleted_prefixes.append(prefix)
+        self.delete_started.set()
+        await self.release_delete.wait()
+        return await LocalFileSystemStorage.delete_prefix(self, prefix)
 
 
 def _make_completed_task(
@@ -107,6 +195,51 @@ class TestCreateTask:
             image_dir="/tmp/i", output_dir="/tmp/o",  # noqa: S108
         )
         assert task.output_dir == "/tmp/o"  # noqa: S108
+
+    def test_default_output_uses_injected_storage_root(
+        self, tmp_path: Path,
+    ) -> None:
+        storage = _make_storage(tmp_path)
+        mgr = _make_manager(storage=storage)
+
+        task = mgr.create_task(image_dir="/tmp/imgs")  # noqa: S108
+
+        assert mgr.storage is storage
+        assert Path(task.output_dir).parent == (tmp_path / "outputs").resolve()
+
+    def test_explicit_output_rejected_while_directory_is_deleting(
+        self, tmp_path: Path,
+    ) -> None:
+        storage = _make_storage(tmp_path)
+        mgr = _make_manager(storage=storage)
+        output_dir = str(tmp_path / "outputs" / "shared")
+        mgr._deleting_output_prefixes.add(
+            storage.key_for_path(StorageArea.OUTPUTS, Path(output_dir)),
+        )
+
+        with pytest.raises(OutputDirectoryDeletingError) as exc_info:
+            mgr.create_task(
+                image_dir="/tmp/imgs", output_dir=output_dir,  # noqa: S108
+            )
+
+        assert exc_info.value.output_dir == output_dir
+
+    def test_explicit_output_alias_rejected_by_canonical_marker(
+        self, tmp_path: Path,
+    ) -> None:
+        """同一目录的软链别名不能绕过删除中 marker。"""
+        storage = _make_storage(tmp_path)
+        mgr = _make_manager(storage=storage)
+        real = tmp_path / "outputs" / "real"
+        real.mkdir(parents=True)
+        alias = tmp_path / "outputs" / "alias"
+        alias.symlink_to(real, target_is_directory=True)
+        mgr._deleting_output_prefixes.add(
+            storage.key_for_path(StorageArea.OUTPUTS, real),
+        )
+
+        with pytest.raises(OutputDirectoryDeletingError):
+            mgr.create_task(image_dir="/tmp/imgs", output_dir=str(alias))  # noqa: S108
 
 
 class TestGetTaskAsync:
@@ -235,6 +368,29 @@ class TestUpdateResultMarkdown:
         assert task.results[0].markdown == "新内容"
 
     @pytest.mark.asyncio
+    async def test_success_writes_both_markdown_objects_via_storage(
+        self, tmp_path: Path,
+    ) -> None:
+        storage = _RecordingStorage(tmp_path)
+        mgr = _make_manager(storage=storage)
+        out_dir = tmp_path / "outputs" / "task"
+        out_dir.mkdir(parents=True)
+        out = out_dir / "document.md"
+        result = PipelineResult(output_path=out, markdown="旧内容")
+        task = _make_completed_task("storage-edit", out_dir, [result])
+        mgr._tasks[task.task_id] = task
+
+        err = await mgr.update_result_markdown(
+            task.task_id, 0, "新内容",
+        )
+
+        assert err is None
+        assert storage.put_keys == [
+            "outputs/task/document.md",
+            f"outputs/task/{ANCHORED_DOCUMENT_FILENAME}",
+        ]
+
+    @pytest.mark.asyncio
     async def test_rejects_out_of_root_output_dir(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -248,7 +404,11 @@ class TestUpdateResultMarkdown:
         out.write_text("旧内容", encoding="utf-8")
         result = PipelineResult(output_path=out, markdown="旧内容")
         task = _make_completed_task("t-oob", outside, [result])
-        mgr = _make_manager()
+        storage = LocalFileSystemStorage({
+            StorageArea.OUTPUTS: root,
+            StorageArea.UPLOADS: root / "uploads",
+        })
+        mgr = _make_manager(storage=storage)
         mgr._tasks[task.task_id] = task
 
         err = await mgr.update_result_markdown(task.task_id, 0, "新内容")
@@ -256,6 +416,32 @@ class TestUpdateResultMarkdown:
         assert "越界" in err
         # 未落盘：原文件内容保持不变
         assert out.read_text(encoding="utf-8") == "旧内容"
+
+    @pytest.mark.asyncio
+    async def test_rejects_result_from_sibling_task_prefix(
+        self, tmp_path: Path,
+    ) -> None:
+        """同 Storage 根内的兄弟任务结果也不能借 DB 篡改被覆盖。"""
+        storage = _make_storage(tmp_path)
+        mgr = _make_manager(storage=storage)
+        own = tmp_path / "outputs" / "own"
+        sibling = tmp_path / "outputs" / "sibling"
+        own.mkdir(parents=True)
+        sibling.mkdir()
+        sibling_doc = sibling / "document.md"
+        sibling_doc.write_text("secret", encoding="utf-8")
+        task = _make_completed_task(
+            "cross-prefix",
+            own,
+            [PipelineResult(output_path=sibling_doc, markdown="secret")],
+        )
+        mgr._tasks[task.task_id] = task
+
+        err = await mgr.update_result_markdown(task.task_id, 0, "overwrite")
+
+        assert err is not None
+        assert "当前任务目录" in err
+        assert sibling_doc.read_text(encoding="utf-8") == "secret"
 
 
 class TestResumeBoundary:
@@ -276,7 +462,11 @@ class TestResumeBoundary:
             image_dir=str(outside / "imgs"),
             output_dir=str(outside),
         )
-        mgr = _make_manager()
+        storage = LocalFileSystemStorage({
+            StorageArea.OUTPUTS: root,
+            StorageArea.UPLOADS: root / "uploads",
+        })
+        mgr = _make_manager(storage=storage)
         mgr._tasks[task.task_id] = task
 
         result = await mgr.resume_task(task.task_id)
@@ -398,6 +588,171 @@ class TestFinalizeRace:
         assert await mgr._finalize("ghost", TaskStatus.COMPLETED) is False
 
 
+class TestTaskOutputStorage:
+    """run_task 的完整输出工作区与失败收回语义。"""
+
+    @pytest.mark.parametrize(
+        ("code", "ppt"),
+        [
+            pytest.param(None, None, id="document"),
+            pytest.param(CodeRestoreConfig(enable=True), None, id="code"),
+            pytest.param(
+                None,
+                PowerPointRestoreConfig(enable=True),
+                id="ppt",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_run_uses_workspace_and_absorbs_before_completion(
+        self,
+        tmp_path: Path,
+        code: CodeRestoreConfig | None,
+        ppt: PowerPointRestoreConfig | None,
+    ) -> None:
+        storage = _RecordingStorage(tmp_path)
+        pipeline = MagicMock()
+        pipeline.config.debug = False
+
+        async def _process_tree(**kwargs: object) -> list[PipelineResult]:
+            output_dir = kwargs["output_dir"]
+            assert isinstance(output_dir, Path)
+            (output_dir / "document.md").write_text(
+                "# 完成", encoding="utf-8",
+            )
+            return [
+                PipelineResult(
+                    output_path=output_dir / "document.md",
+                    markdown="# 完成",
+                ),
+            ]
+
+        pipeline.process_tree = AsyncMock(side_effect=_process_tree)
+        mgr = TaskManager(pipeline=pipeline, storage=storage)
+        task = mgr.create_task(
+            image_dir=str(tmp_path / "images"),
+            code=code,
+            ppt=ppt,
+        )
+
+        await mgr.run_task(task.task_id)
+
+        assert task.status is TaskStatus.COMPLETED
+        pipeline.process_tree.assert_awaited_once()
+        call = pipeline.process_tree.await_args
+        assert call is not None
+        assert call.kwargs["code"] is code
+        assert call.kwargs["ppt"] is ppt
+        assert len(storage.absorbed) == 1
+        workspace, prefix = storage.absorbed[0]
+        assert workspace == Path(task.output_dir)
+        assert prefix == storage.key_for_path(
+            StorageArea.OUTPUTS, Path(task.output_dir),
+        )
+
+    @pytest.mark.asyncio
+    async def test_pipeline_error_kept_when_failure_absorb_also_fails(
+        self, tmp_path: Path,
+    ) -> None:
+        storage = _RecordingStorage(tmp_path)
+        storage.fail_absorb = True
+        pipeline = MagicMock()
+        pipeline.config.debug = False
+        pipeline.process_tree = AsyncMock(
+            side_effect=ValueError("pipeline boom"),
+        )
+        mgr = TaskManager(pipeline=pipeline, storage=storage)
+        task = mgr.create_task(image_dir=str(tmp_path / "images"))
+
+        await mgr.run_task(task.task_id)
+
+        assert task.status is TaskStatus.FAILED
+        assert task.error is not None
+        assert "ValueError: pipeline boom" in task.error
+        assert len(storage.absorbed) == 1
+
+    @pytest.mark.asyncio
+    async def test_cancellation_kept_when_failure_absorb_also_fails(
+        self, tmp_path: Path,
+    ) -> None:
+        storage = _RecordingStorage(tmp_path)
+        storage.fail_absorb = True
+        pipeline = MagicMock()
+        pipeline.config.debug = False
+        pipeline.process_tree = AsyncMock(
+            side_effect=asyncio.CancelledError,
+        )
+        mgr = TaskManager(pipeline=pipeline, storage=storage)
+        task = mgr.create_task(image_dir=str(tmp_path / "images"))
+
+        await mgr.run_task(task.task_id)
+
+        assert task.status is TaskStatus.FAILED
+        assert task.error == "任务取消"
+        assert len(storage.absorbed) == 1
+
+    @pytest.mark.asyncio
+    async def test_cancel_waits_for_absorb_and_blocks_prefix_reuse(
+        self, tmp_path: Path,
+    ) -> None:
+        """终态可见到旧工作区收尾完成之间，delete/resume/create 都必须拒绝。"""
+        storage = _BlockingAbsorbStorage(tmp_path)
+        pipeline = MagicMock()
+        pipeline.config.debug = False
+        process_started = asyncio.Event()
+
+        async def _process_tree(**_kwargs: object) -> list[PipelineResult]:
+            process_started.set()
+            await asyncio.Future()
+            return []
+
+        pipeline.process_tree = AsyncMock(side_effect=_process_tree)
+        mgr = TaskManager(pipeline=pipeline, storage=storage)
+        task = mgr.create_task(image_dir=str(tmp_path / "images"))
+        running = asyncio.create_task(mgr.run_task(task.task_id))
+        mgr.register_running_task(task.task_id, running)
+        await asyncio.wait_for(process_started.wait(), timeout=1)
+
+        cancelling = asyncio.create_task(mgr.cancel_task(task.task_id))
+        await asyncio.wait_for(storage.absorb_started.wait(), timeout=1)
+
+        assert task.status is TaskStatus.FAILED
+        assert not cancelling.done()
+        delete_result = await mgr.delete_task(task.task_id)
+        resume_result = await mgr.resume_task(task.task_id)
+        assert delete_result is not None
+        assert "收尾" in delete_result
+        assert isinstance(resume_result, str)
+        assert "收尾" in resume_result
+        with pytest.raises(OutputDirectoryBusyError):
+            mgr.create_task(
+                image_dir=task.image_dir,
+                output_dir=task.output_dir,
+            )
+
+        storage.release_absorb.set()
+        assert await asyncio.wait_for(cancelling, timeout=1) == ""
+        assert running.done()
+        assert mgr._active_output_prefixes == set()
+
+    @pytest.mark.asyncio
+    async def test_debug_error_is_written_via_storage(
+        self, tmp_path: Path,
+    ) -> None:
+        storage = _RecordingStorage(tmp_path)
+        pipeline = MagicMock()
+        pipeline.config.debug = True
+        pipeline.process_tree = AsyncMock(side_effect=RuntimeError("boom"))
+        mgr = TaskManager(pipeline=pipeline, storage=storage)
+        task = mgr.create_task(image_dir=str(tmp_path / "images"))
+
+        await mgr.run_task(task.task_id)
+
+        assert any(
+            key.endswith("/debug/error.txt") for key in storage.put_keys
+        )
+
+
 class TestDeleteTask:
     """delete_task 三分支"""
 
@@ -464,6 +819,146 @@ class TestDeleteTask:
         assert err  # 非空错误字符串，而非 "" 成功
         assert "db boom" in err
 
+    @pytest.mark.asyncio
+    async def test_storage_delete_failure_keeps_all_metadata(
+        self, tmp_path: Path,
+    ) -> None:
+        storage = _RecordingStorage(tmp_path)
+        storage.fail_delete = True
+        db = AsyncMock(spec=TaskDatabase)
+        mgr = _make_manager(db=db, storage=storage)
+        out_dir = tmp_path / "outputs" / "task"
+        out_dir.mkdir(parents=True)
+        task = _make_completed_task("storage-fail", out_dir, [])
+        mgr._tasks[task.task_id] = task
+        db.list_tasks = AsyncMock(return_value=TaskListResult(
+            tasks=[TaskListItem(
+                task_id=task.task_id,
+                status=task.status.value,
+                image_dir=task.image_dir,
+                output_dir=task.output_dir,
+                error=task.error,
+                created_at=task.created_at.isoformat(),
+                result_count=0,
+            )],
+            total=1,
+            page=1,
+            page_size=200,
+        ))
+
+        with pytest.raises(OSError, match="delete boom"):
+            await mgr.delete_task(task.task_id)
+
+        assert mgr.get_task(task.task_id) is task
+        db.delete_task.assert_not_awaited()
+        assert (
+            storage.key_for_path(StorageArea.OUTPUTS, Path(task.output_dir))
+            not in mgr._deleting_output_prefixes
+        )
+
+    @pytest.mark.asyncio
+    async def test_db_failure_after_storage_delete_is_retryable(
+        self, tmp_path: Path,
+    ) -> None:
+        storage = _RecordingStorage(tmp_path)
+        db = AsyncMock(spec=TaskDatabase)
+        db.delete_task = AsyncMock(
+            side_effect=[RuntimeError("db boom"), True],
+        )
+        mgr = _make_manager(db=db, storage=storage)
+        out_dir = tmp_path / "outputs" / "task"
+        out_dir.mkdir(parents=True)
+        (out_dir / "document.md").write_text("x", encoding="utf-8")
+        task = _make_completed_task("db-retry", out_dir, [])
+        mgr._tasks[task.task_id] = task
+        db.list_tasks = AsyncMock(return_value=TaskListResult(
+            tasks=[TaskListItem(
+                task_id=task.task_id,
+                status=task.status.value,
+                image_dir=task.image_dir,
+                output_dir=task.output_dir,
+                error=task.error,
+                created_at=task.created_at.isoformat(),
+                result_count=0,
+            )],
+            total=1,
+            page=1,
+            page_size=200,
+        ))
+
+        first = await mgr.delete_task(task.task_id)
+
+        assert first is not None
+        assert "db boom" in first
+        assert not out_dir.exists()
+        assert mgr.get_task(task.task_id) is task
+
+        second = await mgr.delete_task(task.task_id)
+
+        assert second == ""
+        assert mgr.get_task(task.task_id) is None
+        assert len(storage.deleted_prefixes) == 2
+
+    @pytest.mark.asyncio
+    async def test_symlink_alias_counts_as_shared_prefix(
+        self, tmp_path: Path,
+    ) -> None:
+        """同一 canonical prefix 的路径别名共享时，删除 A 不得误删 B 产物。"""
+        storage = _RecordingStorage(tmp_path)
+        mgr = _make_manager(storage=storage)
+        real = tmp_path / "outputs" / "shared"
+        real.mkdir(parents=True)
+        sentinel = real / "document.md"
+        sentinel.write_text("keep", encoding="utf-8")
+        alias = tmp_path / "outputs" / "alias"
+        alias.symlink_to(real, target_is_directory=True)
+        first = _make_completed_task("alias-a", real, [])
+        second = _make_completed_task("alias-b", alias, [])
+        mgr._tasks[first.task_id] = first
+        mgr._tasks[second.task_id] = second
+
+        assert await mgr.delete_task(first.task_id) == ""
+
+        assert sentinel.read_text(encoding="utf-8") == "keep"
+        assert mgr.get_task(first.task_id) is None
+        assert mgr.get_task(second.task_id) is second
+        assert storage.deleted_prefixes == []
+
+    @pytest.mark.asyncio
+    async def test_cancelled_delete_keeps_marker_until_storage_finishes(
+        self, tmp_path: Path,
+    ) -> None:
+        """取消 delete_task 也要等真实删除结束，期间同 prefix 不可复用。"""
+        storage = _BlockingDeleteStorage(tmp_path)
+        mgr = _make_manager(storage=storage)
+        out = tmp_path / "outputs" / "task"
+        out.mkdir(parents=True)
+        (out / "document.md").write_text("x", encoding="utf-8")
+        task = _make_completed_task("cancel-delete", out, [])
+        mgr._tasks[task.task_id] = task
+        prefix = storage.key_for_path(StorageArea.OUTPUTS, out)
+
+        deleting = asyncio.create_task(mgr.delete_task(task.task_id))
+        await asyncio.wait_for(storage.delete_started.wait(), timeout=1)
+        deleting.cancel()
+        await asyncio.sleep(0)
+
+        assert prefix in mgr._deleting_output_prefixes
+        with pytest.raises(OutputDirectoryDeletingError):
+            mgr.create_task(
+                image_dir="/images",
+                output_dir=str(out),
+            )
+
+        storage.release_delete.set()
+        with pytest.raises(asyncio.CancelledError):
+            await deleting
+
+        assert prefix not in mgr._deleting_output_prefixes
+        assert not out.exists()
+        # DB/内存提交尚未发生，取消后记录保留，下一次删除可幂等收敛。
+        assert mgr.get_task(task.task_id) is task
+
 
 class TestDeleteTaskBoundary:
     """delete_task rmtree 前的边界二次校验（#34 TOCTOU 防御）。"""
@@ -482,7 +977,8 @@ class TestDeleteTaskBoundary:
         sentinel = outside / "keep.txt"
         sentinel.write_text("勿删", encoding="utf-8")
 
-        mgr = _make_manager()
+        storage = _make_storage(root)
+        mgr = _make_manager(storage=storage)
         task = _make_completed_task("oob", outside, [])
         mgr._tasks[task.task_id] = task
 
@@ -507,7 +1003,11 @@ class TestDeleteTaskBoundary:
         out_dir.mkdir()
         (out_dir / "document.md").write_text("x", encoding="utf-8")
 
-        mgr = _make_manager()
+        storage = LocalFileSystemStorage({
+            StorageArea.OUTPUTS: root,
+            StorageArea.UPLOADS: root / "uploads",
+        })
+        mgr = _make_manager(storage=storage)
         task = _make_completed_task("inb", out_dir, [])
         mgr._tasks[task.task_id] = task
 
@@ -554,6 +1054,29 @@ class TestRetryTask:
         assert new.task_id != failed.task_id
         assert new.status is TaskStatus.PENDING
         assert new.image_dir == failed.image_dir
+
+    @pytest.mark.asyncio
+    async def test_missing_legacy_output_is_not_recreated_for_mode_probe(
+        self, tmp_path: Path,
+    ) -> None:
+        """retry 的只读旧模式推断不得用 local_workspace 建回已删目录。"""
+        storage = _RecordingStorage(tmp_path)
+        mgr = _make_manager(storage=storage)
+        missing = tmp_path / "outputs" / "missing-old"
+        failed = Task(
+            task_id="missing-old",
+            status=TaskStatus.FAILED,
+            image_dir="/orig/imgs",
+            output_dir=str(missing),
+            error="oops",
+        )
+        mgr._tasks[failed.task_id] = failed
+
+        new = await mgr.retry_task(failed.task_id)
+
+        assert isinstance(new, Task)
+        assert new.output_dir != failed.output_dir
+        assert not missing.exists()
 
     @pytest.mark.asyncio
     async def test_retry_preserves_code_config(self) -> None:
@@ -655,6 +1178,7 @@ class TestRetryTask:
         mgr = _make_manager()
         out = tmp_path / "out"
         (out / ".rectified").mkdir(parents=True)
+        (out / ".rectified" / "page_after.png").write_bytes(b"rectified")
         failed = Task(
             task_id="legacy-ppt",
             status=TaskStatus.FAILED,
@@ -799,6 +1323,61 @@ class TestResumeTask:
         assert new.ppt == failed.ppt
         assert new.ppt is not None
         assert new.ppt.rectify is False
+
+    @pytest.mark.asyncio
+    async def test_resume_clears_cache_inside_workspace_and_absorbs(
+        self, tmp_path: Path,
+    ) -> None:
+        storage = _RecordingStorage(tmp_path)
+        mgr = _make_manager(storage=storage)
+        out = tmp_path / "outputs" / "out"
+        cache = out / ".exports"
+        cache.mkdir(parents=True)
+        (cache / "cached.pdf").write_bytes(b"stale")
+        failed = Task(
+            task_id="resume-storage",
+            status=TaskStatus.FAILED,
+            image_dir="/orig/imgs",
+            output_dir=str(out),
+        )
+        mgr._tasks[failed.task_id] = failed
+
+        new = await mgr.resume_task(failed.task_id)
+
+        assert isinstance(new, Task)
+        assert not cache.exists()
+        assert storage.absorbed == [
+            (out.resolve(), "outputs/out"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_resume_rejects_deleting_dir_before_touching_cache(
+        self, tmp_path: Path,
+    ) -> None:
+        storage = _RecordingStorage(tmp_path)
+        mgr = _make_manager(storage=storage)
+        out = tmp_path / "outputs" / "out"
+        cache = out / ".exports"
+        cache.mkdir(parents=True)
+        cached = cache / "cached.pdf"
+        cached.write_bytes(b"keep")
+        failed = Task(
+            task_id="resume-during-delete",
+            status=TaskStatus.FAILED,
+            image_dir="/orig/imgs",
+            output_dir=str(out),
+        )
+        mgr._tasks[failed.task_id] = failed
+        mgr._deleting_output_prefixes.add(
+            storage.key_for_path(StorageArea.OUTPUTS, out),
+        )
+
+        result = await mgr.resume_task(failed.task_id)
+
+        assert isinstance(result, str)
+        assert "删除" in result
+        assert cached.read_bytes() == b"keep"
+        assert storage.absorbed == []
 
 
 class TestListTasksInMemory:
@@ -1114,6 +1693,70 @@ class TestShutdown:
         assert mgr._background_tasks == set()  # noqa: SLF001
 
 
+class TestLoadPersistedStorage:
+    """DB 水合的 markdown 内容必须通过 Storage 读取。"""
+
+    @pytest.mark.asyncio
+    async def test_prefers_anchored_object_via_storage(
+        self, tmp_path: Path,
+    ) -> None:
+        storage = _RecordingStorage(tmp_path)
+        task_dir = tmp_path / "outputs" / "task"
+        task_dir.mkdir(parents=True)
+        document = task_dir / "document.md"
+        document.write_text("# 下载版", encoding="utf-8")
+        sidecar = task_dir / ANCHORED_DOCUMENT_FILENAME
+        sidecar.write_text(
+            "<!-- page: p1.jpg -->\n# 预览版", encoding="utf-8",
+        )
+
+        item = TaskListItem(
+            task_id="hydrate-storage",
+            status="completed",
+            image_dir="/images",
+            output_dir=str(task_dir),
+            error=None,
+            created_at="2026-07-31T00:00:00",
+            result_count=1,
+        )
+        db = AsyncMock(spec=TaskDatabase)
+        db.list_tasks = AsyncMock(return_value=TaskListResult(
+            tasks=[item], total=1, page=1, page_size=200,
+        ))
+        db.get_task = AsyncMock(return_value=TaskRow(
+            task_id=item.task_id,
+            status=item.status,
+            image_dir=item.image_dir,
+            output_dir=item.output_dir,
+            llm=None,
+            ocr=None,
+            pii=None,
+            code=None,
+            error=None,
+            created_at=item.created_at,
+            updated_at=item.created_at,
+        ))
+        db.get_results = AsyncMock(return_value=[
+            ResultRow(
+                task_id=item.task_id,
+                output_path=str(document),
+                doc_title="文档",
+                doc_dir="",
+                error="",
+            ),
+        ])
+        mgr = _make_manager(db=db, storage=storage)
+
+        assert await mgr.load_persisted_tasks() == 1
+
+        task = mgr.get_task(item.task_id)
+        assert task is not None
+        assert "<!-- page: p1.jpg -->" in task.results[0].markdown
+        assert storage.get_keys == [
+            f"outputs/task/{ANCHORED_DOCUMENT_FILENAME}",
+        ]
+
+
 class TestLoadPersistedResilience:
     """#14：单条损坏行不应中断整个历史任务装回。"""
 
@@ -1157,7 +1800,8 @@ class TestLoadPersistedResilience:
 class TestHydrationMarkdown:
     """水合 markdown 读取：优先带 marker 的 sidecar，回退 document.md。"""
 
-    def test_prefers_anchored_sidecar(self, tmp_path: Path) -> None:
+    @pytest.mark.asyncio
+    async def test_prefers_anchored_sidecar(self, tmp_path: Path) -> None:
         """有 sidecar 时读它——保住文档/PPT 左右同步滚动的 page 锚点。"""
         doc = tmp_path / "document.md"
         doc.write_text("# 剥除版\n正文\n", encoding="utf-8")
@@ -1165,27 +1809,63 @@ class TestHydrationMarkdown:
         sidecar.write_text(
             "<!-- page: p1.jpg -->\n# 带锚点\n正文\n", encoding="utf-8",
         )
-        out = _read_hydration_markdown(doc)
+        storage = _make_manager().storage
+        prefix = storage.key_for_path(StorageArea.OUTPUTS, tmp_path)
+        out = await _read_hydration_markdown(
+            storage, doc, prefix,
+        )
         assert "<!-- page: p1.jpg -->" in out
 
-    def test_falls_back_to_document_when_no_sidecar(
+    @pytest.mark.asyncio
+    async def test_falls_back_to_document_when_no_sidecar(
         self, tmp_path: Path
     ) -> None:
         """无 sidecar（老任务）时回退 document.md，不报错。"""
         doc = tmp_path / "document.md"
         doc.write_text("# 只有剥除版\n", encoding="utf-8")
-        out = _read_hydration_markdown(doc)
+        storage = _make_manager().storage
+        prefix = storage.key_for_path(StorageArea.OUTPUTS, tmp_path)
+        out = await _read_hydration_markdown(
+            storage, doc, prefix,
+        )
         assert "# 只有剥除版" in out
 
-    def test_falls_back_when_sidecar_empty(self, tmp_path: Path) -> None:
+    @pytest.mark.asyncio
+    async def test_falls_back_when_sidecar_empty(self, tmp_path: Path) -> None:
         """sidecar 存在但为空时回退 document.md（避免水合出空文档）。"""
         doc = tmp_path / "document.md"
         doc.write_text("# 正文\n", encoding="utf-8")
         (tmp_path / ANCHORED_DOCUMENT_FILENAME).write_text(
             "", encoding="utf-8",
         )
-        out = _read_hydration_markdown(doc)
+        storage = _make_manager().storage
+        prefix = storage.key_for_path(StorageArea.OUTPUTS, tmp_path)
+        out = await _read_hydration_markdown(
+            storage, doc, prefix,
+        )
         assert "# 正文" in out
+
+    @pytest.mark.asyncio
+    async def test_rejects_markdown_from_sibling_task_prefix(
+        self, tmp_path: Path,
+    ) -> None:
+        """篡改结果行指向同受管根的兄弟任务时，不得水合泄出其正文。"""
+        storage = _make_storage(tmp_path)
+        own = tmp_path / "outputs" / "own"
+        sibling = tmp_path / "outputs" / "sibling"
+        own.mkdir(parents=True)
+        sibling.mkdir()
+        stolen = sibling / "document.md"
+        stolen.write_text("# secret", encoding="utf-8")
+        own_prefix = storage.key_for_path(StorageArea.OUTPUTS, own)
+
+        out = await _read_hydration_markdown(
+            storage,
+            stolen,
+            own_prefix,
+        )
+
+        assert out == ""
 
 
 async def test_get_task_async_refills_api_key_from_env(
@@ -1367,3 +2047,34 @@ class TestResumeDoubleClick:
         assert len(created) == 1
         assert len(rejected) == 1
         assert "继续" in rejected[0]
+
+    @pytest.mark.asyncio
+    async def test_delete_rejected_while_resume_owns_workspace(
+        self, tmp_path: Path,
+    ) -> None:
+        """resume 清缓存/absorb 期间删除同目录任务必须被 reservation 拒绝。"""
+        storage = _BlockingAbsorbStorage(tmp_path)
+        mgr = _make_manager(storage=storage)
+        out = tmp_path / "outputs" / "shared-out"
+        out.mkdir(parents=True)
+        failed = Task(
+            task_id="A",
+            status=TaskStatus.FAILED,
+            image_dir=str(tmp_path / "imgs"),
+            output_dir=str(out),
+            error="x",
+        )
+        mgr._tasks[failed.task_id] = failed
+
+        resume_bg = asyncio.create_task(mgr.resume_task(failed.task_id))
+        await asyncio.wait_for(storage.absorb_started.wait(), timeout=1)
+
+        delete_result = await mgr.delete_task(failed.task_id)
+
+        assert delete_result is not None
+        assert "继续" in delete_result
+        assert mgr.get_task(failed.task_id) is failed
+
+        storage.release_absorb.set()
+        resumed = await asyncio.wait_for(resume_bg, timeout=1)
+        assert isinstance(resumed, Task)

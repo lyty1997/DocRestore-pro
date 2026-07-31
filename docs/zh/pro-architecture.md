@@ -128,8 +128,9 @@ RTX 20、AMD/Intel、CPU basic、DeepSeek-OCR-2 与远程 Linux 分别按专项�
 ### 5.3 当前实现状态
 
 - 已完成：Linux Core/OCR、JSON Lines Worker 协议、POSIX `ProcessSupervisor`、Storage Protocol 与
-  LocalFS 实现、现有 Linux hardware profile。
-- 未完成：Windows 外壳、托管 `.wsl` 发行版、生产启动入口、Storage 调用点收口、固定 WSL 数据根、
+  LocalFS 实现、Storage 生产调用点 #10（应用级单实例、TaskManager 输出工作区、API/upload
+  受管边界）、现有 Linux hardware profile。
+- 未完成：Windows 外壳、托管 `.wsl` 发行版、生产启动入口、固定 WSL 数据根、
   GPU/性能认证、更新回滚、备份卸载、Windows CI 和 `C0` 发行。
 
 ### 5.4 验收
@@ -246,9 +247,13 @@ PW --> GPUSVC : HTTP OCR 调用
 ### 7.2 关键改造（对应评审 S-1…S-6）
 
 **Storage 抽象（S-4，P0 先行）**——改造面最广，最先做：
-- 接口：`put/get/open_stream/list/delete/presign_upload/presign_download`，key 形如 `{tenant}/{task}/{kind}/{name}`。
-- 本地实现 = 现行为封装（路径不变，回归验收）；S3 实现 P3 交付。
-- DB 从存"本地绝对路径"改为存 storage key；`FileResponse` 直读盘的端点（assets/download/source-images）改为经 Storage 流式读或 302 预签名 URL。
+- 冻结接口与 key 语义以 [Storage 专项设计](backend/storage.md) §4–§5 为准；P0 只有
+  `outputs/uploads` 两个现实受管区，不提前引入 tenant key。
+- 本地实现 = 现行为封装（路径不变，回归验收）；#10 每个 app 注入同一 LocalFS 实例，TaskManager 用
+  `local_workspace + absorb` 包住 Pipeline 输出，API/upload 在边界走对象操作或短工作区。
+- P0 SQLite 仍存本地绝对路径，依赖 `key_for_path/path_for_key` 过渡桥；DB 改存 key 与 S3 实现均在
+  #16。届时 assets/download 再评估流式读或 302 预签名 URL；`source-images` 属外部 `image_dir`，
+  #10 保持直读，输入纳管留 #17。
 - `path_guard.py` 的"受信工作根"语义收进本地实现内部——对象存储天然无路径穿越问题。
 
 **队列化（S-1/S-2，P3）**：
@@ -306,7 +311,7 @@ P3 --> P4
 
 | 阶段 | 内容 | 关键验收 | 量级 |
 |---|---|---|---|
-| P0 | Storage + ProcessSupervisor 接口化，行为不变 | ProcessSupervisor 已完成；Storage 接口/LocalFS 已完成，生产调用点 #10 待收口 | 中 |
+| P0 | Storage + ProcessSupervisor 接口化，行为不变 | ProcessSupervisor、Storage 接口/LocalFS 与生产调用点 #10 已完成 | 中 |
 | P1 | Windows：WSL GPU/性能 spike + 生产运行时 + 托管 `.wsl` + Windows 外壳 + 更新/回滚/卸载 + 认证 | [Windows/WSL2 专项设计](windows-wsl2-product-architecture.md) §11–§14 | 大 |
 | P2 | 移动：TLS + 配对 QR + RN App MVP | §6.5 | 大（App 从零） |
 | P2.5 | 开放 API：webhook + /convert + schema_version + 多 token | 外部系统集成 e2e demo（mock 知识库收 webhook） | 小 |

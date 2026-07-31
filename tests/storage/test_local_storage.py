@@ -250,6 +250,26 @@ async def test_list_keys_skips_escaping_symlink_with_warning(
     assert any("越界" in record.message for record in caplog.records)
 
 
+async def test_list_keys_skips_same_root_sibling_symlink_with_warning(
+    storage: LocalFileSystemStorage,
+    roots: dict[StorageArea, Path],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """同受管根的最终级软链也不能把兄弟 prefix 的对象混入列举结果。"""
+    await storage.put("outputs/t1/document.md", b"own")
+    await storage.put("outputs/sibling/secret.md", b"secret")
+    sibling = roots[StorageArea.OUTPUTS] / "sibling" / "secret.md"
+    (roots[StorageArea.OUTPUTS] / "t1" / "leak.md").symlink_to(sibling)
+
+    with caplog.at_level(logging.WARNING):
+        keys = await storage.list_keys("outputs/t1")
+
+    assert keys == ["outputs/t1/document.md"]
+    assert any(
+        "规范 prefix 外" in record.message for record in caplog.records
+    )
+
+
 async def test_delete_prefix_removes_tree_and_counts_objects(
     storage: LocalFileSystemStorage, roots: dict[StorageArea, Path],
 ) -> None:

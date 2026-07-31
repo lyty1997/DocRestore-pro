@@ -43,6 +43,7 @@ from docrestore.api.errors import (
     api_business_error_handler,
 )
 from docrestore.api.routes import router, set_task_manager
+from docrestore.api.upload import UploadRuntime
 from docrestore.ocr.gpu_detect import GPUInfo
 from docrestore.pipeline.config import OCRConfig, PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
@@ -108,6 +109,7 @@ async def _make_app(engine_manager: MagicMock | None) -> tuple[FastAPI, Pipeline
         api_business_error_handler,  # type: ignore[arg-type]
     )
     app.include_router(router, prefix=API_PREFIX)
+    app.state.upload_runtime = UploadRuntime(manager.storage)
     if engine_manager is not None:
         app.state.engine_manager = engine_manager
     return app, pipeline

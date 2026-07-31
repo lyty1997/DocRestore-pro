@@ -1682,3 +1682,46 @@ payload 的 raw SHA-256。仓库契约无条件校验资产存在、非 symlink�
 **边界**：当前替换文件不再携带旧公开 light Logo 的 Google C2PA/SynthID 元数据，但元数据消失不证明
 作者身份或独占商标权。该放行只解决源码树许可门禁；正式品牌发布前仍须留存设计源文件、创作/委托记录、
 工具条款、第三方素材清单和必要转让。
+
+## Storage 收口中的路径别名、取消删除与“空结果”假成功（#10，已修复 2026-07-31）
+
+**现象**：
+
+- 旧 #20 以词法 `normpath(output_dir)` 协调共享、resume 与删除；同一物理目录可借目录软链形成不同
+  字符串，绕过 marker 后误删或并发覆写。`list_keys(taskA)` 也可能把指向同一受管根内 taskB 的叶子
+  软链解析成兄弟 key，泄漏到质量报告或下载扫描。
+- `rmtree` 经 `asyncio.to_thread` 启动后，取消外层 coroutine 并不会停止线程。若此时提前清 marker，
+  新任务或 shutdown 可复用同一 prefix，与仍在运行的物理删除并发。
+- upload、complete、单文件 delete 未统一拿会话锁，排队上传可在 complete 已返回后继续提交；
+  TTL/shutdown 又用原始目录字符串比对任务引用，`dir/.` 或目录软链别名会漏保护。
+- 上传请求在写完部分 chunk 后被取消时，半文件既没有会话元数据也没有后续清理入口；TTL 先取任务
+  引用 snapshot、`POST /tasks` 随后才登记任务时，还可能按旧 snapshot 删除刚被认领的上传目录。
+- lifespan shutdown 原先是一条连续 await 链；NER、TaskManager 或上传清理任一失败，会跳过后续
+  Pipeline / DB 释放，并可能遗留指向已关闭 app 的全局 manager。
+- 质量报告读取把 Storage `OSError` 与 JSON 损坏一起吞掉，最终 `200 total=0` 会把“磁盘读取失败”
+  伪装成“没有质量问题”；损坏 `output_dir` 的软链环还可能让路径解析异常漏成非预期 500。
+
+**修复与约束**：
+
+- 生命周期协调统一使用 `LocalFileSystemStorage.key_for_path()` 得到的 canonical prefix；任何对象还要
+  同时满足“词法 key 属于当前 prefix”和“解析后路径属于当前 prefix”。`list_keys(prefix)` 的返回值
+  不得出现兄弟 key，即使软链目标仍在同一受管根内。
+- TaskManager 是完整 Pipeline 输出工作区的 owner；正常、异常、取消路径均在终态提交前完成
+  `absorb`。删除事务固定为 Storage → DB → 内存；取消删除时 `shield` 并等待物理删除真正结束后再
+  清 marker。该事务取代 #20 的“先摘记录再 rmtree”旧策略。
+- upload / complete / 单文件 delete 共用 session lock，拿锁后重验会话身份与 `completed`；
+  TTL/shutdown 的引用集合先 canonicalize，清理取消同样等待实际 `delete_prefix` 收尾。上传取消、
+  异常或 absorb 失败会在释放锁前回滚当前半文件和本请求所有尚未登记的已完成文件；任务认领也持
+  同一锁完成登记，TTL 清理拿锁后再取一次引用，让清理与认领形成确定性先后关系。
+- shutdown 把每个资源释放动作隔离执行，前一步失败只记录，后续 manager、上传、Pipeline、DB 仍按
+  顺序尝试；全部完成后传播最早异常，并在 `finally` 中无条件清除全局 manager。
+- 数据损坏（JSON/UTF-8）可以记录并跳过；权限、磁盘、设备等 I/O 失败必须上抛，不得降级成空结果。
+  安全边界的 `Path.resolve()` 同时捕获 `OSError` / `RuntimeError`，再按端点原有 400/404 契约映射。
+- `image_dir` 仍不纳入 outputs Storage，但不能再笼统称为全链路只读：照片/源图 API 直读，PDF/PPTX
+  ingest 现有派生 PNG 写入是明确例外；输入全量纳管留后续 issue。
+
+**回归**：`tests/pipeline/test_task_manager.py` 覆盖三模式工作区、canonical 共享、取消收尾和删除事务；
+`tests/api/test_upload.py` 覆盖会话串行化、上传取消整批回滚、删除取消、等价引用和任务认领竞态；
+`tests/api/test_storage_routes.py` 覆盖跨任务软链、FileResponse、路径解析与 I/O 失败；
+`tests/api/test_storage_wiring.py` 覆盖 shutdown 前序失败仍释放后续资源；`tests/storage/test_local_storage.py`
+锁定 `list_keys` 不泄漏兄弟 prefix。
