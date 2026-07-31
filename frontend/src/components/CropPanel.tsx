@@ -145,12 +145,16 @@ export function CropPanel({
 
   // 全幅框是“显式保持整图” sentinel：该页不再交回自动裁剪/透视矫正。
   const keepFullImage = (it: CropDetectItem): void => {
-    updateBox(it.name, {
+    const fullBox: CropBox = {
       x0: 0,
       y0: 0,
       x1: it.width,
       y1: it.height,
-    });
+    };
+    updateBox(it.name, fullBox);
+    // 当前视口不会因 initialRegion prop 更新而自动重算；直接沿用命令式
+    // refit，避免框已切成全幅、画面仍停在旧局部缩放直到 resize/拖拽。
+    zoomRef.current?.refit(fullBox);
   };
 
   const visible = items.filter((it) => !excluded.includes(it.name));

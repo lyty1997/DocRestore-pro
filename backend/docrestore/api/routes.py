@@ -698,21 +698,70 @@ async def detect_crop_boxes(req: CropDetectRequest) -> CropDetectResponse:
     )
 
 
+def _safe_relative_file_path(name: str) -> Path | None:
+    """把文件名解析为安全相对路径；绝对路径和 ``..`` 路径段返回 None。"""
+    if not name:
+        return None
+    relative = Path(name)
+    if relative.anchor or ".." in relative.parts:
+        return None
+    return relative
+
+
+def _resolve_lexical_file(
+    root_dir: str | Path,
+    name: str,
+    allowed_suffixes: frozenset[str],
+) -> Path | None:
+    """解析根目录下可读取文件，仅允许最终文件自身为 symlink。
+
+    根目录先解析为真实路径，候选文件则保留词法路径完成边界检查：这样服务端
+    stage 目录中指向外部源文件的最终级 symlink 可以读取。普通子目录允许存在，
+    但从根目录到候选文件父目录之间的任何 symlink 都会被拒绝，避免借软链目录
+    逃逸。最终目标还必须是白名单后缀普通文件，防止用
+    ``alias.jpg -> secret.env`` 绕过白名单。校验通过后返回当时解析出的真实目标，
+    避免 FileResponse 打开前替换 stage 叶子软链而改变响应对象。
+    """
+    relative = _safe_relative_file_path(name)
+    if relative is None:
+        return None
+
+    try:
+        root = Path(root_dir).resolve(strict=True)
+        if not root.is_dir():
+            return None
+        candidate = root / relative
+        if not candidate.is_relative_to(root):
+            return None
+
+        current = root
+        for part in relative.parts[:-1]:
+            current /= part
+            resolved_current = current.resolve(strict=True)
+            if resolved_current != current or not resolved_current.is_dir():
+                return None
+
+        candidate_suffix = candidate.suffix.lower()
+        if candidate_suffix not in allowed_suffixes:
+            return None
+        resolved_candidate = candidate.resolve(strict=True)
+        if (
+            not resolved_candidate.is_file()
+            or resolved_candidate.suffix.lower() not in allowed_suffixes
+        ):
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved_candidate
+
+
 def _resolve_crop_image(image_dir: str, name: str) -> Path | None:
     """解析 image_dir + 相对名为安全路径；越界 / 非文件 / 非图片后缀返回 None。
 
     后缀白名单校验与姊妹端点 ``_crop_figure_sync`` 对齐（#50）：仅有路径穿越防护
     不够——攻击者可借本端点读 image_dir 内任意类型文件（误放的 .env/.key/源码）。
     """
-    root = Path(image_dir).resolve()
-    target = (root / name).resolve()
-    if (
-        root not in target.parents
-        or not target.is_file()
-        or target.suffix.lower() not in _IMAGE_EXTS
-    ):
-        return None
-    return target
+    return _resolve_lexical_file(image_dir, name, _IMAGE_EXTS)
 
 
 @router.get("/crop/image")
@@ -1895,34 +1944,18 @@ async def get_source_image(task_id: str, filename: str) -> FileResponse:
         )
 
     # 路径安全校验
-    if not filename or ".." in filename or filename.startswith("/"):
+    if _safe_relative_file_path(filename) is None:
         raise ApiBusinessError(
             APIErrorCode.INVALID_FILENAME, 400, "非法文件名",
         )
 
-    def _resolve() -> Path | None:
-        """同步解析并校验源文件路径。
-
-        关键（issue #22）：不对拼接路径做 resolve()。服务端源任务的
-        image_dir 是 stage 目录，其中的源文件是 `_stage_files` 用 `symlink_to`
-        指向外部真实文件的软链；resolve 跟随软链后落到 image_dir 之外 →
-        包含校验 False → 整个源文件预览 404。改为对【未跟随 symlink】
-        的词法拼接路径做越界校验（filename 上方已禁止 `..` 与前导 `/`），
-        再用 `is_file()` 跟随软链确认目标存在。stage 内软链均由本服务创建、
-        指向用户显式选定的输入文件，放行其目标是安全的。
-        """
-        img_dir = Path(task.image_dir).resolve()
-        candidate = img_dir / filename
-        # 词法包含校验：pathlib `is_relative_to` 不访问 FS、不跟随 symlink
-        if not candidate.is_relative_to(img_dir):
-            return None
-        if not candidate.is_file():  # 跟随 symlink 判断目标是否存在
-            return None
-        if candidate.suffix.lower() not in _SOURCE_FILE_EXTS:
-            return None
-        return candidate
-
-    target = await asyncio.to_thread(_resolve)
+    # 仅最终文件可为 symlink；普通嵌套目录允许，中间级 symlink 一律拒绝。
+    target = await asyncio.to_thread(
+        _resolve_lexical_file,
+        task.image_dir,
+        filename,
+        _SOURCE_FILE_EXTS,
+    )
 
     if target is None:
         raise ApiBusinessError(

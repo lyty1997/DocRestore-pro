@@ -322,6 +322,26 @@ class TestStageServerSource:
         assert linked_a.resolve() == src1.resolve()  # noqa: ASYNC240
         assert linked_b.resolve() == src2.resolve()  # noqa: ASYNC240
 
+    def test_staged_image_is_readable_via_crop_resolver(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """标准 stage 流程创建的最终级外部软链可供裁剪预览解析。"""
+        from docrestore.api import routes
+
+        source = tmp_path / "source.jpg"
+        source.write_bytes(b"STAGED_IMAGE")
+        staged = routes._stage_files([str(source)])
+
+        preview = routes._resolve_crop_image(
+            staged.image_dir,
+            source.name,
+        )
+
+        assert preview is not None
+        assert preview == source.resolve()
+        assert preview.read_bytes() == b"STAGED_IMAGE"
+
     @pytest.mark.asyncio
     async def test_stage_empty_paths_rejected(
         self,
@@ -472,6 +492,101 @@ class TestResolveCropImage:
         img.write_bytes(b"x")
         assert _resolve_crop_image(str(tmp_path), "p.jpg") == img.resolve()
 
+    def test_nested_image_returned(self, tmp_path: Path) -> None:
+        """普通嵌套目录不是软链时，子目录图片正常返回。"""
+        from docrestore.api.routes import _resolve_crop_image
+
+        img = tmp_path / "upload" / "nested" / "p.jpg"
+        img.parent.mkdir(parents=True)
+        img.write_bytes(b"x")
+        assert (
+            _resolve_crop_image(str(tmp_path), "upload/nested/p.jpg")
+            == img.resolve()
+        )
+
+    def test_final_symlink_to_external_image_returned(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """stage 最终级软链可指向根目录外，并锁定当时的真实目标。"""
+        from docrestore.api.routes import _resolve_crop_image
+
+        external = tmp_path / "external.jpg"
+        external.write_bytes(b"x")
+        stage = tmp_path / "stage"
+        stage.mkdir()
+        link = stage / "staged.jpg"
+        link.symlink_to(external)
+
+        resolved = _resolve_crop_image(str(stage), "staged.jpg")
+
+        assert resolved == external.resolve()
+        assert resolved != link
+
+    def test_intermediate_symlink_directories_rejected(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """中间级目录软链无论指向根内还是根外都必须拒绝。"""
+        from docrestore.api.routes import _resolve_crop_image
+
+        external = tmp_path / "external"
+        external.mkdir()
+        (external / "p.jpg").write_bytes(b"x")
+        stage = tmp_path / "stage"
+        stage.mkdir()
+        (stage / "linked").symlink_to(external, target_is_directory=True)
+        internal = stage / "internal"
+        internal.mkdir()
+        (internal / "p.jpg").write_bytes(b"x")
+        (stage / "internal_link").symlink_to(
+            internal,
+            target_is_directory=True,
+        )
+
+        assert _resolve_crop_image(str(stage), "linked/p.jpg") is None
+        assert _resolve_crop_image(str(stage), "internal_link/p.jpg") is None
+
+    def test_final_symlink_cannot_alias_non_image(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """图片后缀软链不能指向非图片文件并绕过后缀白名单。"""
+        from docrestore.api.routes import _resolve_crop_image
+
+        secret = tmp_path / "secret.env"
+        secret.write_text("not an image", encoding="utf-8")
+        stage = tmp_path / "stage"
+        stage.mkdir()
+        (stage / "alias.jpg").symlink_to(secret)
+
+        assert _resolve_crop_image(str(stage), "alias.jpg") is None
+
+    def test_broken_final_symlink_rejected(self, tmp_path: Path) -> None:
+        """最终级软链目标不存在时必须拒绝。"""
+        from docrestore.api.routes import _resolve_crop_image
+
+        stage = tmp_path / "stage"
+        stage.mkdir()
+        (stage / "broken.jpg").symlink_to(tmp_path / "missing.jpg")
+
+        assert _resolve_crop_image(str(stage), "broken.jpg") is None
+
+    def test_final_symlink_to_directory_rejected(self, tmp_path: Path) -> None:
+        """最终级软链即使目标名是图片后缀，也不能指向目录。"""
+        from docrestore.api.routes import _resolve_crop_image
+
+        target_dir = tmp_path / "target.jpg"
+        target_dir.mkdir()
+        stage = tmp_path / "stage"
+        stage.mkdir()
+        (stage / "alias.jpg").symlink_to(
+            target_dir,
+            target_is_directory=True,
+        )
+
+        assert _resolve_crop_image(str(stage), "alias.jpg") is None
+
     def test_case_insensitive_suffix(self, tmp_path: Path) -> None:
         """大写后缀 .JPG 同样放行（大小写不敏感）。"""
         from docrestore.api.routes import _resolve_crop_image
@@ -496,3 +611,13 @@ class TestResolveCropImage:
         sub = tmp_path / "imgs"
         sub.mkdir()
         assert _resolve_crop_image(str(sub), "../outside.jpg") is None
+
+    def test_absolute_path_rejected(self, tmp_path: Path) -> None:
+        """绝对图片路径不能绕过 image_dir 词法边界。"""
+        from docrestore.api.routes import _resolve_crop_image
+
+        outside = tmp_path / "outside.jpg"
+        outside.write_bytes(b"x")
+        root = tmp_path / "imgs"
+        root.mkdir()
+        assert _resolve_crop_image(str(root), str(outside)) is None

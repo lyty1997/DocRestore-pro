@@ -344,7 +344,7 @@ class GPUListResponse(BaseModel):
 | `DELETE` | `/uploads/{sid}/files/{fid}` | 删除会话内单个文件 |
 | `POST` | `/uploads/{sid}/complete` | 完成会话，返回可用于 `image_dir` 的临时目录 |
 | `POST` | `/crop/detect` | 列出输入图、尺寸并可选检测正文建议框；`suggest=false` 时只做手动裁剪所需的轻量列图，不运行文档正文检测 |
-| `GET` | `/crop/image` | 获取裁剪预览图 |
+| `GET` | `/crop/image` | 获取裁剪预览图；按未跟随软链的词法路径校验 `image_dir` 边界，拒绝绝对路径、`..` 和中间级链接，仅允许最终文件为软链；链接名与真实目标均须为图片后缀，目标须为普通文件 |
 | `GET` | `/ocr/status` | OCR 引擎就绪状态 |
 | `POST` | `/ocr/warmup` | 预热 OCR 引擎（首图前加载模型） |
 | `GET` | `/gpus` | 列出可用 GPU |
@@ -521,7 +521,17 @@ doc-2/images/...
 #### GET /api/v1/tasks/{task_id}/source-images[/{filename:path}] — 源图片访问
 
 - `/source-images`：返回 `SourceImagesResponse { task_id, images: list[str] }`，`images` 为相对 `image_dir` 的 POSIX 路径，按名称排序（`rglob` 扫描在线程池中执行）
-- `/source-images/{filename:path}`：返回单张图片；拒绝绝对路径与 `..`，解析后 `is_relative_to(image_dir)` 校验，后缀必须在 `_IMAGE_EXTS`（`.jpg/.jpeg/.png/.bmp/.tiff/.tif`）内
+- `/source-images/{filename:path}`：返回单个源文件；拒绝绝对路径与 `..`，允许普通嵌套目录；只解析
+  `image_dir`，候选文件保留词法路径并校验仍在根内。根到最终文件之间的每级父目录都必须
+  `resolve(strict=True)` 后与原词法路径相同且为目录，因此中间级 symlink、Windows junction /
+  reparse 路径一律拒绝。最终文件自身可为 symlink，以兼容 `/sources/server` 的 stage 结构；链接名和
+  最终真实目标的后缀都必须在 `_SOURCE_FILE_EXTS`（图片、PDF、PPTX）内，且目标必须是普通文件；
+  校验通过后返回当时解析出的真实目标，避免响应前替换 stage 叶子软链而改变读取对象。
+
+`/crop/image` 与任务源文件端点共用上述结构校验。当前产品按本机单用户、自部署的受信输入目录模型运行，
+不会为 stage 软链另建服务端注册表或认证 manifest；因此“允许最终级软链”是结构约束，不证明该软链的
+创建者。若未来把端点开放到多租户或不受信网络，必须先改为服务端 stage handle / manifest 定位根目录，
+不能继续接受任意 `image_dir`。
 
 #### POST /api/v1/tasks/{task_id}/cancel | /retry & DELETE /api/v1/tasks/{task_id}
 

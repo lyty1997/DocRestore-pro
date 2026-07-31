@@ -310,6 +310,13 @@ issue 正文举的 `assets` / `download` 两行确实在此表内（行号都已
 无法统一映射成 key，纳管即行为变化。**issue #10 原文把 source-images 列进收口清单是错的**，
 以本节为准。
 
+`/crop/image` 对相对名采用未跟随软链的词法边界检查：绝对路径、`..`、非图片后缀以及从根到父目录
+之间的任意 symlink 均拒绝；最终文件自身可为 symlink，以兼容 `_stage_files` 创建的 stage 输入。
+不得先解析最终文件再做包含判断，否则合法 stage 软链会因目标位于原目录而被误判为越界。
+该叶子软链例外建立在当前“鉴权后的单用户自部署 + `image_dir` 来自本服务输入流程”信任前提上；
+现有原始路径参数无法证明软链创建者。若升级为多租户服务，必须改用不透明 stage handle 与服务端清单，
+不能继续把客户端传入的任意本机目录视为租户隔离边界。
+
 ### 8.4 保留 `FileResponse`（2026-07-26 用户决策）
 
 不把 `FileResponse` 换成 `StreamingResponse(open_read_stream(...))`：切换会丢掉 `ETag` /

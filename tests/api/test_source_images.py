@@ -293,3 +293,36 @@ class TestGetSourceImage:
         )
         assert resp.status_code == 200
         assert resp.content == b"EXTERNAL_IMG"
+
+    @pytest.mark.asyncio
+    async def test_rejects_intermediate_symlink_directory(
+        self,
+        api_client: AsyncClient,
+        tmp_path: Path,
+    ) -> None:
+        """普通子目录可访问，但中间级软链目录不得逃逸 image_dir。"""
+        assert routes._task_manager is not None
+        external = tmp_path / "external"
+        external.mkdir()
+        (external / "secret.jpg").write_bytes(b"SECRET")
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+        (stage_dir / "linked").symlink_to(
+            external,
+            target_is_directory=True,
+        )
+        task = Task(
+            task_id="t-intermediate-symlink",
+            status=TaskStatus.COMPLETED,
+            image_dir=str(stage_dir),
+            output_dir=str(tmp_path / "out"),
+        )
+        routes._task_manager._tasks[task.task_id] = task
+
+        resp = await api_client.get(
+            "/api/v1/tasks/t-intermediate-symlink/"
+            "source-images/linked/secret.jpg",
+        )
+
+        assert resp.status_code == 404
+        assert "源文件不存在" in resp.json()["detail"]
