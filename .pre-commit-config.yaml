@@ -10,11 +10,11 @@ repos:
     hooks:
       - id: mypy-strict
         name: mypy --strict
-        entry: mypy --strict
+        entry: mypy --strict backend tests scripts
         language: system
         files: ^(backend|tests|scripts)/.*\.py$
         types: [python]
-        pass_filenames: true
+        pass_filenames: false
 
       - id: ruff-check
         name: ruff check
@@ -32,6 +32,7 @@ repos:
         entry: typos
         language: system
         files: ^(backend|tests|scripts|frontend|docs|codex-rules|legal|LICENSES)/.*|^(\.codex/hooks/README\.md|AGENTS\.md|CLAUDE\.md|COPYRIGHT\.md|LICENSE|OPEN_SOURCE_PROVENANCE\.md|README\.md|README\.en\.md|THIRD_PARTY_NOTICES\.md|TRADEMARKS\.md|pyproject\.toml)$
+        types: [text]
         pass_filenames: true
 
       - id: frontend-tsc

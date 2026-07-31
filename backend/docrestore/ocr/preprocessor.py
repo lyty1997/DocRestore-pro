@@ -171,9 +171,11 @@ class ImagePreprocessor:
 
         # 加载 tokenizer（复用模型自带的）
         # 本地路径时 revision 无效，从 HuggingFace 下载时固定版本
+        # transformers 当前没有给 AutoTokenizer 工厂提供完整类型签名；
+        # 返回值立即收窄到公开基类，忽略范围只覆盖这一处第三方调用。
         tokenizer = cast(
             PreTrainedTokenizerBase,
-            AutoTokenizer.from_pretrained(
+            AutoTokenizer.from_pretrained(  # type: ignore[no-untyped-call]
                 model_path,
                 trust_remote_code=True,
                 revision=revision,
@@ -331,7 +333,7 @@ class ImagePreprocessor:
         # 与原始代码行为一致
 
         # 构造 tensor
-        input_ids = torch.LongTensor(tokenized_str)
+        input_ids: torch.Tensor = torch.LongTensor(tokenized_str)
         seq_mask = torch.tensor(
             images_seq_mask, dtype=torch.bool
         )
