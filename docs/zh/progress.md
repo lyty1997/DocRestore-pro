@@ -4522,3 +4522,70 @@ GPU/外部工具、Logo/图标和测试素材，区分“可以闭源商用”�
 - 串行 `pre-commit run --all-files` 全部通过：mypy、Ruff、typos、前端 typecheck/lint/Vitest、
   密钥扫描、文档链接与商业许可边界均为绿色。
 - 未提交、push、创建 tag/Release 或对外分发资产。
+
+## 2026-07-31 · W0 本机 Linux VM PaddleOCR-VL 初始基线
+
+**主题**：在开始 Windows/WSL2 实机对照前，先固定当前本机 PaddleOCR-VL 的可复现性能分母。当前
+Linux 运行在 QEMU/KVM 虚拟机并使用 GPU 直通，因此本轮只记为 Linux VM 初始基线，不冒充裸机
+Linux 或已经完成 W0 认证。
+
+**环境与口径**：
+
+- 代码为 `9b4ba2b26bb5fc3d0f2e8896cc4a618be544e35a`；Ubuntu 24.04.3、Linux 6.14，
+  48 vCPU AMD EPYC 7K62、251 GiB RAM。
+- GPU 为 RTX 4070 SUPER 12 GB（12282 MiB）、驱动 580.95.05、compute capability 8.9；
+  benchmark 手工指定当前 `gpu_balanced` 对应的
+  `backend/docrestore/resources/ppocr_vl_backend_lowmem.yaml`，模型为 PaddleOCR-VL-1.6-0.9B。
+  脚本没有调用硬件 profile resolver，故有效配置中的 resolved profile 仍为空，不能把这次运行记录成
+  自动解析到 `gpu_balanced`。
+- 输入固定为 `test_images/screen_photos` 11 页和 `test_images/pdf_pages` 前 9 页，共 20 页、
+  13,479,711 bytes；按 `相对路径 + 文件 SHA-256 + 换行` 顺序拼接后的清单 SHA-256 为
+  `d1d1c7e655c6728f56803cb48b65e92eb88f0817395b4646ed48c0fce2b10a57`。
+- 为取得真实逐页延迟，使用 `--batch-size 1`。当前 `PaddleOCREngine.ocr_batch()` 本身仍逐页调用
+  `ocr()`，因此与产品 `gpu_balanced` 的 batch=2 在 Paddle 执行路径上等价；batch≥2 时现有
+  benchmark 只会把整轮时长均摊到每页，不能计算真实 P95。
+- 脱敏后的硬件、依赖、模型、有效参数、输入清单、40 个逐页样本、结果与原始证据哈希已固化到
+  [`benchmarks/w0/20260731-linux-vm-rtx4070-super-paddleocr-vl.yaml`](../../benchmarks/w0/20260731-linux-vm-rtx4070-super-paddleocr-vl.yaml)；
+  原始 OCR 目录继续只在本机 `output/` 保存。
+
+```bash
+conda run -n docrestore python scripts/bench_ocr.py \
+  --engine paddle-ocr \
+  --preset baseline \
+  --images-root test_images \
+  --subdirs screen_photos,pdf_pages \
+  --output output/bench/w0_linux_vm_paddle_gpu_balanced_p95_20260731_1124 \
+  --gpu-id 0 \
+  --warmup 1 \
+  --runs 2 \
+  --batch-size 1 \
+  --limit 20 \
+  --gpu-sample-interval-ms 500 \
+  --backend-config backend/docrestore/resources/ppocr_vl_backend_lowmem.yaml
+```
+
+**结果与验真**：
+
+- 冷初始化 58.702 秒，1 页 warmup 11.017 秒；两轮 20 页分别 75.458 / 70.699 秒，
+  平均 73.078 秒，热吞吐 0.2737 页/秒。
+- 40 个真实逐页样本按 inclusive 线性分位口径统计：mean 3.6539 秒、P50 2.8580 秒、
+  P95 6.7566 秒、min 1.3411 秒、max 10.4759 秒。屏拍 22 个样本的 P95 为 4.3156 秒；
+  PDF 页 18 个样本的 P95 为 10.3091 秒。
+- 500 ms GPU trace 共 435 个采样，覆盖初始化至关闭：峰值显存 8803 MiB、GPU 利用率
+  mean/P95/max 为 17.9% / 70% / 100%、峰值温度 76°C、峰值功耗 174.50 W。均值包含模型启动、
+  CPU 前后处理和空档，不能解释成纯推理利用率。
+- 两轮均为 20/20 非空 `result.mmd`、20/20 可解析且字段完整的 `coordinates.json`，共 554 个
+  `input` 坐标空间版面项。15/20 页两轮字节完全一致；另 5 页的字符序列相似度为
+  0.992864～0.999395，说明生成链存在小幅非确定性，不能把“文件存在”代替语义质量验收。
+- 正常关闭后未发现 `paddleocr` / `vllm` / worker / benchmark 孤儿进程，8119 端口不再监听，
+  GPU 回到 15 MiB 空闲基线。原始产物约 3.0 MiB，位于上述 Git ignore 目录；其中含 OCR 正文，
+  不提交、不上传，按敏感数据处理。
+
+**限制与下一步**：
+
+- 这是 QEMU GPU 直通 Linux VM 数据，不满足“同一物理机器原生 Linux 与 WSL2”的最终认证口径；
+  后续同机对照必须复用相同 commit、模型、backend YAML、输入清单和分位算法。
+- warmup 后的第 20 个计时页命中当前 `paddle_restart_interval=20` 的 client worker 重启策略；
+  本轮保留该真实产品成本。后续 W0 runner 应同时区分纯热推理与含生命周期策略的端到端指标。
+- 现有脚本尚未自动采集 CPU/主机内存/磁盘、分阶段时间、环境清单、导出正确性和 50 个连续任务稳定性；
+  本轮只完成一个初始性能分母，不代表 §11 的 W0 发布门禁已经通过。
