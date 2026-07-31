@@ -172,13 +172,14 @@ runtime，因此必须按平台分别生成 lock、SBOM 和 notice。
 | `test_images/screen_photos/` | 11 张公开基线测试照片 | 仍按开发测试数据处理，不进入运行包；用于宣传前逐张复核、去 EXIF |
 | OCR acceptance JSON | 主要是 hash/指标，但与书页样本关联 | 仅内部测试，不随商业包交付 |
 | `frontend/public/icons.svg` | 含 GitHub、Discord、X、Bluesky 品牌图形，当前未使用 | 从商业构建 allowlist 排除；第三方商标不因源码许可而获得使用权 |
-| `logo_light.png` | C2PA 元数据明确记录由 Google Generative AI 创建并应用 SynthID | 可继续内部占位，不作为权属清晰、可独占的正式商业 Logo |
-| `logo_dark.png`、`favicon.svg` | 已进入公开前身，来源记录不足 | 与 light 版本一起在品牌发布前替换，并保存设计源文件、委托/转让和素材清单 |
+| 公开基线 `logo_light.png` | C2PA 元数据明确记录由 Google Generative AI 创建并应用 SynthID | 作为公开历史与 provenance 保留；不把旧 payload 当作当前专有品牌资产 |
+| 当前 `logo_dark.png`、`logo_light.png` | 2026-07-31 由持权主体替换；当前 payload 未携带旧文件的 Google C2PA/SynthID 元数据，精确路径与 SHA-256 已纳入商业二进制门禁 | 可用于内部开发；对外品牌发布前仍须保存设计源文件、创作/委托记录、工具条款、素材清单和必要转让 |
+| `favicon.svg` | 已进入公开前身，来源记录不足 | 品牌发布前替换或补齐来源与权利记录 |
 | KaTeX webfonts | 会通过前端 CSS 进入真实 bundle | 作为 OFL-1.1 第三方字体交付，不标为 DocRestore 专有资产 |
 
 Apache-2.0 的公开代码许可不等于第三方商标许可；C2PA 只证明该文件的生成/编辑来源，不建立可独占的
-权利链。项目没有留存生成该 Logo 时的账号、具体服务条款和人工设计记录。产品仍在开发，当前 Logo
-可以继续用于本地界面，但在注册商标、宣传或正式销售前应换成来源可证明的新 Logo。
+权利链；反过来，当前文件不再携带 C2PA/SynthID 也不自动证明权属。产品仍在开发，当前替换 Logo
+可以继续用于本地界面，但在注册商标、宣传或正式销售前仍要补齐可审计的创作与权利证据。
 
 ## 8. 开发期规则与 `C0` 前任务
 

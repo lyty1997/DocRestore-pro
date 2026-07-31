@@ -157,6 +157,8 @@ legal/drafts/EULA.template.txt  # 非协议、禁止随产品分发的 EULA 草�
 4. 第三方文件原样保留其文件头；不能替换成 DocRestore 商业头。
 5. 根 LICENSE、README、包元数据和当前 Sidebar 已使用一致口径；未来“关于/许可证”页与安装器必须
    展示正式 EULA 和随包开源声明。
+6. PNG 等不能安全嵌入注释的商业二进制资产必须在 `OPEN_SOURCE_PROVENANCE.md` 记录精确路径与
+   SHA-256，并由门禁校验存在性、普通文件类型、格式签名和内容哈希；禁止按扩展名整体跳过。
 
 ### 6.1 商业化文件如何分工
 
@@ -239,8 +241,10 @@ Windows 安装包、托管 WSL rootfs 和 OCI 镜像都遵守同一规则。容�
   webfonts/部分 glyph 还需 OFL-1.1，须在 `C0` 前解决。
 - DeepSeek/Paddle 代码和模型身份尚未锁定；NVIDIA runtime 只能按 EULA 明确的 redistributable 范围
   交付，不能复制完整 CUDA/Conda 开发环境。
-- 书页/屏幕照片、OCR fixture、未使用的第三方社交图标和模型缓存排除发行；当前 Logo 带 Google
-  Generative AI/SynthID provenance，正式对外品牌发布前应更换为来源和转让链清晰的新设计。
+- 书页/屏幕照片、OCR fixture、未使用的第三方社交图标和模型缓存排除发行。公开基线旧
+  `logo_light.png` 带 Google Generative AI/C2PA/SynthID provenance；当前两张替换 Logo 已由精确
+  路径和 SHA-256 纳入商业二进制门禁，且当前文件未携带该元数据，但元数据消失不等于权属完成。
+  正式对外品牌发布前仍须留存设计源文件、创作/委托记录、工具条款、素材清单和必要转让。
 
 ### 8.3 许可迁移与门禁
 

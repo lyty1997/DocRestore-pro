@@ -93,9 +93,10 @@ issue is resolved:
   obtained, or the dependency is upgraded/replaced;
 - repository test images, book photographs, OCR fixtures derived from
   them, unused third-party social icons, and model/cache directories;
-- the current product logo for external branding, until its AI-generation
-  provenance and non-exclusive rights risk are resolved or it is
-  replaced;
+- the current replacement product logos for external branding, until
+  editable design sources, creation/commission records, applicable tool
+  terms, third-party material inventory, and any required assignment are
+  retained and approved;
 - an existing Conda environment, CUDA toolkit, `node_modules`, or any
   developer cache copied wholesale.
 

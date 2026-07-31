@@ -4430,3 +4430,95 @@ GPU/外部工具、Logo/图标和测试素材，区分“可以闭源商用”�
   仍被既有 OCR 类型错误阻塞，`typos --all-files` 仍会把未改 PNG Logo 当文本扫描。二者未用放宽门禁
   或修改无关业务代码掩盖。
 - 本轮只在本地 `dev` 分支创建提交，未 push、未创建 tag/Release，也未对外分发源码或发行物。
+
+## 2026-07-30 · 修复 pre-commit 全量门禁
+
+**主题**：清除许可证迁移后全量 pre-commit 暴露的 OCR 类型错误与 Logo 二进制误扫，同时统一本地
+提交门禁和 CI 质量脚本的 mypy 检查集合。
+
+**完成内容**：
+
+- 将 ngram logits、测试辅助函数和预处理输入的静态注解从 dtype 专用 Tensor 别名调整为
+  `torch.Tensor`，不改变运行时 dtype；对 transformers 未标注工厂使用带原因的最小范围忽略并立即
+  收窄返回类型。
+- DeepSeek 真机测试通过 `pytest.importorskip("torch")` 表达可选依赖，避免严格类型检查中的
+  模块与 `None` 重赋值。
+- pre-commit 的 mypy hook 改为单次检查 `backend tests scripts`，与 `check_quality.sh` 对齐；
+  typos hook 只接收 pre-commit 识别出的文本文件，PNG Logo 不再进入拼写检查。
+- 两个曾受并行 pre-commit 临时 stash 竞态影响的 Logo 已用 Git binary diff 精确恢复，并核对
+  SHA-256 与 `HEAD` 一致；后续 pre-commit 验证必须串行执行。
+
+**验证与遗留**：
+
+- 严格 mypy 全项目检查通过（309 个源文件）；受影响 Python 文件 Ruff 通过。
+- OCR 聚焦测试 `13 passed, 4 skipped`；跳过项均为缺少 GPU、模型或测试图片的既有真机条件。
+- 完整 `pre-commit run --all-files` 通过，覆盖严格 mypy、Ruff、typos、前端 typecheck/lint/Vitest、
+  敏感信息、文档链接和许可证边界；`git diff --check` 通过。
+- 本轮未改变 OCR 运行行为，没有提交、push、创建 tag/Release 或对外分发产物。
+
+## 2026-07-31 · 修复输入裁剪 review 的 stage 软链与视口同步问题
+
+**主题**：闭环两条 P2 review：服务器文件 stage 后 PPT 手动裁剪图片 404，以及“保持整图”后裁剪状态
+与缩放视口不一致。
+
+**完成内容**：
+
+- 抽取 crop/source 共用词法文件解析器：拒绝空名、绝对路径、`..` 和任意中间级软链目录；允许
+  `_stage_files` 创建的最终级图片软链，但链接名与真实目标都必须是白名单后缀普通文件，断链、
+  目录目标和伪装图片后缀均拒绝。普通嵌套上传目录保持可用；校验后锁定当时解析出的真实目标，
+  避免响应前替换 stage 叶子软链而改变读取对象。
+- `/crop/image` 不再因最终软链解析到 stage 根外而误报 404；任务源文件端点同步收紧中间软链边界。
+  设计文档明确：叶子软链例外依赖当前鉴权后的单用户自部署信任模型，多租户形态必须改用 stage handle
+  与服务端清单。
+- `CropPanel` 点击“保持整图”时复用同一个 `fullBox` 更新提交状态并立即调用
+  `zoomRef.current?.refit(fullBox)`；回归测试用真实 ref handle 形状锁定同步调用。
+- 同步更新后端 API / 存储边界、前端交互契约和已知问题台账。
+
+**验证与遗留**：
+
+- 当前工作区源码下的后端同步聚焦回归 `12 passed`；受影响 3 个 Python 文件 strict mypy 与 Ruff
+  通过。覆盖标准 `_stage_files` → crop resolver、普通嵌套目录、合法叶子软链、根内/根外中间软链、
+  绝对/`..`、非图片/伪装后缀、断链和目录目标。
+- 前端聚焦 Vitest `2 files / 6 tests`、全量 Vitest `42 files / 344 tests`、typecheck 通过；
+  ESLint 0 error，保留 `MarkdownWysiwygEditor.tsx` 既有 2 条 Fast Refresh warning。
+- typos、密钥扫描、Markdown 链接、`git diff --check` 通过。串行全量 pre-commit 中 mypy、Ruff、
+  typos、前端 typecheck/lint/Vitest、密钥与文档 hook 均通过；唯一失败是本轮开始前已存在的 Logo
+  工作区改动：`logo_light.png` 为 PNG，而许可边界脚本把相对公开基线的修改归为 text/mixed。
+- 已启动本地 Vite 并检查 `screenshots/current.png`；主表单渲染正常。本轮没有视觉布局变更，
+  “保持整图”状态同步由交互回归直接验证。截图同时暴露既有 `logo_dark.png` 被删除并改名为
+  `logo-dark.png`、而 `Sidebar.tsx` 仍引用旧名，暗色 Logo 显示破图；未在本 review 修复中改动该资产。
+- 本机 `docrestore` editable install 仍指向另一 checkout，测试已按既有台账用 `PYTHONPATH=backend`
+  锁定当前源码。当前环境走 `AsyncClient` 或直接触发 `asyncio.to_thread` / `FileResponse` 的 API 用例
+  仍会无输出挂起，因此新增 source-images HTTP 断言未在本机跑到终态，不冒充通过；同步 resolver
+  回归锁住本次核心路径。Windows junction 拒绝依赖逐级真实路径比较，本轮未在 Windows 实机验证。
+- 未提交、push、创建 tag/Release，未触碰用户数据或外部系统；临时 Vite 服务已停止。
+
+## 2026-07-31 · 精确放行替换后的商业二进制 Logo
+
+**主题**：修复许可门禁把公开基线路径上的替换 PNG 当成 mixed 文本读取的问题，同时避免扩展名级豁免。
+
+**完成内容**：
+
+- 新增 `commercial-binary` 许可分类，仅包含
+  `frontend/public/logo_dark.png` 与 `frontend/public/logo_light.png` 两个精确路径，分别绑定 raw
+  SHA-256 `763dc858…e4eee9`、`78515eb4…8d35c7`。
+- 当前两个下划线文件名均存在并与 `Sidebar.tsx` 引用一致；上一轮截图记录的暗色 Logo 临时改名状态
+  已由用户后续替换消除，不再是运行时遗留。
+- 仓库契约无条件校验两张资产存在、非 symlink、普通文件、PNG 签名和内容哈希；删除明确失败，路径
+  变化还必须在 `OPEN_SOURCE_PROVENANCE.md` 同时记录精确路径与 SHA-256。近似文件名、其他 PNG 和
+  新增二进制不获放行。
+- provenance、商业边界、第三方审计与通知同步区分：公开基线旧 light Logo 的 Google C2PA/SynthID
+  历史仍保留；当前替换 payload 未携带该元数据，但正式对外品牌发布仍需创作/委托、工具条款、素材与
+  转让证据，门禁通过不等于 `C0` 或商标权审批完成。
+- 已知问题台账记录“二进制资产不可嵌 SPDX”应采用精确路径、哈希与格式校验，不得塞入
+  `SPECIAL_PATHS` 或按 `.png` 整体跳过。
+
+**验证**：
+
+- 许可门禁纯逻辑测试 `9 passed`；覆盖精确 allowlist、近似路径不放行、正常 PNG、缺失/改名、symlink、
+  非 PNG、哈希漂移、删除和 provenance 哈希漂移。
+- `python3 scripts/check_license_boundary.py` 通过，共检查相对公开基线的 289 条路径变化。
+- 受影响脚本/测试 strict mypy、Ruff、typos、文档链接和 `git diff --check` 通过。
+- 串行 `pre-commit run --all-files` 全部通过：mypy、Ruff、typos、前端 typecheck/lint/Vitest、
+  密钥扫描、文档链接与商业许可边界均为绿色。
+- 未提交、push、创建 tag/Release 或对外分发资产。

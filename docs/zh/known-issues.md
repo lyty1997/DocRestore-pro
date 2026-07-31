@@ -1617,3 +1617,68 @@ engine 与 server 抢同一条 stdout 导致 backend `json.loads` 解析到错�
   而自杀的表现常常与"被正确清理"难以区分，属于会给出假绿/假红的观测装置缺陷。
 - 两条判定互相矛盾（一条说没清理、一条说清理了）时，先怀疑**观测装置**而不是被测实现；
   这里正是"扫描没命中"与"进程消失了"同时成立，指向第三方原因。
+
+## pre-commit 全量门禁被类型桩和二进制文件误报阻塞（#28 后续补强，已修复 2026-07-30）
+
+**现象**：
+
+- `mypy` 同时暴露 5 处存量问题：用 `torch.FloatTensor` / `torch.LongTensor` 作为静态窄类型后，
+  `torch.full()`、`unsqueeze()` 等在当前 PyTorch 类型桩中返回通用 `torch.Tensor`；第三方
+  `AutoTokenizer.from_pretrained()` 又缺少完整类型签名；可选 `torch` 导入把同一名称先推断为模块、
+  再赋值 `None`，严格模式均拒绝。
+- pre-commit 的 `typos` hook 用宽泛路径接收全部普通文件，又没有声明文件类型。目录遍历时 typos
+  会自行跳过二进制，但 pre-commit 把两个 PNG Logo 作为显式参数传入后，PNG 数据块被误判为大量拼写错误。
+- 在脏工作区并行启动两个 pre-commit 进程时，两者会竞争各自的临时 stash/restore；本次曾让两个 PNG
+  工作区文件被错误恢复，虽已按 Git binary diff 反向恢复并核对与 `HEAD` 哈希一致，但该执行方式不安全。
+
+**修复与约束**：
+
+- OCR 张量的公共接口与局部变量统一标注为 `torch.Tensor`，运行时构造器和 dtype 不变；仅在
+  `AutoTokenizer` 无类型工厂调用处加入带说明的单点 `no-untyped-call` 忽略，并立即收窄到公开基类。
+  可选 `torch` 测试改用 `pytest.importorskip()`，不再制造 `Module | None` 赋值冲突。
+- mypy hook 固定执行 `mypy --strict backend tests scripts` 且不接收分批文件名，与
+  `scripts/check_quality.sh` 使用同一全项目检查集合，避免 pre-commit 分批语义再次漂移。
+- typos hook 增加 `types: [text]`；当前 547 个范围内 tracked 文件中只排除两个 PNG，其余 545 个文本
+  文件仍受检查。不要用 Logo 文件名白名单掩盖后续新增二进制资产。
+- 同一工作区的 pre-commit 必须串行执行，尤其在存在未提交改动时；不得并行运行不同 hook 或
+  `--all-files` 实例。
+
+## 输入手动裁剪的 stage 预览与整图视口不同步（review P2，已修复 2026-07-31）
+
+**现象**：
+
+- “服务器浏览 → 使用选中文件”会由 `_stage_files` 在 stage 根下创建指向原目录的最终级软链。
+  `/crop/detect` 能列出并解码这些图片，但旧 `/crop/image` 先解析最终软链、再要求真实目标仍位于
+  stage 根内，导致缩略图和裁剪编辑器全部 404。
+- 已有普通裁剪框时点击“保持整图”，提交状态虽已切为全幅 sentinel，`CropZoomViewport` 却仍停在旧框
+  的局部缩放。`initialRegion` 只在组件挂载时使用，同文件名的 `key` 不变，因此不会自动重置视口。
+
+**修复与约束**：
+
+- 新增共用词法文件解析器：只解析真实根目录，显式拒绝空名、绝对路径和 `..`；普通嵌套目录逐级要求
+  `resolve(strict=True)` 后仍等于词法路径，从而同时拒绝根内、根外中间软链和 Windows junction；
+  最终文件可为 stage 软链，但链接名与真实目标都必须是白名单后缀普通文件，断链、目录目标和
+  `alias.jpg -> secret.env` 均 fail-closed。边界校验完成后返回当时解析出的真实目标，避免响应前替换
+  stage 叶子软链而改变读取对象；`/crop/image` 与任务源文件端点共用该边界。
+- 叶子软链例外依赖当前鉴权后的单用户自部署信任模型；原始 `image_dir` 参数不能证明链接创建者。
+  多租户形态必须改为不透明 stage handle + 服务端清单，不能把本机路径当租户隔离边界。
+- “保持整图”构造一次 `fullBox`，既写入 `boxes`，也立即调用 `zoomRef.current?.refit(fullBox)`；
+  视口与提交状态在同一交互中同步，不依赖重新挂载或窗口 resize。
+- 回归覆盖标准 `_stage_files` → 裁剪解析流程及 11 类路径边界，并在 CropPanel 用真实 ref handle 形状
+  断言全幅框立即传给 `refit`。
+
+## 商业二进制 Logo 被文本 SPDX 门禁误拒（已修复 2026-07-31）
+
+**现象**：两张替换 Logo 都是有效 PNG，但它们沿用公开基线中的路径，Git 状态为 `M`。旧许可门禁把
+所有修改路径统一归类为 mixed 文本并尝试 UTF-8 读取，因而报
+`text license class mixed is not UTF-8`。把路径放进 `SPECIAL_PATHS` 或按 `.png` 全局跳过虽能消红，
+却会让删除、改名、伪造和其他未审图片一起绕过。
+
+**处理**：新增仅含 `logo_dark.png` / `logo_light.png` 两个精确路径的商业二进制清单，并绑定当前
+payload 的 raw SHA-256。仓库契约无条件校验资产存在、非 symlink、普通文件、PNG 签名和内容哈希；
+路径变化还必须在 `OPEN_SOURCE_PROVENANCE.md` 同时出现精确路径与哈希，删除明确报错。近似文件名、
+其他 PNG 和新增二进制仍走原许可分类，不获得扩展名级豁免。
+
+**边界**：当前替换文件不再携带旧公开 light Logo 的 Google C2PA/SynthID 元数据，但元数据消失不证明
+作者身份或独占商标权。该放行只解决源码树许可门禁；正式品牌发布前仍须留存设计源文件、创作/委托记录、
+工具条款、第三方素材清单和必要转让。

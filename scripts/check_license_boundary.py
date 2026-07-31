@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import stat
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
@@ -28,6 +31,7 @@ MIXED_MARKER = (
 
 LicenseClass = Literal[
     "commercial",
+    "commercial-binary",
     "deleted",
     "mixed",
     "provenance",
@@ -67,6 +71,18 @@ MIXED_ADDITIONS = {
     "tests/support/pptx_fixtures.py",
     "tests/test_ocr_skip_guard.py",
 }
+
+# 不能安全嵌 SPDX 注释的商业二进制资产：只允许精确路径 + 当前 payload，
+# 禁止按扩展名整体放行。替换资产必须同步更新 provenance 与 SHA-256。
+COMMERCIAL_BINARY_ASSETS = {
+    "frontend/public/logo_dark.png": (
+        "763dc8586d50ba294a4a5c3bdf74b28e2522d5b4e473b71916ceb4f0c8e4eee9"
+    ),
+    "frontend/public/logo_light.png": (
+        "78515eb493f2884e0ef5b5d4eb51510083fa3313848455b6b6d136b4ba8d35c7"
+    ),
+}
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 SPECIAL_PATHS = {
     "COPYRIGHT.md",
@@ -149,6 +165,8 @@ def parse_name_status(raw: bytes) -> list[Change]:
 def license_class(change: Change) -> LicenseClass:
     """返回当前路径必须使用的许可标记类别。"""
 
+    if change.path in COMMERCIAL_BINARY_ASSETS:
+        return "commercial-binary"
     if change.path in SPECIAL_PATHS:
         return "special"
     if change.path in PROVENANCE_PATHS:
@@ -174,10 +192,73 @@ def _load_json_object(path: Path) -> dict[str, object]:
     return cast(dict[str, object], parsed)
 
 
+def check_commercial_binary_assets(
+    root: Path,
+    assets: Mapping[str, str],
+) -> list[str]:
+    """校验精确商业二进制资产的路径、文件类型、格式签名与内容哈希。"""
+
+    errors: list[str] = []
+    for relative_path, expected_sha256 in sorted(assets.items()):
+        relative = Path(relative_path)
+        if relative.is_absolute() or ".." in relative.parts:
+            errors.append(
+                f"{relative_path}: invalid commercial binary asset path",
+            )
+            continue
+
+        path = root / relative
+        if path.is_symlink():
+            errors.append(
+                f"{relative_path}: commercial binary asset must not be a symlink",
+            )
+            continue
+        try:
+            file_stat = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            errors.append(
+                f"{relative_path}: required commercial binary asset is missing",
+            )
+            continue
+        except OSError as exc:
+            errors.append(
+                f"{relative_path}: cannot stat commercial binary asset: {exc}",
+            )
+            continue
+        if not stat.S_ISREG(file_stat.st_mode):
+            errors.append(
+                f"{relative_path}: commercial binary asset is not a regular file",
+            )
+            continue
+
+        try:
+            payload = path.read_bytes()
+        except OSError as exc:
+            errors.append(
+                f"{relative_path}: cannot read commercial binary asset: {exc}",
+            )
+            continue
+        if not payload.startswith(PNG_SIGNATURE):
+            errors.append(
+                f"{relative_path}: commercial binary asset is not a PNG",
+            )
+        actual_sha256 = hashlib.sha256(payload).hexdigest()
+        if actual_sha256 != expected_sha256:
+            errors.append(
+                f"{relative_path}: commercial binary asset SHA-256 mismatch "
+                f"(expected {expected_sha256}, actual {actual_sha256})",
+            )
+
+    return errors
+
+
 def check_repository_contract() -> list[str]:
     """校验根许可、保留的 Apache 正文和产品级许可声明。"""
 
     errors: list[str] = []
+    errors.extend(
+        check_commercial_binary_assets(ROOT, COMMERCIAL_BINARY_ASSETS),
+    )
 
     root_license = (ROOT / "LICENSE").read_text(encoding="utf-8")
     for required in (
@@ -326,6 +407,22 @@ def check_changed_paths(changes: list[Change]) -> list[str]:
             errors.append(str(error))
             continue
 
+        if expected == "commercial-binary":
+            if change.status == "D":
+                errors.append(
+                    f"{change.path}: required commercial binary asset "
+                    "may not be deleted",
+                )
+            expected_sha256 = COMMERCIAL_BINARY_ASSETS[change.path]
+            if (
+                change.path not in provenance
+                or expected_sha256 not in provenance
+            ):
+                errors.append(
+                    f"{change.path}: missing exact path/SHA-256 "
+                    "OPEN_SOURCE_PROVENANCE.md record",
+                )
+            continue
         if expected in {"deleted", "special"}:
             continue
         if expected == "provenance":

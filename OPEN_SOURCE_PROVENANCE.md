@@ -108,6 +108,31 @@ rights have been cleared.
 conservatively treated as a mixed file derived from a public OCR
 configuration rather than as wholly proprietary material.
 
+### Holder-designated commercial binary brand assets
+
+On 2026-07-31, the holder replaced both product Logo payloads and directed
+that the current private-tree versions be treated as commercial binary
+assets. PNG files cannot safely carry an SPDX comment, so the repository
+gate binds the exact paths to their raw SHA-256 values instead:
+
+| Path | Raw SHA-256 |
+|---|---|
+| `frontend/public/logo_dark.png` | `763dc8586d50ba294a4a5c3bdf74b28e2522d5b4e473b71916ceb4f0c8e4eee9` |
+| `frontend/public/logo_light.png` | `78515eb493f2884e0ef5b5d4eb51510083fa3313848455b6b6d136b4ba8d35c7` |
+
+The current replacement files do not carry the Google C2PA/SynthID
+metadata found in the former public-baseline light Logo. That historical
+payload and the Apache-2.0 rights already granted for it remain
+reproducible from the public baseline; replacing the private-tree bytes
+does not withdraw those rights.
+
+This record is a source-boundary classification at the holder's direction,
+not independent proof of authorship or exclusive trademark rights. Before
+external branding or `C0`, retain the editable design source, creation or
+commission record, tool/service terms, third-party material inventory, and
+any required assignment. A path or hash change requires an explicit review
+and manifest update; no extension-wide binary exception is allowed.
+
 ## Private Git history
 
 The holder confirmed that the private successor had not been provided to a
