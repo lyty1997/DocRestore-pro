@@ -89,13 +89,19 @@ def _make_engine_manager_mock(
     return em
 
 
-async def _make_app(engine_manager: MagicMock | None) -> tuple[FastAPI, Pipeline]:
+async def _make_app(
+    engine_manager: MagicMock | None,
+    *,
+    allowed_providers: tuple[str, ...] | None = None,
+) -> tuple[FastAPI, Pipeline]:
     """构造仅挂载 OCR/Task 路由的最小 FastAPI 应用。
 
     与 conftest.api_client 不同：这里允许选择性挂载 engine_manager，
     以便测试 500 兜底路径。
     """
-    config = PipelineConfig()
+    config = PipelineConfig(
+        ocr=OCRConfig(allowed_providers=allowed_providers),
+    )
     pipeline = Pipeline(config)
     pipeline.set_ocr_engine(FixtureOCREngine())
     await pipeline.initialize()
@@ -246,6 +252,36 @@ class TestOcrWarmup:
 
         assert resp.status_code == 200
         assert resp.json() == {"status": "ready", "message": "引擎已就绪"}
+        em.ensure.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_rejects_provider_missing_from_runtime_manifest(self) -> None:
+        """独立制品未打包 DeepSeek 时在启动 worker 前结构化拒绝。"""
+        em = _make_engine_manager_mock()
+        app, pipeline = await _make_app(
+            em,
+            allowed_providers=("paddle-ocr",),
+        )
+        transport = ASGITransport(app=app)
+        try:
+            async with AsyncClient(
+                transport=transport,
+                base_url="http://test",
+            ) as client:
+                response = await client.post(
+                    f"{API_PREFIX}/ocr/warmup",
+                    json={"model": "deepseek/ocr-2", "gpu_id": "0"},
+                )
+        finally:
+            await pipeline.shutdown()
+            set_task_manager(None)
+
+        assert response.status_code == 400
+        assert response.json()["code"] == APIErrorCode.OCR_OPTION_UNSUPPORTED
+        assert response.json()["params"] == {
+            "option": "model",
+            "context": "runtime_provider",
+        }
         em.ensure.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -524,6 +560,40 @@ class TestCreateTaskDocUnwarping:
             "option": "paddle_use_doc_unwarping",
             "context": context,
         }
+
+
+class TestProductionNerSetup:
+    """不可变 production runtime 不提供 pip 安装面。"""
+
+    @pytest.mark.asyncio
+    async def test_setup_is_rejected_before_manager_lookup(self) -> None:
+        """即使未注入安装器，production 也稳定返回业务错误。"""
+        app, pipeline = await _make_app(None)
+        app.state.production = True
+        transport = ASGITransport(app=app)
+        try:
+            async with AsyncClient(
+                transport=transport,
+                base_url="http://test",
+            ) as client:
+                response = await client.post(f"{API_PREFIX}/ner/setup")
+                status_response = await client.get(
+                    f"{API_PREFIX}/ner/setup/status",
+                )
+                availability = await client.get(f"{API_PREFIX}/ner/status")
+        finally:
+            await pipeline.shutdown()
+            set_task_manager(None)
+
+        assert response.status_code == 409
+        assert response.json()["code"] == APIErrorCode.NER_SETUP_UNAVAILABLE
+        assert status_response.status_code == 409
+        assert (
+            status_response.json()["code"]
+            == APIErrorCode.NER_SETUP_UNAVAILABLE
+        )
+        assert availability.status_code == 200
+        assert availability.json()["setup_available"] is False
 
 
 class TestGpuListing:

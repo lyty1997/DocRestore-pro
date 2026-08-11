@@ -2289,10 +2289,14 @@ class Pipeline:
                 base_refiner_obj, mode=refine_mode, redact=prompt_redact,
             )
             code_repairer = DiagnosticCodeRepairer(
-                base_refiner_obj, redact=prompt_redact,
+                base_refiner_obj,
+                redact=prompt_redact,
+                production_runtime=self._config.ocr.production_runtime,
             )
             code_auditor = CodeConsistencyAuditor(
-                base_refiner_obj, redact=prompt_redact,
+                base_refiner_obj,
+                redact=prompt_redact,
+                production_runtime=self._config.ocr.production_runtime,
             )
             # #5：精修可能改行数（rewrite/repair），放大镜需「精修后行→原 OCR line_no」
             # 映射；在回写 merged_text 处按原文 vs 精修文 difflib 求映射挂到 src。
@@ -4380,8 +4384,8 @@ class Pipeline:
             "重复的标题必须合并为一次，正文也按完整版保留。"
         )
         logger.info(
-            "final_refine 重复 H2 重试 (%d 个): %s",
-            len(first_dups), first_dups,
+            "final_refine 重复 H2 重试 (%d 个)",
+            len(first_dups),
         )
         retry_doc, retry_trunc = await self._do_final_refine(
             MergedDocument(

@@ -29,8 +29,10 @@ import logging
 import os
 import shutil
 import subprocess
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import cast
 
 from importlib.metadata import version as pkg_version
 
@@ -47,6 +49,13 @@ from docrestore.api.errors import (
     api_business_error_handler,
 )
 from docrestore.api.log_redaction import install_access_log_redaction
+from docrestore.api.runtime import (
+    ProductionSPA,
+    RuntimeSnapshotProvider,
+    create_runtime_router,
+    snapshot_mapping,
+    snapshot_provider,
+)
 from docrestore.api.routes import (
     health_router,
     router,
@@ -79,6 +88,40 @@ from docrestore.storage.local import LocalFileSystemStorage, default_roots
 logger = logging.getLogger(__name__)
 
 _CONDA_DETECT_TIMEOUT_SECONDS = 10
+PRODUCTION_SHUTDOWN_STEP_TIMEOUT_SECONDS = 15.0
+_RUNTIME_START_FAILED = "RUNTIME_START_FAILED"
+_RUNTIME_SHUTDOWN_FAILED = "RUNTIME_SHUTDOWN_FAILED"
+
+
+def _runtime_method(
+    runtime_context: object,
+    name: str,
+) -> Callable[..., object]:
+    """读取 runtime context 的同步状态迁移方法并 fail-fast。"""
+    method = getattr(runtime_context, name, None)
+    if not callable(method):
+        raise RuntimeError(f"runtime_context 缺少可调用的 {name}()")
+    return cast(Callable[..., object], method)
+
+
+def _runtime_versions(source: object) -> dict[str, str]:
+    """只提取引擎握手返回的字符串版本，绝不把异常或路径写入状态。"""
+    raw = getattr(source, "runtime_versions", None)
+    if callable(raw):
+        raw = raw()
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        key: value
+        for key, value in raw.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+
+
+def _runtime_component_name(model: str) -> str:
+    """把 Pipeline model provider 映射到 manifest 的稳定组件名。"""
+    provider = model.split("/", 1)[0]
+    return "paddle" if provider == "paddle-ocr" else provider
 
 
 def _detect_conda_python(env_name: str) -> str:
@@ -89,14 +132,17 @@ def _detect_conda_python(env_name: str) -> str:
     try:
         result = subprocess.run(  # noqa: S603 — conda_bin 来自 shutil.which，可信
             [conda_bin, "run", "-n", env_name, "which", "python"],
-            capture_output=True, text=True,
+            capture_output=True,
+            text=True,
             timeout=_CONDA_DETECT_TIMEOUT_SECONDS,
         )
         if result.returncode == 0:
             return result.stdout.strip()
         logger.debug(
             "conda 探测 python 失败（env=%s 名错/损坏？）rc=%d: %s",
-            env_name, result.returncode, result.stderr.strip(),
+            env_name,
+            result.returncode,
+            result.stderr.strip(),
         )
     except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
         logger.debug("conda 探测 python 异常 env=%s: %s", env_name, exc)
@@ -136,9 +182,7 @@ def _auto_configure_paddle(config: PipelineConfig) -> None:
         logger.info("从环境变量 PPOCR_PORT 配置端口: %s", env_port)
 
     if not config.ocr.paddle_server_url:
-        config.ocr.paddle_server_url = (
-            config.ocr.build_default_paddle_server_url()
-        )
+        config.ocr.paddle_server_url = config.ocr.build_default_paddle_server_url()
         logger.info(
             "自动配置 PaddleOCR server URL: %s",
             config.ocr.paddle_server_url,
@@ -228,10 +272,11 @@ def _auto_configure_llm(config: PipelineConfig) -> None:
         )
 
 
-
 async def _cleanup_referenced_sessions(
     manager: TaskManager,
     runtime: UploadRuntime,
+    *,
+    production: bool = False,
 ) -> None:
     """shutdown 时清理上传会话；收集引用目录失败则跳过清理（保守防误删）。
 
@@ -241,9 +286,16 @@ async def _cleanup_referenced_sessions(
     try:
         referenced = await manager.collect_referenced_image_dirs()
     except Exception:
-        logger.exception(
-            "收集引用 upload_dir 失败，跳过 shutdown 清理以防误删",
-        )
+        if production:
+            logger.error(
+                "production lifecycle failure: code=%s step=%s",
+                _RUNTIME_SHUTDOWN_FAILED,
+                "REFERENCED_UPLOADS",
+            )
+        else:
+            logger.exception(
+                "收集引用 upload_dir 失败，跳过 shutdown 清理以防误删",
+            )
         return
     await cleanup_all_sessions(runtime, referenced)
 
@@ -252,31 +304,92 @@ async def _run_shutdown_step(
     name: str,
     operation: Awaitable[None],
     failures: list[BaseException],
+    *,
+    production: bool = False,
+    timeout_seconds: float | None = None,
+    failure_code: str = _RUNTIME_SHUTDOWN_FAILED,
 ) -> None:
-    """执行单个关闭步骤；记录失败但不阻断后续资源释放。"""
+    """有界执行单个生命周期步骤；记录失败但不阻断后续资源释放。"""
     try:
-        await operation
+        if timeout_seconds is None:
+            await operation
+        else:
+            await asyncio.wait_for(operation, timeout=timeout_seconds)
     except BaseException as exc:
-        logger.error(
-            "关闭步骤失败，继续执行后续资源释放: %s",
-            name,
-            exc_info=True,
-        )
+        if production:
+            logger.error(
+                "production lifecycle failure: code=%s step=%s",
+                failure_code,
+                name,
+            )
+        else:
+            logger.error(
+                "关闭步骤失败，继续执行后续资源释放: %s",
+                name,
+                exc_info=True,
+            )
         failures.append(exc)
+
+
+async def _cancel_lifecycle_task(task: asyncio.Task[None] | None) -> None:
+    """取消并回收生命周期后台任务。"""
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+def _log_startup_failure(production: bool, development_message: str) -> None:
+    """生产只记录稳定码；开发入口保留异常 traceback。"""
+    if production:
+        logger.error("production startup failed: code=%s", _RUNTIME_START_FAILED)
+    else:
+        logger.exception(development_message)
 
 
 def create_app(  # noqa: C901
     config: PipelineConfig | None = None,
     *,
     storage: LocalFileSystemStorage | None = None,
+    production: bool = False,
+    runtime_context: object | None = None,
+    frontend_dir: Path | None = None,
+    auto_configure: bool = True,
 ) -> FastAPI:
     """创建 FastAPI 应用。
 
     config 为 None 时使用默认配置。storage 仅用于测试/嵌入式注入；未提供时，
     每个 app 创建一个跟随 ``DOCRESTORE_WORK_ROOT`` 的本地实现。
     OCR 引擎优先通过 app.state.ocr_engine 注入，
-    否则根据 config.ocr.model 自动创建。
+    否则根据 config.ocr.model 自动创建。生产组装必须显式注入配置、Storage、
+    runtime context 与构建后的 frontend，并关闭所有环境/Conda 自动探测。
     """
+    if production and auto_configure:
+        raise RuntimeError("production=True 时必须显式设置 auto_configure=False")
+    if production:
+        missing: list[str] = []
+        if config is None:
+            missing.append("config")
+        if storage is None:
+            missing.append("storage")
+        if runtime_context is None:
+            missing.append("runtime_context")
+        if frontend_dir is None:
+            missing.append("frontend_dir")
+        if missing:
+            raise RuntimeError(
+                "production 组装缺少显式参数: " + ", ".join(missing),
+            )
+
+    runtime_provider: RuntimeSnapshotProvider | None = None
+    if runtime_context is not None:
+        runtime_provider = snapshot_provider(runtime_context)
+        for method_name in ("mark_ready", "mark_failed", "mark_stopping"):
+            _runtime_method(runtime_context, method_name)
+
+    spa_app = ProductionSPA(frontend_dir) if frontend_dir is not None else None
     if config is None:
         config = PipelineConfig()
     app_storage = storage or LocalFileSystemStorage(default_roots())
@@ -286,12 +399,13 @@ def create_app(  # noqa: C901
     # 早期安装；uvicorn 已先 configure_logging 配好 uvicorn.access logger（幂等）。
     install_access_log_redaction()
 
-    _auto_configure_paddle(config)
-    _auto_configure_deepseek(config)
-    _auto_configure_ocr_acceleration(config)
-    _auto_configure_llm(config)
+    if auto_configure:
+        _auto_configure_paddle(config)
+        _auto_configure_deepseek(config)
+        _auto_configure_ocr_acceleration(config)
+        _auto_configure_llm(config)
     # 鉴权 fail-closed：显式 token / insecure 逃生口 / 默认自动生成持久 token
-    configure_auth_from_env()
+    configure_auth_from_env(allow_insecure=not production)
     # insecure 无鉴权模式禁止绑定非环回地址（bind host 由 start.sh 导出）
     enforce_bind_safety()
 
@@ -302,14 +416,19 @@ def create_app(  # noqa: C901
         本函数是启动/关闭资源编排的单一入口，分支多但顺序被 concurrency 规范约束
         （见各 await 注释），拆分会打散关键的 shutdown 顺序，故整体豁免 C901。
         """
-        # 上次意外退出（kill -9 / OOM）可能留下 paddleocr genai_server 孤儿
-        # 进程（含 vLLM EngineCore 占 GPU 显存），启动前扫描清理
-        stale = await asyncio.to_thread(cleanup_stale_ppocr_servers)
-        if stale:
-            logger.warning(
-                "启动前清理了 %d 个残留 ppocr-server 进程组: %s",
-                len(stale), stale,
-            )
+        lifecycle_timeout = (
+            PRODUCTION_SHUTDOWN_STEP_TIMEOUT_SECONDS if production else None
+        )
+        # 开发入口保留历史全局扫描。生产 runtime 在 lease 归属恢复闭环实现前
+        # 禁止按 cmdline 全局杀进程，否则可能误杀其他实例并伪装成已支持恢复。
+        if not production:
+            stale = await asyncio.to_thread(cleanup_stale_ppocr_servers)
+            if stale:
+                logger.warning(
+                    "启动前清理了 %d 个残留 ppocr-server 进程组: %s",
+                    len(stale),
+                    stale,
+                )
 
         pipeline = Pipeline(config)
 
@@ -334,8 +453,18 @@ def create_app(  # noqa: C901
         try:
             await pipeline.initialize()
         except Exception:
-            logger.exception("Pipeline 初始化失败")
-            await pipeline.shutdown()
+            _log_startup_failure(production, "Pipeline 初始化失败")
+            rollback_failures: list[BaseException] = []
+            await _run_shutdown_step(
+                "PIPELINE",
+                pipeline.shutdown(),
+                rollback_failures,
+                production=production,
+                timeout_seconds=lifecycle_timeout,
+                failure_code=_RUNTIME_START_FAILED,
+            )
+            if production:
+                raise RuntimeError(_RUNTIME_START_FAILED) from None
             raise
 
         # pipeline.initialize() 之后到 yield 之间的启动段（预热 task / db /
@@ -345,23 +474,64 @@ def create_app(  # noqa: C901
         warmup_task: asyncio.Task[None] | None = None
         db: TaskDatabase | None = None
         cleanup_task: asyncio.Task[None] | None = None
+        startup_complete = asyncio.Event()
         try:
-            # 后台预热默认 OCR 引擎（尽力而为，不阻塞服务启动）
+            # 后台预热默认 OCR 引擎，不阻塞 HTTP 启动。生产 runtime 在预热
+            # 完成前保持 starting；失败持久化为 OCR_INIT_FAILED。
             if engine_manager is not None:
 
                 async def _warmup_default_engine() -> None:
                     try:
                         logger.info(
                             "后台预热默认 OCR 引擎: %s (GPU %s)",
-                            config.ocr.model, config.ocr.gpu_id,
+                            config.ocr.model,
+                            config.ocr.gpu_id,
                         )
                         await engine_manager.ensure()
-                        logger.info("默认 OCR 引擎预热完成")
+                    except asyncio.CancelledError:
+                        raise
                     except Exception:
-                        logger.warning(
-                            "默认 OCR 引擎预热失败（不影响服务）",
-                            exc_info=True,
+                        if runtime_context is not None:
+                            _runtime_method(runtime_context, "mark_failed")(
+                                "OCR_INIT_FAILED",
+                            )
+                            logger.error(
+                                "默认 OCR 引擎预热失败，runtime readiness 已标记失败: "
+                                "code=OCR_INIT_FAILED",
+                            )
+                        else:
+                            logger.warning(
+                                "默认 OCR 引擎预热失败（不影响服务）",
+                                exc_info=True,
+                            )
+                        return
+
+                    await startup_complete.wait()
+                    if runtime_context is not None:
+                        component_name = _runtime_component_name(
+                            config.ocr.model,
                         )
+                        try:
+                            _runtime_method(runtime_context, "mark_ready")(
+                                component_name,
+                                _runtime_versions(engine_manager),
+                            )
+                        except Exception:
+                            # RuntimeState 可在精确版本不匹配时先持久化
+                            # MODEL_VERSION_MISMATCH 再抛错；此处不得用笼统
+                            # OCR_INIT_FAILED 覆盖它。若 context 未落 failed，保留
+                            # 异常暴露装配 bug。
+                            if (
+                                runtime_provider is None
+                                or snapshot_mapping(runtime_provider).get("status")
+                                != "failed"
+                            ):
+                                raise
+                            logger.error(
+                                "runtime 拒绝 ready 状态，已保留其稳定 failed code",
+                            )
+                            return
+                    logger.info("默认 OCR 引擎预热完成")
 
                 warmup_task = asyncio.create_task(_warmup_default_engine())
 
@@ -381,16 +551,24 @@ def create_app(  # noqa: C901
             try:
                 await manager.load_persisted_tasks()
             except Exception:
-                logger.warning(
-                    "从 DB 装回历史任务失败（不影响新任务）", exc_info=True,
-                )
+                if production:
+                    logger.warning(
+                        "production task restore failed: "
+                        "code=TASK_RESTORE_FAILED",
+                    )
+                else:
+                    logger.warning(
+                        "从 DB 装回历史任务失败（不影响新任务）",
+                        exc_info=True,
+                    )
             set_task_manager(manager)
             app.state.task_manager = manager
             app.state.engine_manager = engine_manager
             app.state.scheduler = scheduler
             app.state.db = db
-            # 本地 NER 一键安装管理器（POST /ner/setup 驱动；shutdown 时 cancel 子进程）
-            ner_setup = NERSetupManager()
+            # 开发入口保留一键安装；不可变 production prefix 不创建
+            # pip/spacy 子进程管理面，路由会稳定返回 NER_SETUP_UNAVAILABLE。
+            ner_setup = None if production else NERSetupManager()
             app.state.ner_setup = ner_setup
 
             # 启动上传会话清理后台任务：provider 从 TaskManager 收集活跃
@@ -400,22 +578,60 @@ def create_app(  # noqa: C901
                 upload_runtime,
                 manager.collect_referenced_image_dirs,
             )
+            startup_complete.set()
+            if engine_manager is None and runtime_context is not None:
+                component_name = _runtime_component_name(config.ocr.model)
+                _runtime_method(runtime_context, "mark_ready")(
+                    component_name,
+                    _runtime_versions(engine),
+                )
+            # 让已经完成的轻量预热有机会在 lifespan 进入服务阶段前落状态；
+            # 真正耗时的 OCR 初始化仍在后台执行，readiness 保持 starting。
+            await asyncio.sleep(0)
         except Exception:
-            logger.exception("服务启动段初始化失败，回滚已创建资源")
+            _log_startup_failure(
+                production,
+                "服务启动段初始化失败，回滚已创建资源",
+            )
             # routes.py 仍处于 TaskManager setter 迁移期；启动后半段失败时不能把
             # 已关闭/半初始化 manager 泄漏给下一次 create_app 或测试 client。
             set_task_manager(None)
-            if warmup_task is not None and not warmup_task.done():
-                warmup_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await warmup_task
-            if cleanup_task is not None:
-                cleanup_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await cleanup_task
-            await pipeline.shutdown()
+            rollback_failures = []
+            await _run_shutdown_step(
+                "OCR_WARMUP_TASK",
+                _cancel_lifecycle_task(warmup_task),
+                rollback_failures,
+                production=production,
+                timeout_seconds=lifecycle_timeout,
+                failure_code=_RUNTIME_START_FAILED,
+            )
+            await _run_shutdown_step(
+                "UPLOAD_CLEANUP_TASK",
+                _cancel_lifecycle_task(cleanup_task),
+                rollback_failures,
+                production=production,
+                timeout_seconds=lifecycle_timeout,
+                failure_code=_RUNTIME_START_FAILED,
+            )
+            await _run_shutdown_step(
+                "PIPELINE",
+                pipeline.shutdown(),
+                rollback_failures,
+                production=production,
+                timeout_seconds=lifecycle_timeout,
+                failure_code=_RUNTIME_START_FAILED,
+            )
             if db is not None:
-                await db.close()
+                await _run_shutdown_step(
+                    "TASK_DATABASE",
+                    db.close(),
+                    rollback_failures,
+                    production=production,
+                    timeout_seconds=lifecycle_timeout,
+                    failure_code=_RUNTIME_START_FAILED,
+                )
+            if production:
+                raise RuntimeError(_RUNTIME_START_FAILED) from None
             raise
 
         try:
@@ -424,63 +640,94 @@ def create_app(  # noqa: C901
             shutdown_failures: list[BaseException] = []
 
             async def _stop_warmup_task() -> None:
-                if warmup_task is not None and not warmup_task.done():
-                    warmup_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await warmup_task
+                await _cancel_lifecycle_task(warmup_task)
 
             async def _stop_upload_cleanup_task() -> None:
-                cleanup_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await cleanup_task
+                await _cancel_lifecycle_task(cleanup_task)
+
+            async def _stop_ner_setup() -> None:
+                if ner_setup is not None:
+                    await ner_setup.shutdown()
+
+            async def _mark_runtime_stopping() -> None:
+                if runtime_context is None:
+                    return
+                method = _runtime_method(runtime_context, "mark_stopping")
+                method()
 
             try:
+                await _run_shutdown_step(
+                    "RUNTIME_STATE",
+                    _mark_runtime_stopping(),
+                    shutdown_failures,
+                    production=production,
+                    timeout_seconds=lifecycle_timeout,
+                )
+
                 # 取消未完成的预热任务
                 await _run_shutdown_step(
-                    "OCR 预热任务",
+                    "OCR_WARMUP_TASK",
                     _stop_warmup_task(),
                     shutdown_failures,
+                    production=production,
+                    timeout_seconds=lifecycle_timeout,
                 )
 
                 # 取消运行中的 NER 一键安装子进程（cancel+await+killpg，避免孤儿 pip）
                 await _run_shutdown_step(
-                    "NER 安装管理器",
-                    ner_setup.shutdown(),
+                    "NER_SETUP_MANAGER",
+                    _stop_ner_setup(),
                     shutdown_failures,
+                    production=production,
+                    timeout_seconds=lifecycle_timeout,
                 )
 
                 # 先 cancel 运行中的 OCR 任务，避免它们与 pipeline.shutdown 并发
                 # 抢占 worker stdin/stdout（会导致 StreamReader 冲突或长时间阻塞）
                 await _run_shutdown_step(
-                    "任务管理器",
+                    "TASK_MANAGER",
                     manager.shutdown(),
                     shutdown_failures,
+                    production=production,
+                    timeout_seconds=lifecycle_timeout,
                 )
 
                 # 取消上传会话清理循环：必须 await，否则 CancelledError 可能
                 # 在 event loop 关闭后才抛出，产生 "Task was destroyed but it
                 # is pending!" 警告或残留 shutil 操作。
                 await _run_shutdown_step(
-                    "上传会话清理循环",
+                    "UPLOAD_CLEANUP_TASK",
                     _stop_upload_cleanup_task(),
                     shutdown_failures,
+                    production=production,
+                    timeout_seconds=lifecycle_timeout,
                 )
                 # 跳过仍被任务引用的 upload_dir：否则重启时把已持久化任务的源图擦掉，
                 # resume/retry 对空目录跑、源图预览 404（与 TTL 清理同一引用跳过策略）。
                 await _run_shutdown_step(
-                    "引用上传会话",
-                    _cleanup_referenced_sessions(manager, upload_runtime),
+                    "REFERENCED_UPLOADS",
+                    _cleanup_referenced_sessions(
+                        manager,
+                        upload_runtime,
+                        production=production,
+                    ),
                     shutdown_failures,
+                    production=production,
+                    timeout_seconds=lifecycle_timeout,
                 )
                 await _run_shutdown_step(
-                    "Pipeline",
+                    "PIPELINE",
                     pipeline.shutdown(),
                     shutdown_failures,
+                    production=production,
+                    timeout_seconds=lifecycle_timeout,
                 )
                 await _run_shutdown_step(
-                    "任务数据库",
+                    "TASK_DATABASE",
                     db.close(),
                     shutdown_failures,
+                    production=production,
+                    timeout_seconds=lifecycle_timeout,
                 )
             finally:
                 # 无论上传/管线/DB 哪一步关闭失败，都不能保留指向已关闭
@@ -489,6 +736,8 @@ def create_app(  # noqa: C901
             if shutdown_failures:
                 # 保持既有 lifespan 语义：关闭失败会向调用方传播。选择首个失败，
                 # 既保留最早根因，也避免 ExceptionGroup 改变现有异常契约。
+                if production:
+                    raise RuntimeError(_RUNTIME_SHUTDOWN_FAILED) from None
                 raise shutdown_failures[0]
 
     app = FastAPI(
@@ -499,9 +748,12 @@ def create_app(  # noqa: C901
     )
     app.state.storage = app_storage
     app.state.upload_runtime = upload_runtime
+    app.state.production = production
+    app.state.runtime_context = runtime_context
     # 业务异常 → {code, detail, params} 响应体，前端按 code 走 i18n
     app.add_exception_handler(
-        ApiBusinessError, api_business_error_handler,  # type: ignore[arg-type]
+        ApiBusinessError,
+        api_business_error_handler,  # type: ignore[arg-type]
     )
     # CORS 默认不挂（最严格：浏览器跨源被拦）。确有跨源场景用
     # DOCRESTORE_CORS_ORIGINS（逗号分隔 allowlist）显式放行。
@@ -522,10 +774,22 @@ def create_app(  # noqa: C901
     _auth_deps = [Depends(require_auth)]
     app.include_router(router, prefix="/api/v1", dependencies=_auth_deps)
     app.include_router(
-        upload_router, prefix="/api/v1", dependencies=_auth_deps,
+        upload_router,
+        prefix="/api/v1",
+        dependencies=_auth_deps,
     )
+    if runtime_provider is not None:
+        app.include_router(
+            create_runtime_router(runtime_provider),
+            prefix="/api/v1",
+            dependencies=_auth_deps,
+        )
     # WebSocket 路由单独注册，不挂 HTTPBearer 认证（WS 用 require_auth_ws）
     app.include_router(ws_router, prefix="/api/v1")
     # 存活探针同样不挂鉴权：供启动脚本就绪探测 + 外部监控，避免打鉴权端点刷 401
     app.include_router(health_router, prefix="/api/v1")
+    # 必须最后挂载：已知 API/OpenAPI/WS 优先；ProductionSPA 自身还会拒绝
+    # 未知 /api/**，避免 extensionless catch-all 把后端 404 伪装成 index.html。
+    if spa_app is not None:
+        app.mount("/", spa_app, name="frontend")
     return app

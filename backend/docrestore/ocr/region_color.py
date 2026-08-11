@@ -1,16 +1,9 @@
-# Copyright 2026 @lyty1997
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 """区域样式采样（PPT 版面定位导出 §11.1）：从源图区域采前景 / 背景色。
 
@@ -27,6 +20,8 @@ from typing import TypeAlias
 
 import numpy as np
 from numpy.typing import NDArray
+
+from docrestore.privacy.sanitization import stable_failure_summary
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +188,8 @@ def sample_region_color(
     img_rgb: NDArray[np.uint8],
     bbox: tuple[int, int, int, int],
     white_balance: tuple[float, float, float] | None = None,
+    *,
+    opaque_diagnostics: bool = False,
 ) -> tuple[Rgb, Rgb] | None:
     """从源图区域采 ``(前景色, 背景色)``；拿不准返回 ``None``（fail-safe 退默认）。
 
@@ -206,8 +203,17 @@ def sample_region_color(
         if samp is None:
             return None
         return _classify(samp, white_balance)
-    except Exception:  # noqa: BLE001 — 采样 best-effort，任何异常退 None 不炸主流程
+    except Exception as exc:  # noqa: BLE001 — 采样 best-effort，任何异常退 None
         # 退 None 不炸主流程，但记 debug：否则采样/分类里的编程 bug（numpy 维度
         # 错等）会无声把全部区域配色退化、完全不可观测。
-        logger.debug("区域配色采样失败 bbox=%s，退默认", bbox, exc_info=True)
+        if opaque_diagnostics:
+            logger.debug(
+                "区域配色采样失败 bbox=%s，退默认: %s",
+                bbox,
+                stable_failure_summary("OCR_REGION_COLOR_FAILED", exc),
+            )
+        else:
+            logger.debug(
+                "区域配色采样失败 bbox=%s，退默认", bbox, exc_info=True,
+            )
         return None

@@ -9,6 +9,82 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-12 · issues #46/#48：Linux-only production runtime 与内部 rootfs 制品
+
+按 `#10/#8 → #46 → #48` 的依赖链推进，但明确不实现 Windows 导入、launcher、注册表、WebView2、
+卸载或真机生命周期代码。#46 先冻结 Linux runtime 契约并落地 `runtime-host`：release prefix 与八个可写根
+显式分离，生产装配禁止源码树/Conda 自动探测，Storage、数据库、临时目录、模型、配置和日志全部由绝对
+路径注入；启动前校验 manifest、Python/stdlib/ELF 依赖、worker/config 精确路径与前端摘要，提供鉴权
+readiness、稳定错误码、SPA fallback、进程 lease、有界启动/关闭和生产日志脱敏。持久化任务在
+create/hydrate/retry/resume 时只复用业务字段，并以当前 runtime 的 provider allowlist、解释器、worker、
+server 与模型路径重建 OCR 配置，不能借旧快照重新启用源码树或未声明 provider。
+
+staging builder 以离线 wheelhouse 和已构建前端生成唯一上游 prefix，严格 allowlist，移除测试/benchmark/
+example 子树并同步校验 wheel `RECORD`，拒绝 symlink、特殊文件、路径逃逸和 loader/Python/Conda/PIP 环境
+注入；wrapper 固定 `/usr/bin/python3.12`、`-B -I`，从自身位置解析 prefix。内部 #48 builder 只在 Linux
+生成确定性 gzip rootfs artifact，绑定 base provenance、Python stdlib 投影、ELF 身份、逐文件 inventory、
+CycloneDX 技术骨架与 notices，并在复制和最终归档后重新核验；没有调用 `wsl.exe` 或生成 PowerShell。
+
+真实 staging 使用 66 个本地依赖 wheel 与前端 production build，生成含 7,950 个文件的 prefix；从空
+工作目录清除 Python/Conda/loader 注入后，`runtime-host --verify-install --json` 返回
+`RUNTIME_INSTALL_VALID`，build id 为 `w1-linux-20260812-final`。真实 host 在 loopback 上验证了 healthz
+200、readiness 未鉴权 401、鉴权后因 OCR 初始化失败返回 503、SPA deep-link 200；Uvicorn access/default
+log 均正常格式化且没有内部 traceback，错误日志只含稳定码和 HMAC 引用。SIGINT 后应用完整 shutdown，host/OCR
+端口均释放且没有残留进程；退出后同一 prefix 再次完整 verify 通过。项目 Python 3.12 的完整 runtime
+套件为 `114 passed`，全仓 Python 回归为 `2340 passed, 27 skipped`；27 项均为既有条件跳过，其中 19 项
+因未入库 OCR fixture 零执行，基线没有扩大。全仓 strict mypy 检查 338 个文件通过。
+
+这不是 OCR 成功验收：production server interpreter 在 `-I` 下能导入 PaddleOCR/PaddleX/vLLM，却缺少
+PaddlePaddle，说明现有外部环境依赖 user site、并非自包含制品；runtime 因此正确 fail-closed。stager
+目前仍声明 `models=[]`，worker 也未形成 required/optional engine profile 与精确
+`model_revision/model_manifest_digest` 供应链，不能满足模型版本验收。完整 OCR/Office/models 外部运行时
+尚未全部受 manifest 约束，递归 ELF closure、未知第三方绕过 XDG/专用变量写入 passwd HOME、host
+`SIGKILL` 后孙进程处理、完整 base clean-rootfs 动态 smoke、真实 GPU/Office、Windows 实机和 C0 均未
+闭合。因此 #46/#48 保持 Open，只把 Linux 可独立完成且已有证据的阶段交付落地。
+
+## 2026-08-12 · issue #46：Linux production runtime 安全与生命周期收口
+
+在不实现 Windows/WSL 实机路径的边界内，补齐 Linux host 的剩余 fail-closed 契约。lease 在任何
+`chmod` / truncate 前以及 release 时复核 owner 与 hardlink 数，拒绝外部 inode 且不修改目标；八个
+可写根除字面路径互斥外，还按 `(st_dev, st_ino)` 拒绝实体别名，并逐根执行不跟随 symlink 的
+write/file-fsync/unlink/directory-fsync 探针。manifest/host 不再按 basename 搜索 worker/config：worker
+绑定固定 `libexec/docrestore/` 路径，config 只允许固定目录的直接 JSON/YAML 文件，serve 在创建 roots
+前完成所需 artifact 解析。
+
+Uvicorn 运行函数返回后若从未进入 `started`，host 现在以 `RUNTIME_START_FAILED` 非零退出。production
+lifespan 使用独立的 15 秒逐资源关闭上限，某步超时或异常仍继续释放后续资源；production startup
+rollback / shutdown 日志与向上异常只携带稳定码和固定步骤名，开发入口仍保留 traceback。该上限与
+Uvicorn 的 HTTP graceful shutdown CLI 契约相互独立，没有新增或复用第二份 Uvicorn 配置。
+
+验证包括 runtime hardening 聚焦 `43 passed`，其余 runtime 非 staging 组合通过；API lifecycle 在项目
+Python 3.12 环境为 `12 passed`，并通过对应 Ruff、format check 与 strict mypy。当前 shell 的测试进程是
+Python 3.13，staging fixture 会从已安装 distribution 生成 `cp313` 的 `pydantic-core` wheel，而 builder
+按产品契约固定 `/usr/bin/python3.12`，因此该环境下 staging 为 `12 passed / 4 failed`，四项都在 pip
+兼容性检查处终止、尚未运行到本轮 manifest 逻辑；未通过修改 staging 或加入 fallback 掩盖解释器错误。
+
+本轮没有修改 HOME，也没有触碰 rootfs、Windows/WSL、安装器或发行逻辑。启动时 inode 身份快照不能
+替代 mount namespace；有权在进程运行中重新挂载目录的主体仍需后续 sandbox/mount 隔离。C0、真实
+Linux GPU/Office、Windows 实机与完整发行验收继续保持关闭。
+
+## 2026-08-12 · issue #10/#8：Storage 依赖链验收闭环
+
+补齐 #10 代码合入后缺失的验收证据。以直接父提交 `70a0364` 与实现提交 `0c227ad` 运行同一确定性
+三模式 API harness，文档/代码/PPT 均完成上传、处理、预览和下载；两边 24 个完整输出文件未经规范化的
+集合、大小与 SHA-256 全同。下载 ZIP 仅 entry mtime 不同，解压后的逐文件摘要全同，未把容器元数据
+差异误报成字节相等。
+
+实测确认 issue 原验收文字存在矛盾：父提交三个 FileResponse 端点没有 HEAD route，`curl -I` 为 405；
+实现提交新增 HEAD 后为 200。验收据此修正为 GET/Range 状态、响应头与内容前后等价，HEAD 405→200 是
+明确兼容增强。当前实现再用真实 Linux GPU 完成三模式：书页照片走 PaddleOCR-VL；临时连续行号 IDE 页
+走 Paddle basic 并生成源文件；屏摄照片走 PaddleOCR-VL 并成功导出 PPTX。task asset、processed image、
+upload file 均取得 HEAD 200 与 Range 206，ZIP/PPTX 完整性通过；结束后端口、worker 与 GPU 进程无残留。
+脱敏后的详细证据见 [issue #10 验收报告](issue-10-storage-acceptance.md)。
+
+验证：PR #51 的 Quality/Diagram CI 全绿；当前提交聚焦 Storage/API/TaskManager 为 `134 passed`。
+真实运行同时复现了 shell 仅有 `http_proxy`、缺 `NO_PROXY` 时 OCR worker 把 localhost 请求送进代理的
+问题，已把处理经验补回唯一 known-issues 台账。#10 与 P0 Epic #8 具备关闭条件；下一依赖项为 #46
+Linux production runtime，本轮边界明确不实现任何 Windows/WSL 实机代码。
+
 ## 2026-07-23 11:46 CST · issue #40/#41 验收阻塞项闭环
 
 为 #40 补齐可重复执行的内容级回归：验收工具从 CPU A6 候选与 GPU VL 参考 Markdown 产物规范化生成

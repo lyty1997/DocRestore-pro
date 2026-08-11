@@ -67,6 +67,20 @@ def create_app(config: PipelineConfig | None = None) -> FastAPI:
     return app
 ```
 
+production lifecycle 额外执行 fail-closed 约束：启动段失败时只记录稳定码
+`RUNTIME_START_FAILED`，不得把异常正文、绝对路径或 traceback 写入生产日志；开发入口仍保留 traceback
+供定位。应用资源关闭使用 `api.app.PRODUCTION_SHUTDOWN_STEP_TIMEOUT_SECONDS` 定义的逐步骤有界等待，
+某一步超时或异常仍继续释放后续资源，production 日志只包含稳定码 `RUNTIME_SHUTDOWN_FAILED` 与固定步骤名。
+该常量只约束 FastAPI lifespan 内的资源关闭，不复用、也不替代 Uvicorn 的连接级 graceful shutdown
+配置。
+
+device token 文件是鉴权边界，不按普通配置文件读取或覆盖。已有文件必须是不经过 symlink 的单链接普通文件；
+POSIX 下 owner 必须是当前进程用户、mode 必须为 `0600`，内容必须满足生成器的 URL-safe 长度与字符集。
+读取通过 `O_NOFOLLOW` + `fstat` 在同一 descriptor 上复核；异常类型、权限或内容一律 fail-closed，不能把
+不安全文件当作“不存在”后回退内存 token。轮换在进程内串行，使用同目录随机 `O_EXCL` 临时文件，完整写入并
+执行 file `fsync` 后原子替换，再 directory `fsync`；任一步失败不得让磁盘 token 与进程内 token 静默分叉，
+API 只返回稳定失败原因，不回显路径或底层异常正文。
+
 ### 3.2 数据结构（api/schemas.py）
 
 API 层使用 pydantic `BaseModel`（同源：请求侧 `*Request` + 响应侧 `*Response`）。以下按主题分组列出关键 schema；完整字段以 `backend/docrestore/api/schemas.py` 为准。
@@ -355,8 +369,13 @@ class GPUListResponse(BaseModel):
 | `POST` | `/auth/token` | 配对/写入设备令牌 |
 | `DELETE` | `/auth/token` | 撤销设备令牌 |
 | `GET` | `/healthz` | 存活探针；`include_in_schema=False`、`health_router` 不挂鉴权，供启动脚本/监控探测 |
+| `GET` | `/runtime/readiness` | 仅 production runtime 挂载；使用 Bearer 鉴权，只有 OCR/版本握手完成的 `ready` 返回 200，其余状态返回 503 |
 
 > 路由分三组：业务路由（`router`，挂 `require_auth` 统一鉴权）、`ws_router`（WS，用 `require_auth_ws`）、`health_router`（`/healthz`、`/auth/info`，不挂鉴权且 `include_in_schema=False`）；上传路由在 `api/upload.py` 的 `upload_router`。完整签名与响应模型以 `routes.py` / `upload.py` 及 OpenAPI（`/docs`）为准。
+
+`/healthz` 只表达 HTTP 进程存活，不能证明后台 OCR warmup 已完成。独立 production prefix 的启动方必须轮询
+`/runtime/readiness` 并校验稳定码、build/protocol/component/model 版本；固定 schema 见
+[Linux 生产运行时](../linux-production-runtime.md) §5。
 
 代码模式的 `/tasks/{id}/code-layout` 与 `/processed-image` 共用 `.ocr_geometry` 权威清单。新任务存在该目录
 时，layout 返回前逐页验证 original/output ref 的路径、SHA-256、OpenCV 解码尺寸与 `input` 坐标系，并
@@ -626,7 +645,8 @@ API 层不直接依赖 OCR 层、处理层、LLM 层或输出层。
 - **Storage 生命周期**：`create_app()` 创建单个 LocalFS 实例并同时注入 `TaskManager` /
   `UploadRuntime`；业务路由经 manager 访问同一实例。复杂的 result.json / ZIP / 导出 helper 使用短
   `local_workspace`，简单受管读写使用对象方法；crop/source 的外部 `image_dir` 保持直接读取。
-  shutdown 的资源步骤彼此隔离，全部尝试后传播首个失败，且始终清除迁移期全局 manager 引用。
+  shutdown 的资源步骤彼此隔离，全部尝试后传播首个失败，且始终清除迁移期全局 manager 引用；production
+  对每个资源步骤独立执行有界等待，超时或异常只记录稳定码与步骤名并继续后续清理。
 - **任务删除事务**：未共享目录按“删除中 marker → 引用检查 → Storage prefix 删除 → DB 删除 →
   内存摘除”提交；Storage 失败不动元数据，DB 失败保留记录并可幂等重试，共享目录只删当前记录。
 - **WebSocket 广播**：`TaskManager.subscribe_progress()` 返回单生产者多消费者的 `asyncio.Queue`（maxsize=1 背压），连接断开时 `unsubscribe_progress()`。

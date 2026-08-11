@@ -1,16 +1,9 @@
-# Copyright 2026 @lyty1997
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 """侧栏检测与过滤
 
@@ -28,6 +21,7 @@ import re
 from dataclasses import dataclass
 
 from docrestore.pipeline.config import ColumnFilterThresholds
+from docrestore.privacy.sanitization import opaque_text_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +68,8 @@ class ColumnFilter:
         self,
         min_sidebar_count: int = 5,
         thresholds: ColumnFilterThresholds | None = None,
+        *,
+        production_runtime: bool = False,
     ) -> None:
         """初始化。
 
@@ -83,6 +79,7 @@ class ColumnFilter:
         """
         self._min_sidebar_count = min_sidebar_count
         self._t = thresholds or ColumnFilterThresholds()
+        self._production_runtime = production_runtime
 
     def parse_grounding_regions(
         self, raw_text: str
@@ -105,7 +102,11 @@ class ColumnFilter:
             except (ValueError, SyntaxError):
                 logger.warning(
                     "grounding 坐标解析失败: %s",
-                    coords_str[:50],
+                    (
+                        opaque_text_metadata(coords_str)
+                        if self._production_runtime
+                        else coords_str[:50]
+                    ),
                 )
                 continue
 

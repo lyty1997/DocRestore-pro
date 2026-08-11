@@ -36,11 +36,14 @@ WebSocket 仅支持 ``?token=<token>``（浏览器原生 WS API 不支持自定�
 from __future__ import annotations
 
 import hmac
+import errno
 import logging
 from contextlib import suppress
 import os
+import re
 import secrets
 import stat
+import threading
 from pathlib import Path
 from typing import Literal
 
@@ -55,10 +58,14 @@ logger = logging.getLogger(__name__)
 _ENV_API_TOKEN = "DOCRESTORE_API_TOKEN"  # noqa: S105 — 变量名含 token 触发误报，此为环境变量名非密钥 pragma: allowlist secret
 _ENV_ALLOW_INSECURE = "DOCRESTORE_ALLOW_INSECURE"
 _ENV_BIND_HOST = "DOCRESTORE_BIND_HOST"
+_ENV_CONFIG_ROOT = "DOCRESTORE_CONFIG_ROOT"
 
 # ── device token 持久化 ─────────────────────────────────────
 _DEVICE_TOKEN_FILENAME = "device_token"  # noqa: S105 — 文件名非密钥
 _DEVICE_TOKEN_NBYTES = 32
+_DEVICE_TOKEN_LENGTH = 43
+_DEVICE_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{43}$")
+_TOKEN_FILE_LOCK = threading.RLock()
 
 # 视为「环回」（仅本机可达）的绑定地址
 _LOOPBACK_HOSTS = frozenset(
@@ -89,9 +96,17 @@ def _is_truthy(value: str | None) -> bool:
 def _config_dir() -> Path:
     """跨平台用户配置目录。
 
+    production runtime 可用 ``DOCRESTORE_CONFIG_ROOT`` 显式钉住完整目录；
     Windows 用 ``%APPDATA%\\docrestore``；POSIX 用 ``$XDG_CONFIG_HOME/docrestore``，
     未设 XDG_CONFIG_HOME 时退化 ``~/.config/docrestore``。
     """
+    explicit_root = os.environ.get(_ENV_CONFIG_ROOT, "").strip()
+    if explicit_root:
+        root = Path(explicit_root)
+        if not root.is_absolute():
+            raise RuntimeError(f"{_ENV_CONFIG_ROOT} 必须是绝对路径")
+        return root
+
     # 用中间变量读取 os.name，避免静态分析器按当前平台把 Windows 分支判成死代码
     platform_name = os.name
     if platform_name == "nt":
@@ -111,39 +126,201 @@ def device_token_path() -> Path:
     return _config_dir() / _DEVICE_TOKEN_FILENAME
 
 
+class DeviceTokenFileError(RuntimeError):
+    """device token 文件不满足安全边界。"""
+
+
+def _token_open_flags(base_flags: int) -> int:
+    """追加当前平台可用的 descriptor 安全标志。"""
+    return (
+        base_flags
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+
+
+def _validate_device_token_stat(file_stat: os.stat_result) -> None:
+    """在已打开 descriptor 上验证类型、owner、链接数和权限。"""
+    if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink != 1:
+        raise DeviceTokenFileError("DEVICE_TOKEN_FILE_INVALID")
+    if os.name != "nt":
+        if file_stat.st_uid != os.geteuid():
+            raise DeviceTokenFileError("DEVICE_TOKEN_FILE_INVALID")
+        if stat.S_IMODE(file_stat.st_mode) != 0o600:
+            raise DeviceTokenFileError("DEVICE_TOKEN_FILE_INVALID")
+
+
+def _validate_device_token_text(token: str) -> str:
+    """只接受本模块生成器的固定 URL-safe token 形态。"""
+    if (
+        len(token) != _DEVICE_TOKEN_LENGTH
+        or _DEVICE_TOKEN_PATTERN.fullmatch(token) is None
+    ):
+        raise DeviceTokenFileError("DEVICE_TOKEN_FILE_INVALID")
+    return token
+
+
 def _read_device_token(token_path: Path) -> str:
-    """读取持久化 device token，读不到 / 为空一律返回空串。"""
+    """通过单一 descriptor 安全读取 token；仅不存在返回空串。"""
+    if not hasattr(os, "O_NOFOLLOW"):
+        with suppress(FileNotFoundError):
+            if token_path.is_symlink():
+                raise DeviceTokenFileError("DEVICE_TOKEN_FILE_INVALID")
     try:
-        return token_path.read_text(encoding="utf-8").strip()
-    except OSError:
+        descriptor = os.open(token_path, _token_open_flags(os.O_RDONLY))
+    except FileNotFoundError:
         return ""
+    except OSError as exc:
+        raise DeviceTokenFileError("DEVICE_TOKEN_FILE_INVALID") from exc
+
+    try:
+        _validate_device_token_stat(os.fstat(descriptor))
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, _DEVICE_TOKEN_LENGTH + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > _DEVICE_TOKEN_LENGTH:
+                raise DeviceTokenFileError("DEVICE_TOKEN_FILE_INVALID")
+        try:
+            token = b"".join(chunks).decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise DeviceTokenFileError("DEVICE_TOKEN_FILE_INVALID") from exc
+        return _validate_device_token_text(token)
+    except OSError as exc:
+        raise DeviceTokenFileError("DEVICE_TOKEN_FILE_INVALID") from exc
+    finally:
+        os.close(descriptor)
 
 
 def _generate_device_token() -> str:
     """生成强随机 device token。"""
-    return secrets.token_urlsafe(_DEVICE_TOKEN_NBYTES)
+    return _validate_device_token_text(
+        secrets.token_urlsafe(_DEVICE_TOKEN_NBYTES),
+    )
 
 
-def _write_device_token(token_path: Path, token: str) -> None:
-    """原子写入 device token 文件，POSIX 下固定 0600 权限。"""
-    token_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = token_path.with_name(f".{token_path.name}.{os.getpid()}.tmp")
+def _write_all(descriptor: int, payload: bytes) -> None:
+    """处理短写；零长度写入视为 I/O 失败。"""
+    view = memoryview(payload)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise OSError(errno.EIO, "device token short write")
+        view = view[written:]
+
+
+def _fsync_directory(directory: Path) -> None:
+    """POSIX 下持久化目录项；Windows 的 replace 自身保持既有语义。"""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = os.open(directory, _token_open_flags(flags))
     try:
-        fd = os.open(
-            tmp_path,
-            os.O_CREAT | os.O_TRUNC | os.O_WRONLY,
-            stat.S_IRUSR | stat.S_IWUSR,
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _safe_unlink_created_file(
+    path: Path,
+    *,
+    device: int,
+    inode: int,
+) -> None:
+    """只删除仍是本次创建 inode 的失败残留。"""
+    try:
+        current = path.lstat()
+        if current.st_dev == device and current.st_ino == inode:
+            path.unlink()
+    except OSError:
+        return
+
+
+def _create_device_token(token_path: Path, token: str) -> None:
+    """以 O_EXCL 创建首个 token，完整写入并同步文件。"""
+    payload = _validate_device_token_text(token).encode("ascii")
+    descriptor = os.open(
+        token_path,
+        _token_open_flags(os.O_CREAT | os.O_EXCL | os.O_WRONLY),
+        stat.S_IRUSR | stat.S_IWUSR,
+    )
+    created = os.fstat(descriptor)
+    try:
+        if os.name != "nt":
+            os.fchmod(descriptor, stat.S_IRUSR | stat.S_IWUSR)
+        _write_all(descriptor, payload)
+        os.fsync(descriptor)
+        _validate_device_token_stat(os.fstat(descriptor))
+    except BaseException:
+        os.close(descriptor)
+        _safe_unlink_created_file(
+            token_path,
+            device=created.st_dev,
+            inode=created.st_ino,
+        )
+        raise
+    os.close(descriptor)
+    try:
+        _fsync_directory(token_path.parent)
+    except OSError:
+        # rename/create 已提交；继续使用相同 token，避免磁盘与内存静默分叉。
+        logger.warning("device token directory fsync failed: code=TOKEN_FSYNC_FAILED")
+
+
+def _open_random_token_temp(token_path: Path) -> tuple[int, Path]:
+    """在目标目录创建不可预测、独占且不跟随链接的临时文件。"""
+    for _ in range(64):
+        candidate = token_path.with_name(
+            f".{token_path.name}.{secrets.token_hex(16)}.tmp",
         )
         try:
-            os.write(fd, token.encode("utf-8"))
+            descriptor = os.open(
+                candidate,
+                _token_open_flags(os.O_CREAT | os.O_EXCL | os.O_WRONLY),
+                stat.S_IRUSR | stat.S_IWUSR,
+            )
+        except FileExistsError:
+            continue
+        return descriptor, candidate
+    raise OSError(errno.EEXIST, "device token temp collision")
+
+
+def _write_device_token(
+    token_path: Path,
+    token: str,
+    *,
+    expected_token: str,
+) -> None:
+    """校验旧文件后用随机独占临时文件原子轮换 token。"""
+    current = _read_device_token(token_path)
+    if not current or not hmac.compare_digest(current, expected_token):
+        raise DeviceTokenFileError("DEVICE_TOKEN_FILE_CHANGED")
+
+    payload = _validate_device_token_text(token).encode("ascii")
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, tmp_path = _open_random_token_temp(token_path)
+    try:
+        try:
+            if os.name != "nt":
+                os.fchmod(descriptor, stat.S_IRUSR | stat.S_IWUSR)
+            _write_all(descriptor, payload)
+            os.fsync(descriptor)
+            _validate_device_token_stat(os.fstat(descriptor))
         finally:
-            os.close(fd)
-        if os.name != "nt":
-            os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+            os.close(descriptor)
         os.replace(tmp_path, token_path)
-        if os.name != "nt":
-            os.chmod(token_path, stat.S_IRUSR | stat.S_IWUSR)
-    except OSError:
+        try:
+            _fsync_directory(token_path.parent)
+        except OSError:
+            # 原子替换已经提交；按新 token 成功返回，保持进程内外一致。
+            logger.warning(
+                "device token directory fsync failed: code=TOKEN_FSYNC_FAILED",
+            )
+    except BaseException:
         with suppress(OSError):
             tmp_path.unlink(missing_ok=True)
         raise
@@ -155,39 +332,34 @@ def _load_or_create_device_token() -> str:
     落地失败时回退内存临时 token（重启后配对失效，打 warning），保证服务仍
     fail-closed（始终有 token 强制校验）。
     """
-    token_path = device_token_path()
-    existing = _read_device_token(token_path)
-    if existing:
-        return existing
-
-    token = _generate_device_token()
-    try:
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        # 原子创建：权限在 open 时即固定为 0600，消除 write_text→chmod 之间
-        # token 文件按 umask 默认（常 0644）世界可读的窗口期（TOCTOU，#62）。
-        # O_EXCL 同时防并发进程互相覆盖：竞争失败方读回对方写入的同一 token。
-        fd = os.open(
-            token_path,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-            stat.S_IRUSR | stat.S_IWUSR,
-        )
-        try:
-            os.write(fd, token.encode("utf-8"))
-        finally:
-            os.close(fd)
-        logger.info("已生成并落地 device token: %s", token_path)
-        return token
-    except FileExistsError:
-        # 与并发进程竞争创建：对方已抢先写入，读回复用以保证同一 token
+    with _TOKEN_FILE_LOCK:
+        token_path = device_token_path()
         existing = _read_device_token(token_path)
-        return existing or token
-    except OSError:
-        logger.warning(
-            "device token 落地失败（%s），本次使用内存临时 token，重启后需重新配对",
-            token_path,
-            exc_info=True,
-        )
-        return token
+        if existing:
+            return existing
+
+        token = _generate_device_token()
+        try:
+            token_path.parent.mkdir(parents=True, exist_ok=True)
+            _create_device_token(token_path, token)
+            logger.info("已生成并落地 device token: %s", token_path)
+            return token
+        except FileExistsError:
+            # 跨进程竞争创建：只能安全读回复用，异常文件不得降级。
+            existing = _read_device_token(token_path)
+            if not existing:
+                raise DeviceTokenFileError(
+                    "DEVICE_TOKEN_FILE_INVALID",
+                ) from None
+            return existing
+        except DeviceTokenFileError:
+            raise
+        except OSError:
+            logger.warning(
+                "device token persistence failed: code=TOKEN_PERSIST_FAILED; "
+                "using ephemeral authenticated token",
+            )
+            return token
 
 
 def configure_auth(token: str, *, source: TokenSource = "unknown") -> None:
@@ -208,18 +380,24 @@ def configure_auth(token: str, *, source: TokenSource = "unknown") -> None:
         logger.warning("API 处于无鉴权模式，所有接口放行（仅限本机调试）")
 
 
-def configure_auth_from_env() -> None:
+def configure_auth_from_env(*, allow_insecure: bool = True) -> None:
     """启动时从环境解析鉴权配置（fail-closed），三选一。
 
     见模块 docstring 的优先级说明。无论走哪条分支，除显式 insecure 外都保证
     ``_API_TOKEN`` 非空（始终强制校验）。
     """
+    insecure_requested = _is_truthy(os.environ.get(_ENV_ALLOW_INSECURE))
+    if insecure_requested and not allow_insecure:
+        raise RuntimeError(
+            "production runtime 禁止 DOCRESTORE_ALLOW_INSECURE",
+        )
+
     explicit = os.environ.get(_ENV_API_TOKEN, "").strip()
     if explicit:
         configure_auth(explicit, source="env")
         return
 
-    if _is_truthy(os.environ.get(_ENV_ALLOW_INSECURE)):
+    if insecure_requested:
         configure_auth("", source="insecure")
         logger.warning(
             "%s 已开启：API 无鉴权运行，bind 守卫仅允许绑定环回地址",
@@ -248,28 +426,34 @@ def rotate_device_token() -> str:
 
     只允许默认 ``device_file`` 来源；环境变量 token 由部署配置管理，UI 不应改写。
     """
-    if not is_device_token_manageable():
-        raise ApiBusinessError(
-            APIErrorCode.TASK_ACTION_CONFLICT,
-            status.HTTP_409_CONFLICT,
-            "当前 API Token 来源不支持通过 UI 管理",
-            params={"reason": _TOKEN_SOURCE},
-        )
+    with _TOKEN_FILE_LOCK:
+        if not is_device_token_manageable():
+            raise ApiBusinessError(
+                APIErrorCode.TASK_ACTION_CONFLICT,
+                status.HTTP_409_CONFLICT,
+                "当前 API Token 来源不支持通过 UI 管理",
+                params={"reason": _TOKEN_SOURCE},
+            )
 
-    token_path = device_token_path()
-    new_token = _generate_device_token()
-    try:
-        _write_device_token(token_path, new_token)
-    except OSError as exc:
-        raise ApiBusinessError(
-            APIErrorCode.TASK_ACTION_CONFLICT,
-            status.HTTP_500_INTERNAL_SERVER_ERROR,
-            "写入 device token 文件失败",
-            params={"reason": str(exc)},
-        ) from exc
-    configure_auth(new_token, source="device_file")
-    logger.info("已轮换 device token: %s", token_path)
-    return new_token
+        token_path = device_token_path()
+        old_token = _API_TOKEN
+        new_token = _generate_device_token()
+        try:
+            _write_device_token(
+                token_path,
+                new_token,
+                expected_token=old_token,
+            )
+        except (DeviceTokenFileError, OSError) as exc:
+            raise ApiBusinessError(
+                APIErrorCode.TASK_ACTION_CONFLICT,
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+                "写入 device token 文件失败",
+                params={"reason": "DEVICE_TOKEN_WRITE_FAILED"},
+            ) from exc
+        configure_auth(new_token, source="device_file")
+        logger.info("已轮换 device token: %s", token_path)
+        return new_token
 
 
 def _is_loopback_host(host: str) -> bool:

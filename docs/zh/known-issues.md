@@ -1219,12 +1219,17 @@ resume 时若 OCR/精修缓存命中，`layout_regions` 不重建（VL 块坐标
 （保留首跑产物），或把 `layout_regions` 一并持久化以便 resume 回读重建。修前先复现：对同一任务先跑成功、
 再触发 resume，比对 `.layout.json` 前后是否被截短/清空。
 
-## curl localhost 返回 Privoxy 502：环境 http_proxy 拦截本地请求
+## localhost 请求被环境代理截获：curl 502 或 OCR worker `Connection error`
 
 现象：`curl http://127.0.0.1:8000/...` 返回 `502 ... (Privoxy@localhost)`，但服务其实正常。
-根因：环境设了 `http_proxy`/`https_proxy` 指向 Privoxy，curl 默认走代理，代理转发不到本地端口。
-处理：本地 curl 加 `--noproxy '*'`（或 `NO_PROXY=127.0.0.1`）。Playwright/浏览器访问 localhost
-不受影响（自有网络栈）。
+另一种表现是后端和 ppocr-server 都正常监听，但 Paddle worker 请求
+`http://localhost:<port>/v1` 报 `Connection error`，server 完全收不到请求。根因相同：进程继承了
+`http_proxy`/`https_proxy`，却没有 `NO_PROXY/no_proxy`，HTTP 客户端把 loopback 请求送进代理。
+
+处理：本地 curl 加 `--noproxy '*'`；启动服务前同时设置
+`NO_PROXY=no_proxy=localhost,127.0.0.1`，或从 runtime 环境移除这两个代理变量。只修 curl 不够，OCR
+worker 也必须继承 loopback bypass。Playwright/浏览器可能使用自有网络栈，不能以其成功反证 worker
+环境正确。生产 runtime 必须显式装配 bypass，不能依赖调用者 shell 恰好有 `NO_PROXY`。
 
 ## 错误处理：掩盖问题的兜底（landmine）批量整改（2026-06-29 审计）
 
@@ -1748,3 +1753,65 @@ OpenSSL 流式 stderr 改写入受管临时文件，避免 `PIPE` 无人持续 d
 **回归**：`tests/scripts/test_offline_backup.py` 共 11 项，覆盖联合篡改 manifest + snapshot、篡改既有
 verification、dirty snapshot 必须来自 HEAD、固定临时名 symlink、三种目录重叠、symbolic ref 往返、
 密文/证据恢复、口令权限与路径穿越。
+
+## Linux production runtime 的文件实体与生命周期假成功（#46，已修复 2026-08-12）
+
+**现象与风险**：
+
+- host lease 只拒绝 symlink 和非普通文件；同一 inode 的 hardlink 会在拿锁时被 `chmod` / truncate，
+  从而修改声明根之外的文件，且没有验证 owner。可写根只做词法互斥和 `mkdir`，bind mount 等 inode
+  别名可让两个用途落到同一实体，目录存在也不能证明 write/fsync/unlink 真正可用。
+- manifest 把 worker/config role 绑定到 basename；同名文件放在任意 release 目录仍可能被 host 选中。
+  `uvicorn.Server.run()` 在 lifespan startup 失败时可以返回，旧 host 无条件返回 0，形成启动假成功。
+- 应用 shutdown 虽会在前一步异常后继续，但每一步都可无限等待；production startup rollback/shutdown
+  还会用 traceback 记录任意异常原文，可能把客户路径或 secret 带入日志。
+
+**修复与约束**：
+
+- lease 在任何 mode/内容修改前以及 release 清空前都复核普通文件、`st_nlink == 1` 与
+  `st_uid == geteuid()`；不满足时只释放 descriptor，不改目标。八个可写根打开为不跟随 symlink 的
+  directory descriptor，按 `(st_dev, st_ino)` 拒绝实体别名，并逐根完成排他探针创建、write、file
+  `fsync`、unlink 与 directory `fsync`，失败统一映射 `RUNTIME_STORAGE_INVALID`。
+- Paddle/DeepSeek worker 固定到 `libexec/docrestore/` 的精确路径，config role 只允许
+  `share/docrestore/config/` 的直接 JSON/YAML 子文件；serve 在创建 roots 前按精确 config 名完成解析。
+  Uvicorn 返回后必须已进入 `started`，否则转换成 `RUNTIME_START_FAILED` 与非零退出。
+- production lifespan 为每个资源释放步骤设置独立、明确的有界上限；某步超时/异常会记录稳定 code
+  并继续后续清理。production startup rollback 和 shutdown 不记录异常原文或 traceback，开发入口仍
+  保留详细 traceback。
+
+**边界与回归**：root inode 检查是启动时快照，不替代 mount namespace；有权在运行中重新挂载目录的
+主体仍需后续 sandbox/mount 隔离。项目明确不覆盖 `HOME`，未适配第三方写 HOME 的风险保持登记。
+`tests/runtime/test_runtime_config.py`、`test_runtime_manifest.py`、`test_runtime_host.py` 覆盖 inode alias、
+探针清理、固定 release 路径、hardlink/owner 无修改与 Uvicorn 假成功；API lifecycle 测试覆盖逐步超时
+继续清理和 production 日志不泄漏 sentinel。
+
+## Linux staging 可验证，但生产模型与外部 OCR runtime 尚未闭合（#46/#48，2026-08-12，Open）
+
+**已闭合的阶段边界**：Linux host、prefix stager 和内部 rootfs builder 已能在不依赖源码树、caller cwd、
+Conda 激活或 Python/loader 注入变量的前提下构建并自校验。真实 prefix 在空工作目录返回
+`RUNTIME_INSTALL_VALID`；真实 loopback host 的 liveness、鉴权、503 readiness、SPA 与干净 shutdown
+均已验证。OCR 初始化失败只记录稳定码/HMAC ref，不能把这组证据解释成 OCR 或发行验收成功。
+
+**当前阻塞**：
+
+- stager 仍生成 `models=[]`。RuntimeState 已改为只有全部 required model 的 engine、model id、revision 与
+  manifest digest 精确握手后才置顶层 ready，optional 未匹配时为 unavailable；但 production worker 与
+  artifact 尚未提供 required/optional engine profile 和精确模型身份的完整供应链。`models=[]` 只保留
+  兼容启动语义，不满足 #46 的模型版本验收。
+- 真实 Paddle server interpreter 在隔离模式 `-I` 下有 PaddleOCR、PaddleX 与 vLLM，却没有
+  PaddlePaddle；非隔离开发入口之所以可工作，是因为意外读取 user site。production 已强制 `-I` 并
+  fail-closed，禁止用环境泄漏掩盖依赖缺失。需要重建自包含 OCR env，并把解释器、依赖、backend config、
+  模型和 Office 运行时纳入 manifest/provenance 后再跑真实 GPU E2E。
+- Python contract 当前绑定 control executable 的直接 ELF `NEEDED`；递归 native closure 仍需由完整 base
+  provenance 与 clean-rootfs 动态 smoke 闭合。内部 rootfs builder 的确定性/安全测试不能替代真实 base、
+  GPU、Office 或模型执行。
+- host 显式设置 XDG、HF、Transformers、Torch、Paddle 与临时目录根，但按项目约束不覆盖 `HOME`；无视
+  这些变量的第三方库仍可能写 passwd HOME。完全隔离需后续 mount namespace/sandbox，而不是重定义
+  `HOME`。启动时 inode 快照同样不能防御有挂载权限的运行中替换。
+- 正常 SIGTERM/SIGINT 会有界关闭并释放端口/worker；host 自身被 `SIGKILL` 时，内核 lease 会释放，但
+  第三方孙进程的 parent-death/stale cleanup 仍未形成完整证明，不能声称“任意强杀无孤儿”。
+
+**关闭条件**：#46 至少需要自包含且 manifest-bound 的 OCR/Office/model runtime、精确模型握手、真实 Linux
+GPU 三模式与导出、日志 sentinel、正常/失败/强杀生命周期证据；#48 还需要基于完整受控 base 的两次净
+构建同摘要、clean-rootfs 动态 smoke，以及后续 Windows 导入/升级/卸载真机验收。Windows 代码与实机
+运行按当前任务边界暂不实现，C0 继续受 EULA、完整 SBOM/许可、签名和真实安装包复核阻塞。

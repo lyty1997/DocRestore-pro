@@ -35,6 +35,10 @@ from typing import NoReturn, Protocol
 
 from docrestore.models import PageOCR
 from docrestore.pipeline.config import OCRConfig
+from docrestore.privacy.sanitization import (
+    opaque_text_metadata,
+    stable_failure_summary,
+)
 from docrestore.supervisor.base import (
     ProcessSupervisor,
     StdioSpec,
@@ -61,6 +65,7 @@ async def _drain_stream_to_logger(
     *,
     tail: deque[str] | None = None,
     on_line: Callable[[str], None] | None = None,
+    opaque_content: bool = False,
 ) -> None:
     """持续消费 stream，避免 64KB pipe buffer 写满后子进程阻塞在 write()。
 
@@ -77,20 +82,30 @@ async def _drain_stream_to_logger(
             if not raw:
                 return
             line = raw.decode("utf-8", errors="replace").rstrip()
+            diagnostic = (
+                opaque_text_metadata(line) if opaque_content else line
+            )
             if tail is not None:
-                tail.append(line)
+                tail.append(diagnostic)
             if on_line is not None:
                 on_line(line)
-            logger.debug("%s %s", log_prefix, line)
+            logger.debug("%s %s", log_prefix, diagnostic)
     except asyncio.CancelledError:
         raise
-    except Exception:
+    except Exception as exc:
         # drain 退出 = 64KB pipe buffer 防护失效，worker 下次写 stderr 可能阻塞
         # 到上层超时；这是会引发卡死的健康事件，须 warning 可见而非 debug 淹没。
-        logger.warning(
-            "%s drain 协程异常退出（pipe 防护失效，worker 可能卡死）",
-            log_prefix, exc_info=True,
-        )
+        if opaque_content:
+            logger.warning(
+                "%s drain 协程异常退出（pipe 防护失效，worker 可能卡死）: %s",
+                log_prefix,
+                stable_failure_summary("OCR_STREAM_DRAIN_FAILED", exc),
+            )
+        else:
+            logger.warning(
+                "%s drain 协程异常退出（pipe 防护失效，worker 可能卡死）",
+                log_prefix, exc_info=True,
+            )
 
 
 class OCREngine(Protocol):
@@ -181,11 +196,42 @@ class WorkerBackedOCREngine(ABC):
         # 可选 stderr 逐行钩子：drain 是 stderr 唯一读者，子类（如 DeepSeek init
         # 进度）经它接收行，不再另起协程并发 readline 同一 StreamReader。
         self._stderr_line_hook: Callable[[str], None] | None = None
+        # initialize 握手返回的真实运行时版本。readiness 只能暴露这份由 worker
+        # 实际进程报告的值，不能用控制面依赖版本或配置值冒充。
+        self._runtime_versions: dict[str, str] = {}
 
     @property
     def is_ready(self) -> bool:
         """引擎是否就绪。"""
         return self._ready
+
+    @property
+    def runtime_versions(self) -> dict[str, str]:
+        """worker initialize 握手报告的真实运行时版本副本。"""
+        return dict(self._runtime_versions)
+
+    @property
+    def _production_runtime(self) -> bool:
+        """是否启用不可回显客户内容的 production 诊断边界。"""
+        return self._config.production_runtime
+
+    def _log_value(self, value: str | Path) -> str:
+        """开发入口保留原值，production 只返回长度和不可逆摘要。"""
+        text = str(value)
+        return opaque_text_metadata(text) if self._production_runtime else text
+
+    def _worker_failure(
+        self,
+        code: str,
+        detail: object,
+        *,
+        development_prefix: str,
+    ) -> str:
+        """构造 worker 失败文本；production 不回显响应原文。"""
+        detail_text = str(detail)
+        if self._production_runtime:
+            return stable_failure_summary(code, detail_text)
+        return f"{development_prefix}: {detail_text}"
 
     # ── 子类必须实现 ──────────────────────────────────────
 
@@ -258,7 +304,12 @@ class WorkerBackedOCREngine(ABC):
                 except json.JSONDecodeError:
                     logger.debug(
                         "%s worker stdout 跳过非 JSON 行: %s",
-                        self.engine_name, text[:200],
+                        self.engine_name,
+                        (
+                            opaque_text_metadata(text)
+                            if self._production_runtime
+                            else text[:200]
+                        ),
                     )
             try:
                 buffered = await asyncio.wait_for(
@@ -295,8 +346,10 @@ class WorkerBackedOCREngine(ABC):
         if path.is_absolute():
             if path.exists():
                 return path
-            msg = (
-                f"{self.engine_name} worker 脚本不存在: {path}"
+            msg = self._worker_failure(
+                "OCR_WORKER_SCRIPT_MISSING",
+                path,
+                development_prefix=f"{self.engine_name} worker 脚本不存在",
             )
             raise FileNotFoundError(msg)
 
@@ -306,11 +359,16 @@ class WorkerBackedOCREngine(ABC):
             if candidate.exists():
                 return candidate
 
-        msg = (
-            f"找不到 {self.engine_name} worker 脚本: "
-            f"{configured}\n"
-            "请确认项目结构完整，或通过 OCRConfig 显式配置绝对路径。"
-        )
+        if self._production_runtime:
+            msg = stable_failure_summary(
+                "OCR_WORKER_SCRIPT_MISSING", configured,
+            )
+        else:
+            msg = (
+                f"找不到 {self.engine_name} worker 脚本: "
+                f"{configured}\n"
+                "请确认项目结构完整，或通过 OCRConfig 显式配置绝对路径。"
+            )
         raise FileNotFoundError(msg)
 
     async def _start_worker_process(self) -> None:
@@ -324,7 +382,11 @@ class WorkerBackedOCREngine(ABC):
             Path(python_path).exists
         )
         if not python_exists:
-            msg = f"{self.engine_name} python 不存在: {python_path}"
+            msg = self._worker_failure(
+                "OCR_WORKER_PYTHON_MISSING",
+                python_path,
+                development_prefix=f"{self.engine_name} python 不存在",
+            )
             raise FileNotFoundError(msg)
 
         worker_script = self._find_worker_script()
@@ -355,6 +417,7 @@ class WorkerBackedOCREngine(ABC):
                     f"[{self.engine_name} stderr]",
                     tail=self._stderr_tail,
                     on_line=self._dispatch_stderr_line,
+                    opaque_content=self._production_runtime,
                 ),
                 name=f"{self.engine_name}-stderr-drain",
             )
@@ -366,10 +429,32 @@ class WorkerBackedOCREngine(ABC):
             return
         try:
             hook(line)
-        except Exception:  # noqa: BLE001 — 钩子异常绝不能拖垮 stderr drain
-            logger.debug("stderr 行钩子异常", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 — 钩子异常绝不能拖垮 drain
+            if self._production_runtime:
+                logger.debug(
+                    "stderr 行钩子异常: %s",
+                    stable_failure_summary("OCR_STDERR_HOOK_FAILED", exc),
+                )
+            else:
+                logger.debug("stderr 行钩子异常", exc_info=True)
 
     async def initialize(
+        self, on_progress: ProgressFn | None = None,
+    ) -> None:
+        """初始化 worker；production 统一阻断底层异常原文外溢。"""
+        try:
+            await self._initialize_worker(on_progress)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self._production_runtime:
+                raise
+            message = stable_failure_summary(
+                "OCR_WORKER_INITIALIZE_FAILED", str(exc),
+            )
+            raise RuntimeError(message) from None
+
+    async def _initialize_worker(
         self, on_progress: ProgressFn | None = None,
     ) -> None:
         """启动 worker 子进程并发送 initialize 命令。"""
@@ -379,8 +464,24 @@ class WorkerBackedOCREngine(ABC):
         resp = await self._send_init_command(init_cmd, on_progress)
         if not resp.get("ok"):
             error = resp.get("error", "未知错误")
-            msg = f"{self.engine_name} 初始化失败: {error}"
+            msg = self._worker_failure(
+                "OCR_WORKER_INIT_FAILED",
+                error,
+                development_prefix=f"{self.engine_name} 初始化失败",
+            )
             raise RuntimeError(msg)
+
+        versions = resp.get("runtime_versions")
+        if isinstance(versions, dict):
+            self._runtime_versions = {
+                key: value.strip()
+                for key, value in versions.items()
+                if isinstance(key, str)
+                and isinstance(value, str)
+                and value.strip()
+            }
+        else:
+            self._runtime_versions = {}
 
         self._ready = True
         logger.info("%s 引擎初始化完成", self.engine_name)
@@ -404,11 +505,19 @@ class WorkerBackedOCREngine(ABC):
                         self._send_command({"cmd": "shutdown"}),
                         timeout=self.SHUTDOWN_COMMAND_TIMEOUT_SECONDS,
                     )
-                except (Exception, TimeoutError):
-                    logger.debug(
-                        "发送 shutdown 命令失败/超时（worker 可能假死）",
-                        exc_info=True,
-                    )
+                except (Exception, TimeoutError) as exc:
+                    if self._production_runtime:
+                        logger.debug(
+                            "发送 shutdown 命令失败/超时（worker 可能假死）: %s",
+                            stable_failure_summary(
+                                "OCR_WORKER_SHUTDOWN_FAILED", exc,
+                            ),
+                        )
+                    else:
+                        logger.debug(
+                            "发送 shutdown 命令失败/超时（worker 可能假死）",
+                            exc_info=True,
+                        )
             try:
                 # 终止收口到 supervisor：独占进程组的 worker（DeepSeek）整树
                 # 带走，普通 worker 单进程终止；两者都是 TERM → grace → KILL，
@@ -434,6 +543,7 @@ class WorkerBackedOCREngine(ABC):
                 self._process = None
 
         self._ready = False
+        self._runtime_versions = {}
         logger.info("%s 引擎已关闭", self.engine_name)
 
     async def _restart_worker(self) -> None:
@@ -498,15 +608,25 @@ class WorkerBackedOCREngine(ABC):
                         )
                         continue
                 # seq > expected / seq 缺失：协议错乱，走 restart 兜底
+                seq_detail = (
+                    opaque_text_metadata(str(resp_seq))
+                    if self._production_runtime
+                    else repr(resp_seq)
+                )
                 logger.warning(
-                    "%s resync 读到异常响应 seq=%r（期望 %d），重启 worker",
-                    self.engine_name, resp_seq, expected,
+                    "%s resync 读到异常响应 seq=%s（期望 %d），重启 worker",
+                    self.engine_name, seq_detail, expected,
                 )
                 break
         except (TimeoutError, RuntimeError, json.JSONDecodeError) as exc:
+            detail = (
+                stable_failure_summary("OCR_WORKER_RESYNC_FAILED", exc)
+                if self._production_runtime
+                else str(exc)
+            )
             logger.warning(
                 "%s resync 失败 (%s)，重启 worker 兜底",
-                self.engine_name, exc,
+                self.engine_name, detail,
             )
         await self._restart_worker()
 
@@ -575,7 +695,7 @@ class WorkerBackedOCREngine(ABC):
             if skipped_lines:
                 logger.warning(
                     "缓存 text_lines.jsonl %d 行损坏已跳过（代码模式行映射可能"
-                    "缺行）: %s", skipped_lines, lines_path,
+                    "缺行）: %s", skipped_lines, self._log_value(lines_path),
                 )
 
         return PageOCR(
@@ -674,9 +794,16 @@ class WorkerBackedOCREngine(ABC):
             msg = f"{self.engine_name} worker 响应超时({read_timeout}s)"
             raise RuntimeError(msg) from None
         except (asyncio.LimitOverrunError, ValueError) as exc:
+            detail = (
+                stable_failure_summary(
+                    "OCR_WORKER_RESPONSE_OVERSIZE", exc,
+                )
+                if self._production_runtime
+                else str(exc)
+            )
             logger.warning(
                 "%s worker stdout 单行超 buffer 限额，重启 worker: %s",
-                self.engine_name, exc,
+                self.engine_name, detail,
             )
             await self._restart_worker()
             msg = f"{self.engine_name} worker 单行响应超 buffer 限额，已重启"
@@ -716,8 +843,13 @@ class WorkerBackedOCREngine(ABC):
                     self._stderr_drain_task, timeout=1.0,
                 )
         stderr_text = "\n".join(self._stderr_tail)
-        msg = (
-            f"{self.engine_name} worker 意外退出: "
-            f"{stderr_text[-500:]}"
-        )
+        if self._production_runtime:
+            msg = stable_failure_summary(
+                "OCR_WORKER_EXITED", stderr_text or self.engine_name,
+            )
+        else:
+            msg = (
+                f"{self.engine_name} worker 意外退出: "
+                f"{stderr_text[-500:]}"
+            )
         raise RuntimeError(msg)

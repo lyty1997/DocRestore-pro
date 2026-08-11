@@ -37,6 +37,10 @@ from docrestore.ocr.base import OCREngine, _drain_stream_to_logger
 from docrestore.ocr.gpu_detect import list_gpus, pick_best_gpu
 from docrestore.ocr.router import _parse_model, create_engine
 from docrestore.pipeline.config import OCRConfig
+from docrestore.privacy.sanitization import (
+    opaque_text_metadata,
+    stable_failure_summary,
+)
 from docrestore.supervisor.base import (
     ProcessSupervisor,
     StaleProcess,
@@ -95,14 +99,24 @@ def cleanup_stale_ppocr_servers(
     return cleaned
 
 
-def _lookup_gpu_name(index: str) -> str:
+def _lookup_gpu_name(
+    index: str,
+    *,
+    production_runtime: bool = False,
+) -> str:
     """按物理索引从探测缓存里查 GPU 型号；找不到返回空串。"""
     try:
         for g in list_gpus():
             if g.index == index:
                 return g.name
-    except Exception:  # noqa: BLE001 — 探测失败不影响主流程
-        logger.debug("查询 GPU 型号失败", exc_info=True)
+    except Exception as exc:  # noqa: BLE001 — 探测失败不影响主流程
+        if production_runtime:
+            logger.debug(
+                "查询 GPU 型号失败: %s",
+                stable_failure_summary("OCR_GPU_LOOKUP_FAILED", exc),
+            )
+        else:
+            logger.debug("查询 GPU 型号失败", exc_info=True)
     return ""
 
 
@@ -164,6 +178,16 @@ class EngineManager:
         return self._current_config or self._default_config
 
     @property
+    def _production_runtime(self) -> bool:
+        """是否启用 production OCR 诊断边界。"""
+        return self._default_config.production_runtime
+
+    def _log_value(self, value: object) -> str:
+        """production 对路径/第三方文本只输出不可逆摘要。"""
+        text = str(value)
+        return opaque_text_metadata(text) if self._production_runtime else text
+
+    @property
     def default_config(self) -> OCRConfig:
         """服务端任务默认 OCR 配置，不受上一笔任务的临时覆盖影响。"""
         return self._default_config
@@ -191,6 +215,20 @@ class EngineManager:
     def engine(self) -> OCREngine | None:
         """当前引擎实例（可能为 None）。"""
         return self._engine
+
+    @property
+    def runtime_versions(self) -> dict[str, str]:
+        """当前 worker 握手报告的真实运行时版本，不返回配置推测值。"""
+        if self._engine is None:
+            return {}
+        raw = getattr(self._engine, "runtime_versions", None)
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            key: value
+            for key, value in raw.items()
+            if isinstance(key, str) and isinstance(value, str)
+        }
 
     async def ensure(
         self,
@@ -284,7 +322,10 @@ class EngineManager:
                     await engine.initialize(on_progress=on_progress)
                     self._current_model = target_model
                     self._current_gpu = target_gpu
-                    self._current_gpu_name = _lookup_gpu_name(target_gpu)
+                    self._current_gpu_name = _lookup_gpu_name(
+                        target_gpu,
+                        production_runtime=config.production_runtime,
+                    )
                     self._current_pipeline = target_pipeline
                     self._current_use_doc_unwarping = (
                         target_use_doc_unwarping
@@ -452,14 +493,32 @@ class EngineManager:
             if self._engine is not None:
                 try:
                     await self._engine.shutdown()
-                except Exception:
-                    logger.warning("引擎 shutdown 异常", exc_info=True)
+                except Exception as exc:
+                    if self._production_runtime:
+                        logger.warning(
+                            "引擎 shutdown 异常: %s",
+                            stable_failure_summary(
+                                "OCR_ENGINE_SHUTDOWN_FAILED", exc,
+                            ),
+                        )
+                    else:
+                        logger.warning("引擎 shutdown 异常", exc_info=True)
                 finally:
                     self._engine = None
         finally:
             try:
                 if not preserve_ppocr_server:
-                    await self._stop_ppocr_server()
+                    try:
+                        await self._stop_ppocr_server()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        if not self._production_runtime:
+                            raise
+                        message = stable_failure_summary(
+                            "OCR_SERVER_SHUTDOWN_FAILED", exc,
+                        )
+                        raise RuntimeError(message) from None
             finally:
                 self._current_model = ""
                 self._current_gpu = ""
@@ -469,6 +528,32 @@ class EngineManager:
                 self._current_use_doc_unwarping = None
                 if not preserve_ppocr_server:
                     self._degraded_reason = ""  # 切换/关停清降级（#96）
+
+    async def _spawn_ppocr_server_process(
+        self,
+        argv: list[str],
+        env: dict[str, str],
+        *,
+        production_runtime: bool,
+    ) -> SupervisedProcess:
+        """启动 server；production 把底层 spawn 异常收口为稳定摘要。"""
+        try:
+            return await self._supervisor.spawn(
+                argv,
+                env=env,
+                stdio=StdioSpec(stdout=True, stderr=True),
+                # 独占进程组：vLLM EngineCore 是它 fork 的子进程，整组一起终止
+                isolate_group=True,
+                # 后端被 kill -9 时由内核代杀，避免 server 独占 GPU 显存成孤儿
+                die_with_parent=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not production_runtime:
+                raise
+            message = stable_failure_summary("OCR_SERVER_START_FAILED", exc)
+            raise RuntimeError(message) from None
 
     async def _start_ppocr_server(
         self,
@@ -498,7 +583,7 @@ class EngineManager:
                 "请求了 PaddleOCR-VL 但 paddle_server_python 路径不存在: %s；"
                 "无法启动 ppocr-server，将退回 worker 内本地推理，OCR 结果与请求"
                 "的 VL 模式不符。请检查该路径配置。",
-                python_path,
+                self._log_value(python_path),
             )
             self._degraded_reason = "vl_server_python_missing"
             return
@@ -512,7 +597,7 @@ class EngineManager:
         logger.info(
             "启动 ppocr-server: port=%d, gpu=%s, model=%s%s",
             port, gpu_id, model_name,
-            f", backend_config={backend_config_path}"
+            f", backend_config={self._log_value(backend_config_path)}"
             if backend_config_path else "",
         )
 
@@ -521,7 +606,9 @@ class EngineManager:
         env["CUDA_VISIBLE_DEVICES"] = gpu_id
 
         argv: list[str] = [
-            python_path, "-m", "paddleocr", "genai_server",
+            python_path,
+            *(["-I"] if config.production_runtime else []),
+            "-m", "paddleocr", "genai_server",
             "--model_name", model_name,
             "--backend", "vllm",
             "--port", str(port),
@@ -530,14 +617,10 @@ class EngineManager:
         if backend_config_path:
             argv.extend(["--backend_config", backend_config_path])
 
-        self._ppocr_server_proc = await self._supervisor.spawn(
+        self._ppocr_server_proc = await self._spawn_ppocr_server_process(
             argv,
-            env=env,
-            stdio=StdioSpec(stdout=True, stderr=True),
-            # 独占进程组：vLLM EngineCore 是它 fork 的子进程，整组一起终止
-            isolate_group=True,
-            # 后端被 kill -9 时由内核代杀，避免 server 独占 GPU 显存成孤儿
-            die_with_parent=True,
+            env,
+            production_runtime=config.production_runtime,
         )
         # 登记进程级兜底（atexit / SIGHUP），关停路径由 terminate_tree 自动摘除。
         self._supervisor.track_for_emergency_cleanup(self._ppocr_server_proc)
@@ -553,6 +636,7 @@ class EngineManager:
                     _drain_stream_to_logger(
                         self._ppocr_server_proc.stdout,
                         "[ppocr-server stdout]",
+                        opaque_content=config.production_runtime,
                     ),
                     name="ppocr-server-stdout-drain",
                 ),
@@ -568,6 +652,7 @@ class EngineManager:
                 on_progress,
                 connect_timeout=config.paddle_server_connect_timeout,
                 poll_interval=config.paddle_server_poll_interval,
+                production_runtime=config.production_runtime,
             )
         except (TimeoutError, RuntimeError):
             await self._stop_ppocr_server()
@@ -598,6 +683,7 @@ class EngineManager:
                 asyncio.create_task(
                     _drain_stream_to_logger(
                         proc.stderr, "[ppocr-server stderr]",
+                        opaque_content=config.production_runtime,
                     ),
                     name="ppocr-server-stderr-drain",
                 ),
@@ -700,10 +786,15 @@ class EngineManager:
         proc: SupervisedProcess,
         stderr_buf: list[str],
         on_progress: ProgressFn | None,
+        *,
+        production_runtime: bool = False,
     ) -> None:
-        """读取 stderr 新行，提取进度信息推送给前端。"""
+        """读取 stderr 新行，提取进度；production 缓冲不保留原文。"""
         new_lines = await EngineManager._read_stderr_lines(proc)
-        stderr_buf.extend(new_lines)
+        stderr_buf.extend(
+            opaque_text_metadata(line) if production_runtime else line
+            for line in new_lines
+        )
         if on_progress is None:
             return
         for line in new_lines:
@@ -715,13 +806,19 @@ class EngineManager:
     def _check_process_alive(
         proc: SupervisedProcess,
         stderr_buf: list[str],
+        *,
+        production_runtime: bool = False,
     ) -> None:
         """检查子进程是否仍在运行，已退出则抛出 RuntimeError。"""
         if proc.returncode is None:
             return
-        msg = f"ppocr-server 进程已退出（exit code {proc.returncode}）"
-        if stderr_buf:
-            msg += "\nstderr:\n" + "\n".join(stderr_buf[-20:])
+        detail = f"exit_code={proc.returncode}; stderr={'|'.join(stderr_buf[-20:])}"
+        if production_runtime:
+            msg = stable_failure_summary("OCR_SERVER_EXITED", detail)
+        else:
+            msg = f"ppocr-server 进程已退出（exit code {proc.returncode}）"
+            if stderr_buf:
+                msg += "\nstderr:\n" + "\n".join(stderr_buf[-20:])
         logger.error(msg)
         raise RuntimeError(msg)
 
@@ -734,6 +831,7 @@ class EngineManager:
         *,
         connect_timeout: float = 2.0,
         poll_interval: float = 2.0,
+        production_runtime: bool = False,
     ) -> None:
         """轮询 TCP 端口直到 ppocr-server 就绪。
 
@@ -747,9 +845,16 @@ class EngineManager:
 
         while asyncio.get_event_loop().time() < deadline:
             await EngineManager._collect_stderr_progress(
-                proc, stderr_buf, on_progress,
+                proc,
+                stderr_buf,
+                on_progress,
+                production_runtime=production_runtime,
             )
-            EngineManager._check_process_alive(proc, stderr_buf)
+            EngineManager._check_process_alive(
+                proc,
+                stderr_buf,
+                production_runtime=production_runtime,
+            )
 
             attempt += 1
             try:
@@ -780,8 +885,15 @@ class EngineManager:
                 await asyncio.sleep(poll_interval)
 
         # 超时
-        msg = f"ppocr-server 启动超时（{startup_timeout}s，端口 {port}）"
-        if stderr_buf:
-            msg += "\nstderr:\n" + "\n".join(stderr_buf[-20:])
+        detail = (
+            f"timeout={startup_timeout}; port={port}; "
+            f"stderr={'|'.join(stderr_buf[-20:])}"
+        )
+        if production_runtime:
+            msg = stable_failure_summary("OCR_SERVER_START_TIMEOUT", detail)
+        else:
+            msg = f"ppocr-server 启动超时（{startup_timeout}s，端口 {port}）"
+            if stderr_buf:
+                msg += "\nstderr:\n" + "\n".join(stderr_buf[-20:])
         logger.error(msg)
         raise TimeoutError(msg)

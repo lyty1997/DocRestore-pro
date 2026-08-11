@@ -663,12 +663,15 @@ class TestStartPpocrServer:
 async def _start_with_spy(
     spy: SpySupervisor,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    production_runtime: bool = False,
 ) -> EngineManager:
     """用注入的 spy 走一遍 _start_ppocr_server（stub 掉就绪等待与 drain）。"""
     config = OCRConfig(
         model="paddle-ocr/ppocr-vl",
         gpu_id="0",
         paddle_server_python=sys.executable,
+        production_runtime=production_runtime,
     )
     manager = EngineManager(config, asyncio.Lock(), spy)
 
@@ -713,6 +716,24 @@ class TestPpocrServerSpawnParams:
         argv = call["argv"]
         assert isinstance(argv, list)
         assert argv[1:4] == ["-m", "paddleocr", "genai_server"]
+
+    @pytest.mark.asyncio
+    async def test_production_spawn_uses_isolated_python(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """cache cwd 中的 paddle/ 目录不得遮蔽已安装 Paddle package。"""
+        spy = SpySupervisor(
+            make_supervised_process(stdout=object(), stderr=object()),
+        )
+        await _start_with_spy(
+            spy,
+            monkeypatch,
+            production_runtime=True,
+        )
+
+        argv = spy.spawn_calls[0]["argv"]
+        assert isinstance(argv, list)
+        assert argv[1:5] == ["-I", "-m", "paddleocr", "genai_server"]
 
     @pytest.mark.asyncio
     async def test_spawn_registers_emergency_cleanup(

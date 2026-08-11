@@ -1,3 +1,12 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ */
+
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -63,6 +72,7 @@ type User = ReturnType<typeof userEvent.setup>;
 
 const UNAVAILABLE: NerStatusResponse = {
   available: false,
+  setup_available: true,
   spacy_installed: false,
   configured_models: ["zh_core_web_md", "en_core_web_md"],
   installed_models: [],
@@ -70,6 +80,7 @@ const UNAVAILABLE: NerStatusResponse = {
 };
 const AVAILABLE: NerStatusResponse = {
   available: true,
+  setup_available: true,
   spacy_installed: true,
   configured_models: ["zh_core_web_md", "en_core_web_md"],
   installed_models: ["zh_core_web_md", "en_core_web_md"],
@@ -145,6 +156,26 @@ describe("TaskForm 本地 NER 一键配置", () => {
     });
     expect(document.querySelector(".ner-warning")).toBeNull();
     expect(getSubmitButton().disabled).toBe(false);
+  });
+
+  it("production 制品未预装 NER → 不显示运行时安装按钮", async () => {
+    getNerStatusMock.mockResolvedValue({
+      ...UNAVAILABLE,
+      setup_available: false,
+    });
+    const user = userEvent.setup();
+    renderForm();
+    await user.click(screen.getByRole("button", { name: "mock source" }));
+    await enablePii(user);
+
+    await waitFor(() => {
+      expect(document.querySelector(".ner-warning")).not.toBeNull();
+    });
+    expect(document.querySelector(".btn-ner-setup")).toBeNull();
+    expect(
+      screen.getByText(/不可变生产制品/),
+    ).not.toBeNull();
+    expect(getSubmitButton().disabled).toBe(true);
   });
 
   it("点一键配置 → 安装完成后告警消失、放行提交", async () => {

@@ -1,16 +1,9 @@
-# Copyright 2026 @lyty1997
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 """访问日志 token 脱敏单元测试。
 
@@ -77,6 +70,26 @@ class TestRedactTokenInText:
             assert _SECRET not in out
             assert _PLACEHOLDER in out
 
+    @pytest.mark.parametrize(
+        "encoded_key",
+        [
+            "%74oken",
+            "%54oken",
+            "%61pi_token",
+            "api%5ftoken",
+            "%61%70%69%5f%74%6f%6b%65%6e",
+            "access_%74oken",
+        ],
+    )
+    def test_redacts_partially_or_fully_encoded_query_key(
+        self,
+        encoded_key: str,
+    ) -> None:
+        """query parser 可识别的单层百分号编码 key 同样必须脱敏。"""
+        out = redact_token_in_text(f"/x?{encoded_key}={_SECRET}&keep=1")
+        assert out == f"/x?{encoded_key}={_PLACEHOLDER}&keep=1"
+        assert _SECRET not in out
+
     def test_leaves_non_token_params_untouched(self) -> None:
         """无 token 参数的 URL 原样返回。"""
         original = "/x?name=IMG_0001.jpg&doc_dir=subA"
@@ -115,6 +128,33 @@ class TestAccessLogTokenRedactor:
             pathname=__file__,
             lineno=0,
             msg=f'GET /x?token={_SECRET} HTTP/1.1',
+            args=None,
+            exc_info=None,
+        )
+        AccessLogTokenRedactor().filter(record)
+        assert _SECRET not in record.getMessage()
+        assert _PLACEHOLDER in record.getMessage()
+
+    @pytest.mark.parametrize("encoded_key", ["%74oken", "%61pi_token"])
+    def test_filter_does_not_skip_encoded_key_in_args(
+        self,
+        encoded_key: str,
+    ) -> None:
+        """回归：字面 ``token=`` 快路径不得让编码 key 绕过 filter。"""
+        record = _make_access_record(f"/x?{encoded_key}={_SECRET}")
+        AccessLogTokenRedactor().filter(record)
+        rendered = record.getMessage()
+        assert _SECRET not in rendered
+        assert _PLACEHOLDER in rendered
+
+    def test_fallback_redacts_encoded_key_in_preformatted_msg(self) -> None:
+        """args 为空时，编码 key 也必须走 msg 兜底脱敏。"""
+        record = logging.LogRecord(
+            name="uvicorn.error",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=0,
+            msg=f'WebSocket /x?%61pi_token={_SECRET} [accepted]',
             args=None,
             exc_info=None,
         )

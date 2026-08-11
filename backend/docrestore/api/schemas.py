@@ -613,6 +613,7 @@ class NERStatusResponse(BaseModel):
     """
 
     available: bool  # spaCy 已装 且 ≥1 个配置模型就绪
+    setup_available: bool  # 不可变 production 制品中固定为 False
     spacy_installed: bool
     configured_models: list[str]
     installed_models: list[str]

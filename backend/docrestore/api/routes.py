@@ -131,6 +131,7 @@ from docrestore.output.geometry_reference import (
 )
 from docrestore.pipeline.task_manager import OutputDirectoryBusyError
 from docrestore.privacy.ner import probe_availability
+from docrestore.privacy.sanitization import stable_failure_summary
 from docrestore.processing.content_crop import (
     DegenerateQuadError,
     crop_quad_to_images,
@@ -160,8 +161,9 @@ health_router = APIRouter()  # 存活探针（不挂鉴权，供启动脚本/外
 async def healthz() -> dict[str, str]:
     """无鉴权存活探针。
 
-    职责仅是证明 uvicorn 已绑定且 lifespan 启动完成（能路由到此即就绪），
-    **不返回任何内部状态 / 版本**，避免信息泄露。启动脚本就绪探测改打此端点：
+    职责仅是证明 uvicorn 已绑定且 lifespan 已进入服务阶段；production OCR
+    仍可能处于后台 warmup，不能把本端点当 readiness。它**不返回任何内部状态 /
+    版本**，避免信息泄露。启动脚本 liveness 探测可打此端点：
     避免反复打鉴权端点刷 401 噪声，并被 fail-closed 401 误判成「后端未响应」。
     """
     return {"status": "ok"}
@@ -693,6 +695,24 @@ async def _ws_next_progress(
     return get_fut.result()
 
 
+def _log_ws_unsubscribe_failure(
+    manager: TaskManager,
+    task_id: str,
+    exc: Exception,
+) -> None:
+    """记录 WS 退订失败，production 不输出异常原文或 traceback。"""
+    if manager.pipeline.config.ocr.production_runtime:
+        logger.warning(
+            "WS 退订进度失败（task=%s）: %s",
+            task_id,
+            stable_failure_summary("TASK_WS_UNSUBSCRIBE_FAILED", exc),
+        )
+    else:
+        logger.warning(
+            "WS 退订进度失败（task=%s）", task_id, exc_info=True,
+        )
+
+
 @ws_router.websocket("/tasks/{task_id}/progress")
 async def ws_task_progress(
     task_id: str,
@@ -753,10 +773,8 @@ async def ws_task_progress(
         # warning 让失败可见，同时不因退订异常污染正常的连接收尾（#30 U8）。
         try:
             await manager.unsubscribe_progress(task_id, q)
-        except Exception:
-            logger.warning(
-                "WS 退订进度失败（task=%s）", task_id, exc_info=True,
-            )
+        except Exception as exc:
+            _log_ws_unsubscribe_failure(manager, task_id, exc)
 
 
 @router.get("/tasks", response_model=TaskListResponse)
@@ -1132,6 +1150,26 @@ def _guard_paddle_doc_unwarping(
     )
 
 
+def _guard_ocr_provider_available(ocr: OCRConfig) -> None:
+    """拒绝 production manifest 未声明的 OCR provider。
+
+    开发入口的 ``allowed_providers=None`` 保持既有多引擎行为；独立
+    runtime 由 host 把已验证 worker protocol 转成非空 allowlist。
+    """
+    allowed_providers = ocr.allowed_providers
+    if allowed_providers is None:
+        return
+    provider, _ = _parse_model(ocr.model)
+    if provider in allowed_providers:
+        return
+    raise ApiBusinessError(
+        APIErrorCode.OCR_OPTION_UNSUPPORTED,
+        400,
+        f"OCR provider {provider} 未包含在当前 runtime 制品中",
+        params={"option": "model", "context": "runtime_provider"},
+    )
+
+
 def _resolve_output_dir(
     req: CreateTaskRequest,
     manager: TaskManager,
@@ -1344,6 +1382,9 @@ async def _create_task_with_reserved_source(
         ocr_cfg if ocr_cfg is not None else defaults.ocr,
         code=code_cfg if code_cfg is not None else defaults.code,
         ppt=ppt_cfg if ppt_cfg is not None else defaults.ppt,
+    )
+    _guard_ocr_provider_available(
+        ocr_cfg if ocr_cfg is not None else defaults.ocr,
     )
 
     # output_dir 边界守卫（#34）：越界 400 不建任务，否则该目录会在任务删除时
@@ -3020,6 +3061,10 @@ async def retry_task(task_id: str) -> ActionResponse:
         raise ApiBusinessError(
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
         )
+    reused_ocr = manager.rebind_ocr_for_runtime(task.ocr)
+    _guard_ocr_provider_available(
+        reused_ocr if reused_ocr is not None else manager.pipeline.config.ocr,
+    )
     # 复用持久化 llm.api_base 前重过 SSRF 守卫（#62，关联 #33）
     await _revalidate_reused_api_base(task.llm)
     result = await manager.retry_task(task_id)
@@ -3064,6 +3109,10 @@ async def resume_task(task_id: str) -> ActionResponse:
         raise ApiBusinessError(
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
         )
+    reused_ocr = manager.rebind_ocr_for_runtime(task.ocr)
+    _guard_ocr_provider_available(
+        reused_ocr if reused_ocr is not None else manager.pipeline.config.ocr,
+    )
     # 复用持久化 llm.api_base 前重过 SSRF 守卫（#62，关联 #33）
     await _revalidate_reused_api_base(task.llm)
     result = await manager.resume_task(task_id)
@@ -3375,12 +3424,15 @@ async def get_ocr_status(request: Request) -> OCRStatusResponse:
 
 
 @router.get("/ner/status", response_model=NERStatusResponse)
-async def get_ner_status() -> NERStatusResponse:
+async def get_ner_status(request: Request) -> NERStatusResponse:
     """本地 NER 可用性探测（不加载模型）。前端开人名/机构名脱敏时拉取。"""
     pii_cfg = _get_manager().pipeline.config.pii
     spacy_installed, installed, missing = probe_availability(pii_cfg.ner_models)
     return NERStatusResponse(
         available=spacy_installed and bool(installed),
+        setup_available=not bool(
+            getattr(request.app.state, "production", False),
+        ),
         spacy_installed=spacy_installed,
         configured_models=list(pii_cfg.ner_models),
         installed_models=installed,
@@ -3398,6 +3450,17 @@ def _get_ner_setup(request: Request) -> NERSetupManager:
     return mgr
 
 
+def _guard_ner_setup_available(request: Request) -> None:
+    """不可变 production 制品不得启动或轮询运行时安装。"""
+    if not bool(getattr(request.app.state, "production", False)):
+        return
+    raise ApiBusinessError(
+        APIErrorCode.NER_SETUP_UNAVAILABLE,
+        409,
+        "production runtime 为不可变制品，NER 依赖必须在构建时安装",
+    )
+
+
 @router.post("/ner/setup", response_model=NERSetupStatusResponse)
 async def start_ner_setup(request: Request) -> NERSetupStatusResponse:
     """一键安装本地 NER 环境（spaCy + 模型，装进当前 venv）。
@@ -3405,6 +3468,7 @@ async def start_ner_setup(request: Request) -> NERSetupStatusResponse:
     单任务串行：已有安装在跑 → 409。模型集取服务端配置 ``pii.ner_models``（白名单），
     pip / spacy download 幂等（已装跳过）。进度轮询 ``GET /ner/setup/status``。
     """
+    _guard_ner_setup_available(request)
     mgr = _get_ner_setup(request)
     pii_cfg = _get_manager().pipeline.config.pii
     try:
@@ -3424,6 +3488,7 @@ async def start_ner_setup(request: Request) -> NERSetupStatusResponse:
 @router.get("/ner/setup/status", response_model=NERSetupStatusResponse)
 async def get_ner_setup_status(request: Request) -> NERSetupStatusResponse:
     """轮询本地 NER 环境安装进度（state / log / error）。"""
+    _guard_ner_setup_available(request)
     return NERSetupStatusResponse.model_validate(
         _get_ner_setup(request).status(),
     )
@@ -3478,6 +3543,7 @@ async def warmup_ocr_engine(
         )
     warmup_config = manager.pipeline.config.ocr.model_copy(update=update)
     _guard_paddle_doc_unwarping(warmup_config)
+    _guard_ocr_provider_available(warmup_config)
 
     # 已匹配且就绪 → 直接返回
     if (
@@ -3508,8 +3574,14 @@ async def warmup_ocr_engine(
             # 应用 shutdown 时 TaskManager 会 cancel 所有后台任务
             logger.info("OCR 引擎预热被取消")
             raise
-        except Exception:
-            logger.warning("OCR 引擎预热失败", exc_info=True)
+        except Exception as exc:
+            if warmup_config.production_runtime:
+                logger.warning(
+                    "OCR 引擎预热失败: %s",
+                    stable_failure_summary("OCR_WARMUP_FAILED", exc),
+                )
+            else:
+                logger.warning("OCR 引擎预热失败", exc_info=True)
 
     # 通过 TaskManager 统一追踪，shutdown 时 cancel + gather
     manager.spawn_background(_do_warmup(), name=f"ocr-warmup-{req.model}")

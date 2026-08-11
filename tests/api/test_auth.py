@@ -27,7 +27,10 @@
 from __future__ import annotations
 
 import os
+import secrets
+import stat
 from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -37,12 +40,14 @@ from httpx import ASGITransport, AsyncClient
 
 import docrestore.api.auth as auth_module
 from docrestore.api.auth import (
+    DeviceTokenFileError,
     configure_auth,
     configure_auth_from_env,
     current_token_source,
     enforce_bind_safety,
     is_auth_required,
     require_auth,
+    rotate_device_token,
 )
 from docrestore.api.errors import ApiBusinessError, api_business_error_handler
 from docrestore.api.routes import health_router, router
@@ -351,6 +356,7 @@ class TestApiTokenManagement:
         monkeypatch.delenv("DOCRESTORE_API_TOKEN", raising=False)
         monkeypatch.delenv("DOCRESTORE_ALLOW_INSECURE", raising=False)
         monkeypatch.delenv("DOCRESTORE_BIND_HOST", raising=False)
+        monkeypatch.delenv("DOCRESTORE_CONFIG_ROOT", raising=False)
 
     @pytest.mark.asyncio
     async def test_create_rotates_device_token_and_invalidates_old(
@@ -459,6 +465,7 @@ class TestTokenResolution:
         monkeypatch.delenv("DOCRESTORE_API_TOKEN", raising=False)
         monkeypatch.delenv("DOCRESTORE_ALLOW_INSECURE", raising=False)
         monkeypatch.delenv("DOCRESTORE_BIND_HOST", raising=False)
+        monkeypatch.delenv("DOCRESTORE_CONFIG_ROOT", raising=False)
 
     def test_explicit_token_takes_priority(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -482,6 +489,35 @@ class TestTokenResolution:
         assert current_token_source() == "insecure"
         assert is_auth_required() is False
 
+    def test_production_rejects_insecure_opt_in(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """不可变 production runtime 不接受无鉴权逃生口。"""
+        existing = "already-configured"
+        configure_auth(existing)
+        monkeypatch.setenv("DOCRESTORE_ALLOW_INSECURE", "1")
+
+        with pytest.raises(RuntimeError, match="production runtime 禁止"):
+            configure_auth_from_env(allow_insecure=False)
+        assert auth_module._API_TOKEN == existing
+        assert is_auth_required() is True
+
+    def test_production_rejects_insecure_even_with_explicit_token(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """production 对冲突配置 fail-closed，不靠 token 优先级掩盖。"""
+        existing = "already-configured"
+        configure_auth(existing)
+        monkeypatch.setenv("DOCRESTORE_API_TOKEN", "new-explicit-token")
+        monkeypatch.setenv("DOCRESTORE_ALLOW_INSECURE", "1")
+
+        with pytest.raises(RuntimeError, match="production runtime 禁止"):
+            configure_auth_from_env(allow_insecure=False)
+        assert auth_module._API_TOKEN == existing
+        assert is_auth_required() is True
+
     def test_default_generates_persistent_token(self, tmp_path: Path) -> None:
         """默认（无 token、无 insecure）→ 自动生成并落地 device token。"""
         configure_auth_from_env()
@@ -501,12 +537,186 @@ class TestTokenResolution:
         configure_auth_from_env()
         assert auth_module._API_TOKEN == first
 
+    def test_explicit_runtime_config_root_is_exact(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """production config root 不再追加 docrestore 子目录。"""
+        config_root = tmp_path / "runtime-config"
+        monkeypatch.setenv("DOCRESTORE_CONFIG_ROOT", str(config_root))
+
+        configure_auth_from_env()
+
+        assert (config_root / "device_token").is_file()
+        assert not (config_root / "docrestore" / "device_token").exists()
+
+    def test_relative_runtime_config_root_is_rejected(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """生产配置根禁止随 caller cwd 漂移。"""
+        monkeypatch.setenv("DOCRESTORE_CONFIG_ROOT", "relative/config")
+
+        with pytest.raises(RuntimeError, match="必须是绝对路径"):
+            configure_auth_from_env()
+
     @pytest.mark.skipif(os.name == "nt", reason="POSIX 权限语义")
     def test_default_token_file_is_owner_only(self, tmp_path: Path) -> None:
         """落地的 device token 文件权限应为 0600（仅 owner 读写）。"""
         configure_auth_from_env()
         token_file = tmp_path / "docrestore" / "device_token"
         assert oct(token_file.stat().st_mode)[-3:] == "600"
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX symlink 语义")
+    def test_existing_token_symlink_fails_closed_without_touching_target(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """已有 token 不能经 symlink 读取，目标文件保持不变。"""
+        token_file = tmp_path / "docrestore" / "device_token"
+        token_file.parent.mkdir(parents=True)
+        outside = tmp_path / "outside-token"
+        sentinel = "outside-sentinel"
+        outside.write_text(sentinel, encoding="utf-8")
+        outside.chmod(0o600)
+        token_file.symlink_to(outside)
+
+        with pytest.raises(DeviceTokenFileError, match="DEVICE_TOKEN_FILE_INVALID"):
+            configure_auth_from_env()
+
+        assert outside.read_text(encoding="utf-8") == sentinel
+        assert token_file.is_symlink()
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX mode/link 语义")
+    @pytest.mark.parametrize("unsafe_kind", ["mode", "hardlink"])
+    def test_existing_token_metadata_fails_closed(
+        self,
+        tmp_path: Path,
+        unsafe_kind: str,
+    ) -> None:
+        """过宽权限或多链接 token 不得作为有效鉴权材料。"""
+        token_file = tmp_path / "docrestore" / "device_token"
+        token_file.parent.mkdir(parents=True)
+        token_file.write_text(auth_module._generate_device_token(), encoding="ascii")
+        token_file.chmod(0o600)
+        if unsafe_kind == "mode":
+            token_file.chmod(0o644)
+        else:
+            os.link(token_file, tmp_path / "token-hardlink")
+
+        with pytest.raises(DeviceTokenFileError, match="DEVICE_TOKEN_FILE_INVALID"):
+            configure_auth_from_env()
+
+    def test_existing_token_invalid_content_fails_closed(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """空、截断或非 URL-safe 内容不是“不存在”，而是启动失败。"""
+        token_file = tmp_path / "docrestore" / "device_token"
+        token_file.parent.mkdir(parents=True)
+        token_file.write_text("short-token", encoding="ascii")
+        if os.name != "nt":
+            token_file.chmod(0o600)
+
+        with pytest.raises(DeviceTokenFileError, match="DEVICE_TOKEN_FILE_INVALID"):
+            configure_auth_from_env()
+
+    def test_short_writes_are_completed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """os.write 短写时循环补齐，不生成截断 token。"""
+        real_write = os.write
+
+        def partial_write(descriptor: int, payload: bytes | memoryview) -> int:
+            chunk_size = max(1, len(payload) // 2)
+            return real_write(descriptor, payload[:chunk_size])
+
+        monkeypatch.setattr(os, "write", partial_write)
+        configure_auth_from_env()
+
+        token_file = tmp_path / "docrestore" / "device_token"
+        assert token_file.read_text(encoding="ascii") == auth_module._API_TOKEN
+        assert len(auth_module._API_TOKEN) == auth_module._DEVICE_TOKEN_LENGTH
+
+
+class TestDeviceTokenRotationSafety:
+    """device token 原子轮换、竞态与失败一致性。"""
+
+    @staticmethod
+    def _configure(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> Path:
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        monkeypatch.delenv("DOCRESTORE_API_TOKEN", raising=False)
+        monkeypatch.delenv("DOCRESTORE_ALLOW_INSECURE", raising=False)
+        monkeypatch.delenv("DOCRESTORE_CONFIG_ROOT", raising=False)
+        configure_auth_from_env()
+        return tmp_path / "docrestore" / "device_token"
+
+    def test_concurrent_rotations_keep_disk_and_memory_identical(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """进程内并发轮换串行化，最终磁盘值恒等于全局值。"""
+        token_file = self._configure(tmp_path, monkeypatch)
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            rotated = list(executor.map(lambda _index: rotate_device_token(), range(8)))
+
+        assert len(set(rotated)) == len(rotated)
+        assert token_file.read_text(encoding="ascii") == auth_module._API_TOKEN
+        assert auth_module._API_TOKEN in rotated
+        assert list(token_file.parent.glob(".device_token.*.tmp")) == []
+
+    def test_rotation_file_fsync_failure_preserves_old_token(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """临时文件 fsync 失败发生在 replace 前，不得改变内存或磁盘 token。"""
+        token_file = self._configure(tmp_path, monkeypatch)
+        old_token = auth_module._API_TOKEN
+        real_fsync = os.fsync
+
+        def fail_regular_file(descriptor: int) -> None:
+            if stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise OSError("sensitive fsync path /outside/token")
+            real_fsync(descriptor)
+
+        monkeypatch.setattr(os, "fsync", fail_regular_file)
+        with pytest.raises(ApiBusinessError) as raised:
+            rotate_device_token()
+
+        assert raised.value.params == {"reason": "DEVICE_TOKEN_WRITE_FAILED"}
+        assert token_file.read_text(encoding="ascii") == old_token
+        assert auth_module._API_TOKEN == old_token
+        assert list(token_file.parent.glob(".device_token.*.tmp")) == []
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX symlink 语义")
+    def test_precreated_temp_symlink_is_not_followed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """即使猜中临时名，O_EXCL 也不能截断 symlink 目标。"""
+        token_file = self._configure(tmp_path, monkeypatch)
+        old_token = auth_module._API_TOKEN
+        outside = tmp_path / "outside-sensitive"
+        outside.write_text("sentinel", encoding="utf-8")
+        candidate = token_file.with_name(
+            f".{token_file.name}.{'0' * 32}.tmp",
+        )
+        candidate.symlink_to(outside)
+        monkeypatch.setattr(secrets, "token_hex", lambda _size: "0" * 32)
+
+        with pytest.raises(ApiBusinessError) as raised:
+            rotate_device_token()
+
+        assert raised.value.params == {"reason": "DEVICE_TOKEN_WRITE_FAILED"}
+        assert outside.read_text(encoding="utf-8") == "sentinel"
+        assert token_file.read_text(encoding="ascii") == old_token
+        assert auth_module._API_TOKEN == old_token
 
 
 class TestBindSafety:

@@ -1450,7 +1450,12 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
                 })}
               </p>
             )}
-            {nerSetupState === "running" ? (
+            {nerStatus.setup_available ? undefined : (
+              <p className="ner-setup-hint">
+                {t("taskForm.nerSetupUnavailable")}
+              </p>
+            )}
+            {nerStatus.setup_available && nerSetupState === "running" && (
               <div className="ner-setup-progress">
                 <span className="ner-spinner" aria-hidden="true" />
                 <span className="ner-setup-running">
@@ -1460,7 +1465,8 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
                   <pre className="ner-setup-log">{nerSetupLog.at(-1)}</pre>
                 )}
               </div>
-            ) : (
+            )}
+            {nerStatus.setup_available && nerSetupState !== "running" && (
               <div className="ner-setup-actions">
                 <button
                   type="button"
@@ -1479,7 +1485,9 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
                 )}
               </div>
             )}
-            <p className="ner-setup-hint">{t("taskForm.nerSetupHint")}</p>
+            {nerStatus.setup_available && (
+              <p className="ner-setup-hint">{t("taskForm.nerSetupHint")}</p>
+            )}
           </div>
         )}
 

@@ -25,7 +25,8 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
 Windows 商业首版仍使用 `LocalFileSystemStorage`，但整个后端位于 WSL2，数据根必须落 WSL ext4。
 Windows 原图通过 loopback 上传一次，结果通过下载 API 返回一次；`/mnt/c` 与 `\\wsl$` 不作为 OCR、
-SQLite、模型或缓存工作目录。该目标依赖 #10 完成生产调用点收口，目前尚未实现，详细边界见
+SQLite、模型或缓存工作目录。#10 已完成本地生产调用点收口；后续 Linux runtime 与 WSL 封装继续消费
+同一 Storage 契约，详细边界见
 [Windows/WSL2 产品架构](../windows-wsl2-product-architecture.md)。
 
 ## 2. 决策记录（2026-07-25 用户确认）
@@ -408,6 +409,7 @@ API / upload 只在对象操作和短工作区处依赖 Storage。不引入 `Rep
 ## 11. 相关文档
 
 - [Pro 版架构草案](../pro-architecture.md) §2 / §7.2
+- [issue #10 Storage 收口验收报告](../issue-10-storage-acceptance.md)
 - [Windows/WSL2 产品架构](../windows-wsl2-product-architecture.md) —— WSL ext4 数据根与跨边界传输
 - [Pro 版阻碍点评审](../pro-blockers-review.md) S-4
 - [Pipeline](pipeline.md)｜[API](api.md)｜[后端架构总览](README.md)

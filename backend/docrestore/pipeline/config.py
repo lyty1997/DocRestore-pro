@@ -86,6 +86,11 @@ class OCRConfig(BaseModel):
     """OCR 引擎配置"""
 
     model: str = "paddle-ocr/ppocr-v4"  # 统一模型标识符
+    #: production runtime 从已验证 manifest 注入的 provider 能力边界。
+    #: ``None`` 仅表示开发入口不额外限制；production 必须设为非空
+    #: tuple，使未打包的 worker 在 API 与引擎工厂两层 fail-closed，
+    #: 不得退回源码树脚本或 Conda 自动探测。
+    allowed_providers: tuple[str, ...] | None = None
     #: 本次任务排除的输入图（相对 image_dir 的路径，与裁剪框 key 同空间）。
     #: 前端"正文裁剪"面板删除图片时填；仅任务级生效（扫描时跳过），
     #: 绝不删除 / 移动磁盘上的源文件。随任务配置持久化，resume 自动沿用。
@@ -239,6 +244,28 @@ class OCRConfig(BaseModel):
     deepseek_ocr_timeout: int = 600  # 单张 OCR 超时（秒，DeepSeek 推理较慢）
     # worker 脚本路径（空串时使用默认仓库内路径）
     deepseek_worker_script: str = ""
+    # 独立 runtime 必须显式传入 vendor 代码与已安装 docrestore 包目录，禁止
+    # DeepSeek worker 回到源码树搜索 pyproject.toml。开发入口可继续留空。
+    deepseek_vendor_path: str = ""
+    deepseek_control_package_path: str = ""
+    production_runtime: bool = False
+
+
+#: 失败任务 retry/resume 可从历史快照延续的纯业务字段。
+#: interpreter/worker/server/model_path/provider allowlist 等基础设施字段必须
+#: 从当前 runtime 默认值重绑，禁止旧 DB 快照跨制品恢复可执行路径。
+OCR_REUSABLE_TASK_FIELDS = frozenset(
+    {
+        "model",
+        "gpu_id",
+        "exclude_images",
+        "crop_boxes",
+        "enable_content_crop",
+        "paddle_pipeline",
+        "paddle_use_doc_unwarping",
+        "paddle_ocr_timeout",
+    },
+)
 
 
 class DedupConfig(BaseModel):

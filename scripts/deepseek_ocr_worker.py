@@ -13,6 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """DeepSeek-OCR-2 worker — 在 deepseek_ocr conda 环境中运行
 
 通信协议（JSON Lines over stdin/stdout）：
@@ -32,6 +39,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from importlib.metadata import version as distribution_version
 import json
 import logging
 import os
@@ -81,27 +89,72 @@ def _find_project_root() -> Path:
     raise RuntimeError(msg)
 
 
-def _inject_vendor_path() -> None:
-    """将 DeepSeek-OCR-2 vendor 代码注入 sys.path。"""
-    root = _find_project_root()
-    vendor_code_dir = (
-        root
-        / "vendor"
-        / "DeepSeek-OCR-2"
-        / "DeepSeek-OCR2-master"
-        / "DeepSeek-OCR2-vllm"
-    )
+def _resolve_vendor_path(config: dict[str, Any]) -> Path:
+    """解析 vendor 目录；production 禁止隐式搜索源码树。"""
+    explicit = str(config.get("vendor_code_dir", "")).strip()
+    if explicit:
+        vendor_code_dir = Path(explicit).resolve(strict=True)
+    elif bool(config.get("production_runtime", False)):
+        raise RuntimeError("production runtime 未声明 DeepSeek vendor 目录")
+    else:
+        root = _find_project_root()
+        vendor_code_dir = (
+            root
+            / "vendor"
+            / "DeepSeek-OCR-2"
+            / "DeepSeek-OCR2-master"
+            / "DeepSeek-OCR2-vllm"
+        )
     if not vendor_code_dir.exists():
         msg = (
             f"DeepSeek-OCR-2 vendor 代码不存在: {vendor_code_dir}\n"
             "请运行 ./scripts/setup_deepseek_ocr.sh 完成安装。"
         )
         raise RuntimeError(msg)
+    if not vendor_code_dir.is_dir():
+        raise RuntimeError("DeepSeek-OCR-2 vendor 路径不是目录")
+    return vendor_code_dir
+
+
+def _inject_vendor_path(config: dict[str, Any]) -> None:
+    """将 DeepSeek-OCR-2 vendor 代码注入 sys.path。"""
+    vendor_code_dir = _resolve_vendor_path(config)
 
     path_str = str(vendor_code_dir)
     if path_str not in sys.path:
         sys.path.insert(0, path_str)
         logger.info("已注入 vendor 路径: %s", path_str)
+
+
+def _inject_control_package(config: dict[str, Any]) -> None:
+    """让独立 worker 使用安装包；production 禁止回退源码 checkout。"""
+    explicit = str(config.get("control_package_path", "")).strip()
+    if explicit:
+        package_path = Path(explicit).resolve(strict=True)
+        if not package_path.is_dir():
+            raise RuntimeError("docrestore control package 路径不是目录")
+        path_str = str(package_path)
+        if path_str not in sys.path:
+            sys.path.insert(0, path_str)
+        return
+
+    try:
+        import docrestore  # noqa: F401
+    except ImportError:
+        if bool(config.get("production_runtime", False)):
+            raise RuntimeError(
+                "production runtime 的 DeepSeek 环境无法导入 docrestore"
+            ) from None
+        backend_path = _find_project_root() / "backend"
+        sys.path.insert(0, str(backend_path))
+
+
+def _runtime_versions() -> dict[str, str]:
+    """读取本 worker 实际加载的关键推理依赖版本。"""
+    return {
+        name: distribution_version(name)
+        for name in ("torch", "transformers", "vllm")
+    }
 
 
 class Worker:
@@ -121,7 +174,8 @@ class Worker:
         """初始化 vLLM 引擎 + 预处理器。"""
         try:
             os.environ["VLLM_USE_V1"] = "0"
-            _inject_vendor_path()
+            _inject_vendor_path(config)
+            _inject_control_package(config)
 
             from vllm import AsyncLLMEngine, SamplingParams
             from vllm.engine.arg_utils import AsyncEngineArgs
@@ -133,12 +187,6 @@ class Worker:
                 "DeepseekOCR2ForCausalLM",
                 DeepseekOCR2ForCausalLM,
             )
-
-            # 添加项目 backend 到 sys.path（以便 import docrestore 模块）
-            root = _find_project_root()
-            backend_path = str(root / "backend")
-            if backend_path not in sys.path:
-                sys.path.insert(0, backend_path)
 
             from docrestore.ocr.ngram_filter import NoRepeatNGramLogitsProcessor
             from docrestore.ocr.preprocessor import ImagePreprocessor
@@ -204,7 +252,7 @@ class Worker:
                 )
 
             logger.info("DeepSeek-OCR-2 引擎初始化完成")
-            return {"ok": True}
+            return {"ok": True, "runtime_versions": _runtime_versions()}
         except Exception as exc:
             logger.exception("初始化失败")
             return {"ok": False, "error": str(exc)}

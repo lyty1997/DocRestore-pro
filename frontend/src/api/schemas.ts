@@ -283,6 +283,7 @@ export type OcrWarmupResponse = z.infer<typeof OcrWarmupResponseSchema>;
  * 时弹「一键配置本地 NER 环境」入口并在配好前禁止提交。 */
 export const NerStatusResponseSchema = z.object({
   available: z.boolean(),
+  setup_available: z.boolean(),
   spacy_installed: z.boolean(),
   configured_models: z.array(z.string()),
   installed_models: z.array(z.string()),

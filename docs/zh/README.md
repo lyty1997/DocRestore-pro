@@ -54,6 +54,9 @@ docs/zh/
 ├── README.md                    # 本文件（文档索引）
 ├── architecture.md              # 系统架构总览
 ├── deployment.md                # 部署与环境配置
+├── linux-production-runtime.md  # Linux 生产 runtime 与独立 staging 契约（#46）
+├── reproducible-wsl-staging.md # 可复现 rootfs 与内部-only artifact 契约（#48）
+├── issue-10-storage-acceptance.md # Storage 调用点收口验收记录（#10）
 ├── known-issues.md              # 已知问题与可复用处理策略
 ├── progress.md                  # 开发进度记录
 ├── ppt-mode.md                  # PPT 还原模式设计
@@ -108,6 +111,12 @@ docs/zh/
 3. [后端架构](backend/README.md) - 后端模块结构
 4. [前端架构](frontend/README.md) - 前端技术栈
 
+### 生产运行时
+
+- [Linux 生产运行时与独立 staging 契约](linux-production-runtime.md) - 固定根、readiness、同源 SPA、生命周期和内部 prefix
+- [可复现 WSL rootfs 与内部 artifact 契约](reproducible-wsl-staging.md) - Linux 侧确定性构建、inventory/SBOM 骨架与 internal-only 门禁；不包含 Windows 实机执行
+- [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md) - 后续 Windows/WSL 产品层；当前不代表实机实现完成
+
 ### 后端开发
 - [数据模型](backend/data-models.md) - 核心数据结构与配置
 - [OCR 层](backend/ocr.md) - OCR 引擎接口与实现
@@ -123,6 +132,7 @@ docs/zh/
 - [PPT 还原模式](ppt-mode.md) - PPT 精修模式设计（S1）
 - [API](backend/api.md) - REST 与 WebSocket 接口
 - [Storage 抽象](backend/storage.md) - Storage 接口冻结签名与本地 FS 实现（#9 / Pro P0.1）
+- [Storage 调用点收口验收](issue-10-storage-acceptance.md) - issue #10 的历史等价与真实 Linux GPU 证据
 - [ProcessSupervisor 抽象](backend/process-supervisor.md) - 进程管理接口冻结签名与 POSIX 实现（#11 / Pro P0.3）
 
 ### 前端开发

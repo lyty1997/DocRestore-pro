@@ -78,6 +78,10 @@ def create_engine(
     """
     provider, _model_name = _parse_model(model)
 
+    allowed_providers = config.allowed_providers
+    if allowed_providers is not None and provider not in allowed_providers:
+        raise ValueError(f"OCR provider 未由 runtime manifest 声明: {provider}")
+
     if config.paddle_use_doc_unwarping and provider != "paddle-ocr":
         raise ValueError(
             "paddle_use_doc_unwarping 仅适用于 PaddleOCR vl/structure",

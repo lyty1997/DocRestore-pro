@@ -140,6 +140,8 @@ class APIErrorCode(StrEnum):
     NER_SETUP_IN_PROGRESS = "NER_SETUP_IN_PROGRESS"
     #: 待装 spaCy 模型名不在白名单（配置异常），拒绝执行 400。
     NER_SETUP_INVALID_MODEL = "NER_SETUP_INVALID_MODEL"
+    #: 不可变 production prefix 禁止运行时 pip/模型安装，应在构建时纳入制品。
+    NER_SETUP_UNAVAILABLE = "NER_SETUP_UNAVAILABLE"
 
 
 class ApiBusinessError(HTTPException):
