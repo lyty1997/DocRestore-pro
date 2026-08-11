@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -171,11 +172,16 @@ class ImagePreprocessor:
 
         # 加载 tokenizer（复用模型自带的）
         # 本地路径时 revision 无效，从 HuggingFace 下载时固定版本
-        # transformers 当前没有给 AutoTokenizer 工厂提供完整类型签名；
-        # 返回值立即收窄到公开基类，忽略范围只覆盖这一处第三方调用。
+        # transformers 未安装时 mypy 把工厂视为 Any，已安装时又会读到其
+        # 不同版本的类型；先收窄成稳定 callable，避免 type: ignore 在两种
+        # 环境中分别出现“缺少”与“多余”的漂移。
+        load_tokenizer = cast(
+            Callable[..., object],
+            AutoTokenizer.from_pretrained,
+        )
         tokenizer = cast(
             PreTrainedTokenizerBase,
-            AutoTokenizer.from_pretrained(  # type: ignore[no-untyped-call]
+            load_tokenizer(
                 model_path,
                 trust_remote_code=True,
                 revision=revision,

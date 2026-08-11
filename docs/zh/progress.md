@@ -4590,6 +4590,91 @@ conda run -n docrestore python scripts/bench_ocr.py \
 - 现有脚本尚未自动采集 CPU/主机内存/磁盘、分阶段时间、环境清单、导出正确性和 50 个连续任务稳定性；
   本轮只完成一个初始性能分母，不代表 §11 的 W0 发布门禁已经通过。
 
+## 2026-07-31 · 校准 Windows/WSL、C0 与商业验证 Issue 路线
+
+**主题**：在 GitHub-hosted Actions 暂不可用、Windows/WSL 实机 benchmark 延后期间，把仍可本地推进的
+生产运行时、发行物前置、商业合规和客户发现工作纳入可独立验收的 issue，避免重复创建 Storage 任务。
+
+**完成内容**：
+
+- 复核 [#10 Storage 生产调用点收口](https://github.com/lyty1997/DocRestore-pro/issues/10)：正文已于
+  2026-07-26 写明 27 个调用点、4 个 `image_dir` 排除点、3 个 `FileResponse` 响应头等价检查及回归
+  门禁；当前状态是“验收已定义、尚未实施”，因此未创建重复 issue。
+- 将 [#12](https://github.com/lyty1997/DocRestore-pro/issues/12) 从已淘汰的 Windows 原生
+  Paddle/llama.cpp spike 校准为 W0 WSL2 GPU 可行性与同机 benchmark；加入本机可先完成的 runner
+  清单和最终 90% 吞吐、1.15 倍 P95 门禁，明确现有 Linux VM 数据不能关闭 W0。
+- 将 [#13](https://github.com/lyty1997/DocRestore-pro/issues/13) 更新为当前已确认的“Windows 外壳 +
+  托管 WSL2 Linux 运行时”Epic，并挂接 W0–W5 路线、依赖与最终产品验收。
+- 新建 [#46 W1 Linux 生产 runtime](https://github.com/lyty1997/DocRestore-pro/issues/46)，由 #10 阻塞；
+  验收覆盖 `runtime-host`、静态 SPA、固定数据根、脱离源码 checkout 启动和无孤儿进程。
+- 新建 [#48 W2 可复现 WSL/staging artifact](https://github.com/lyty1997/DocRestore-pro/issues/48)，由
+  #46 阻塞；技术构建可在内部推进，但对外分发继续受 C0 控制。
+- 新建 [#47 C0 商业发行生效门](https://github.com/lyty1997/DocRestore-pro/issues/47)，统一跟踪权属、
+  依赖/模型锁、许可证 allowlist、真实 artifact SBOM、EULA、签名和逐文件复核。
+- 新建 [#49 商业验证 v0](https://github.com/lyty1997/DocRestore-pro/issues/49)，跟踪 ICP 假设、权利
+  清晰演示、定向触达、访谈和付费试点信号；C0 前不分发 Pro 二进制或处理真实敏感客户材料。
+- 新建 [#50 离线备份与无 Actions 同步](https://github.com/lyty1997/DocRestore-pro/issues/50)，跟踪
+  `git bundle`、第二位置恢复演练、ignored benchmark 原始证据独立备份和本地质量门禁。
+
+**验证与边界**：
+
+- 通过 GitHub CLI 复查 #10、#12、#13、#46–#50 均为 Open，远端标题和链接存在。
+- 本轮只改变私有仓库 issue/规划元数据和本进度记录；没有修改产品代码、运行测试、push commit、
+  创建 Release/tag、分发二进制或触碰客户数据。
+
+## 2026-07-31 · issue #50：离线加密备份工具与本机恢复演练
+
+**主题**：在 GitHub-hosted Actions 不可用时，把私有 Git 历史、已提交 benchmark snapshot 和 ignored
+原始证据做成可独立复验的加密备份；不把“本地通过”冒充远端 CI。
+
+**完成内容**：
+
+- 新增 `scripts/offline_backup.py`，提供 `create` / `verify` 两个命令：创建 `git bundle --all`，经
+  `git bundle verify` 后仅保留 AES-256 密文；恢复到独立 bare 仓，逐项核对 HEAD、refs 摘要、commit
+  数量并运行 `git fsck --full`。
+- ignored 的 `output/bench/` 和显式 allowlist 输入直接以流式 tar 进入 OpenSSL，不落明文中间包；使用
+  AES-256-CBC + PBKDF2-HMAC-SHA512，并以独立派生 key 做 Encrypt-then-HMAC-SHA256。复验时先验密文
+  HMAC，再流式解密重算文件树，不把 OCR 原始内容解压到磁盘。
+- 结构化 `benchmarks/w0/` snapshot 从记录的 `HEAD` Git blob 导出，不读取脏工作树；恢复时同时核对
+  blob identity、SHA-256 和路径映射。manifest 与 verification 保持明文可审计，但分别由带随机盐的
+  PBKDF2-HMAC-SHA256 sidecar 认证，不写备份根、源仓或口令绝对路径。
+- 新增 `docs/zh/offline-backup.md` 和 11 个聚焦测试，锁定真实 Git refs / symbolic refs 恢复、raw +
+  ignored 输入往返、dirty snapshot 仍取 HEAD、元数据篡改、目标与恢复根重叠、原子写 symlink、口令
+  权限和证据路径穿越。
+- 2026-08-11 提交前复核修复四类完整性缺口：旧 manifest/verification 未认证，可同步篡改 snapshot
+  与摘要或伪造 clean/remote-CI；`--allow-dirty` 会复制工作树 snapshot；bundle/fetch 会把 symbolic
+  ref 展平；固定 `.verification.json.tmp` 可经预置 symlink 覆盖当前用户可写的仓外文件。当前 schema
+  v2 已 fail-loud，并拒绝密文目标、临时明文恢复根和源码树相同或互相嵌套。
+- 修正 `ocr/preprocessor.py` 对已安装/未安装 `transformers` 两种 mypy 环境的类型漂移：将 tokenizer
+  工厂先收窄为稳定 callable，移除会在一侧环境变成 `unused-ignore` 的局部豁免。
+
+**本机证据**：
+
+- 2026-07-31 首轮 schema v1 演练曾从密文恢复 `dev` HEAD
+  `3d9935bc9d88909e9cf49cd708b702df86a10003`，共 10 个 refs、525 个 commits；恢复仓
+  `git fsck --full`、refs/object-id 摘要和 HEAD 全部一致。2026-08-11 的 schema v2 安全加固后，这组
+  数据只作为历史演练证据，不替代新 schema 在第二位置的独立复验。
+- 加密证据包覆盖 181 个文件、8,263,021 bytes：包含 raw benchmark 树和 snapshot 实际引用但未受
+  Git 跟踪的 9 张 PDF 页输入；结构化 snapshot 另有 1 份。
+- 当前工作区非干净，manifest 明确记录 bundle 不含未提交修改；本机 staging 只用于演练，不作为第二
+  存储位置或完成验收。
+
+**验证与遗留**：
+
+- schema v2 聚焦验证：`tests/scripts/test_offline_backup.py` 为 `11 passed`；相关 mypy strict、Ruff
+  check / format 与 `git diff --check` 通过。
+- 首轮 sandbox 内全量脚本的 pytest 停在 `tests/api/test_code_mode_e2e.py`；诊断确认线程完成回调已进入
+  event loop ready 队列，但 sandbox 的 SelectorEventLoop self-pipe 未唤醒。相同 py3.12 环境在 sandbox
+  外聚焦复跑为 `3 passed in 0.43s`，且父提交同样可复现 sandbox 挂起，故没有用业务兜底掩盖工具限制。
+  2026-08-11 随后在 sandbox 外完整运行 `PYTHONPATH=backend bash scripts/check_quality.sh` 通过：mypy
+  strict 313 文件、Ruff、typos、密钥扫描、文档链接和许可边界全绿；Python 为
+  `2168 passed / 27 skipped`，前端为 `42 files / 344 tests passed`，lint 仅有 2 条既有 Fast Refresh
+  warning、无 error。27 个 skip 中 19 个是已登记的真实 OCR fixture 缺失基线，未扩大零覆盖面。
+- 已发现本人局域网 NAS 这一独立 CIFS 存储，但当前以只读方式挂载；把含私有 Git 历史和 OCR/输入证据
+  的**加密密文**写入该具体外部位置仍需用户明确授权，故尚未把 #50 标记完成，也未开始 #10。
+- 本轮没有 push、Release、tag、公开 registry/remote 或第三方网盘上传；恢复口令未写入仓库、日志或
+  对话输出。Windows 设备侧传输与复验继续作为设备就绪后的条件项。
+
 ## 2026-07-31 · issue #10：Storage 生产调用点收口
 
 **结论**：本地 LocalFS 形态的生产调用点已经收口，达到 #10 的代码验收口径；这不等于已经可以直接

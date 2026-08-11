@@ -66,6 +66,7 @@ docs/zh/
 ├── json-export.md               # JSON 结构化导出（#5）
 ├── ppt-layout-export.md         # PPT 版面位置导出（Epic D Phase-2b）
 ├── commercial-boundary.md       # 历史开源基线与商业闭源边界
+├── offline-backup.md             # 私有仓离线备份与无 Actions 同步（#50）
 ├── third-party-license-audit.md # Python/npm/模型/工具/素材的开发期许可审计
 ├── pro-blockers-review.md       # Pro 版能力阻碍点评审
 ├── pro-architecture.md          # Pro 版架构草案（Windows/移动/SaaS/开放 API）
@@ -141,6 +142,8 @@ docs/zh/
 ### Pro 版规划
 - [开源基线与商业闭源边界](commercial-boundary.md) - 公开 SHA、仓库级许可证迁移、商业资产范围与
   外部发行 C0 生效门
+- [私有仓离线备份与无 Actions 同步](offline-backup.md) - `git bundle`、加密 benchmark 证据、恢复演练
+  与无远端 CI 阶段的本地门禁（#50）
 - [第三方许可审计](third-party-license-audit.md) - Python/npm、OCR 模型、GPU/外部工具和素材的
   开发期商用与再分发核对
 - [Pro 版能力阻碍点评审](pro-blockers-review.md) - Windows/移动/SaaS/开放 API 四大目标的现状 block 点

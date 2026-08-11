@@ -158,6 +158,7 @@ build/test/lint 工具；只交付 Vite 静态产物时通常不进入运行包�
 | LibreOffice | MPL-2.0/LGPL 及大量第三方组件 | 首版作为外部前置依赖；若内嵌安装则原样保留完整许可证集合 |
 | Node.js | MIT + 大量 bundled third-party notices | 若只用来构建前端，不进入运行包；若公式运行时需要 Node，则按真实发行物审计 |
 | Chromium | BSD-3-Clause 主体 + 大量第三方组件 | 当前仅开发截图脚本使用，排除产品包 |
+| OpenSSL CLI | 当前仅供 `scripts/offline_backup.py` 在本人受控设备上加密与复验私有备份 | 作为主机/WSL 运维前置依赖，不加入 Python 产品运行依赖、不复制系统二进制；若未来随包交付，按实际锁定版本纳入 SBOM、notice 与许可复核 |
 | Conda/Anaconda | 工具、发行版和 channel 内容分别受各自条款约束 | 不复制现有 Anaconda 环境；Windows 优先评估独立 Python runtime、Miniforge/micromamba |
 | CUDA/NVIDIA | 专有 EULA | 客户安装驱动，或仅交付明确允许再分发的 runtime/经审核的官方镜像 |
 

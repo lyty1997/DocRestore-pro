@@ -1725,3 +1725,26 @@ payload 的 raw SHA-256。仓库契约无条件校验资产存在、非 symlink�
 `tests/api/test_storage_routes.py` 覆盖跨任务软链、FileResponse、路径解析与 I/O 失败；
 `tests/api/test_storage_wiring.py` 覆盖 shutdown 前序失败仍释放后续资源；`tests/storage/test_local_storage.py`
 锁定 `list_keys` 不泄漏兄弟 prefix。
+
+## 离线备份元数据未认证、snapshot 脱离 HEAD 与原子写 symlink（#50，已修复 2026-08-11）
+
+**现象与风险**：
+
+- bundle 与 benchmark 密文各自有 HMAC，但明文 `manifest.json` / `verification.json` 没有认证。攻击者可
+  同步替换 snapshot 和清单中的 SHA-256，或伪造“工作树干净”“远端 CI 已通过”，旧 verify 仍可能通过。
+- `git ls-files` 只用于枚举，随后 `copy2` 读取工作树；`--allow-dirty` 会把未提交 snapshot 当作已提交
+  证据，父目录 symlink 还可能把仓外明文带入备份。bundle 与 fetch 也会把非 `HEAD` symbolic ref 展平
+  成 direct ref，而旧摘要只比较 refname + object-id，无法发现语义丢失。
+- JSON 原子写使用可预测的 `.verification.json.tmp` 并跟随既有 symlink。对外部备份目录执行 verify 时，
+  可覆盖当前用户有权写入的任意仓外文件。密文目标与临时明文恢复根还可相同或互相嵌套，使崩溃残留的
+  明文落到备份介质。
+
+**修复与约束**：schema v2 为 manifest 与 verification 分别增加带随机盐的 PBKDF2-HMAC-SHA256
+sidecar，任何清单字段或 snapshot 摘要在使用前先认证；snapshot 直接从记录的 `HEAD` blob 导出，并在
+恢复仓反查 blob identity。恢复时重建并核对非 `HEAD` symbolic refs 与 `HEAD` 目标。JSON 写入改用
+同目录 `mkstemp` / `O_EXCL` 随机临时文件后原子替换；密文目标、恢复根和源码树必须两两无包含关系。
+OpenSSL 流式 stderr 改写入受管临时文件，避免 `PIPE` 无人持续 drain 导致背压卡死。
+
+**回归**：`tests/scripts/test_offline_backup.py` 共 11 项，覆盖联合篡改 manifest + snapshot、篡改既有
+verification、dirty snapshot 必须来自 HEAD、固定临时名 symlink、三种目录重叠、symbolic ref 往返、
+密文/证据恢复、口令权限与路径穿越。
