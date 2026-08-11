@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """EngineManager 单元测试（纯 mock，CI 友好）
 
 覆盖：
@@ -21,7 +28,10 @@
 - shutdown() 调用引擎 shutdown
 - _extract_stderr_message 五个关键分支
 - _start_ppocr_server：未配置 paddle_server_python 时跳过
-- 进程级兜底清理（atexit / signal / 启动扫描）
+- ppocr-server 启停编排：spawn 参数、drain 取消时机、句柄清空、启动扫描去重
+
+进程管理语义本身（信号时序、atexit/SIGHUP 兜底名单、/proc 扫描）见
+``tests/supervisor/``——#11 收口后这些不再是 engine_manager 的职责。
 """
 
 from __future__ import annotations
@@ -29,9 +39,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-from collections.abc import Iterator
-from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -39,6 +46,8 @@ import pytest
 from docrestore.ocr import engine_manager as em_mod
 from docrestore.ocr.engine_manager import EngineManager
 from docrestore.pipeline.config import OCRConfig
+from docrestore.supervisor.base import StaleProcess, StdioSpec
+from tests.ocr.conftest import SpySupervisor, make_supervised_process
 
 
 def _make_manager(
@@ -606,13 +615,10 @@ class TestStartPpocrServer:
             update={"paddle_server_python": sys.executable},
         )
 
-        fake_proc = MagicMock()
-        fake_proc.pid = 0
-        fake_proc.stdout = object()
-        fake_proc.stderr = object()
-
-        async def _fake_spawn(*_a: object, **_k: object) -> MagicMock:
-            return fake_proc
+        spy = SpySupervisor(
+            make_supervised_process(stdout=object(), stderr=object()),
+        )
+        manager._supervisor = spy
 
         async def _fake_drain(*_a: object, **_k: object) -> None:
             return None
@@ -633,9 +639,7 @@ class TestStartPpocrServer:
                 t.get_name() for t in manager._ppocr_drain_tasks
             }
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_spawn)
         monkeypatch.setattr(asyncio, "to_thread", _run_in_place)
-        monkeypatch.setattr(em_mod, "_track_pgid", lambda _pid: None)
         monkeypatch.setattr(em_mod, "_drain_stream_to_logger", _fake_drain)
         monkeypatch.setattr(
             EngineManager, "_wait_server_ready", _fake_wait_ready,
@@ -652,286 +656,187 @@ class TestStartPpocrServer:
 
 
 # ─────────────────────────────────────────────────────────────
-# 进程级兜底清理测试（atexit / signal / 启动扫描）
+# ppocr-server 启停编排（进程管理语义本身见 tests/supervisor/）
 # ─────────────────────────────────────────────────────────────
 
 
-@pytest.fixture
-def clean_pgid_state() -> Iterator[None]:
-    """测试前后清理 engine_manager 全局 pgid 状态，避免测试间污染。"""
-    em_mod._atexit_callbacks.clear()
-    em_mod._tracked_pgids.clear()
-    yield
-    em_mod._atexit_callbacks.clear()
-    em_mod._tracked_pgids.clear()
+async def _start_with_spy(
+    spy: SpySupervisor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> EngineManager:
+    """用注入的 spy 走一遍 _start_ppocr_server（stub 掉就绪等待与 drain）。"""
+    config = OCRConfig(
+        model="paddle-ocr/ppocr-vl",
+        gpu_id="0",
+        paddle_server_python=sys.executable,
+    )
+    manager = EngineManager(config, asyncio.Lock(), spy)
+
+    async def _fake_drain(*_a: object, **_k: object) -> None:
+        return None
+
+    async def _fake_wait_ready(*_a: object, **_k: object) -> None:
+        return None
+
+    monkeypatch.setattr(em_mod, "_drain_stream_to_logger", _fake_drain)
+    monkeypatch.setattr(EngineManager, "_wait_server_ready", _fake_wait_ready)
+
+    await manager._start_ppocr_server(config, on_progress=None)  # noqa: SLF001
+    await asyncio.gather(
+        *manager._ppocr_drain_tasks, return_exceptions=True,  # noqa: SLF001
+    )
+    return manager
 
 
-class TestKillPgidSync:
-    """_kill_pgid_sync 同步清理进程组。"""
+class TestPpocrServerSpawnParams:
+    """ppocr-server 的 spawn 参数必须表达"独占进程组 + 父死子亡"。"""
 
-    def test_sigterm_clears_group(self) -> None:
-        """SIGTERM 后首次存活探测即 ProcessLookupError → 不升级 SIGKILL。"""
-        import signal as _signal
-
-        calls: list[tuple[int, int]] = []
-
-        def fake_killpg(pgid: int, sig: int) -> None:
-            calls.append((pgid, sig))
-            if sig == 0:
-                raise ProcessLookupError
-
-        with (
-            patch(
-                "docrestore.ocr.engine_manager.os.killpg",
-                side_effect=fake_killpg,
-            ),
-            patch("docrestore.ocr.engine_manager.time.sleep"),
-        ):
-            em_mod._kill_pgid_sync(9999)
-
-        assert (9999, _signal.SIGTERM) in calls
-        assert (9999, _signal.SIGKILL) not in calls
-
-    def test_sigkill_fallback_when_grace_exceeded(self) -> None:
-        """grace 超时且进程组仍活 → SIGKILL。"""
-        import signal as _signal
-
-        calls: list[tuple[int, int]] = []
-
-        def fake_killpg(pgid: int, sig: int) -> None:
-            calls.append((pgid, sig))  # 无异常：进程仍活
-
-        mono = iter([0.0, 100.0])
-
-        with (
-            patch(
-                "docrestore.ocr.engine_manager.os.killpg",
-                side_effect=fake_killpg,
-            ),
-            patch("docrestore.ocr.engine_manager.time.sleep"),
-            patch(
-                "docrestore.ocr.engine_manager.time.monotonic",
-                side_effect=lambda: next(mono),
-            ),
-        ):
-            em_mod._kill_pgid_sync(9999, grace_seconds=3.0)
-
-        assert (9999, _signal.SIGTERM) in calls
-        assert (9999, _signal.SIGKILL) in calls
-
-    def test_initial_sigterm_lookup_error_returns_early(self) -> None:
-        """初始 SIGTERM 就 ProcessLookupError（进程已死）→ 直接返回。"""
-        with patch(
-            "docrestore.ocr.engine_manager.os.killpg",
-            side_effect=ProcessLookupError,
-        ) as mock_killpg:
-            em_mod._kill_pgid_sync(9999)
-        assert mock_killpg.call_count == 1
-
-
-@pytest.mark.usefixtures("clean_pgid_state")
-class TestPgidTracking:
-    """_track_pgid / _untrack_pgid atexit + signal 注册。"""
-
-    def test_track_registers_atexit_and_signal(self) -> None:
-        """_track_pgid 注册 atexit 回调并安装 signal handler。"""
-        with (
-            patch(
-                "docrestore.ocr.engine_manager.atexit.register",
-            ) as mock_reg,
-            patch(
-                "docrestore.ocr.engine_manager._install_signal_handlers",
-            ) as mock_sig,
-        ):
-            em_mod._track_pgid(12345)
-
-        assert 12345 in em_mod._tracked_pgids
-        assert 12345 in em_mod._atexit_callbacks
-        mock_reg.assert_called_once()
-        mock_sig.assert_called_once()
-
-    def test_track_idempotent(self) -> None:
-        """同一 pgid 重复 track 只注册一次 atexit。"""
-        with (
-            patch(
-                "docrestore.ocr.engine_manager.atexit.register",
-            ) as mock_reg,
-            patch(
-                "docrestore.ocr.engine_manager._install_signal_handlers",
-            ),
-        ):
-            em_mod._track_pgid(12345)
-            em_mod._track_pgid(12345)
-        assert mock_reg.call_count == 1
-
-    def test_untrack_removes_atexit(self) -> None:
-        """_untrack_pgid 调用 atexit.unregister 并清空名单。"""
-        with (
-            patch("docrestore.ocr.engine_manager.atexit.register"),
-            patch(
-                "docrestore.ocr.engine_manager.atexit.unregister",
-            ) as mock_unreg,
-            patch(
-                "docrestore.ocr.engine_manager._install_signal_handlers",
-            ),
-        ):
-            em_mod._track_pgid(12345)
-            em_mod._untrack_pgid(12345)
-
-        assert 12345 not in em_mod._tracked_pgids
-        assert 12345 not in em_mod._atexit_callbacks
-        mock_unreg.assert_called_once()
-
-    def test_untrack_unknown_is_noop(self) -> None:
-        """untrack 从未 track 过的 pgid 不报错，也不触发 unregister。"""
-        with patch(
-            "docrestore.ocr.engine_manager.atexit.unregister",
-        ) as mock_unreg:
-            em_mod._untrack_pgid(99999)
-        mock_unreg.assert_not_called()
-
-
-@pytest.mark.usefixtures("clean_pgid_state")
-class TestSighupHandler:
-    """_sighup_handler：SIGHUP 时 killpg + 转发 SIGTERM 给自身。"""
-
-    def test_sighup_kills_all_tracked_and_forwards_sigterm(self) -> None:
-        import signal as _signal
-
-        em_mod._tracked_pgids.add(111)
-        em_mod._tracked_pgids.add(222)
-
-        killpg_calls: list[tuple[int, int]] = []
-        kill_calls: list[tuple[int, int]] = []
-
-        def fake_killpg(pgid: int, sig: int) -> None:
-            killpg_calls.append((pgid, sig))
-
-        def fake_kill(pid: int, sig: int) -> None:
-            kill_calls.append((pid, sig))
-
-        with (
-            patch(
-                "docrestore.ocr.engine_manager.os.killpg",
-                side_effect=fake_killpg,
-            ),
-            patch(
-                "docrestore.ocr.engine_manager.os.kill",
-                side_effect=fake_kill,
-            ),
-            patch(
-                "docrestore.ocr.engine_manager.os.getpid",
-                return_value=777,
-            ),
-        ):
-            em_mod._sighup_handler(_signal.SIGHUP, None)
-
-        assert (111, _signal.SIGTERM) in killpg_calls
-        assert (222, _signal.SIGTERM) in killpg_calls
-        assert (777, _signal.SIGTERM) in kill_calls
-
-
-class TestExtractPaddleocrPgid:
-    """_extract_paddleocr_pgid：/proc 解析。"""
-
-    def test_valid_paddleocr_returns_pgid(self, tmp_path: Path) -> None:
-        """cmdline 含 paddleocr + genai_server → 解析出 pgid。"""
-        proc_dir = tmp_path / "proc" / "1234"
-        proc_dir.mkdir(parents=True)
-        (proc_dir / "cmdline").write_bytes(
-            b"python\x00-m\x00paddleocr\x00genai_server\x00--port\x008119"
+    @pytest.mark.asyncio
+    async def test_spawn_isolates_group_and_dies_with_parent(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """isolate_group / die_with_parent 均为 True，且只开 stdout+stderr 管道。"""
+        spy = SpySupervisor(
+            make_supervised_process(stdout=object(), stderr=object()),
         )
-        # /proc/<pid>/stat 格式：pid (comm) state ppid pgid sid ...
-        (proc_dir / "stat").write_text(
-            "1234 (python) S 1 5678 5678 0 0",
+        await _start_with_spy(spy, monkeypatch)
+
+        assert len(spy.spawn_calls) == 1
+        call = spy.spawn_calls[0]
+        assert call["isolate_group"] is True
+        assert call["die_with_parent"] is True
+        stdio = call["stdio"]
+        assert isinstance(stdio, StdioSpec)
+        # server 不读 stdin；单行上限用默认（日志行不会超 64KB）
+        assert (stdio.stdin, stdio.stdout, stdio.stderr) == (False, True, True)
+        assert stdio.buffer_limit is None
+        argv = call["argv"]
+        assert isinstance(argv, list)
+        assert argv[1:4] == ["-m", "paddleocr", "genai_server"]
+
+    @pytest.mark.asyncio
+    async def test_spawn_registers_emergency_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """启动后必须登记兜底名单，否则 kill -9 后端会留孤儿独占显存。"""
+        spy = SpySupervisor(
+            make_supervised_process(stdout=object(), stderr=object()),
+        )
+        manager = await _start_with_spy(spy, monkeypatch)
+
+        assert spy.tracked == [manager._ppocr_server_proc]  # noqa: SLF001
+        # 顺序：先 spawn 再 track（拿到句柄才可能登记）
+        assert spy.events.index("track") > spy.events.index("spawn")
+
+
+class TestStopPpocrOrchestration:
+    """_stop_ppocr_server 的编排责任：取消 drain、终止、清空句柄。"""
+
+    @pytest.mark.asyncio
+    async def test_cancels_drain_before_terminate(self) -> None:
+        """drain 必须先 cancel 再终止进程，否则 drain 可能卡在 readline 间隙。"""
+        spy = SpySupervisor()
+        manager = EngineManager(
+            OCRConfig(model="paddle-ocr/ppocr-vl"), asyncio.Lock(), spy,
+        )
+        manager._ppocr_server_proc = spy.next_proc  # noqa: SLF001
+
+        cancelled: list[str] = []
+
+        async def _never_ending() -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.append("drain")
+                raise
+
+        drain = asyncio.create_task(_never_ending(), name="drain")
+        manager._ppocr_drain_tasks = [drain]  # noqa: SLF001
+        await asyncio.sleep(0)  # 让 drain 真正跑起来，cancel 才落在 await 上
+
+        await manager._stop_ppocr_server()  # noqa: SLF001
+
+        assert cancelled == ["drain"]
+        assert [proc for proc, _ in spy.terminated] == [spy.next_proc]
+        assert manager._ppocr_drain_tasks == []  # noqa: SLF001
+        assert manager._ppocr_server_proc is None  # noqa: SLF001
+
+    @pytest.mark.asyncio
+    async def test_grace_seconds_from_config(self) -> None:
+        """终止宽限期取 paddle_server_shutdown_timeout（不是硬编码）。"""
+        spy = SpySupervisor()
+        config = OCRConfig(
+            model="paddle-ocr/ppocr-vl", paddle_server_shutdown_timeout=17,
+        )
+        manager = EngineManager(config, asyncio.Lock(), spy)
+        manager._ppocr_server_proc = spy.next_proc  # noqa: SLF001
+
+        await manager._stop_ppocr_server()  # noqa: SLF001
+
+        assert [grace for _, grace in spy.terminated] == [17]
+
+    @pytest.mark.asyncio
+    async def test_handles_cleared_even_when_terminate_cancelled(self) -> None:
+        """终止被取消时异常照常上抛，但句柄必须清空（否则下次拿到死进程句柄）。"""
+        spy = SpySupervisor()
+        spy.terminate_error = asyncio.CancelledError()
+        manager = EngineManager(
+            OCRConfig(model="paddle-ocr/ppocr-vl"), asyncio.Lock(), spy,
+        )
+        manager._ppocr_server_proc = spy.next_proc  # noqa: SLF001
+
+        with pytest.raises(asyncio.CancelledError):
+            await manager._stop_ppocr_server()  # noqa: SLF001
+
+        assert manager._ppocr_server_proc is None  # noqa: SLF001
+        assert manager._ppocr_server_config is None  # noqa: SLF001
+
+    @pytest.mark.asyncio
+    async def test_noop_without_process(self) -> None:
+        """没有托管进程时不该调用 supervisor。"""
+        spy = SpySupervisor()
+        manager = EngineManager(
+            OCRConfig(model="paddle-ocr/ppocr-vl"), asyncio.Lock(), spy,
         )
 
-        real_open = open  # 保存未被 patch 的 open
+        await manager._stop_ppocr_server()  # noqa: SLF001
 
-        # mock 需覆盖 open 全签名，统一用 Any 避免类型体操。
-        def fake_open(  # noqa: ANN401
-            path: Any, *args: Any, **kwargs: Any,
-        ) -> Any:
-            p = str(path)
-            if p.startswith("/proc/1234/"):
-                real = tmp_path / p.lstrip("/")
-                return real_open(real, *args, **kwargs)
-            msg = f"unexpected path: {p}"
-            raise OSError(msg)
-
-        with patch("builtins.open", side_effect=fake_open):
-            assert em_mod._extract_paddleocr_pgid("1234") == 5678
-
-    def test_non_paddleocr_returns_none(self, tmp_path: Path) -> None:
-        """cmdline 不含 paddleocr/genai_server → 返回 None。"""
-        proc_dir = tmp_path / "proc" / "1234"
-        proc_dir.mkdir(parents=True)
-        (proc_dir / "cmdline").write_bytes(
-            b"python\x00app.py\x00--port\x008000",
-        )
-        real_open = open
-
-        def fake_open(  # noqa: ANN401
-            path: Any, *args: Any, **kwargs: Any,
-        ) -> Any:
-            p = str(path)
-            if p.startswith("/proc/1234/"):
-                real = tmp_path / p.lstrip("/")
-                return real_open(real, *args, **kwargs)
-            msg = f"unexpected: {p}"
-            raise OSError(msg)
-
-        with patch("builtins.open", side_effect=fake_open):
-            assert em_mod._extract_paddleocr_pgid("1234") is None
-
-    def test_cmdline_read_fails_returns_none(self) -> None:
-        """OSError 读不到 cmdline → 返回 None。"""
-        with patch("builtins.open", side_effect=OSError("no such file")):
-            assert em_mod._extract_paddleocr_pgid("1234") is None
+        assert spy.terminated == []
 
 
 class TestCleanupStaleServers:
-    """cleanup_stale_ppocr_servers 启动扫描。"""
+    """cleanup_stale_ppocr_servers：领域规则 + 按进程组去重。"""
 
-    def test_cleans_stale_pgids_dedup(self) -> None:
-        """两个 pid 同一 pgid → 只 kill 一次该 pgid。"""
-        with (
-            patch(
-                "docrestore.ocr.engine_manager.sys.platform", "linux",
-            ),
-            patch(
-                "docrestore.ocr.engine_manager.os.listdir",
-                return_value=["1", "2", "abc", "3"],
-            ),
-            patch(
-                "docrestore.ocr.engine_manager._extract_paddleocr_pgid",
-                side_effect=lambda pid: {
-                    "1": 5000, "2": 5000, "3": None,
-                }.get(pid),
-            ),
-            patch(
-                "docrestore.ocr.engine_manager._kill_pgid_sync",
-            ) as mock_kill,
-        ):
-            cleaned = em_mod.cleanup_stale_ppocr_servers()
+    def test_rules_cover_ppocr_body_and_orphan_vllm(self) -> None:
+        """两条规则：ppocr 本体无条件命中，vLLM EngineCore 仅孤儿才算残留。"""
+        spy = SpySupervisor()
 
-        assert cleaned == [5000]
-        mock_kill.assert_called_once_with(5000)
+        em_mod.cleanup_stale_ppocr_servers(spy)
 
-    def test_non_linux_returns_empty(self) -> None:
-        with patch(
-            "docrestore.ocr.engine_manager.sys.platform", "darwin",
-        ):
-            assert em_mod.cleanup_stale_ppocr_servers() == []
+        assert len(spy.scan_calls) == 1
+        rules = spy.scan_calls[0]
+        assert [(r.all_of, r.require_orphan) for r in rules] == [
+            (("paddleocr", "genai_server"), False),
+            (("VLLM::EngineCore",), True),
+        ]
 
-    def test_listdir_oserror_returns_empty(self) -> None:
-        with (
-            patch(
-                "docrestore.ocr.engine_manager.sys.platform", "linux",
-            ),
-            patch(
-                "docrestore.ocr.engine_manager.os.listdir",
-                side_effect=OSError,
-            ),
-        ):
-            assert em_mod.cleanup_stale_ppocr_servers() == []
+    def test_dedups_by_group_token(self) -> None:
+        """同一进程组命中多个进程 → 只清理一次该组。"""
+        spy = SpySupervisor()
+        spy.stale_found = [
+            StaleProcess(pid=11, group_token=5000, cmdline="paddleocr ..."),
+            StaleProcess(pid=12, group_token=5000, cmdline="VLLM::EngineCore"),
+            StaleProcess(pid=21, group_token=6000, cmdline="paddleocr ..."),
+        ]
+
+        cleaned = em_mod.cleanup_stale_ppocr_servers(spy)
+
+        assert cleaned == [5000, 6000]
+        assert [s.pid for s in spy.terminated_stale] == [11, 21]
+
+    def test_no_stale_returns_empty(self) -> None:
+        """扫描无命中 → 不清理任何进程组。"""
+        spy = SpySupervisor()
+
+        assert em_mod.cleanup_stale_ppocr_servers(spy) == []
+        assert spy.terminated_stale == []

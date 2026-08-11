@@ -14,6 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # DocRestore 系统架构
 
 ## 1. 项目概述
@@ -159,7 +168,10 @@ docrestore/
   manifest，禁止给旧 `result.mmd` 重新签名。Paddle basic 不伪装成 geometry schema，而使用独立
   `basic_cache.json` commit marker，绑定实际输入、`result.mmd`、`text_lines.jsonl`（含明确不存在状态）、
   输入尺寸和 basic 配置/真实运行时版本指纹；缺清单或任一哈希不符即重跑。这样手动裁剪或代码栏增强即使
-  复用稳定文件名，也不会把旧行级 bbox 重新签给新底图。Pipeline 原子写逐页 geometry reference，前端处理图 API
+  复用稳定文件名，也不会把旧行级 bbox 重新签给新底图。侧栏二次 OCR 的 cropped cache 是首遍 cache 的
+  从属事务：resume 必须先用绑定当前源图的首遍 bbox 重放当前裁剪决策；当前页已无需裁剪时直接返回首遍
+  结果，需要裁剪时还必须确认稳定路径上的 cropped PNG 确由当前首遍坐标图和当前裁剪框生成，之后才可复用
+  cropped 正文与 bbox。Pipeline 原子写逐页 geometry reference，前端处理图 API
   只按该清单读取本轮的原图/content crop/矫正图/UVDoc 图/侧栏裁剪图，不再复制图片；没有清单的旧任务
   才沿用目录探测。每轮 OCR 在引擎初始化前先失效旧 layout/PPT/code sidecar、全部旧页/孤儿页 ref 和
   legacy 坐标副本；structure/VL 随即建立空权威目录，basic/其他引擎则移除该目录，避免首图失败、页数减少或
@@ -169,6 +181,10 @@ docrestore/
   引擎仍移除权威目录。API 对 `original` ref 还必须重验任务当前源图 hash 与 OpenCV
   解码尺寸，并要求 sidecar 页尺寸等于 ref 尺寸。清理前必须拒绝 OCR 目录自身的 symlink，并确认解析
   路径仍位于请求的 `output_dir` 内，不能沿目录链接删除输出根之外的同名文件。
+- **Storage 边界**：#10 以应用级 `LocalFileSystemStorage` 单实例承接受信工作根；`TaskManager`
+  是整次 Pipeline 输出工作区的 owner，API/upload 在受管对象边界访问同一实例。Pipeline/Renderer
+  继续使用工作区 `Path`，外部 `image_dir`（NAS、stage 软链或上传完成目录）不强行映射成 outputs key；
+  完整契约见 [Storage 专项设计](backend/storage.md) §8。
 
 ### 5.2 去重算法
 - 使用 `difflib.SequenceMatcher` 做模糊行匹配
@@ -213,4 +229,6 @@ docrestore/
 - [后端文档索引](backend/README.md)
 - [前端文档索引](frontend/README.md)
 - [部署指南](deployment.md)
+- [Pro 总体架构](pro-architecture.md)
+- [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md)
 - [开发进度](progress.md)

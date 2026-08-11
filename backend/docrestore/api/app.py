@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """FastAPI 应用创建 + 生命周期管理"""
 
 from __future__ import annotations
@@ -22,7 +29,7 @@ import logging
 import os
 import shutil
 import subprocess
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 
 from importlib.metadata import version as pkg_version
@@ -47,6 +54,7 @@ from docrestore.api.routes import (
     ws_router,
 )
 from docrestore.api.upload import (
+    UploadRuntime,
     cleanup_all_sessions,
     start_cleanup_task,
     upload_router,
@@ -66,6 +74,7 @@ from docrestore.pipeline.pipeline import Pipeline
 from docrestore.pipeline.scheduler import PipelineScheduler
 from docrestore.pipeline.task_manager import TaskManager
 from docrestore.privacy.ner_install import NERSetupManager
+from docrestore.storage.local import LocalFileSystemStorage, default_roots
 
 logger = logging.getLogger(__name__)
 
@@ -220,7 +229,10 @@ def _auto_configure_llm(config: PipelineConfig) -> None:
 
 
 
-async def _cleanup_referenced_sessions(manager: TaskManager) -> None:
+async def _cleanup_referenced_sessions(
+    manager: TaskManager,
+    runtime: UploadRuntime,
+) -> None:
     """shutdown 时清理上传会话；收集引用目录失败则跳过清理（保守防误删）。
 
     ``collect_referenced_image_dirs`` 在 DB 查询失败时上抛（fail-safe）：此时
@@ -233,20 +245,42 @@ async def _cleanup_referenced_sessions(manager: TaskManager) -> None:
             "收集引用 upload_dir 失败，跳过 shutdown 清理以防误删",
         )
         return
-    cleanup_all_sessions(referenced)
+    await cleanup_all_sessions(runtime, referenced)
+
+
+async def _run_shutdown_step(
+    name: str,
+    operation: Awaitable[None],
+    failures: list[BaseException],
+) -> None:
+    """执行单个关闭步骤；记录失败但不阻断后续资源释放。"""
+    try:
+        await operation
+    except BaseException as exc:
+        logger.error(
+            "关闭步骤失败，继续执行后续资源释放: %s",
+            name,
+            exc_info=True,
+        )
+        failures.append(exc)
 
 
 def create_app(  # noqa: C901
     config: PipelineConfig | None = None,
+    *,
+    storage: LocalFileSystemStorage | None = None,
 ) -> FastAPI:
     """创建 FastAPI 应用。
 
-    config 为 None 时使用默认配置。
+    config 为 None 时使用默认配置。storage 仅用于测试/嵌入式注入；未提供时，
+    每个 app 创建一个跟随 ``DOCRESTORE_WORK_ROOT`` 的本地实现。
     OCR 引擎优先通过 app.state.ocr_engine 注入，
     否则根据 config.ocr.model 自动创建。
     """
     if config is None:
         config = PipelineConfig()
+    app_storage = storage or LocalFileSystemStorage(default_roots())
+    upload_runtime = UploadRuntime(app_storage)
 
     # 访问日志脱敏：抹掉请求行 query string 里的明文 token（?token=...）。须在 app
     # 早期安装；uvicorn 已先 configure_logging 配好 uvicorn.access logger（幂等）。
@@ -335,7 +369,12 @@ def create_app(  # noqa: C901
             db = TaskDatabase(config.db_path)
             await db.initialize()
 
-            manager = TaskManager(pipeline, scheduler=scheduler, db=db)
+            manager = TaskManager(
+                pipeline,
+                scheduler=scheduler,
+                db=db,
+                storage=app_storage,
+            )
             # 把 DB 里历史任务装回内存：让 GET /tasks/{id} / results /
             # files-index 等同步路由在重启后仍能命中（不然 sidebar 列得到、
             # 详情页打不开）。失败不阻断启动。
@@ -358,10 +397,14 @@ def create_app(  # noqa: C901
             # 任务的 image_dir，清理循环据此跳过仍被引用的 upload_dir，避免
             # 预览原图在 TTL 到期后被 rmtree 擦掉（烂图 bug）。
             cleanup_task = await start_cleanup_task(
+                upload_runtime,
                 manager.collect_referenced_image_dirs,
             )
         except Exception:
             logger.exception("服务启动段初始化失败，回滚已创建资源")
+            # routes.py 仍处于 TaskManager setter 迁移期；启动后半段失败时不能把
+            # 已关闭/半初始化 manager 泄漏给下一次 create_app 或测试 client。
+            set_task_manager(None)
             if warmup_task is not None and not warmup_task.done():
                 warmup_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -375,32 +418,78 @@ def create_app(  # noqa: C901
                 await db.close()
             raise
 
-        yield
+        try:
+            yield
+        finally:
+            shutdown_failures: list[BaseException] = []
 
-        # 取消未完成的预热任务
-        if warmup_task is not None and not warmup_task.done():
-            warmup_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await warmup_task
+            async def _stop_warmup_task() -> None:
+                if warmup_task is not None and not warmup_task.done():
+                    warmup_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await warmup_task
 
-        # 取消运行中的 NER 一键安装子进程（cancel+await+killpg，避免孤儿 pip）
-        await ner_setup.shutdown()
+            async def _stop_upload_cleanup_task() -> None:
+                cleanup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await cleanup_task
 
-        # 先 cancel 运行中的 OCR 任务，避免它们与 pipeline.shutdown 并发
-        # 抢占 worker stdin/stdout（会导致 StreamReader 冲突或长时间阻塞）
-        await manager.shutdown()
+            try:
+                # 取消未完成的预热任务
+                await _run_shutdown_step(
+                    "OCR 预热任务",
+                    _stop_warmup_task(),
+                    shutdown_failures,
+                )
 
-        # 取消上传会话清理循环：必须 await，否则 CancelledError 可能
-        # 在 event loop 关闭后才抛出，产生 "Task was destroyed but it
-        # is pending!" 警告或残留 shutil 操作。
-        cleanup_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await cleanup_task
-        # 跳过仍被任务引用的 upload_dir：否则重启时把已持久化任务的源图擦掉，
-        # resume/retry 对空目录跑、源图预览 404（与 TTL 清理同一引用跳过策略）。
-        await _cleanup_referenced_sessions(manager)
-        await pipeline.shutdown()
-        await db.close()
+                # 取消运行中的 NER 一键安装子进程（cancel+await+killpg，避免孤儿 pip）
+                await _run_shutdown_step(
+                    "NER 安装管理器",
+                    ner_setup.shutdown(),
+                    shutdown_failures,
+                )
+
+                # 先 cancel 运行中的 OCR 任务，避免它们与 pipeline.shutdown 并发
+                # 抢占 worker stdin/stdout（会导致 StreamReader 冲突或长时间阻塞）
+                await _run_shutdown_step(
+                    "任务管理器",
+                    manager.shutdown(),
+                    shutdown_failures,
+                )
+
+                # 取消上传会话清理循环：必须 await，否则 CancelledError 可能
+                # 在 event loop 关闭后才抛出，产生 "Task was destroyed but it
+                # is pending!" 警告或残留 shutil 操作。
+                await _run_shutdown_step(
+                    "上传会话清理循环",
+                    _stop_upload_cleanup_task(),
+                    shutdown_failures,
+                )
+                # 跳过仍被任务引用的 upload_dir：否则重启时把已持久化任务的源图擦掉，
+                # resume/retry 对空目录跑、源图预览 404（与 TTL 清理同一引用跳过策略）。
+                await _run_shutdown_step(
+                    "引用上传会话",
+                    _cleanup_referenced_sessions(manager, upload_runtime),
+                    shutdown_failures,
+                )
+                await _run_shutdown_step(
+                    "Pipeline",
+                    pipeline.shutdown(),
+                    shutdown_failures,
+                )
+                await _run_shutdown_step(
+                    "任务数据库",
+                    db.close(),
+                    shutdown_failures,
+                )
+            finally:
+                # 无论上传/管线/DB 哪一步关闭失败，都不能保留指向已关闭
+                # app 的全局 manager。
+                set_task_manager(None)
+            if shutdown_failures:
+                # 保持既有 lifespan 语义：关闭失败会向调用方传播。选择首个失败，
+                # 既保留最早根因，也避免 ExceptionGroup 改变现有异常契约。
+                raise shutdown_failures[0]
 
     app = FastAPI(
         title="DocRestore",
@@ -408,6 +497,8 @@ def create_app(  # noqa: C901
         lifespan=lifespan,
         redirect_slashes=False,
     )
+    app.state.storage = app_storage
+    app.state.upload_runtime = upload_runtime
     # 业务异常 → {code, detail, params} 响应体，前端按 code 走 i18n
     app.add_exception_handler(
         ApiBusinessError, api_business_error_handler,  # type: ignore[arg-type]

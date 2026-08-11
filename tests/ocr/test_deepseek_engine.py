@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """DeepSeek-OCR-2 真实引擎测试（需要 GPU + 模型）
 
 无 GPU 或模型时自动跳过。
@@ -23,14 +30,17 @@ from pathlib import Path
 
 import pytest
 
-try:
-    import torch
-except ImportError:  # pragma: no cover
-    torch = None
+torch = pytest.importorskip(
+    "torch",
+    reason="torch 未安装（仅 OCR extra 需要）",
+)
 
-from docrestore.ocr.base import OCR_RAW_RESULT_FILENAME, OCR_RESULT_FILENAME
+from docrestore.ocr.base import (  # noqa: E402
+    OCR_RAW_RESULT_FILENAME,
+    OCR_RESULT_FILENAME,
+)
 
-from ..conftest import (
+from ..conftest import (  # noqa: E402
     TEST_IMAGE_DIR,
     TEST_STEMS,
     _has_gpu,
@@ -40,10 +50,6 @@ from ..conftest import (
 
 @pytest.mark.skipif(
     not _has_gpu(), reason="无可用 GPU"
-)
-@pytest.mark.skipif(
-    torch is None,
-    reason="torch 未安装",
 )
 @pytest.mark.skipif(
     TEST_IMAGE_DIR is None or not TEST_STEMS,
@@ -78,11 +84,7 @@ class TestDeepSeekOCR2Engine:
         except Exception as exc:
             # 说明：在显存不足时，模型初始化可能直接 OOM；
             # 该场景属于测试环境资源限制，跳过以避免整套测试失败。
-            oom_err = (
-                getattr(torch, "OutOfMemoryError", None)
-                if torch is not None
-                else None
-            )
+            oom_err = getattr(torch, "OutOfMemoryError", None)
             if oom_err is not None and isinstance(exc, oom_err):
                 pytest.skip(
                     "GPU 显存不足，跳过 DeepSeek-OCR-2 真机测试"

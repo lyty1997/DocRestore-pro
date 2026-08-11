@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+-->
+
 # PPTX 输入支持（#6）
 
 > 真相源：本文件。PPTX 是输入摄取能力，不新增第四种处理模式；输出仍是 Markdown + images/。

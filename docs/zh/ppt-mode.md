@@ -1,3 +1,12 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # PPT 还原模式设计文档（S1 / AGE-85）
 
 > **状态**：S0–S6 全栈已落地并合并 `dev`（详见 progress.md）；S1 设计已确认（2026-06-03，§14 六项拍板）
@@ -27,7 +36,7 @@
 | 主引擎 | **PaddleOCR-VL-1.6**（`doc_parser`，vllm-server 后端） | 原始屏摄只命中 ~30%；矫正后 ~95%+；最快（15–22s vllm）；已是项目引擎，集成成本最低 |
 | 透视矫正(S2) | **必需**，独立前处理 | 屏摄强透视是硬场景；矫正是所有引擎共用前处理 |
 | 化学结构 | VL doc_parser **自动裁成图片**，不转文字 | 契合"图片含化学式/分子模型"需求，无需 MolScribe |
-| MinerU / dots.ocr | **本阶段剔除** | 用户 2026-06-01 拍板：DocRestore 主导自研管线，不作 MinerU 插件 |
+| 其他文档解析器 | **不引入** | DocRestore 维持自研主链，不扩展额外 OCR 插件 |
 | OCR pipeline | PPT 用 `vl`（同文档模式）；**非** `basic`（代码模式才用 basic） | VL doc_parser 才有版面分析 + 区域裁图能力 |
 
 **矫正算法（S2，OpenCV）**：Otsu 取亮区 → 最大轮廓 → `approxPolyDP` 取 4 角 → `warpPerspective` 转正视图；顶边上抬 ~20% 补暗标题栏；失败回退原图不中断。

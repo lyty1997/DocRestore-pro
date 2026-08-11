@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """滑动窗口 ngram 循环抑制 logits processor
 
 从 DeepSeek-OCR-2 提取，补全类型注解，去除 transformers 依赖。
@@ -51,8 +58,8 @@ class NoRepeatNGramLogitsProcessor:
     def __call__(
         self,
         input_ids: list[int],
-        scores: torch.FloatTensor,
-    ) -> torch.FloatTensor:
+        scores: torch.Tensor,
+    ) -> torch.Tensor:
         """扫描滑动窗口内的 ngram，ban 掉重复 token。"""
         if len(input_ids) < self.ngram_size:
             return scores

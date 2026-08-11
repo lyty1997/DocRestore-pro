@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+-->
+
 # CPU 模式保留插图/图表 OCR 路线调研（issue #1）
 
 > 状态：调研 spike（**不含生产代码**，非目标见文末）。

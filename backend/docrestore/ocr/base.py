@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """OCR 引擎 Protocol 与 subprocess 基类。"""
 
 from __future__ import annotations
@@ -28,6 +35,12 @@ from typing import NoReturn, Protocol
 
 from docrestore.models import PageOCR
 from docrestore.pipeline.config import OCRConfig
+from docrestore.supervisor.base import (
+    ProcessSupervisor,
+    StdioSpec,
+    SupervisedProcess,
+)
+from docrestore.supervisor.posix import default_supervisor
 
 logger = logging.getLogger(__name__)
 
@@ -127,22 +140,32 @@ class WorkerBackedOCREngine(ABC):
     - 类属性 engine_name / worker_script_path
     - _get_python_path / _get_timeout
     - _build_subprocess_env / _build_init_cmd
-    - _terminate_process（terminate / killpg）
     - ocr（单张处理，逻辑各不相同）
 
     子类可选覆盖：
-    - _subprocess_extra_kwargs（start_new_session 等）
+    - _isolate_process_group（worker 是否独占进程组）
     - _send_init_command（初始化期间推送进度）
     - _read_response（跳过非 JSON 行等自定义解析）
     - _restart_worker（重置计数器等）
+
+    进程启动与终止统一走 ``ProcessSupervisor``（#11）：子类不再各写一份
+    terminate / killpg，只用 ``_isolate_process_group`` 声明"要不要独占进程组"。
     """
 
     engine_name: str = ""
     worker_script_path: str = ""
 
-    def __init__(self, config: OCRConfig) -> None:
+    def __init__(
+        self,
+        config: OCRConfig,
+        supervisor: ProcessSupervisor | None = None,
+    ) -> None:
         self._config = config
-        self._process: asyncio.subprocess.Process | None = None
+        # 默认取进程级单例 supervisor；测试可注入隔离实例。
+        self._supervisor = (
+            default_supervisor() if supervisor is None else supervisor
+        )
+        self._process: SupervisedProcess | None = None
         self._ready = False
         # JSON Lines 命令序列号。每次 `_send_command` 前自增；worker 在响应里
         # 回显该 seq 以便协议失步时定位、丢弃旧响应。
@@ -183,13 +206,6 @@ class WorkerBackedOCREngine(ABC):
         """构造发送给 worker 的 initialize 命令负载。"""
 
     @abstractmethod
-    async def _terminate_process(self) -> None:
-        """终止 worker 进程（terminate / killpg 由子类选择）。
-
-        调用时 self._process 已非 None。
-        """
-
-    @abstractmethod
     async def ocr(
         self, image_path: Path, output_dir: Path
     ) -> PageOCR:
@@ -197,8 +213,8 @@ class WorkerBackedOCREngine(ABC):
 
     # ── 子类可选覆盖 ──────────────────────────────────────
 
-    def _start_new_session(self) -> bool:
-        """是否让 worker 运行在独立进程组（便于 killpg 清理子进程树）。"""
+    def _isolate_process_group(self) -> bool:
+        """worker 是否独占进程组（它自己 fork 子进程时才需要，便于整树终止）。"""
         return False
 
     async def _send_init_command(
@@ -314,17 +330,18 @@ class WorkerBackedOCREngine(ABC):
         worker_script = self._find_worker_script()
         env = self._build_subprocess_env()
 
-        # limit: worker 单行 JSON 可能很大（含坐标/图片数据），
+        # buffer_limit: worker 单行 JSON 可能很大（含坐标/图片数据），
         # 默认 64KB 不够，提升到 OCRConfig.worker_stdio_buffer_bytes
-        self._process = await asyncio.create_subprocess_exec(
-            python_path,
-            str(worker_script),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        self._process = await self._supervisor.spawn(
+            [python_path, str(worker_script)],
             env=env,
-            limit=self._config.worker_stdio_buffer_bytes,
-            start_new_session=self._start_new_session(),
+            stdio=StdioSpec(
+                stdin=True,
+                stdout=True,
+                stderr=True,
+                buffer_limit=self._config.worker_stdio_buffer_bytes,
+            ),
+            isolate_group=self._isolate_process_group(),
         )
         # 启动 stderr drain task：worker 日志都写 stderr（stdout 是 JSON Lines
         # 协议通道，绝对不能被 drain）。不做这一步的话，worker 跑久了 stderr
@@ -393,7 +410,13 @@ class WorkerBackedOCREngine(ABC):
                         exc_info=True,
                     )
             try:
-                await self._terminate_process()
+                # 终止收口到 supervisor：独占进程组的 worker（DeepSeek）整树
+                # 带走，普通 worker 单进程终止；两者都是 TERM → grace → KILL，
+                # 取消路径也会强杀兜底后重抛，不留孤儿（#11）。
+                await self._supervisor.terminate_tree(
+                    self._process,
+                    grace_seconds=self._config.worker_terminate_timeout,
+                )
             finally:
                 # 进程已退出 → stderr 被关闭，drain task 会自然读到 EOF 退出；
                 # 这里主动 cancel 是兜底（若 _terminate 异常或 EOF 延迟）

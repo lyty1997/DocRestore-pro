@@ -14,6 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # DocRestore 后端架构
 
 ## 1. 模块结构
@@ -62,6 +71,12 @@ backend/docrestore/
 │   ├── geometry_reference.py # bbox 底图权威引用（原图零复制 / 派生图单份）
 │   ├── renderer.py        # Markdown 渲染输出
 │   └── code_renderer.py   # 代码模式 files/ 与 files-index.json 输出
+├── storage/
+│   ├── base.py            # Storage Protocol + 错误家族 + key 词法（#9）
+│   └── local.py           # LocalFileSystemStorage（本地 FS 实现）
+├── supervisor/
+│   ├── base.py            # ProcessSupervisor Protocol + 进程句柄/扫描规则类型（#11）
+│   └── posix.py           # PosixProcessSupervisor（进程组 + 四层兜底）
 ├── utils/
 │   └── paths.py           # 路径工具
 └── api/
@@ -83,6 +98,8 @@ backend/docrestore/
 | PII 脱敏 | [privacy.md](privacy.md) | `PIIGuard.redact_for_cloud()`, `PIIGuard.detect_entities()`, `PIIRedactor.redact_snippet()` |
 | Pipeline 编排 | [pipeline.md](pipeline.md) | `Pipeline.process_many()`, `TaskManager` |
 | API 层 | [api.md](api.md) | REST + WebSocket + 上传 + 鉴权 |
+| Storage 抽象 | [storage.md](storage.md) | `Storage` Protocol、`LocalFileSystemStorage`（#9 / Pro P0.1） |
+| ProcessSupervisor 抽象 | [process-supervisor.md](process-supervisor.md) | `ProcessSupervisor` Protocol、`PosixProcessSupervisor`（#11 / Pro P0.3） |
 
 ## 3. 模块依赖关系
 

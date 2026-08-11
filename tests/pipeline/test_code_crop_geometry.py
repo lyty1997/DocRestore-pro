@@ -1,6 +1,5 @@
-# Copyright 2026 @lyty1997
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
 """代码模式手动裁剪的 OCR 输入坐标与权威 geometry 回归测试。"""
 

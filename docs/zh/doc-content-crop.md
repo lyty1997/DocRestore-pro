@@ -1,3 +1,12 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # 文档模式正文区自动裁剪与三模式输入预处理
 
 > 状态：已实现并持续维护｜创建：2026-06-06｜正文自动裁剪范围：仅文档模式

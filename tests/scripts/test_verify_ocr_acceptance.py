@@ -1,28 +1,25 @@
-# Copyright 2026 @lyty1997
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
 """OCR 内容与 identity 几何验收快照回归。"""
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
+
+import pytest
 
 from scripts.verify_ocr_acceptance import (
     GeometryAcceptanceSnapshot,
+    GeometryPageSpec,
+    GeometrySnapshotSpec,
     TextAcceptanceSnapshot,
-    TextResourceGate,
     TextPageSpec,
+    TextResourceGate,
     TextSnapshotSpec,
+    build_geometry_snapshot,
     build_text_snapshot,
     load_and_verify_snapshot,
     verify_geometry_snapshot,
@@ -31,6 +28,94 @@ from scripts.verify_ocr_acceptance import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_ROOT = PROJECT_ROOT / "tests" / "ocr" / "fixtures"
+
+
+def _geometry_snapshot_spec(
+    tmp_path: Path,
+) -> tuple[GeometrySnapshotSpec, Path]:
+    """构造一页绑定正确的 v6 几何验收输入。"""
+    input_path = tmp_path / "input.png"
+    before_markdown = tmp_path / "before.md"
+    after_markdown = tmp_path / "after.md"
+    before_manifest = tmp_path / "before_coordinates.json"
+    after_manifest = tmp_path / "after_coordinates.json"
+    before_coordinate_png = tmp_path / "before_coordinate.png"
+
+    input_path.write_bytes(b"test image bytes")
+    before_markdown.write_text("same OCR result", encoding="utf-8")
+    after_markdown.write_text("same OCR result", encoding="utf-8")
+    before_coordinate_png.write_bytes(b"old coordinate png")
+    coordinates = [{"label": "text", "bbox": [1, 2, 10, 20]}]
+    before_manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": 5,
+                "coordinate_space": "derived",
+                "image_size": [32, 24],
+                "coordinates": coordinates,
+            },
+        ),
+        encoding="utf-8",
+    )
+    after_manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": 6,
+                "coordinate_space": "input",
+                "image_size": [32, 24],
+                "input_sha256": hashlib.sha256(
+                    input_path.read_bytes(),
+                ).hexdigest(),
+                "result_sha256": hashlib.sha256(
+                    after_markdown.read_bytes(),
+                ).hexdigest(),
+                "coordinates": coordinates,
+            },
+        ),
+        encoding="utf-8",
+    )
+    return (
+        GeometrySnapshotSpec(
+            schema_version=1,
+            runtime_versions={"paddleocr": "test"},
+            pages=[
+                GeometryPageSpec(
+                    page_id="page-01",
+                    input_path=input_path,
+                    before_markdown=before_markdown,
+                    after_markdown=after_markdown,
+                    before_manifest=before_manifest,
+                    after_manifest=after_manifest,
+                    before_coordinate_png=before_coordinate_png,
+                    before_elapsed_seconds=1,
+                    after_elapsed_seconds=1,
+                ),
+            ],
+        ),
+        after_manifest,
+    )
+
+
+def _promote_before_manifest_to_v6(spec: GeometrySnapshotSpec) -> Path:
+    """把优化前清单改为绑定独立 before Markdown 的 v6 清单。"""
+    page = spec.pages[0]
+    page.before_markdown.write_text("before OCR result", encoding="utf-8")
+    manifest_path = page.before_manifest
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest.update(
+        {
+            "schema_version": 6,
+            "coordinate_space": "input",
+            "input_sha256": hashlib.sha256(
+                page.input_path.read_bytes(),
+            ).hexdigest(),
+            "result_sha256": hashlib.sha256(
+                page.before_markdown.read_bytes(),
+            ).hexdigest(),
+        },
+    )
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return manifest_path
 
 
 def test_repository_content_snapshot_passes_artifact_derived_gates() -> None:
@@ -154,6 +239,95 @@ def test_geometry_snapshot_rejects_content_geometry_and_storage_drift() -> None:
 
     assert result.passed is False
     assert len(result.failures) == 5
+
+
+def test_geometry_snapshot_accepts_matching_v6_manifest_bindings(
+    tmp_path: Path,
+) -> None:
+    """v6 清单绑定当前输入和正文时才能生成几何快照。"""
+    spec, _manifest_path = _geometry_snapshot_spec(tmp_path)
+
+    snapshot = build_geometry_snapshot(spec)
+
+    assert snapshot.pages[0].input_sha256 == hashlib.sha256(
+        spec.pages[0].input_path.read_bytes(),
+    ).hexdigest()
+    assert snapshot.pages[0].after_result_sha256 == hashlib.sha256(
+        spec.pages[0].after_markdown.read_bytes(),
+    ).hexdigest()
+
+
+@pytest.mark.parametrize("binding_field", ["input_sha256", "result_sha256"])
+def test_geometry_snapshot_rejects_mismatched_v6_manifest_bindings(
+    tmp_path: Path,
+    binding_field: str,
+) -> None:
+    """串页的 v6 输入或正文绑定不能生成表面合法的非回归快照。"""
+    spec, manifest_path = _geometry_snapshot_spec(tmp_path)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest[binding_field] = "0" * 64
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(
+        ValueError,
+        match=rf"page-01: 优化后 schema v6 清单 {binding_field}",
+    ):
+        build_geometry_snapshot(spec)
+
+
+@pytest.mark.parametrize("binding_field", ["input_sha256", "result_sha256"])
+def test_geometry_snapshot_rejects_missing_v6_manifest_bindings(
+    tmp_path: Path,
+    binding_field: str,
+) -> None:
+    """v6 清单缺任一必需绑定字段时必须 fail-closed。"""
+    spec, manifest_path = _geometry_snapshot_spec(tmp_path)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest.pop(binding_field)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(
+        ValueError,
+        match=rf"page-01: 优化后 schema v6 清单 {binding_field}",
+    ):
+        build_geometry_snapshot(spec)
+
+
+def test_geometry_snapshot_accepts_v6_before_manifest_bound_to_before_result(
+    tmp_path: Path,
+) -> None:
+    """优化前 v6 清单必须使用当前输入和独立 before Markdown。"""
+    spec, _after_manifest = _geometry_snapshot_spec(tmp_path)
+    _promote_before_manifest_to_v6(spec)
+
+    snapshot = build_geometry_snapshot(spec)
+
+    assert snapshot.pages[0].before_result_sha256 == hashlib.sha256(
+        spec.pages[0].before_markdown.read_bytes(),
+    ).hexdigest()
+    assert (
+        snapshot.pages[0].before_result_sha256
+        != snapshot.pages[0].after_result_sha256
+    )
+
+
+@pytest.mark.parametrize("binding_field", ["input_sha256", "result_sha256"])
+def test_geometry_snapshot_rejects_mismatched_v6_before_manifest_bindings(
+    tmp_path: Path,
+    binding_field: str,
+) -> None:
+    """优化前 v6 清单不能串用其他输入或正文摘要。"""
+    spec, _after_manifest = _geometry_snapshot_spec(tmp_path)
+    manifest_path = _promote_before_manifest_to_v6(spec)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest[binding_field] = "0" * 64
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(
+        ValueError,
+        match=rf"page-01: 优化前 schema v6 清单 {binding_field}",
+    ):
+        build_geometry_snapshot(spec)
 
 
 def test_page_thresholds_are_recomputed_from_fingerprints() -> None:

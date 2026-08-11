@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """测试配置和公共 fixture"""
 
 from __future__ import annotations
@@ -29,7 +36,11 @@ from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 
 from docrestore.api.routes import router, set_task_manager, ws_router
-from docrestore.api.upload import upload_router
+from docrestore.api.upload import (
+    UploadRuntime,
+    cleanup_all_sessions,
+    upload_router,
+)
 from docrestore.ocr.base import OCR_RESULT_FILENAME
 from docrestore.pipeline.config import PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
@@ -321,6 +332,8 @@ async def api_client() -> AsyncIterator[AsyncClient]:
     app.include_router(router, prefix="/api/v1")
     app.include_router(upload_router, prefix="/api/v1")
     app.state.ner_setup = NERSetupManager()
+    upload_runtime = UploadRuntime(manager.storage)
+    app.state.upload_runtime = upload_runtime
 
     transport = ASGITransport(app=app)
     async with AsyncClient(
@@ -329,6 +342,8 @@ async def api_client() -> AsyncIterator[AsyncClient]:
     ) as ac:
         yield ac
 
+    await manager.shutdown()
+    await cleanup_all_sessions(upload_runtime)
     await app.state.ner_setup.shutdown()
     await pipeline.shutdown()
     set_task_manager(None)
@@ -350,6 +365,7 @@ def ws_env() -> Iterator[WsTestEnv]:
     app.include_router(router, prefix="/api/v1")
     app.include_router(upload_router, prefix="/api/v1")
     app.include_router(ws_router, prefix="/api/v1")
+    app.state.upload_runtime = UploadRuntime(manager.storage)
 
     with TestClient(app) as tc:
         yield WsTestEnv(client=tc, manager=manager)

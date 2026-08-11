@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+ */
+
 /**
  * CropPanel 手动裁剪按钮位置回归测试。
  *
@@ -19,6 +24,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { detectCropBoxes } from "../../src/api/client";
 import { CropPanel } from "../../src/components/CropPanel";
+import type { CropZoomViewportHandle } from "../../src/components/CropZoomViewport";
 import { LanguageProvider } from "../../src/i18n";
 
 vi.mock("../../src/api/client", () => ({
@@ -26,14 +32,27 @@ vi.mock("../../src/api/client", () => ({
   getCropImageUrl: vi.fn((_dir: string, name: string) => `mock://${name}`),
 }));
 
-// stage 内缩放视口 / 拖拽编辑器依赖布局测量，测试聚焦按钮位置，桩掉即可。
-vi.mock("../../src/components/CropZoomViewport", () => ({
-  CropZoomViewport: ({
-    children,
-  }: {
-    readonly children?: React.ReactNode;
-  }): React.JSX.Element => <div data-testid="crop-zoom">{children}</div>,
+const { refitViewportMock } = vi.hoisted(() => ({
+  refitViewportMock: vi.fn(),
 }));
+
+// stage 内缩放视口 / 拖拽编辑器依赖布局测量，测试聚焦按钮位置，桩掉即可。
+vi.mock("../../src/components/CropZoomViewport", async () => {
+  const React = await import("react");
+  interface MockProps {
+    readonly children?: React.ReactNode;
+  }
+  return {
+    CropZoomViewport: React.forwardRef<CropZoomViewportHandle, MockProps>(
+      function MockCropZoomViewport({ children }, ref): React.JSX.Element {
+        React.useImperativeHandle(ref, () => ({
+          refit: refitViewportMock,
+        }));
+        return <div data-testid="crop-zoom">{children}</div>;
+      },
+    ),
+  };
+});
 vi.mock("../../src/components/CropEditor", () => ({
   CropEditor: (): React.JSX.Element => <div data-testid="crop-editor" />,
 }));
@@ -66,6 +85,7 @@ describe("CropPanel 手动裁剪按钮位置", () => {
   beforeEach(() => {
     localStorage.clear();
     detectCropBoxesMock.mockReset();
+    refitViewportMock.mockReset();
   });
 
   afterEach(() => {
@@ -156,7 +176,7 @@ describe("CropPanel 手动裁剪按钮位置", () => {
     });
   });
 
-  it("保持整图提交全幅 sentinel，恢复自动处理才删除该 key", async () => {
+  it("保持整图立即以全幅框 refit 视口并提交 sentinel，恢复自动才删除 key", async () => {
     const user = userEvent.setup();
     const onBoxesChange = vi.fn();
     detectCropBoxesMock.mockResolvedValue({
@@ -174,6 +194,13 @@ describe("CropPanel 手动裁剪按钮位置", () => {
     await user.click(
       await screen.findByRole("button", { name: "保持整图" }),
     );
+    expect(refitViewportMock).toHaveBeenCalledTimes(1);
+    expect(refitViewportMock).toHaveBeenCalledWith({
+      x0: 0,
+      y0: 0,
+      x1: 100,
+      y1: 200,
+    });
     expect(
       await screen.findByRole("button", { name: "恢复自动处理" }),
     ).toBeTruthy();

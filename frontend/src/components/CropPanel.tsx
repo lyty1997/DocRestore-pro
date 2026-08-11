@@ -1,3 +1,12 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ */
+
 /**
  * 输入图手动裁剪面板：拉取 image_dir 的图片清单与尺寸 → 缩略图条 / 左右
  * 切换键选图 → 单张 CropEditor 拖拽微调 → 把最终框（图名 → 框）与删除
@@ -136,12 +145,16 @@ export function CropPanel({
 
   // 全幅框是“显式保持整图” sentinel：该页不再交回自动裁剪/透视矫正。
   const keepFullImage = (it: CropDetectItem): void => {
-    updateBox(it.name, {
+    const fullBox: CropBox = {
       x0: 0,
       y0: 0,
       x1: it.width,
       y1: it.height,
-    });
+    };
+    updateBox(it.name, fullBox);
+    // 当前视口不会因 initialRegion prop 更新而自动重算；直接沿用命令式
+    // refit，避免框已切成全幅、画面仍停在旧局部缩放直到 resize/拖拽。
+    zoomRef.current?.refit(fullBox);
   };
 
   const visible = items.filter((it) => !excluded.includes(it.name));

@@ -1,3 +1,12 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # 开发进度
 
 ## 2026-07-23 11:46 CST · issue #40/#41 验收阻塞项闭环
@@ -4049,3 +4058,674 @@ mypy 逐文件 hook 全绿；整包 mypy 被 numpy stub 环境问题阻断（与
 **遗留**：
 - `bench_cpu_ocr.py` 的绝对耗时仍是 48C 服务器乐观下界，真实低配机实机复测可并 Windows OCR 选型 #12。
 - 非目标（未做）：表→HTML / 公式→LaTeX 结构化（需 server OCR + 重模块 ~15 GiB，留 GPU 或高配 `cpu_structure_full`）。
+
+---
+
+## 2026-07-25 · issue #9 实现：Storage 接口定义与本地 FS 实现（Pro P0.1）
+
+**主题**：切出 Pro 版第一根平台抽象柱子 `Storage`（S-4），冻结签名 + 本地 FS 实现 + 单测证据。
+本 issue **不切任何调用点**（收口在 #10），Linux 行为零变化。
+
+**动手前的签名对齐**（issue #9 要求"与 P0.2 调用方逐字段对齐后冻结"，实测发现草案 4 处偏差）：
+- 草案六个方法**装不下子进程边界**：pandoc/weasyprint（`exporters/base.py:99` + `run_export_command`）与
+  OCR worker（`paddle_ocr_worker.py` 的 `predict(str(img_path))`）只吃真实本地路径 → 加
+  `local_workspace()` / `absorb()` 逃生口（用户 2026-07-25 决策 1）。
+- 草案缺目录级方法 → 补 `exists`/`stat`/`copy`/`delete_prefix`（决策 3；四个都有实测调用点）。
+- 草案 key 空间 `{task_id}/{kind}/{name}` 单层 `name` 装不下 `{doc_dir}/`、`.exports/`、`debug/` →
+  改 `<area>/<rel_path>` 多层；且 key **从绝对路径反算**而非按 task_id 拼（`output_dir` 请求级可指定 +
+  resume 复用父目录，拼 key 会改现行为）。
+- 只读输入 `image_dir` **不纳入** Storage（决策 2）：`path_guard.py:34` 刻意不约束它，纳管等于强制复制
+  进受管区 = 行为变化，与 #8 里程碑冲突。
+
+**完成内容**：
+- **设计文档** `docs/zh/backend/storage.md`（309 行，含组件图，已入 `docs/zh/README.md` 与
+  `backend/README.md` 索引）：冻结 13 个方法的逐方法契约、key 空间与五条校验规则、错误形态与 HTTP
+  映射、本地实现语义逐条对齐现状、#10 收口范围实测清单、工程度自评。
+- **接口层** `backend/docrestore/storage/base.py`：`Storage` Protocol、`StorageArea`（outputs/uploads
+  两个受管区 = 现实里本来就有两个根）、`StorageStat`（size + mtime_ns，不预留 etag 空字段）、
+  `StorageError` / `StorageKeyNotFoundError(+FileNotFoundError)` / `StorageKeyInvalidError(+ValueError)`、
+  `validate_key_syntax` / `make_key` 词法校验。
+- **本地实现** `backend/docrestore/storage/local.py`：key↔路径双向映射（`path_for_key` /
+  `key_for_path`，后者标注为**过渡桥**，#16 迁 DB 存 key 后删除）；越界判定吸收 `path_guard` 的
+  `resolve()` + 严格子路径 + 不等于根本身；`put` 原子写照抄 `exporters/base.py:138-148` 的
+  mkstemp+os.replace（`Path` 入参走 `copy2` 保 mtime）；`delete_prefix` 不用 `ignore_errors=True`；
+  列举时越界符号链接条目跳过但 `logger.warning` **留痕**；`absorb` 本地是 no-op 但校验入参一致性
+  （防"本地能跑、S3 期静默丢数据"）。
+
+**验收证据**：
+- 单测 `tests/storage/` **58 用例全绿**（`test_storage_keys.py` 27 + `test_local_storage.py` 31）：
+  15 条非法 key 参数化、symlink 逃逸、`delete_prefix("outputs")` 被拒、目录不算对象、并发写同 key
+  只见完整值且无 tmp 残留、`local_workspace` 零拷贝、`absorb` 拒外来目录。
+- `mypy --strict backend tests scripts`：301 文件 Success；`ruff check backend tests scripts`：passed；
+  `check_secrets` / `check_docs_links` / `check_diagrams` 全绿。
+- 全量回归 **2048 passed / 29 skipped**（改造前同环境 1990 / 29，净增 58，OCR skip 基线 19/19 未扩大）。
+
+**遗留**：
+- 环境坑（非代码问题）：本机 `docrestore` conda env 的 editable `.pth` 指向
+  `/home/lyty/work/personal_projects/test/DocRestore/backend`（**第三个**旧 checkout），裸 `pytest`
+  报 `ModuleNotFoundError: docrestore.storage`；真信号用 `PYTHONPATH=backend <env>/bin/python -m pytest`。
+  本次为排查此项往该 env 装了 `hatchling`，但 editable 重装仍缺 `editables`，**未重指 `.pth`**（会影响
+  另一个 checkout，超出本 issue 范围）。CI 全新安装不受影响。
+- 给 #10 的两条前置：① issue 正文列的直读点只有 3 个且行号已漂移，实测应为 8 个（补 `routes.py:719`
+  crop / `:2448` processed-image / `upload.py:413` upload-session-file）；② `FileResponse` →
+  `StreamingResponse` 会少 `ETag`/`Last-Modified` 响应头，属行为变化，建议 #10 先经 `path_for_key` 保留
+  `FileResponse`，等 P3 真有对象存储再切。
+- 已提交到分支 `feature/s9-storage-interface`（独立 commit），验收证据已贴 issue #9。
+
+## 2026-07-26 · issue #11 实现（[P0.3] ProcessSupervisor 接口与 POSIX 实现收口）
+
+**主题**：把散落在 `ocr/` 的 POSIX 进程管理收进 `ProcessSupervisor` 抽象，调用方只依赖接口；
+Linux 侧对外可观察行为不变，为 P1 Windows（Job Object，#13）留出实现位。
+
+**动手前的签名冻结**：设计文档 [`docs/zh/backend/process-supervisor.md`](backend/process-supervisor.md)
+（308 行，含真编译过的组件图），与 issue 草案有 4 处**被调用点逼出来的**差异，已逐条写进 §4.4 并经用户确认：
+- `spawn` 增 `die_with_parent`：ppocr-server 设 PDEATHSIG、两个 worker 不设，无此开关就得二选一改现状。
+- `scan_stale` 收 `StaleScanRule` 而非 `list[str]`：vLLM 孤儿判定是"cmdline 命中**且** ppid==1"。
+- 新增 `terminate_stale`：启动扫描要"扫完就杀"，否则 `killpg` 会重新漏回 `engine_manager`。
+- `terminate_tree` 内部 `finally: untrack`：把 #26 的"先杀后摘名单"不变式关进抽象，调用方无从写错。
+
+**完成内容**：
+- **接口层** `backend/docrestore/supervisor/base.py`（198 行）：`ProcessSupervisor` Protocol（6 方法）、
+  `StdioSpec`（三条流 + buffer_limit）、`SupervisedProcess`（记住 `isolate_group`，终止时无需调用方再判断）、
+  `StaleScanRule` / `StaleProcess`。刻意不出现 `pgid` / `killpg` / `SIGHUP` 等 POSIX 词汇。
+- **POSIX 实现** `backend/docrestore/supervisor/posix.py`（400 行）：四层兜底整体搬入；兜底名单是
+  **实例**状态（测试天然隔离），SIGHUP handler 是**模块级**资源 + `WeakSet` 遍历所有存活实例
+  （抽象后两个实例并存不会互相覆盖 handler，收口前是单例不存在此问题）；`DEFAULT_STDIO_LIMIT`
+  显式钉住 asyncio 的 64KB 默认值，不随上游漂移；`track_for_emergency_cleanup` 拒绝非独占进程组的句柄
+  （非组长 pid 传给 `killpg` 会误杀调用方自己的进程组）。
+- **调用点收口**：`engine_manager.py` 净减 187 行（+71 / -258），`cleanup_stale_ppocr_servers` 保留为
+  领域包装（只剩"哪些 cmdline 算 ppocr 残留"这条知识 + 按进程组去重）；`ocr/base.py` 的 worker 启停
+  统一走 supervisor，删掉抽象方法 `_terminate_process`，`_start_new_session` 改名
+  `_isolate_process_group`（去 POSIX 词汇）；`paddle_ocr.py` / `deepseek_ocr2.py` 各删一份 terminate 实现；
+  `router.create_engine` / `EngineManager` / `WorkerBackedOCREngine` 均可注入 supervisor（默认取进程级单例）。
+- **两处有意的行为收敛**（已写入设计文档 §5 对照表）：DeepSeek worker 原 `except (TimeoutError, Exception)`
+  会把编程错误伪装成"已处理"，收窄；两个 worker 的取消路径补上 SIGKILL 兜底后重抛，与 ppocr-server 对齐。
+- **不留兼容 shim**：模块级 `_track_pgid` / `_kill_pgid_sync` / `_extract_paddleocr_pgid` 等直接删除，
+  相关测试随实现迁走——留薄壳会出现"两个入口做同一件事"，属典型埋雷。
+
+**验收证据**：
+- 单测：`tests/supervisor/` **36 例**（terminate_tree 时序 / 兜底名单幂等 / SIGHUP 多实例清扫 /
+  `/proc` 扫描规则两侧）+ `engine_manager` 编排断言 **9 例**；迁走 16 例，**净增 29 例**。
+- 全量回归 **2077 passed / 29 skipped**（改造前同环境 2048 / 29，净增 29 与用例账目对得上，
+  OCR skip 基线 19/19 未扩大）。
+- `mypy --strict backend tests scripts` 304 文件 Success；`ruff` / `typos` / 前端 typecheck+lint+test /
+  `check_secrets` / `check_docs_links` / `check_diagrams` 全绿。
+- **实机等价验证**（issue 明确要求的对照证据）：`scripts/verify_supervisor_orphan.py` 用真实进程 + 真实
+  信号验证四层兜底（三层替身复现 ppocr-server 形态，cmdline 带真实匹配关键字，`/proc` 扫描命中真 cmdline）。
+  收口后与改造前（worktree 检出 `1143303`）各跑一轮，**7 条判定输出 `diff` 无差异**，两轮后 `ps` 无残留。
+
+**遗留**：
+- 替身构造坑（已修）：engine 替身原本往继承来的 stdout 管道写日志，backend 被 `kill -9` 后读端关闭 →
+  下次写吃 SIGPIPE 直接死掉，把"孤儿存活 → 靠启动扫描兜底"掩盖成"看起来自己就干净了"。改 `DEVNULL` 后稳定。
+- 本期未接管（设计文档 §7 已登记）：`privacy/ner_install.py` 的 killpg（一次性任务，生命周期语义不同）、
+  `output/exporters/base.py` 的同步 `Popen` + `communicate` 超时模型（强收会糅两套模型）、
+  worker 补 PDEATHSIG（是增强不是收口，会改现状行为）、`psutil` 替代 `/proc`（本期不引新依赖）。
+- Windows 实现（Job Object）留给 P1 #13：`default_supervisor()` 就是将来按 `sys.platform` 分派的落点。
+
+---
+
+## 2026-07-26 · OCR review 修复：cropped 缓存串代与几何验收清单串页
+
+**主题**：修复 review 指出的两处静默数据错误风险，使侧栏二次 OCR cache 与 identity 几何验收继续
+遵守“输入像素 + 正文 + bbox 同代绑定、任一不一致 fail-closed”的既有契约。
+
+**完成内容**：
+- cropped cache 不再只凭当前 base cache 有效和旧 `{stem}_cropped.png` 自身有效就直接复用。resume
+  先从绑定当前源图的 base bbox 重放侧栏决策：当前无需裁剪时只返回 base；仍需裁剪时逐像素比较当前
+  坐标图按当前裁剪框所得区域与稳定 cropped PNG，匹配后才继续用 v6 manifest 校验正文/bbox，不匹配则
+  重建裁剪输入并二次 OCR。空文件、坏图、symlink、非普通文件或 OpenCV 解码错误均按 cache miss 处理。
+- `verify_ocr_acceptance.py create-geometry` 的清单投影补回 `input_sha256` / `result_sha256`。构建快照前
+  对每份 schema v6 manifest 核对实际输入与对应 before/after Markdown；字段缺失、格式错误或摘要串页
+  均在写快照前失败。schema v5 的优化前基线继续兼容，几何摘要仍只含 `label+bbox`。
+- 同步更新 OCR 架构、模块设计、issue #41 验收报告和已知问题经验；没有读取或修改真实 OCR 样本、
+  用户任务产物及外部状态。
+
+**回归与验证**：
+- `PYTHONPATH=backend python -m pytest tests/ocr/test_paddle_ocr.py
+  tests/scripts/test_verify_ocr_acceptance.py -q`：Python 3.12 环境下 `69 passed`。
+- issue #41 仓库 fixture 复验：5 页、40 bbox、正文/几何精确非回归与零重复 PNG 门禁继续通过。
+- 改动 Python 文件 `ruff check`、`mypy --strict` 通过；文档 `typos`、链接检查、密钥扫描及
+  `git diff --check` 通过。
+- 完整 `check_quality.sh` 已通过 310 个 Python 源文件 strict mypy、Ruff、全仓拼写、前端
+  typecheck/lint 与 `344 passed`、密钥及文档链接检查；后端全量 pytest 见下述环境遗留。
+
+**遗留**：本机裸门禁的 pytest 先受已登记的旧 editable `.pth` 影响而误导入另一 checkout；显式
+`PYTHONPATH=backend` 后可收集当前仓库 `2115` 项，但停在与本轮无关的 code-mode API 异步用例。单独用
+45 秒 watchdog 复现为
+`TestCreateTaskCodeFlowsToManager::test_code_enable_persists_to_task` 长时间等待 event loop，未产生断言
+失败；排除首个 code-mode E2E 文件后同样停在该用例，因此本轮未把全量后端写成通过。本次修改涉及的
+两份测试文件已在门禁同一 Python 3.12 环境完整通过。本轮不改变 OCR 模型、裁剪算法或历史快照格式。
+
+## 2026-07-26 · issue #10 收口清单去漂移 + `.env_example` 补后端 LLM 变量
+
+**主题**：#11 合入后回到 #10（Storage 调用点收口）的准备工作：正文清单与实际代码已漂移，先把
+真相源校准，避免开工时按错行号改错文件。顺手补齐 `.env_example` 对后端 LLM 配置的误导。
+
+**完成内容**：
+- `.env_example`：补 `DOCRESTORE_LLM_MODEL` / `DOCRESTORE_LLM_API_BASE` / `DOCRESTORE_LLM_API_KEY`
+  三行（`api/app.py:186` `_auto_configure_llm` 实际读取的变量），并注明仓库里没有任何代码自动加载
+  `.env`（无 python-dotenv），必须 `source`；原有 `GLM_/KIMI_/GEMINI_API_KEY` 标清只服务
+  `run_e2e.py` / `bench_pipeline_parallel.py` 的 `--llm-api-key-env`，与后端配置无关。
+- `docs/zh/backend/storage.md` §8 按 `dc16e0f` 逐点重测重写，拆成 8.1 写入 / 8.2 受管区读取 /
+  8.3 `image_dir` 读取（不收口）/ 8.4 `FileResponse` 决策 / 8.5 删除，共 27 个调用点标注行号与目标方法。
+  修掉三处实质错误：①原表把 `get_crop_image` / `get_source_image` 列进收口清单，与自己的决策 2
+  和 §3 图里 `ROU -> IMG : 直读` 冲突（`image_dir` 可能是 NAS 路径或 symlink stage 目录，无法映射 key）；
+  ②漏了 8 个受管区读取点（`files-index` / `files/{path}` / `code-diagnostics` / `quality` /
+  `layout` / `code-layout` / `processed-image` / `upload-session-file`）；
+  ③删除点行号指到了编辑保存 markdown 的写守卫（`task_manager.py:817`）而非真正的 `rmtree`（`:989,1032`）。
+- 新增 §8.4 记录用户决策：**不**把 `FileResponse` 换成 `StreamingResponse`。实测 starlette 1.3.1 的
+  `FileResponse` 基于 `stat()` 自动补 `ETag` / `Last-Modified` / `Range`，`StreamingResponse` 三者都没有，
+  切换即改响应头，与 #8「Linux 行为零变化」冲突。三个端点只收口「取路径」（`path_for_key`），
+  流式读 / presigned URL 推到 P3（#16）连同响应头变化一次评估。
+- issue #10 正文按同一口径重写（两步走：先 `gh issue view --json` 落盘 + 非空校验，再
+  `gh issue edit --body-file`），并把验收项补上「三个 `FileResponse` 端点响应头改造前后一致（`curl -I` 证据）」
+  与「`image_dir` 四处直读点不应出现在 diff 里」。
+
+**遗留**：#10 尚未开工（本轮只校准清单与决策，不动任何代码）。`result.json` 端点与
+`_build_result_zip_bytes` 走 core 侧函数（吃 `Path`），归类为 core 收口而非 API 直读，实现时需确认
+`local_workspace` 是否够用。
+
+## 2026-07-30 · 历史开源基线与商业闭源边界
+
+**主题**：用户确认前身 `lyty1997/DocRestore` 保持历史开源，`DocRestore-pro` 后续走全闭源商业后继；
+先固定不可撤回的公开边界和商业许可生效门，不把“仓库 private”误当成已经完成换证。
+
+**完成内容**：
+
+- 新增 [`docs/zh/commercial-boundary.md`](commercial-boundary.md)，采用“历史开源版冻结 + 全闭源商业
+  后继”，明确不走持续回流的 Open Core。按 O（已公开）、P（商业）、T（第三方）、C（客户）四类资产
+  划界，并覆盖源码、prompt、测试、文档、接口、品牌、模型、客户定制和发行物。
+- 通过 GitHub 只读 API 与本地历史交叉确认：公开 `main=19ca6b1`、`dev=a9fd935`（两者 tree 相同）、
+  `v1.0.0=477e13e`；第一条私有后继提交为 `fffb3d5`。公开基线至审计 HEAD `9f2601c` 有 65 个提交、
+  258 个变更文件，文本约 `+45,792/-2,333` 行；当前私仓 collaborator API 只返回所有者本人，
+  但历史访问和离线副本仍需本人确认。
+- 明确 `fffb3d5` 不是商业许可自动生效点：当前根 LICENSE、README、Sidebar 和数百个文件头仍指向
+  Apache-2.0。将 `19ca6b1..C0^` 定为待换证区，只有完成权属、依赖、许可文本、provenance 和发行物
+  审计后，才以显式 `C0` 提交建立商业许可边界。
+- 将 `pro-architecture.md` 原“按 feature 向公版同步”的 Q5 决策更新为“公版冻结、默认不回流，
+  主动公开须经 `OSS_EXPORT` 审批”；同步更新根 README 许可状态、两级文档索引、`AGENTS.md` 项目边界
+  与 `codex-rules/topics.md` 规则路由，确保后续任务不会继续套用 Apache 前提。
+- 登记即时供应链阻塞：`setup_mineru.sh` 无版本固定地安装当前 MinerU，自定义许可含收入/MAU 门槛与
+  在线服务署名义务；商业发行默认限定为开发/benchmark-only 并排除，除非锁版本后通过法务审核。
+
+**验证与遗留**：
+
+- Git 祖先关系、公开/私有 SHA、tree 一致性、diff 统计和文件头数量均已只读复核；公开仓未修改，
+  未创建 tag、Release 或外部交付物。
+- 文档门禁见本轮验证记录。实际换证、批量文件头迁移、EULA、第三方通知、SBOM 和 CI 许可门禁均未
+  实施；开始前仍需确认商业持权主体法定全称、私仓历史接收人、公开仓运营方式与主要签约法域。
+
+## 2026-07-30 · 仓库级商业许可证迁移
+
+**主题**：用户确认当前持权主体为个人、未来可能转公司，并确认 `DocRestore-pro` 从未向其他人开放、
+共享或交付；据此实施仓库级专有许可迁移，同时保留历史 Apache-2.0 权利，不把本轮伪装成已可外发的
+正式 EULA / `C0`。
+
+**完成内容**：
+
+- 根 `LICENSE` 改为混合许可路由：除明确的开源/第三方材料外，私有期自研材料适用
+  `LicenseRef-DocRestore-Commercial`。商业声明采用 no standalone grant，取得仓库或源码本身不自动
+  获得专有材料的使用、复制、修改或分发权。
+- 原根 Apache-2.0 全文逐字节保存在 `LICENSES/Apache-2.0.txt`；新增商业许可文本、`COPYRIGHT.md`、
+  `OPEN_SOURCE_PROVENANCE.md`、阻塞式 `THIRD_PARTY_NOTICES.md`、`TRADEMARKS.md` 与
+  `legal/drafts/EULA.template.txt`。EULA 文件明确是不可随产品分发的草案，法定姓名、联系信息、法域、
+  授权计量和责任条款补齐前不生成正式 `EULA.txt`。
+- 按公开基线 `19ca6b1` 做逐路径迁移：公开未改文件继续 Apache-2.0；公开后修改文件和保守识别的复制
+  派生文件保留原 Apache 头并增加
+  `Apache-2.0 AND LicenseRef-DocRestore-Commercial` 显著修改声明；仅私有期全新且无第三方来源迹象
+  的文件改用纯商业 SPDX。未对 JSON/图片硬塞非法注释。
+- 单列 11 张公开基线路径迁移图片、10 张书页实拍、2 份 OCR fixture 与派生 Paddle 配置；书页照片和
+  fixture 权利未核验，默认禁止进入商业发行物。记录完整 Git 历史仍含迁移前带 Apache 头的私有 blob，
+  因此客户交付和未签协议的协作均不得包含 `.git`。
+- 中英文 README、`pyproject.toml`、前端 `package.json` / lock 与 Sidebar 统一为商业产品口径；
+  Sidebar 去除把整个产品标成 Apache-2.0 的旧文案，并移除未经确认的个人法定姓名展示。
+- 新增 `scripts/check_license_boundary.py` 及纯逻辑测试，校验公开基线可达、Apache 正文逐字节保留、
+  商业/混合文件头、provenance 例外、包元数据、Sidebar 和 EULA/第三方声明的阻塞状态；接入完整质量
+  门禁、pre-commit 和 CI，CI 使用完整历史复现公开基线。
+- Python 包元数据升级为 PEP 639：
+  `Apache-2.0 AND LicenseRef-DocRestore-Commercial`，并固定 `hatchling>=1.27`。实际构建 wheel 后确认
+  `.dist-info/licenses/` 同时包含根许可、Apache 全文、商业 LicenseRef、版权、开源来源、第三方声明和
+  商标政策；EULA 草案未进入 wheel。
+- 同步更新 `commercial-boundary.md`、Pro 架构状态、规则入口和文档索引；没有改动公开仓、没有创建
+  commit/tag/Release，也没有对外发送任何文件。
+
+**验证与遗留**：
+
+- `python3 scripts/check_license_boundary.py` 已通过，检查相对公开基线的 264 条当前路径变化；新增门禁
+  测试 `3 passed`，严格 mypy（312 个源文件）、Ruff、typos、前端 typecheck/lint、Vitest
+  `344 passed`、密钥扫描、文档链接和 `git diff --check` 均通过。
+- 完整 pytest 未得到终态：收集 `2119` 项（另 2 项环境 skip）后，现有
+  `tests/api/test_code_mode_e2e.py` 首项超过其声明超时时间仍空等；faulthandler 显示事件循环停在
+  selector，排除该文件后的套件也在早期 API 测试停止推进。本轮未修改这些业务测试逻辑，不把中断写成
+  通过；新增许可证门禁的聚焦测试已单独通过。
+- 外部发行 `C0` 仍被以下事项阻塞：个人法定姓名与签约法域、律师审核后的正式 EULA、锁定的依赖/模型
+  清单、第三方许可证与再分发审计、SBOM、发行 allowlist、安装器/容器许可表面和真实交付物逐文件复核。
+
+## 2026-07-30 · 第三方许可开发期审计
+
+**主题**：在商业安装包尚未启动、产品仍需继续开发的前提下，先扫描 Python/npm、OCR/NER 模型、
+GPU/外部工具、Logo/图标和测试素材，区分“可以闭源商用”“可以使用但交付有条件”和“当前不得进入
+商业发行物”，不提前创建 `C0`。
+
+**完成内容**：
+
+- 新增 [`docs/zh/third-party-license-audit.md`](third-party-license-audit.md)，明确本轮是源码树和
+  manifest 的开发期审计，不是最终安装包 notice/SBOM。Python 依赖大多使用 `>=`，Paddle/DeepSeek
+  模型和部分安装命令仍动态解析，因此本机 Conda 环境、模型缓存和当前解析样本均不得当成发行清单。
+- 轻量 Python 主运行时总体使用 MIT/BSD/Apache 等兼容许可；NumPy、OpenCV、PDFium 等二进制 wheel
+  必须从最终 artifact 原样收集完整第三方许可证。`easydict` 为 LGPL-3.0，首版商业包建议替换；DeepSeek
+  上游列出的 PyMuPDF 不在当前项目安装路径中，维持未批准状态。
+- PaddlePaddle/PaddleOCR/PaddleX、DeepSeek-OCR-2 主体与已核模型卡原则上兼容商用，但当前 PaddleX
+  解析样本中的 `aistudio-sdk` 未找到明确再分发许可；OCR/GPU 环境在解决该问题、锁版本/hash、逐项
+  审 NVIDIA redistributable 范围前不得整体随包交付。MinerU 继续限定为开发/评测并排除。
+- 前端 lock 共 650 个非根路径条目、643 个唯一规格；运行图 199 个唯一版本全部为
+  MIT/BSD-2-Clause/ISC，未发现 GPL/AGPL/LGPL/MPL/未知。登记 `@arnog/colors@0.5.0` notice 缺口、
+  KaTeX 字体/OFL-1.1、Marked 附加通知和禁止交付 `node_modules` 等条件。
+- spaCy 与官方中英文 `*_core_web_md` 3.8.0 模型包均标记 MIT，同时要求保留官方来源清单；正式构建
+  不得使用 `spacy download latest`，改为固定 wheel/hash。
+- 本地核对 `logo_light.png` 的 C2PA 声明确认为 Google Generative AI/SynthID 产物；当前 Logo 可作
+  开发占位，但不视为权属清晰、可独占的正式商业品牌。书页/屏幕照片、相关 fixture、未使用的第三方
+  社交图标和模型缓存全部排除商业发行。
+- 扩充根 `THIRD_PARTY_NOTICES.md` 的当前发现和阻塞清单；在商业边界文档中增加“权属—仓库许可—
+  客户合同—订单—技术授权—第三方 carve-out—收款税务”的分工，并明确个人法定姓名只进入最终
+  EULA/合同、订单和凭证，不写入源码文件头或提交身份证号。
+
+**验证与遗留**：
+
+- 本轮只修改许可/设计文档，没有生成、打包或对外发送安装器、容器、wheel、模型或前端 bundle；
+  `C0` 保持暂缓。
+- `python3 scripts/check_license_boundary.py`、文档链接、敏感信息扫描、typos 和 `git diff --check`
+  均通过；许可证门禁聚焦测试 `3 passed`。测试需显式使用仓库 `backend` 作为 import path，未运行与
+  本轮文档改动无关的完整业务测试。
+- 发行路线启动后仍须按 Windows/Linux、CPU/GPU 建精确 lock/hash，生成真实 artifact 的 SBOM 和
+  notice，解决 `aistudio-sdk`、`easydict`、`@arnog/colors`、NVIDIA runtime 和正式 Logo，再执行
+  逐文件 allowlist 审计。
+
+## 2026-07-30 · 移除弃用的第三方文档解析链
+
+**主题**：按产品决策彻底停止使用 MinerU，删除仓库内的安装、执行和成对评测入口；保留与该组件无关、
+仍可独立验证 PaddleOCR-VL 产品链路的通用 benchmark 工具。历史进度与冻结归档继续保留已经发生过的
+选型事实，不把历史记录改写成“从未评测”。
+
+**完成内容**：
+
+- 删除 `scripts/setup_mineru.sh`、`scripts/bench_quality/run_mineru.py`、仅用于双系统盲评的
+  `judge.py` 和对比报告 `report.py`，同时移除仓库内相应 mypy 生成缓存。
+- 保留 `render_inputs.py` 与 `run_paddle.py`，将输入渲染说明改为 PaddleOCR-VL 单引擎质量评测契约，
+  不再要求已弃用组件的环境或产物。
+- 清理当前商业边界、第三方许可审计和 notices 中的组件条目；PDF/PPT 与 bbox 高亮设计改为
+  “PaddleOCR-VL 唯一主链 + DocRestore 自研展示层”的独立契约，源码注释不再声明第三方实现参考。
+- 许可证边界门禁新增删除状态处理及单元测试：删除公开基线文件不需要读取不存在的文件头，但其他新增、
+  修改、复制和重命名路径仍执行原有商业/混合许可检查。
+
+**验证与遗留**：
+
+- 活跃代码、配置、当前设计与许可文档中对 `MinerU` / `magic-pdf` / `magic_pdf` 零命中；剩余命中仅在
+  `docs/zh/progress.md` 和冻结 `docs/progress.archive.md` 的历史记录中。
+- `python3 scripts/check_license_boundary.py` 通过（相对公开基线检查 272 条路径变化）；Ruff 与严格
+  mypy 对受影响 Python 脚本通过；许可证门禁和 Paddle worker 聚焦测试 `36 passed`。
+- 前端 typecheck、lint 通过（lint 保留 2 条与本轮无关的 Fast Refresh warning）；版面色表与 overlay
+  聚焦测试 `2 files / 9 tests passed`。
+- typos、Markdown 链接、敏感信息扫描和 `git diff --check` 均通过。未删除仓库外的 Conda 环境、
+  用户级模型缓存或其他主机资源，也未生成或对外分发安装包、模型或 benchmark 产物。
+
+## 2026-07-30 · Windows 外壳 + 托管 WSL2 产品架构
+
+**主题**：在 Windows 用户需要完整 OCR、vLLM 又不支持 Windows 原生的前提下，将首版商业桌面形态
+收敛为“Windows 安装器/Launcher/WebView2 + 托管 WSL2 Linux Core/OCR + 本机 NVIDIA GPU”，并把
+可安装、可更新、可诊断、可安全卸载的产品契约写成专项设计，而不是只给开发者一组 WSL 命令。
+
+**完成内容**：
+
+- 新增
+  [`docs/zh/windows-wsl2-product-architecture.md`](windows-wsl2-product-architecture.md)，作为
+  Windows 控制面、托管发行版、GPU 认证、loopback 网络、跨边界数据流和完整生命周期的设计真相源。
+  主路线已经确认；随机端口、租约、更新和删除等详细取舍仍待评审，文档不冒充已实现。
+- 首版只认证仍受支持的 Windows 11 x64、WSL2 ≥2.4.4 与 RTX 30/40 候选机型；RTX 50 单独认证，
+  RTX 20/低显存/无 NVIDIA GPU 显式进入 basic 或远程候选，不静默伪装成完整 VL。发布性能门禁固定为
+  同机对照：热机 20 页吞吐不低于原生 Linux 90%，热机单页 P95 不高于原生 Linux 1.15 倍。
+- 冻结 Windows/WSL 所有权边界：FastAPI、Pipeline、SQLite、OCR、模型和工作区全部留在 WSL ext4；
+  Windows 只做安装、授权、启停、健康检查、文件导入导出、UI 和诊断。禁止用 `/mnt/c`、`\\wsl$`、
+  全局 `.wslconfig` 或 `wsl --shutdown` 走捷径。
+- 补全 `.wsl` 构建与注册、`wsl-distribution.conf`、前台 `runtime-host`、框架/模型级 GPU smoke、
+  定向终止和结构化错误码。Launcher 与 runtime 使用租约回收崩溃/注销后的残留进程，避免 vLLM
+  无主占用 GPU。
+- 生产 SPA 改为由 WSL FastAPI 同源提供，明确 Host/Origin、CSP、CSRF、WebSocket 和短期 session
+  契约；登记当前 query token 实现差距。WSL/VHDX 不是可信或源码保护边界，静态数据依赖 ACL 与
+  BitLocker，本机管理员、同用户进程和 WSL root 不在防护范围。
+- 更新流程增加 maintenance lock、停写、SQLite WAL checkpoint/close、DB 副本迁移、单写者和
+  release/DB generation 原子切换；新版本开始接单后禁止回滚到旧快照丢弃新任务。完整卸载前的有效
+  备份必须位于产品删除根之外并完成 hash、可读和恢复抽检。
+- 同步修订 Pro 总体架构、部署、OCR、Storage、ProcessSupervisor、历史阻碍报告、商业边界和中英文
+  文档索引，Windows 原生 Job Object/basic 保留为未来兼容轨，不再阻塞首版主路径。
+
+**验证与遗留**：
+
+- 新设计 3 个、Pro 总体架构 4 个、ProcessSupervisor 1 个 PlantUML 块均完成提取、编译、写回和
+  再编译；全仓图表门禁通过。
+- Markdown 链接、typos、敏感信息扫描、许可证边界门禁与 `git diff --check` 均通过。本轮是纯设计
+  变更，没有修改运行代码，也没有生成安装器、rootfs、模型包或外部交付物。
+- W0 Windows 实机/GPU 性能 spike、生产 runtime、同源 session、租约、签名发行版、更新回滚和
+  Windows CI 均尚未实现；正式 EULA、依赖/模型再分发、SBOM、代码签名和外部发行 `C0` 继续阻塞。
+
+## 2026-07-30 · 工作区分批提交与许可证迁移锚点
+
+**主题**：按许可迁移、MinerU 清理和 Windows/WSL2 架构三个独立责任边界提交现有工作区，并在提交后
+回填不可预先生成的许可证迁移 SHA。
+
+**完成内容**：
+
+- `20edfc7af9e205a06fa5c2db92f831aa0562fec1` 固化仓库级商业许可、第三方审计、文件头、产品许可表面
+  与许可门禁，作为正式 `LICENSE_MIGRATION_SHA`。
+- `7817025` 独立删除 MinerU 安装/评测链及当前引用；`b27f4aa` 独立提交 Windows 外壳 + 托管 WSL2
+  产品架构和同步文档。
+- `OPEN_SOURCE_PROVENANCE.md`、商业边界事实源和许可证检查器改为校验真实迁移 SHA 是当前 `HEAD`
+  的祖先；外部发行 `C0_SHA` 继续保持 pending。
+
+**验证与遗留**：
+
+- 每批提交前均完成 staged diff/路径边界检查；许可聚焦测试、Ruff、聚焦 mypy、前端
+  typecheck/lint、文档链接、PlantUML、敏感信息和许可门禁按改动范围通过。
+- 全量 pre-commit 的 Ruff、前端 typecheck/lint/Vitest、敏感信息、文档和许可门禁通过；全量 mypy
+  仍被既有 OCR 类型错误阻塞，`typos --all-files` 仍会把未改 PNG Logo 当文本扫描。二者未用放宽门禁
+  或修改无关业务代码掩盖。
+- 本轮只在本地 `dev` 分支创建提交，未 push、未创建 tag/Release，也未对外分发源码或发行物。
+
+## 2026-07-30 · 修复 pre-commit 全量门禁
+
+**主题**：清除许可证迁移后全量 pre-commit 暴露的 OCR 类型错误与 Logo 二进制误扫，同时统一本地
+提交门禁和 CI 质量脚本的 mypy 检查集合。
+
+**完成内容**：
+
+- 将 ngram logits、测试辅助函数和预处理输入的静态注解从 dtype 专用 Tensor 别名调整为
+  `torch.Tensor`，不改变运行时 dtype；对 transformers 未标注工厂使用带原因的最小范围忽略并立即
+  收窄返回类型。
+- DeepSeek 真机测试通过 `pytest.importorskip("torch")` 表达可选依赖，避免严格类型检查中的
+  模块与 `None` 重赋值。
+- pre-commit 的 mypy hook 改为单次检查 `backend tests scripts`，与 `check_quality.sh` 对齐；
+  typos hook 只接收 pre-commit 识别出的文本文件，PNG Logo 不再进入拼写检查。
+- 两个曾受并行 pre-commit 临时 stash 竞态影响的 Logo 已用 Git binary diff 精确恢复，并核对
+  SHA-256 与 `HEAD` 一致；后续 pre-commit 验证必须串行执行。
+
+**验证与遗留**：
+
+- 严格 mypy 全项目检查通过（309 个源文件）；受影响 Python 文件 Ruff 通过。
+- OCR 聚焦测试 `13 passed, 4 skipped`；跳过项均为缺少 GPU、模型或测试图片的既有真机条件。
+- 完整 `pre-commit run --all-files` 通过，覆盖严格 mypy、Ruff、typos、前端 typecheck/lint/Vitest、
+  敏感信息、文档链接和许可证边界；`git diff --check` 通过。
+- 本轮未改变 OCR 运行行为，没有提交、push、创建 tag/Release 或对外分发产物。
+
+## 2026-07-31 · 修复输入裁剪 review 的 stage 软链与视口同步问题
+
+**主题**：闭环两条 P2 review：服务器文件 stage 后 PPT 手动裁剪图片 404，以及“保持整图”后裁剪状态
+与缩放视口不一致。
+
+**完成内容**：
+
+- 抽取 crop/source 共用词法文件解析器：拒绝空名、绝对路径、`..` 和任意中间级软链目录；允许
+  `_stage_files` 创建的最终级图片软链，但链接名与真实目标都必须是白名单后缀普通文件，断链、
+  目录目标和伪装图片后缀均拒绝。普通嵌套上传目录保持可用；校验后锁定当时解析出的真实目标，
+  避免响应前替换 stage 叶子软链而改变读取对象。
+- `/crop/image` 不再因最终软链解析到 stage 根外而误报 404；任务源文件端点同步收紧中间软链边界。
+  设计文档明确：叶子软链例外依赖当前鉴权后的单用户自部署信任模型，多租户形态必须改用 stage handle
+  与服务端清单。
+- `CropPanel` 点击“保持整图”时复用同一个 `fullBox` 更新提交状态并立即调用
+  `zoomRef.current?.refit(fullBox)`；回归测试用真实 ref handle 形状锁定同步调用。
+- 同步更新后端 API / 存储边界、前端交互契约和已知问题台账。
+
+**验证与遗留**：
+
+- 当前工作区源码下的后端同步聚焦回归 `12 passed`；受影响 3 个 Python 文件 strict mypy 与 Ruff
+  通过。覆盖标准 `_stage_files` → crop resolver、普通嵌套目录、合法叶子软链、根内/根外中间软链、
+  绝对/`..`、非图片/伪装后缀、断链和目录目标。
+- 前端聚焦 Vitest `2 files / 6 tests`、全量 Vitest `42 files / 344 tests`、typecheck 通过；
+  ESLint 0 error，保留 `MarkdownWysiwygEditor.tsx` 既有 2 条 Fast Refresh warning。
+- typos、密钥扫描、Markdown 链接、`git diff --check` 通过。串行全量 pre-commit 中 mypy、Ruff、
+  typos、前端 typecheck/lint/Vitest、密钥与文档 hook 均通过；唯一失败是本轮开始前已存在的 Logo
+  工作区改动：`logo_light.png` 为 PNG，而许可边界脚本把相对公开基线的修改归为 text/mixed。
+- 已启动本地 Vite 并检查 `screenshots/current.png`；主表单渲染正常。本轮没有视觉布局变更，
+  “保持整图”状态同步由交互回归直接验证。截图同时暴露既有 `logo_dark.png` 被删除并改名为
+  `logo-dark.png`、而 `Sidebar.tsx` 仍引用旧名，暗色 Logo 显示破图；未在本 review 修复中改动该资产。
+- 本机 `docrestore` editable install 仍指向另一 checkout，测试已按既有台账用 `PYTHONPATH=backend`
+  锁定当前源码。当前环境走 `AsyncClient` 或直接触发 `asyncio.to_thread` / `FileResponse` 的 API 用例
+  仍会无输出挂起，因此新增 source-images HTTP 断言未在本机跑到终态，不冒充通过；同步 resolver
+  回归锁住本次核心路径。Windows junction 拒绝依赖逐级真实路径比较，本轮未在 Windows 实机验证。
+- 未提交、push、创建 tag/Release，未触碰用户数据或外部系统；临时 Vite 服务已停止。
+
+## 2026-07-31 · 精确放行替换后的商业二进制 Logo
+
+**主题**：修复许可门禁把公开基线路径上的替换 PNG 当成 mixed 文本读取的问题，同时避免扩展名级豁免。
+
+**完成内容**：
+
+- 新增 `commercial-binary` 许可分类，仅包含
+  `frontend/public/logo_dark.png` 与 `frontend/public/logo_light.png` 两个精确路径，分别绑定 raw
+  SHA-256 `763dc858…e4eee9`、`78515eb4…8d35c7`。
+- 当前两个下划线文件名均存在并与 `Sidebar.tsx` 引用一致；上一轮截图记录的暗色 Logo 临时改名状态
+  已由用户后续替换消除，不再是运行时遗留。
+- 仓库契约无条件校验两张资产存在、非 symlink、普通文件、PNG 签名和内容哈希；删除明确失败，路径
+  变化还必须在 `OPEN_SOURCE_PROVENANCE.md` 同时记录精确路径与 SHA-256。近似文件名、其他 PNG 和
+  新增二进制不获放行。
+- provenance、商业边界、第三方审计与通知同步区分：公开基线旧 light Logo 的 Google C2PA/SynthID
+  历史仍保留；当前替换 payload 未携带该元数据，但正式对外品牌发布仍需创作/委托、工具条款、素材与
+  转让证据，门禁通过不等于 `C0` 或商标权审批完成。
+- 已知问题台账记录“二进制资产不可嵌 SPDX”应采用精确路径、哈希与格式校验，不得塞入
+  `SPECIAL_PATHS` 或按 `.png` 整体跳过。
+
+**验证**：
+
+- 许可门禁纯逻辑测试 `9 passed`；覆盖精确 allowlist、近似路径不放行、正常 PNG、缺失/改名、symlink、
+  非 PNG、哈希漂移、删除和 provenance 哈希漂移。
+- `python3 scripts/check_license_boundary.py` 通过，共检查相对公开基线的 289 条路径变化。
+- 受影响脚本/测试 strict mypy、Ruff、typos、文档链接和 `git diff --check` 通过。
+- 串行 `pre-commit run --all-files` 全部通过：mypy、Ruff、typos、前端 typecheck/lint/Vitest、
+  密钥扫描、文档链接与商业许可边界均为绿色。
+- 未提交、push、创建 tag/Release 或对外分发资产。
+
+## 2026-07-31 · W0 本机 Linux VM PaddleOCR-VL 初始基线
+
+**主题**：在开始 Windows/WSL2 实机对照前，先固定当前本机 PaddleOCR-VL 的可复现性能分母。当前
+Linux 运行在 QEMU/KVM 虚拟机并使用 GPU 直通，因此本轮只记为 Linux VM 初始基线，不冒充裸机
+Linux 或已经完成 W0 认证。
+
+**环境与口径**：
+
+- 代码为 `9b4ba2b26bb5fc3d0f2e8896cc4a618be544e35a`；Ubuntu 24.04.3、Linux 6.14，
+  48 vCPU AMD EPYC 7K62、251 GiB RAM。
+- GPU 为 RTX 4070 SUPER 12 GB（12282 MiB）、驱动 580.95.05、compute capability 8.9；
+  benchmark 手工指定当前 `gpu_balanced` 对应的
+  `backend/docrestore/resources/ppocr_vl_backend_lowmem.yaml`，模型为 PaddleOCR-VL-1.6-0.9B。
+  脚本没有调用硬件 profile resolver，故有效配置中的 resolved profile 仍为空，不能把这次运行记录成
+  自动解析到 `gpu_balanced`。
+- 输入固定为 `test_images/screen_photos` 11 页和 `test_images/pdf_pages` 前 9 页，共 20 页、
+  13,479,711 bytes；按 `相对路径 + 文件 SHA-256 + 换行` 顺序拼接后的清单 SHA-256 为
+  `d1d1c7e655c6728f56803cb48b65e92eb88f0817395b4646ed48c0fce2b10a57`。
+- 为取得真实逐页延迟，使用 `--batch-size 1`。当前 `PaddleOCREngine.ocr_batch()` 本身仍逐页调用
+  `ocr()`，因此与产品 `gpu_balanced` 的 batch=2 在 Paddle 执行路径上等价；batch≥2 时现有
+  benchmark 只会把整轮时长均摊到每页，不能计算真实 P95。
+- 脱敏后的硬件、依赖、模型、有效参数、输入清单、40 个逐页样本、结果与原始证据哈希已固化到
+  [`benchmarks/w0/20260731-linux-vm-rtx4070-super-paddleocr-vl.yaml`](../../benchmarks/w0/20260731-linux-vm-rtx4070-super-paddleocr-vl.yaml)；
+  原始 OCR 目录继续只在本机 `output/` 保存。
+
+```bash
+conda run -n docrestore python scripts/bench_ocr.py \
+  --engine paddle-ocr \
+  --preset baseline \
+  --images-root test_images \
+  --subdirs screen_photos,pdf_pages \
+  --output output/bench/w0_linux_vm_paddle_gpu_balanced_p95_20260731_1124 \
+  --gpu-id 0 \
+  --warmup 1 \
+  --runs 2 \
+  --batch-size 1 \
+  --limit 20 \
+  --gpu-sample-interval-ms 500 \
+  --backend-config backend/docrestore/resources/ppocr_vl_backend_lowmem.yaml
+```
+
+**结果与验真**：
+
+- 冷初始化 58.702 秒，1 页 warmup 11.017 秒；两轮 20 页分别 75.458 / 70.699 秒，
+  平均 73.078 秒，热吞吐 0.2737 页/秒。
+- 40 个真实逐页样本按 inclusive 线性分位口径统计：mean 3.6539 秒、P50 2.8580 秒、
+  P95 6.7566 秒、min 1.3411 秒、max 10.4759 秒。屏拍 22 个样本的 P95 为 4.3156 秒；
+  PDF 页 18 个样本的 P95 为 10.3091 秒。
+- 500 ms GPU trace 共 435 个采样，覆盖初始化至关闭：峰值显存 8803 MiB、GPU 利用率
+  mean/P95/max 为 17.9% / 70% / 100%、峰值温度 76°C、峰值功耗 174.50 W。均值包含模型启动、
+  CPU 前后处理和空档，不能解释成纯推理利用率。
+- 两轮均为 20/20 非空 `result.mmd`、20/20 可解析且字段完整的 `coordinates.json`，共 554 个
+  `input` 坐标空间版面项。15/20 页两轮字节完全一致；另 5 页的字符序列相似度为
+  0.992864～0.999395，说明生成链存在小幅非确定性，不能把“文件存在”代替语义质量验收。
+- 正常关闭后未发现 `paddleocr` / `vllm` / worker / benchmark 孤儿进程，8119 端口不再监听，
+  GPU 回到 15 MiB 空闲基线。原始产物约 3.0 MiB，位于上述 Git ignore 目录；其中含 OCR 正文，
+  不提交、不上传，按敏感数据处理。
+
+**限制与下一步**：
+
+- 这是 QEMU GPU 直通 Linux VM 数据，不满足“同一物理机器原生 Linux 与 WSL2”的最终认证口径；
+  后续同机对照必须复用相同 commit、模型、backend YAML、输入清单和分位算法。
+- warmup 后的第 20 个计时页命中当前 `paddle_restart_interval=20` 的 client worker 重启策略；
+  本轮保留该真实产品成本。后续 W0 runner 应同时区分纯热推理与含生命周期策略的端到端指标。
+- 现有脚本尚未自动采集 CPU/主机内存/磁盘、分阶段时间、环境清单、导出正确性和 50 个连续任务稳定性；
+  本轮只完成一个初始性能分母，不代表 §11 的 W0 发布门禁已经通过。
+
+## 2026-07-31 · 校准 Windows/WSL、C0 与商业验证 Issue 路线
+
+**主题**：在 GitHub-hosted Actions 暂不可用、Windows/WSL 实机 benchmark 延后期间，把仍可本地推进的
+生产运行时、发行物前置、商业合规和客户发现工作纳入可独立验收的 issue，避免重复创建 Storage 任务。
+
+**完成内容**：
+
+- 复核 [#10 Storage 生产调用点收口](https://github.com/lyty1997/DocRestore-pro/issues/10)：正文已于
+  2026-07-26 写明 27 个调用点、4 个 `image_dir` 排除点、3 个 `FileResponse` 响应头等价检查及回归
+  门禁；当前状态是“验收已定义、尚未实施”，因此未创建重复 issue。
+- 将 [#12](https://github.com/lyty1997/DocRestore-pro/issues/12) 从已淘汰的 Windows 原生
+  Paddle/llama.cpp spike 校准为 W0 WSL2 GPU 可行性与同机 benchmark；加入本机可先完成的 runner
+  清单和最终 90% 吞吐、1.15 倍 P95 门禁，明确现有 Linux VM 数据不能关闭 W0。
+- 将 [#13](https://github.com/lyty1997/DocRestore-pro/issues/13) 更新为当前已确认的“Windows 外壳 +
+  托管 WSL2 Linux 运行时”Epic，并挂接 W0–W5 路线、依赖与最终产品验收。
+- 新建 [#46 W1 Linux 生产 runtime](https://github.com/lyty1997/DocRestore-pro/issues/46)，由 #10 阻塞；
+  验收覆盖 `runtime-host`、静态 SPA、固定数据根、脱离源码 checkout 启动和无孤儿进程。
+- 新建 [#48 W2 可复现 WSL/staging artifact](https://github.com/lyty1997/DocRestore-pro/issues/48)，由
+  #46 阻塞；技术构建可在内部推进，但对外分发继续受 C0 控制。
+- 新建 [#47 C0 商业发行生效门](https://github.com/lyty1997/DocRestore-pro/issues/47)，统一跟踪权属、
+  依赖/模型锁、许可证 allowlist、真实 artifact SBOM、EULA、签名和逐文件复核。
+- 新建 [#49 商业验证 v0](https://github.com/lyty1997/DocRestore-pro/issues/49)，跟踪 ICP 假设、权利
+  清晰演示、定向触达、访谈和付费试点信号；C0 前不分发 Pro 二进制或处理真实敏感客户材料。
+- 新建 [#50 离线备份与无 Actions 同步](https://github.com/lyty1997/DocRestore-pro/issues/50)，跟踪
+  `git bundle`、第二位置恢复演练、ignored benchmark 原始证据独立备份和本地质量门禁。
+
+**验证与边界**：
+
+- 通过 GitHub CLI 复查 #10、#12、#13、#46–#50 均为 Open，远端标题和链接存在。
+- 本轮只改变私有仓库 issue/规划元数据和本进度记录；没有修改产品代码、运行测试、push commit、
+  创建 Release/tag、分发二进制或触碰客户数据。
+
+## 2026-07-31 · issue #50：离线加密备份工具与本机恢复演练
+
+**主题**：在 GitHub-hosted Actions 不可用时，把私有 Git 历史、已提交 benchmark snapshot 和 ignored
+原始证据做成可独立复验的加密备份；不把“本地通过”冒充远端 CI。
+
+**完成内容**：
+
+- 新增 `scripts/offline_backup.py`，提供 `create` / `verify` 两个命令：创建 `git bundle --all`，经
+  `git bundle verify` 后仅保留 AES-256 密文；恢复到独立 bare 仓，逐项核对 HEAD、refs 摘要、commit
+  数量并运行 `git fsck --full`。
+- ignored 的 `output/bench/` 和显式 allowlist 输入直接以流式 tar 进入 OpenSSL，不落明文中间包；使用
+  AES-256-CBC + PBKDF2-HMAC-SHA512，并以独立派生 key 做 Encrypt-then-HMAC-SHA256。复验时先验密文
+  HMAC，再流式解密重算文件树，不把 OCR 原始内容解压到磁盘。
+- 结构化 `benchmarks/w0/` snapshot 从记录的 `HEAD` Git blob 导出，不读取脏工作树；恢复时同时核对
+  blob identity、SHA-256 和路径映射。manifest 与 verification 保持明文可审计，但分别由带随机盐的
+  PBKDF2-HMAC-SHA256 sidecar 认证，不写备份根、源仓或口令绝对路径。
+- 新增 `docs/zh/offline-backup.md` 和 11 个聚焦测试，锁定真实 Git refs / symbolic refs 恢复、raw +
+  ignored 输入往返、dirty snapshot 仍取 HEAD、元数据篡改、目标与恢复根重叠、原子写 symlink、口令
+  权限和证据路径穿越。
+- 2026-08-11 提交前复核修复四类完整性缺口：旧 manifest/verification 未认证，可同步篡改 snapshot
+  与摘要或伪造 clean/remote-CI；`--allow-dirty` 会复制工作树 snapshot；bundle/fetch 会把 symbolic
+  ref 展平；固定 `.verification.json.tmp` 可经预置 symlink 覆盖当前用户可写的仓外文件。当前 schema
+  v2 已 fail-loud，并拒绝密文目标、临时明文恢复根和源码树相同或互相嵌套。
+- 修正 `ocr/preprocessor.py` 对已安装/未安装 `transformers` 两种 mypy 环境的类型漂移：将 tokenizer
+  工厂先收窄为稳定 callable，移除会在一侧环境变成 `unused-ignore` 的局部豁免。
+
+**本机证据**：
+
+- 2026-07-31 首轮 schema v1 演练曾从密文恢复 `dev` HEAD
+  `3d9935bc9d88909e9cf49cd708b702df86a10003`，共 10 个 refs、525 个 commits；恢复仓
+  `git fsck --full`、refs/object-id 摘要和 HEAD 全部一致。2026-08-11 的 schema v2 安全加固后，这组
+  数据只作为历史演练证据，不替代新 schema 在第二位置的独立复验。
+- 加密证据包覆盖 181 个文件、8,263,021 bytes：包含 raw benchmark 树和 snapshot 实际引用但未受
+  Git 跟踪的 9 张 PDF 页输入；结构化 snapshot 另有 1 份。
+- 当前工作区非干净，manifest 明确记录 bundle 不含未提交修改；本机 staging 只用于演练，不作为第二
+  存储位置或完成验收。
+
+**验证与遗留**：
+
+- schema v2 聚焦验证：`tests/scripts/test_offline_backup.py` 为 `11 passed`；相关 mypy strict、Ruff
+  check / format 与 `git diff --check` 通过。
+- 首轮 sandbox 内全量脚本的 pytest 停在 `tests/api/test_code_mode_e2e.py`；诊断确认线程完成回调已进入
+  event loop ready 队列，但 sandbox 的 SelectorEventLoop self-pipe 未唤醒。相同 py3.12 环境在 sandbox
+  外聚焦复跑为 `3 passed in 0.43s`，且父提交同样可复现 sandbox 挂起，故没有用业务兜底掩盖工具限制。
+  2026-08-11 随后在 sandbox 外完整运行 `PYTHONPATH=backend bash scripts/check_quality.sh` 通过：mypy
+  strict 313 文件、Ruff、typos、密钥扫描、文档链接和许可边界全绿；Python 为
+  `2168 passed / 27 skipped`，前端为 `42 files / 344 tests passed`，lint 仅有 2 条既有 Fast Refresh
+  warning、无 error。27 个 skip 中 19 个是已登记的真实 OCR fixture 缺失基线，未扩大零覆盖面。
+- 首次 `dev` push 被 GitHub `GH007` 邮箱隐私保护拒绝，远端未发生变化。仅对 10 个未推送提交重建
+  作者/提交者邮箱为 `56671513+lyty1997@users.noreply.github.com`，逐条确认 tree、message、姓名与时间
+  均未变化，并把许可证迁移锚点更新为新祖先 `20edfc7`。历史 benchmark 与 schema v1 恢复证据仍保留
+  实际运行时的旧 SHA `9b4ba2b26bb5fc3d0f2e8896cc4a618be544e35a` /
+  `3d9935bc9d88909e9cf49cd708b702df86a10003`；对应待发布的同 tree 提交为
+  `ac922f47257bf330563018dc177a973224c85329` / `70a03640f85de85768a33ede7c522dba81d9dc04`。
+- 已发现本人局域网 NAS 这一独立 CIFS 存储，但当前以只读方式挂载；把含私有 Git 历史和 OCR/输入证据
+  的**加密密文**写入该具体外部位置仍需用户明确授权，故尚未把 #50 标记完成，也未开始 #10。
+- 本轮不创建 Release/tag，也不向公开 registry/remote 或第三方网盘上传；远端操作仅限私有
+  `DocRestore-pro` 的 `dev -> main` 流程。恢复口令未写入仓库、日志或对话输出；Windows 设备侧传输与
+  复验继续作为设备就绪后的条件项。
+
+## 2026-07-31 · issue #10：Storage 生产调用点收口
+
+**结论**：本地 LocalFS 形态的生产调用点已经收口，达到 #10 的代码验收口径；这不等于已经可以直接
+替换 S3/MinIO，SQLite 从绝对路径迁到 key 与对象存储实现仍属于 #16。
+
+**完成内容**：
+
+- `create_app()` 每个应用只创建一个 `LocalFileSystemStorage`，同一实例挂到 app state，并注入
+  `TaskManager` 与应用级 `UploadRuntime`；上传会话不再使用模块全局表，双 app 相互隔离，启动回滚和
+  shutdown 均清除旧 manager。
+- `TaskManager` 成为完整输出工作区 owner：文档、代码、PPT 三模式都在
+  `local_workspace(prefix)` 内运行 Pipeline，正常、异常和取消路径均在终态提交前 `absorb`；默认
+  output_dir 也从注入 Storage 的 outputs 根生成。DB 水合与 Markdown 编辑改走 Storage，并拒绝
+  跨任务 prefix 的历史/篡改结果路径。
+- API 的 assets、files-index、代码读写与诊断、quality、layout/code-layout、result.json、download
+  和 processed image 已按简单对象或短工作区接入 Storage；`FileResponse` 保留 GET/HEAD、ETag、
+  Last-Modified、Accept-Ranges 和 Range 206。crop/source 四条外部 `image_dir` 读取保持排除项。
+- 上传继续按 64 KiB 流式写工作区，预览/单删/TTL/shutdown 分别使用路径桥、对象删除和 prefix 删除；
+  upload/complete/delete 统一会话锁，拿锁后重验 completed。清理失败保留记录可重试，取消清理等待
+  物理删除完成，任务引用按 canonical 路径识别 `dir/.` 与目录软链别名。上传请求取消、异常或 absorb
+  失败会回滚当前半文件和本请求所有尚未登记的已完成文件；创建任务在 session lock 内完成认领，TTL
+  清理拿锁后重新收集引用，关闭旧 snapshot 误删窗口。
+- shutdown 将预热、NER、TaskManager、上传清理、Pipeline 和 DB 拆为隔离步骤：前序失败不阻断后续
+  资源释放，最后传播首个异常，并始终清除迁移期全局 manager 引用。
+- 任务删除改为 canonical prefix 协调与 Storage → DB → 内存事务；共享 prefix 不删产物，Storage
+  失败不动元数据，DB 失败可幂等重试。取消任务先等失败产物 absorb，取消删除先等实际 rmtree 收尾，
+  active/resume/delete/create 不再并发复用同一工作区。
+- `LocalFileSystemStorage.list_keys(prefix)` 只返回规范 prefix 自身或子 key；同受管根内指向兄弟任务
+  的叶子软链会跳过并留痕。质量报告只降级 JSON/编码损坏，权限、磁盘等 I/O 错误不再伪装成空报告。
+
+**验证证据**：
+
+- 专项：TaskManager `85 passed`，upload `35 passed`，Storage routes `12 passed`、wiring
+  `2 passed`、output boundary `17 passed`；最新 upload + Storage route 定向组合 `47 passed`；
+  API + Pipeline + Storage 合并回归 `834 passed / 17 skipped`。
+- 完整 `PYTHONPATH=backend bash scripts/check_quality.sh` 通过：Python
+  `2162 passed / 27 skipped`（OCR fixture 19/19 基线未扩大）、前端
+  `42 files / 344 tests passed`，mypy strict 313 文件、ruff、typos、密钥扫描、文档链接和许可边界
+  全绿。前端 lint 仅有既有 Fast Refresh 2 条 warning，无 error。
+- `docs/zh/backend/storage.md` 的 PlantUML 在最终文档写回后重新提取编译通过。
+
+**边界与遗留**：
+
+- `image_dir` 仍可指向 NAS/stage/上传目录，不强制复制进 outputs；PDF/PPTX ingest 的派生 PNG 写入是
+  既有例外。输入全量纳管、多租户 prefix 和 S3/MinIO 留 #16/#17。
+- 19 条真实 OCR fixture 用例在本机无对应数据而按已登记基线 skip；本轮没有把 skip 当作真跑证据。
+- 未修改远端 issue、未 commit、未 push，也未开始 Windows/WSL benchmark。

@@ -14,6 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # 前端功能设计
 
 ## 1. 核心用户路径
@@ -29,6 +38,8 @@ limitations under the License.
 
 手动裁剪从整图预览进入编辑态时，视口按原图宽高比随可用宽度撑开，整图的基准显示尺寸不得小于进入
 编辑态前的预览；裁剪框缩小后的自动落位只会保持或放大图片，不能再由固定视口高度把竖图整体缩小。
+用户把已有框切换为“保持整图”时，同一个全幅 sentinel 必须同时写入提交状态并传给
+`CropZoomViewport.refit`；`initialRegion` 只负责挂载时落位，不能让裁剪状态已恢复整图而视口仍停在旧局部。
 
 ## 2. 状态管理
 

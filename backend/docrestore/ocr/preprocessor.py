@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """图片预处理（动态分辨率 + tile 切分）
 
 从 DeepSeek-OCR-2 提取核心逻辑，去除全局变量依赖，参数化配置。
@@ -20,6 +27,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -164,9 +172,16 @@ class ImagePreprocessor:
 
         # 加载 tokenizer（复用模型自带的）
         # 本地路径时 revision 无效，从 HuggingFace 下载时固定版本
+        # transformers 未安装时 mypy 把工厂视为 Any，已安装时又会读到其
+        # 不同版本的类型；先收窄成稳定 callable，避免 type: ignore 在两种
+        # 环境中分别出现“缺少”与“多余”的漂移。
+        load_tokenizer = cast(
+            Callable[..., object],
+            AutoTokenizer.from_pretrained,
+        )
         tokenizer = cast(
             PreTrainedTokenizerBase,
-            AutoTokenizer.from_pretrained(
+            load_tokenizer(
                 model_path,
                 trust_remote_code=True,
                 revision=revision,
@@ -324,7 +339,7 @@ class ImagePreprocessor:
         # 与原始代码行为一致
 
         # 构造 tensor
-        input_ids = torch.LongTensor(tokenized_str)
+        input_ids: torch.Tensor = torch.LongTensor(tokenized_str)
         seq_mask = torch.tensor(
             images_seq_mask, dtype=torch.bool
         )

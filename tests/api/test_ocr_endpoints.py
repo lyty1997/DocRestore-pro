@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """OCR 引擎按需预热接口测试
 
 覆盖 GET /ocr/status 与 POST /ocr/warmup 的 ready/switching/accepted
@@ -36,6 +43,7 @@ from docrestore.api.errors import (
     api_business_error_handler,
 )
 from docrestore.api.routes import router, set_task_manager
+from docrestore.api.upload import UploadRuntime
 from docrestore.ocr.gpu_detect import GPUInfo
 from docrestore.pipeline.config import OCRConfig, PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
@@ -101,6 +109,7 @@ async def _make_app(engine_manager: MagicMock | None) -> tuple[FastAPI, Pipeline
         api_business_error_handler,  # type: ignore[arg-type]
     )
     app.include_router(router, prefix=API_PREFIX)
+    app.state.upload_runtime = UploadRuntime(manager.storage)
     if engine_manager is not None:
         app.state.engine_manager = engine_manager
     return app, pipeline

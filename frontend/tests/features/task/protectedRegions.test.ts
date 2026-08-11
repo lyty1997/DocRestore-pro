@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+ */
+
 /**
  * `transformOutsideCode` 单测：验证"代码区内原样、代码区外才变换"的切分语义。
  * 这是 #22（公式占位跳过代码块）与 #27（标签转义跳过代码块）共用的底座。

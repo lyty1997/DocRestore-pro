@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """#27.1 回归：熔断告警订阅 key 必须与 _call_llm 一致（走 _normalize_model_id）。
 
 原实现 _subscribe_breaker 用原始 llm_cfg.model 作 key，而 _call_llm 的 breaker key

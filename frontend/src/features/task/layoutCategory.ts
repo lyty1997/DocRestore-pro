@@ -1,8 +1,16 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ */
+
 /**
  * 版面块分类 → 颜色（版面全览 E8/#92）。
  *
- * 参考 MinerU ``draw_bbox.py`` 的「每类一色」着色思路（借思路不抄代码，设计 §14.2）：
- * 把 PaddleOCR-VL 原生细粒度 ``label`` 按语义分组映射到一组区分度高的颜色，供
+ * 把 PaddleOCR-VL 原生细粒度 ``label`` 按语义分组映射到一组区分度高的自有色表，供
  * ``LayoutOverlay`` 画彩色分类框（边框实色 + 低透明填充）。未知 label 落 fallback 灰，
  * 保证新类型不崩、只是不着专属色。纯函数、无 DOM 依赖，便于单测与快照。
  */

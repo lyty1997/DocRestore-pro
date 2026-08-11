@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """REST/WS 路由定义"""
 
 from __future__ import annotations
@@ -32,6 +39,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.websockets import WebSocketDisconnect
 
 from docrestore.api.errors import APIErrorCode, ApiBusinessError
+from docrestore.api.upload import (
+    _get_upload_runtime,
+    reserve_upload_reference,
+)
 from docrestore.api.url_guard import validate_outbound_api_base
 
 from docrestore.api.auth import (
@@ -118,16 +129,19 @@ from docrestore.output.geometry_reference import (
     geometry_references_are_authoritative,
     load_geometry_reference,
 )
-from docrestore.pipeline.path_guard import (
-    OutputDirRejected,
-    validate_output_dir,
-)
+from docrestore.pipeline.task_manager import OutputDirectoryBusyError
 from docrestore.privacy.ner import probe_availability
 from docrestore.processing.content_crop import (
     DegenerateQuadError,
     crop_quad_to_images,
     crop_region_to_images,
     detect_boxes_for_dir,
+)
+from docrestore.storage.base import (
+    StorageArea,
+    StorageKeyInvalidError,
+    StorageKeyNotFoundError,
+    validate_key_syntax,
 )
 
 if TYPE_CHECKING:
@@ -246,6 +260,100 @@ def _get_manager() -> TaskManager:
     return _task_manager
 
 
+def _output_prefix(manager: TaskManager, output_dir: str | Path) -> str | None:
+    """把任务绝对输出目录映射为 ``outputs/...`` prefix。
+
+    P0 的 SQLite 仍保存绝对路径，因此这里显式使用 LocalFS 过渡桥；路径不在受管根
+    时返回 ``None``，由各端点按其既有 400/404 契约映射，不能全局改写错误码。
+    """
+    try:
+        return manager.storage.key_for_path(
+            StorageArea.OUTPUTS,
+            Path(output_dir),
+        )
+    except (OSError, RuntimeError, StorageKeyInvalidError):
+        return None
+
+
+def _storage_key(prefix: str, *relative_parts: str) -> str:
+    """在已校验 prefix 下拼对象 key，并再次执行 Storage 词法校验。"""
+    key = "/".join((prefix, *relative_parts))
+    validate_key_syntax(key)
+    return key
+
+
+def _require_storage_child(
+    manager: TaskManager,
+    prefix: str,
+    key: str,
+) -> None:
+    """拒绝对象借受管区内 symlink 逃出当前任务 prefix。"""
+    validate_key_syntax(prefix)
+    validate_key_syntax(key)
+    if not key.startswith(f"{prefix}/"):
+        raise StorageKeyInvalidError("对象 key 不在当前任务 prefix 内")
+    prefix_path = manager.storage.path_for_key(prefix)
+    child_path = manager.storage.path_for_key(key)
+    if child_path == prefix_path or not child_path.is_relative_to(prefix_path):
+        raise StorageKeyInvalidError("对象解析后不在当前任务 prefix 内")
+
+
+def _relative_path_from_key(prefix: str, key: str) -> Path | None:
+    """把 prefix 下的 key 还原为短工作区相对路径；越界返回 ``None``。"""
+    marker = f"{prefix}/"
+    if not key.startswith(marker):
+        return None
+    relative = PurePosixPath(key.removeprefix(marker))
+    if (
+        relative.is_absolute()
+        or not relative.parts
+        or ".." in relative.parts
+        or "." in relative.parts
+    ):
+        return None
+    return Path(*relative.parts)
+
+
+async def _require_nonempty_output_prefix(
+    manager: TaskManager,
+    output_dir: str,
+    error_code: APIErrorCode,
+    message: str,
+) -> str:
+    """为只读工作区确认 prefix 已有对象，避免 GET 因 mkdir 改变状态。"""
+    prefix = _output_prefix(manager, output_dir)
+    if prefix is None or not await manager.storage.list_keys(prefix):
+        raise ApiBusinessError(error_code, 404, message)
+    return prefix
+
+
+async def _require_output_sidecar(
+    manager: TaskManager,
+    output_dir: str,
+    doc_dir: str,
+    filenames: tuple[str, ...],
+    error_code: APIErrorCode,
+    message: str,
+) -> str:
+    """确认至少一个 sidecar 是当前任务 prefix 内的真实对象。"""
+    prefix = _output_prefix(manager, output_dir)
+    safe_doc_dir = _validate_doc_dir(doc_dir)
+    if prefix is None or safe_doc_dir is None:
+        raise ApiBusinessError(error_code, 404, message)
+    for filename in filenames:
+        relative = (
+            f"{safe_doc_dir}/{filename}" if safe_doc_dir else filename
+        )
+        key = _storage_key(prefix, relative)
+        try:
+            _require_storage_child(manager, prefix, key)
+        except StorageKeyInvalidError:
+            continue
+        if await manager.storage.exists(key):
+            return prefix
+    raise ApiBusinessError(error_code, 404, message)
+
+
 def _to_custom_words(
     raw: list[CustomSensitiveWord] | list[str],
 ) -> list[CustomWord]:
@@ -297,20 +405,6 @@ def _validate_asset_path(asset_path: str) -> PurePosixPath | None:
     return None
 
 
-def _resolve_asset_path(output_dir: Path, rel_path: PurePosixPath) -> Path | None:
-    """将相对路径解析到 output_dir 下，并确保不越界（含软链接穿越防护）。"""
-    try:
-        root = output_dir.resolve(strict=False)
-        target = (output_dir / Path(*rel_path.parts)).resolve(strict=False)
-    except (OSError, RuntimeError, ValueError):
-        return None
-
-    if not target.is_relative_to(root):
-        return None
-
-    return target
-
-
 def _build_result_zip_bytes(
     output_dir: Path,
     doc_dirs: list[str],
@@ -327,6 +421,7 @@ def _build_result_zip_bytes(
     本函数为阻塞调用（含导出子进程/IO），由下载路由用 ``asyncio.to_thread`` 包裹。
     """
     formats = export_formats or []
+    output_root = output_dir.resolve(strict=False)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         # 确定要打包的子目录列表
@@ -334,12 +429,16 @@ def _build_result_zip_bytes(
 
         if not dirs_to_pack:
             # 单文档：根目录
-            _add_doc_to_zip(zf, output_dir, "")
-            _add_exports_to_zip(zf, output_dir, "", formats)
+            _add_doc_to_zip(zf, output_dir, "", output_root)
+            _add_exports_to_zip(
+                zf, output_dir, "", formats, output_root,
+            )
         else:
             for d in dirs_to_pack:
-                _add_doc_to_zip(zf, output_dir / d, d)
-                _add_exports_to_zip(zf, output_dir / d, d, formats)
+                _add_doc_to_zip(zf, output_dir / d, d, output_root)
+                _add_exports_to_zip(
+                    zf, output_dir / d, d, formats, output_root,
+                )
 
     return buf.getvalue()
 
@@ -413,13 +512,17 @@ def _add_exports_to_zip(
     doc_dir: Path,
     prefix: str,
     formats: list[str],
+    output_root: Path,
 ) -> None:
     """把选定格式的导出产物以 ``document.{ext}`` 写入 zip（doc_dir 无 md 则跳过）。
 
     ``json`` 格式对代码模式 doc_dir 不适用（``JsonExportNotAvailable``）：跳过该
     doc_dir 的 json、不失败整包（#5）；其余格式照常。
     """
-    if not formats or not (doc_dir / "document.md").is_file():
+    if not formats or not _zip_safe_file(
+        doc_dir / "document.md",
+        output_root,
+    ):
         return
     for fmt in formats:
         try:
@@ -431,6 +534,8 @@ def _add_exports_to_zip(
             )
             continue
         suffix = product.suffix.lstrip(".")
+        if not _zip_safe_file(product, output_root):
+            continue
         arcname = (
             f"{prefix}/document.{suffix}" if prefix else f"document.{suffix}"
         )
@@ -452,26 +557,40 @@ def _add_doc_to_zip(
     zf: zipfile.ZipFile,
     doc_dir: Path,
     prefix: str,
+    output_root: Path,
 ) -> None:
     """将单个文档目录写入 zip：
     - 文档模式：``document.md`` + ``images/``
     - 代码模式叠加：``files/`` 整树 + ``files-index.json``（+ debug 报告）
     """
     doc_path = doc_dir / "document.md"
-    if doc_path.exists():
+    if _zip_safe_file(doc_path, output_root):
         arcname = f"{prefix}/document.md" if prefix else "document.md"
         zf.write(doc_path, arcname=arcname)
 
-    _add_subtree_to_zip(zf, doc_dir, "images", prefix)
+    _add_subtree_to_zip(zf, doc_dir, "images", prefix, output_root)
 
     # 代码模式产物（仅在存在时写入；非代码模式静默跳过）
     for extra_dir in _CODE_MODE_EXTRA_DIRS:
-        _add_subtree_to_zip(zf, doc_dir, extra_dir, prefix)
+        _add_subtree_to_zip(
+            zf, doc_dir, extra_dir, prefix, output_root,
+        )
     for extra_file in _CODE_MODE_EXTRA_FILES:
         p = doc_dir / extra_file
-        if p.is_file():
+        if _zip_safe_file(p, output_root):
             arcname = f"{prefix}/{extra_file}" if prefix else extra_file
             zf.write(p, arcname=arcname)
+
+
+def _zip_safe_file(path: Path, output_root: Path) -> bool:
+    """仅允许真实普通文件入包；拒绝 symlink 与解析后越出任务工作区。"""
+    if path.is_symlink():
+        return False
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
+    return resolved.is_file() and resolved.is_relative_to(output_root)
 
 
 def _add_subtree_to_zip(
@@ -479,13 +598,23 @@ def _add_subtree_to_zip(
     doc_dir: Path,
     subdir: str,
     prefix: str,
+    output_root: Path,
 ) -> None:
     """把 ``doc_dir/subdir/`` 整树写入 zip（保持相对路径）。不存在则跳过。"""
     sub_root = doc_dir / subdir
-    if not sub_root.is_dir():
+    if sub_root.is_symlink():
+        return
+    try:
+        resolved_root = sub_root.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return
+    if (
+        not resolved_root.is_dir()
+        or not resolved_root.is_relative_to(output_root)
+    ):
         return
     for p in sorted(sub_root.rglob("*")):
-        if not p.is_file():
+        if not _zip_safe_file(p, output_root):
             continue
         rel = p.relative_to(doc_dir).as_posix()
         arcname = f"{prefix}/{rel}" if prefix else rel
@@ -691,21 +820,70 @@ async def detect_crop_boxes(req: CropDetectRequest) -> CropDetectResponse:
     )
 
 
+def _safe_relative_file_path(name: str) -> Path | None:
+    """把文件名解析为安全相对路径；绝对路径和 ``..`` 路径段返回 None。"""
+    if not name:
+        return None
+    relative = Path(name)
+    if relative.anchor or ".." in relative.parts:
+        return None
+    return relative
+
+
+def _resolve_lexical_file(
+    root_dir: str | Path,
+    name: str,
+    allowed_suffixes: frozenset[str],
+) -> Path | None:
+    """解析根目录下可读取文件，仅允许最终文件自身为 symlink。
+
+    根目录先解析为真实路径，候选文件则保留词法路径完成边界检查：这样服务端
+    stage 目录中指向外部源文件的最终级 symlink 可以读取。普通子目录允许存在，
+    但从根目录到候选文件父目录之间的任何 symlink 都会被拒绝，避免借软链目录
+    逃逸。最终目标还必须是白名单后缀普通文件，防止用
+    ``alias.jpg -> secret.env`` 绕过白名单。校验通过后返回当时解析出的真实目标，
+    避免 FileResponse 打开前替换 stage 叶子软链而改变响应对象。
+    """
+    relative = _safe_relative_file_path(name)
+    if relative is None:
+        return None
+
+    try:
+        root = Path(root_dir).resolve(strict=True)
+        if not root.is_dir():
+            return None
+        candidate = root / relative
+        if not candidate.is_relative_to(root):
+            return None
+
+        current = root
+        for part in relative.parts[:-1]:
+            current /= part
+            resolved_current = current.resolve(strict=True)
+            if resolved_current != current or not resolved_current.is_dir():
+                return None
+
+        candidate_suffix = candidate.suffix.lower()
+        if candidate_suffix not in allowed_suffixes:
+            return None
+        resolved_candidate = candidate.resolve(strict=True)
+        if (
+            not resolved_candidate.is_file()
+            or resolved_candidate.suffix.lower() not in allowed_suffixes
+        ):
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved_candidate
+
+
 def _resolve_crop_image(image_dir: str, name: str) -> Path | None:
     """解析 image_dir + 相对名为安全路径；越界 / 非文件 / 非图片后缀返回 None。
 
     后缀白名单校验与姊妹端点 ``_crop_figure_sync`` 对齐（#50）：仅有路径穿越防护
     不够——攻击者可借本端点读 image_dir 内任意类型文件（误放的 .env/.key/源码）。
     """
-    root = Path(image_dir).resolve()
-    target = (root / name).resolve()
-    if (
-        root not in target.parents
-        or not target.is_file()
-        or target.suffix.lower() not in _IMAGE_EXTS
-    ):
-        return None
-    return target
+    return _resolve_lexical_file(image_dir, name, _IMAGE_EXTS)
 
 
 @router.get("/crop/image")
@@ -723,6 +901,11 @@ def _validate_doc_dir(doc_dir: str | None) -> str | None:
     """校验多文档子目录：返回安全相对路径（空串=根 output_dir）；非法返回 None。"""
     if not doc_dir:
         return ""
+    if (
+        "\\" in doc_dir
+        or any(ord(char) < 32 or ord(char) == 127 for char in doc_dir)
+    ):
+        return None
     p = PurePosixPath(doc_dir)
     if p.is_absolute() or ".." in p.parts or "." in p.parts:
         return None
@@ -803,16 +986,28 @@ async def crop_figure(
         )
     # 绑定为局部变量：闭包内 mypy 不沿用外层的 task 非空 / doc_rel 非 None 窄化。
     src_root = Path(task.image_dir)
-    out_images = Path(task.output_dir) / doc_rel / "images"
+    prefix = _output_prefix(manager, task.output_dir)
+    if prefix is None:
+        raise ApiBusinessError(
+            APIErrorCode.WRITE_FAILED, 500, "裁剪图写盘失败",
+        )
 
     try:
-        name = await asyncio.to_thread(
-            _crop_figure_sync, src_root, filename, out_images,
-            req.box, req.quad,
-        )
+        async with manager.storage.local_workspace(prefix) as workspace:
+            out_images = workspace / doc_rel / "images"
+            name = await asyncio.to_thread(
+                _crop_figure_sync, src_root, filename, out_images,
+                req.box, req.quad,
+            )
+            await manager.storage.absorb(workspace, prefix)
     except DegenerateQuadError as exc:
         raise ApiBusinessError(
             APIErrorCode.INVALID_CROP_REGION, 400, "四角区域退化，无法矫正",
+            params={"reason": str(exc)},
+        ) from exc
+    except StorageKeyInvalidError as exc:
+        raise ApiBusinessError(
+            APIErrorCode.WRITE_FAILED, 500, "裁剪图写盘失败",
             params={"reason": str(exc)},
         ) from exc
     except (FileNotFoundError, ValueError) as exc:
@@ -937,11 +1132,15 @@ def _guard_paddle_doc_unwarping(
     )
 
 
-def _resolve_output_dir(req: CreateTaskRequest) -> str | None:
+def _resolve_output_dir(
+    req: CreateTaskRequest,
+    manager: TaskManager,
+) -> str | None:
     """归一并校验请求级 ``output_dir``（#34 边界守卫）。
 
     空串 / 纯空白 → ``None``：交给 ``create_task`` 生成服务端安全默认
-    ``{tempdir}/docrestore_{id}``。用户显式指定的必须落在受信工作根下，越界即抛
+    ``{tempdir}/docrestore_{id}``。用户显式指定的必须落在应用 Storage 的 outputs
+    根下，越界即抛
     ``ApiBusinessError(OUTPUT_DIR_REJECTED, 400)`` fail-fast 不建任务——否则该目录
     会在任务删除时被 ``rmtree`` 递归删除。这里只做"准入校验"，透传去空白后的原始
     路径串（不改写路径形态，删除 sink 会再二次解析校验兜底 TOCTOU）。
@@ -950,8 +1149,11 @@ def _resolve_output_dir(req: CreateTaskRequest) -> str | None:
     if output_dir is None:
         return None
     try:
-        validate_output_dir(output_dir)
-    except OutputDirRejected as exc:
+        manager.storage.key_for_path(
+            StorageArea.OUTPUTS,
+            Path(output_dir),
+        )
+    except (OSError, RuntimeError, StorageKeyInvalidError) as exc:
         raise ApiBusinessError(
             APIErrorCode.OUTPUT_DIR_REJECTED, 400,
             f"输出目录被安全策略拒绝：{exc}",
@@ -1063,6 +1265,7 @@ def _has_mixed_input(image_dir_str: str) -> bool:
 @router.post("/tasks", response_model=TaskResponse)
 async def create_task(
     req: CreateTaskRequest,
+    request: Request,
 ) -> TaskResponse:
     """创建任务，后台执行 Pipeline。
 
@@ -1072,6 +1275,16 @@ async def create_task(
     """
     logger.info("收到创建任务请求: image_dir=%s", req.image_dir)
     manager = _get_manager()
+    runtime = _get_upload_runtime(request)
+    async with reserve_upload_reference(runtime, req.image_dir):
+        return await _create_task_with_reserved_source(req, manager)
+
+
+async def _create_task_with_reserved_source(
+    req: CreateTaskRequest,
+    manager: TaskManager,
+) -> TaskResponse:
+    """在匹配上传会话的锁内校验输入并登记任务，关闭 TTL 删除竞态。"""
 
     # 输入互斥兜底（绕过上传层的服务器源 / 直传 image_dir）：图片 / PDF / PPTX
     # 三类不能混合。FS 扫描包 to_thread。
@@ -1135,17 +1348,23 @@ async def create_task(
 
     # output_dir 边界守卫（#34）：越界 400 不建任务，否则该目录会在任务删除时
     # 被 rmtree（任意目录递归删除）。详见 _resolve_output_dir。
-    output_dir = _resolve_output_dir(req)
+    output_dir = _resolve_output_dir(req, manager)
 
-    task = manager.create_task(
-        image_dir=req.image_dir,
-        output_dir=output_dir,
-        llm=llm_cfg,
-        ocr=ocr_cfg,
-        pii=pii_cfg,
-        code=code_cfg,
-        ppt=ppt_cfg,
-    )
+    try:
+        task = manager.create_task(
+            image_dir=req.image_dir,
+            output_dir=output_dir,
+            llm=llm_cfg,
+            ocr=ocr_cfg,
+            pii=pii_cfg,
+            code=code_cfg,
+            ppt=ppt_cfg,
+        )
+    except OutputDirectoryBusyError as exc:
+        raise ApiBusinessError(
+            APIErrorCode.TASK_ACTION_CONFLICT, 409,
+            "输出目录正被其它操作占用，请稍后重试",
+        ) from exc
     logger.info("任务已创建: task_id=%s", task.task_id)
     bg = asyncio.create_task(
         manager.run_task(task.task_id),
@@ -1267,6 +1486,51 @@ async def _build_result_json(doc_md: Path, detail: Detail) -> JSONResponse:
     return JSONResponse(content=payload)
 
 
+async def _build_stored_result_json(
+    manager: TaskManager,
+    output_dir: str,
+    document_path: Path,
+    detail: Detail,
+) -> JSONResponse:
+    """在任务短工作区内复用同步 JSON exporter。"""
+    prefix = _output_prefix(manager, output_dir)
+    if prefix is None:
+        raise ApiBusinessError(
+            APIErrorCode.JSON_NOT_AVAILABLE, 404,
+            "该结果不产出结构化 JSON（代码模式或缺 document.md）",
+        )
+    try:
+        document_key = manager.storage.key_for_path(
+            StorageArea.OUTPUTS,
+            document_path,
+        )
+    except StorageKeyInvalidError as exc:
+        raise ApiBusinessError(
+            APIErrorCode.JSON_NOT_AVAILABLE, 404,
+            "该结果不产出结构化 JSON（代码模式或缺 document.md）",
+        ) from exc
+    relative = _relative_path_from_key(prefix, document_key)
+    if relative is None:
+        raise ApiBusinessError(
+            APIErrorCode.JSON_NOT_AVAILABLE, 404,
+            "该结果不产出结构化 JSON（代码模式或缺 document.md）",
+        )
+    try:
+        _require_storage_child(manager, prefix, document_key)
+        if not await manager.storage.exists(document_key):
+            raise ApiBusinessError(
+                APIErrorCode.JSON_NOT_AVAILABLE, 404,
+                "该结果不产出结构化 JSON（代码模式或缺 document.md）",
+            )
+    except StorageKeyInvalidError as exc:
+        raise ApiBusinessError(
+            APIErrorCode.JSON_NOT_AVAILABLE, 404,
+            "该结果不产出结构化 JSON（代码模式或缺 document.md）",
+        ) from exc
+    async with manager.storage.local_workspace(prefix) as workspace:
+        return await _build_result_json(workspace / relative, detail)
+
+
 @router.get("/tasks/{task_id}/result.json")
 async def get_result_json(
     task_id: str, detail: Detail = "full",
@@ -1284,7 +1548,12 @@ async def get_result_json(
         raise ApiBusinessError(
             APIErrorCode.TASK_RESULT_NOT_READY, 404, "任务尚未完成或已失败",
         )
-    return await _build_result_json(Path(task.result.output_path), detail)
+    return await _build_stored_result_json(
+        manager,
+        task.output_dir,
+        Path(task.result.output_path),
+        detail,
+    )
 
 
 @router.get("/tasks/{task_id}/results/{result_index}/result.json")
@@ -1312,7 +1581,12 @@ async def get_result_index_json(
         raise ApiBusinessError(
             APIErrorCode.TASK_RESULT_NOT_READY, 404, "该子文档未成功产出",
         )
-    return await _build_result_json(Path(result.output_path), detail)
+    return await _build_stored_result_json(
+        manager,
+        task.output_dir,
+        Path(result.output_path),
+        detail,
+    )
 
 
 @router.put(
@@ -1358,6 +1632,10 @@ async def update_result_markdown(
     return ActionResponse(task_id=task_id, message="保存成功")
 
 
+@router.head(
+    "/tasks/{task_id}/assets/{asset_path:path}",
+    include_in_schema=False,
+)
 @router.get("/tasks/{task_id}/assets/{asset_path:path}")
 async def get_task_asset(task_id: str, asset_path: str) -> FileResponse:
     """受限访问任务输出资源（AGE-13）。
@@ -1377,11 +1655,23 @@ async def get_task_asset(task_id: str, asset_path: str) -> FileResponse:
             APIErrorCode.ASSET_NOT_FOUND, 404, "资源不存在",
         )
 
-    target = _resolve_asset_path(Path(task.output_dir), rel)
-    if target is None or not target.exists() or not target.is_file():
+    prefix = _output_prefix(manager, task.output_dir)
+    if prefix is None:
         raise ApiBusinessError(
             APIErrorCode.ASSET_NOT_FOUND, 404, "资源不存在",
         )
+    try:
+        key = _storage_key(prefix, rel.as_posix())
+        _require_storage_child(manager, prefix, key)
+        if not await manager.storage.exists(key):
+            raise ApiBusinessError(
+                APIErrorCode.ASSET_NOT_FOUND, 404, "资源不存在",
+            )
+        target = manager.storage.path_for_key(key)
+    except (StorageKeyInvalidError, StorageKeyNotFoundError) as exc:
+        raise ApiBusinessError(
+            APIErrorCode.ASSET_NOT_FOUND, 404, "资源不存在",
+        ) from exc
 
     return FileResponse(path=target)
 
@@ -1403,20 +1693,24 @@ async def get_task_files_index(
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
         )
 
-    output_dir = Path(task.output_dir)
-    # 多文档场景下 doc_dir 也可能含 files-index.json，简单起见只看根目录
-    index_path = output_dir / "files-index.json"
-    if not index_path.is_file():
+    prefix = _output_prefix(manager, task.output_dir)
+    if prefix is None:
         raise ApiBusinessError(
             APIErrorCode.FILES_INDEX_NOT_FOUND, 404,
             "任务未生成代码索引（非代码模式或未完成）",
         )
+    index_key = _storage_key(prefix, "files-index.json")
 
     try:
-        # 同步读放线程池，避免阻塞事件循环（#30 U9）
-        raw = await asyncio.to_thread(index_path.read_text, encoding="utf-8")
-        data = _json.loads(raw)
-    except (OSError, _json.JSONDecodeError) as exc:
+        _require_storage_child(manager, prefix, index_key)
+        raw = await manager.storage.get_bytes(index_key)
+        data = _json.loads(raw.decode("utf-8"))
+    except (StorageKeyInvalidError, StorageKeyNotFoundError) as exc:
+        raise ApiBusinessError(
+            APIErrorCode.FILES_INDEX_NOT_FOUND, 404,
+            "任务未生成代码索引（非代码模式或未完成）",
+        ) from exc
+    except (OSError, UnicodeDecodeError, _json.JSONDecodeError) as exc:
         raise ApiBusinessError(
             APIErrorCode.FILES_INDEX_PARSE_ERROR, 500,
             f"索引解析失败: {exc}",
@@ -1454,28 +1748,43 @@ async def get_task_code_file(
             APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
         )
 
-    output_dir = Path(task.output_dir)
-    files_root = (output_dir / "files").resolve(strict=False)
-    if not files_root.is_dir():
+    prefix = _output_prefix(manager, task.output_dir)
+    if prefix is None:
         raise ApiBusinessError(
             APIErrorCode.CODE_DIR_NOT_FOUND, 404, "代码目录不存在",
         )
-
-    target = (files_root / Path(*rel.parts)).resolve(strict=False)
-    if not target.is_relative_to(files_root):
+    files_prefix = _storage_key(prefix, "files")
+    target_key = _storage_key(files_prefix, rel.as_posix())
+    try:
+        _require_storage_child(manager, prefix, files_prefix)
+        _require_storage_child(manager, files_prefix, target_key)
+        target_exists = await manager.storage.exists(target_key)
+        files_keys = (
+            [] if target_exists else await manager.storage.list_keys(files_prefix)
+        )
+    except StorageKeyInvalidError as exc:
         raise ApiBusinessError(
             APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
-        )
-    if not target.is_file():
+        ) from exc
+    if not target_exists:
+        if not files_keys:
+            raise ApiBusinessError(
+                APIErrorCode.CODE_DIR_NOT_FOUND, 404, "代码目录不存在",
+            )
         raise ApiBusinessError(
             APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
         )
 
     try:
-        # 大源文件同步读放线程池，避免阻塞事件循环（#30 U9）
-        content = await asyncio.to_thread(
-            target.read_text, encoding="utf-8", errors="replace",
+        _require_storage_child(manager, files_prefix, target_key)
+        content = (await manager.storage.get_bytes(target_key)).decode(
+            "utf-8",
+            errors="replace",
         )
+    except (StorageKeyInvalidError, StorageKeyNotFoundError) as exc:
+        raise ApiBusinessError(
+            APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
+        ) from exc
     except OSError as exc:
         raise ApiBusinessError(
             APIErrorCode.READ_FAILED, 500,
@@ -1510,32 +1819,46 @@ async def diagnose_task_code_file(
             APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
         )
 
-    output_dir = Path(task.output_dir)
-    files_root = (output_dir / "files").resolve(strict=False)
-    target = (files_root / Path(*rel.parts)).resolve(strict=False)
-    if (
-        not files_root.is_dir()
-        or not target.is_relative_to(files_root)
-        or not target.is_file()
-    ):
+    prefix = _output_prefix(manager, task.output_dir)
+    if prefix is None:
+        raise ApiBusinessError(
+            APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
+        )
+    files_prefix = _storage_key(prefix, "files")
+    target_key = _storage_key(files_prefix, rel.as_posix())
+    try:
+        _require_storage_child(manager, prefix, files_prefix)
+        _require_storage_child(manager, files_prefix, target_key)
+        target_exists = await manager.storage.exists(target_key)
+    except StorageKeyInvalidError as exc:
+        raise ApiBusinessError(
+            APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
+        ) from exc
+    if not target_exists:
         raise ApiBusinessError(
             APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
         )
 
-    # 读 files-index 判语言含同步文件 IO，放线程池避免阻塞事件循环（#30 U9）
-    language = await asyncio.to_thread(
-        _code_file_language_from_index, output_dir, rel,
-    )
-    diagnostic = await asyncio.to_thread(
-        diagnose_text,
-        path=rel.as_posix(),
-        language=language,
-        text=req.content,
-        include_root=files_root,
-        # 草稿在隔离临时目录诊断，传入真实兄弟目录让同目录 #include 可解析，
-        # 避免对依赖同目录头文件的 C/C++ 草稿误报缺失依赖（B7 C19）。
-        extra_include_roots=[target.parent],
-    )
+    index_key = _storage_key(prefix, "files-index.json")
+    try:
+        _require_storage_child(manager, prefix, index_key)
+        index_raw = await manager.storage.get_bytes(index_key)
+    except (StorageKeyInvalidError, StorageKeyNotFoundError):
+        index_raw = None
+    language = _code_file_language_from_index(index_raw, rel)
+    async with manager.storage.local_workspace(prefix) as workspace:
+        files_root = workspace / "files"
+        target = files_root / Path(*rel.parts)
+        diagnostic = await asyncio.to_thread(
+            diagnose_text,
+            path=rel.as_posix(),
+            language=language,
+            text=req.content,
+            include_root=files_root,
+            # 草稿在隔离临时目录诊断，传入真实兄弟目录让同目录 #include 可解析，
+            # 避免对依赖同目录头文件的 C/C++ 草稿误报缺失依赖（B7 C19）。
+            extra_include_roots=[target.parent],
+        )
     return CodeDiagnosticResponse.model_validate(diagnostic.to_index_dict())
 
 
@@ -1571,27 +1894,52 @@ async def update_task_code_file(
             APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
         )
 
-    output_dir = Path(task.output_dir)
-    files_root = (output_dir / "files").resolve(strict=False)
-    if not files_root.is_dir():
+    prefix = _output_prefix(manager, task.output_dir)
+    if prefix is None:
         raise ApiBusinessError(
             APIErrorCode.CODE_DIR_NOT_FOUND, 404, "代码目录不存在",
         )
-
-    target = (files_root / Path(*rel.parts)).resolve(strict=False)
-    if not target.is_relative_to(files_root) or not target.is_file():
+    files_prefix = _storage_key(prefix, "files")
+    target_key = _storage_key(files_prefix, rel.as_posix())
+    try:
+        _require_storage_child(manager, prefix, files_prefix)
+        _require_storage_child(manager, files_prefix, target_key)
+        target_exists = await manager.storage.exists(target_key)
+        files_keys = (
+            [] if target_exists else await manager.storage.list_keys(files_prefix)
+        )
+    except StorageKeyInvalidError as exc:
+        raise ApiBusinessError(
+            APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
+        ) from exc
+    if not target_exists:
+        if not files_keys:
+            raise ApiBusinessError(
+                APIErrorCode.CODE_DIR_NOT_FOUND, 404, "代码目录不存在",
+            )
         raise ApiBusinessError(
             APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
         )
+    index_key = _storage_key(prefix, "files-index.json")
 
     try:
-        # 阻塞文件 IO + 索引 RMW 放到线程里跑，并用锁串行化避免并发覆盖（B7 PUT）。
+        # 文件 + 索引 RMW 共用同一 Storage，并用锁串行化避免并发覆盖（B7 PUT）。
         async with _CODE_FILE_WRITE_LOCK:
-            await asyncio.to_thread(
-                _write_code_file_and_index,
-                target, output_dir, rel, req.content,
+            await _write_code_file_and_index(
+                manager,
+                prefix,
+                files_prefix,
+                target_key,
+                index_key,
+                rel,
+                req.content,
             )
-    except (OSError, json.JSONDecodeError) as exc:
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        StorageKeyInvalidError,
+    ) as exc:
         raise ApiBusinessError(
             APIErrorCode.WRITE_FAILED, 500,
             f"保存失败: {exc}",
@@ -1603,7 +1951,11 @@ async def update_task_code_file(
 
 def _validate_code_file_path(file_path: str) -> PurePosixPath | None:
     """校验 ``files/`` 下的相对路径，禁止 .. / 绝对路径 / 隐藏目录。"""
-    if not file_path:
+    if (
+        not file_path
+        or "\\" in file_path
+        or any(ord(char) < 32 or ord(char) == 127 for char in file_path)
+    ):
         return None
     p = PurePosixPath(file_path)
     if p.is_absolute() or ".." in p.parts or "." in p.parts:
@@ -1618,34 +1970,43 @@ def _count_code_lines(content: str) -> int:
     return 0 if content == "" else content.count("\n") + 1
 
 
-def _write_code_file_and_index(
-    target: Path,
-    output_dir: Path,
+async def _write_code_file_and_index(
+    manager: TaskManager,
+    prefix: str,
+    files_prefix: str,
+    target_key: str,
+    index_key: str,
     rel: PurePosixPath,
     content: str,
 ) -> None:
-    """同步写入代码文件并刷新 files-index（在线程内执行，由调用方持锁串行化）。"""
-    target.write_text(content, encoding="utf-8")
-    _update_code_index_after_write(output_dir, rel, content)
+    """经 Storage 写入代码文件并刷新 files-index；调用方持锁串行化。"""
+    _require_storage_child(manager, prefix, files_prefix)
+    _require_storage_child(manager, files_prefix, target_key)
+    await manager.storage.put(target_key, content.encode("utf-8"))
+    try:
+        _require_storage_child(manager, prefix, index_key)
+        raw = await manager.storage.get_bytes(index_key)
+    except StorageKeyNotFoundError:
+        return
+    updated = _update_code_index_after_write(raw, rel, content)
+    if updated is not None:
+        _require_storage_child(manager, prefix, index_key)
+        await manager.storage.put(index_key, updated)
 
 
 def _update_code_index_after_write(
-    output_dir: Path,
+    raw: bytes,
     rel: PurePosixPath,
     content: str,
-) -> None:
-    """保存代码文件后同步刷新 files-index 中的基础行数信息。"""
-    index_path = output_dir / "files-index.json"
-    if not index_path.is_file():
-        return
-
-    data: object = json.loads(index_path.read_text(encoding="utf-8"))
+) -> bytes | None:
+    """刷新 files-index 中的基础行数信息；无需改动时返回 ``None``。"""
+    data: object = json.loads(raw.decode("utf-8"))
     if not isinstance(data, list):
         logger.warning(
             "files-index.json 形态异常（非 list），跳过行数刷新；文件已保存但"
-            "索引行数可能与内容不一致: %s", index_path,
+            "索引行数可能与内容不一致",
         )
-        return
+        return None
 
     rel_path = rel.as_posix()
     line_count = _count_code_lines(content)
@@ -1669,24 +2030,23 @@ def _update_code_index_after_write(
         changed = True
         break
 
-    if changed:
-        index_path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+    if not changed:
+        return None
+    return (
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    ).encode("utf-8")
 
 
 def _code_file_language_from_index(
-    output_dir: Path,
+    raw: bytes | None,
     rel: PurePosixPath,
 ) -> str | None:
     """从 files-index 读取代码语言，索引异常时交给诊断器按扩展名推断。"""
-    index_path = output_dir / "files-index.json"
-    if not index_path.is_file():
+    if raw is None:
         return None
     try:
-        data: object = json.loads(index_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data: object = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return None
     if not isinstance(data, list):
         return None
@@ -1700,6 +2060,31 @@ def _code_file_language_from_index(
         language = item.get("language")
         return language if isinstance(language, str) and language else None
     return None
+
+
+def _validated_download_doc_dirs(
+    manager: TaskManager,
+    prefix: str,
+    raw_doc_dirs: list[str],
+) -> list[str]:
+    """过滤历史/篡改结果中的越界 doc_dir，并保序去重。"""
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_doc_dirs:
+        doc_dir = _validate_doc_dir(raw)
+        if doc_dir is None or doc_dir in seen:
+            continue
+        try:
+            document_key = _storage_key(
+                prefix,
+                f"{doc_dir}/document.md" if doc_dir else "document.md",
+            )
+            _require_storage_child(manager, prefix, document_key)
+        except StorageKeyInvalidError:
+            continue
+        result.append(doc_dir)
+        seen.add(doc_dir)
+    return result
 
 
 @router.get("/tasks/{task_id}/download")
@@ -1719,32 +2104,57 @@ async def download_task_result(
         )
 
     export_formats = _parse_export_formats(formats)
-    output_dir = Path(task.output_dir)
+    prefix = _output_prefix(manager, task.output_dir)
+    if prefix is None:
+        raise ApiBusinessError(
+            APIErrorCode.TASK_RESULT_NOT_READY, 404, "任务尚未完成或已失败",
+        )
 
     # 收集子目录列表；跳过失败的子文档（markdown 未落盘，没什么可下载的）
-    doc_dirs = (
+    raw_doc_dirs = (
         [r.doc_dir for r in task.results if not r.error]
         if task.results
         else []
     )
+    doc_dirs = _validated_download_doc_dirs(
+        manager,
+        prefix,
+        raw_doc_dirs,
+    )
+    candidates = doc_dirs if task.results else [""]
 
     # 至少有一个 document.md 存在才能下载
-    has_any = any(
-        (output_dir / d / "document.md" if d else output_dir / "document.md").exists()
-        for d in (doc_dirs or [""])
-    )
+    has_any = False
+    for doc_dir in candidates:
+        try:
+            key = _storage_key(
+                prefix,
+                f"{doc_dir}/document.md" if doc_dir else "document.md",
+            )
+            _require_storage_child(manager, prefix, key)
+        except StorageKeyInvalidError:
+            continue
+        try:
+            if await manager.storage.exists(key):
+                has_any = True
+                break
+        except StorageKeyInvalidError:
+            continue
     if not has_any:
         raise ApiBusinessError(
             APIErrorCode.TASK_RESULT_NOT_READY, 404, "任务尚未完成或已失败",
         )
 
     # 导出含阻塞子进程/IO（pandoc/weasyprint），offload 到线程池避免阻塞事件循环。
-    zip_bytes = await asyncio.to_thread(
-        _build_result_zip_bytes,
-        output_dir,
-        doc_dirs,
-        export_formats=export_formats,
-    )
+    async with manager.storage.local_workspace(prefix) as workspace:
+        zip_bytes = await asyncio.to_thread(
+            _build_result_zip_bytes,
+            workspace,
+            doc_dirs,
+            export_formats=export_formats,
+        )
+        if export_formats:
+            await manager.storage.absorb(workspace, prefix)
     filename = f"docrestore_{task_id}.zip"
     return Response(
         content=zip_bytes,
@@ -1801,6 +2211,51 @@ def _scan_source_files(
     return images, files
 
 
+def _decode_quality_report(raw: bytes) -> dict[str, object]:
+    """解析单份质量报告；根节点必须是 JSON object。"""
+    parsed: object = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("质量报告根节点不是 JSON object")
+    return {str(key): value for key, value in parsed.items()}
+
+
+async def _read_quality_report(
+    manager: TaskManager,
+    key: str,
+) -> dict[str, object] | None:
+    """从 Storage 读取单份质量报告；损坏报告留痕后跳过。"""
+    try:
+        return _decode_quality_report(await manager.storage.get_bytes(key))
+    except ValueError as exc:
+        # 不静默跳过：扫到文件却解析失败时，返回的"无问题"实为数据缺失，
+        # 记 warning 避免把"报告损坏"伪装成"质量良好"误导用户。
+        logger.warning(
+            "质量报告解析失败，跳过（'无问题'可能实为数据缺失）: %s: %s",
+            key,
+            exc,
+        )
+        return None
+
+
+def _quality_report_key_is_safe(
+    manager: TaskManager,
+    prefix: str,
+    key: str,
+) -> bool:
+    """质量报告 key 必须词法且解析后均留在当前任务 prefix。"""
+    if not key.startswith(f"{prefix}/"):
+        logger.warning("质量报告列举跳过跨任务 key: %s", key)
+        return False
+    if PurePosixPath(key).name != ".quality_report.json":
+        return False
+    try:
+        _require_storage_child(manager, prefix, key)
+    except StorageKeyInvalidError:
+        logger.warning("质量报告列举跳过越界 key: %s", key)
+        return False
+    return True
+
+
 @router.get("/tasks/{task_id}/quality")
 async def get_task_quality_report(task_id: str) -> dict[str, object]:
     """返回任务级质量报告（.quality_report.json）。
@@ -1808,9 +2263,6 @@ async def get_task_quality_report(task_id: str) -> dict[str, object]:
     process_tree 多子目录时合并所有子目录的报告；单目录直接返回。
     没有报告（老任务或任务失败前）返回空 issues + 空 summary。
     """
-    import asyncio
-    import json as _json
-
     manager = _get_manager()
     task = manager.get_task(task_id)
     if task is None:
@@ -1818,43 +2270,33 @@ async def get_task_quality_report(task_id: str) -> dict[str, object]:
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
         )
 
-    def _load() -> dict[str, object]:
-        output_root = Path(task.output_dir)
-        if not output_root.is_dir():
-            return {"summary": {"total": 0}, "issues": []}
+    prefix = _output_prefix(manager, task.output_dir)
+    if prefix is None:
+        return {"summary": {"total": 0}, "issues": []}
 
-        # 收集所有子目录的 .quality_report.json
-        reports: list[dict[str, object]] = []
-        for p in output_root.rglob(".quality_report.json"):
-            try:
-                reports.append(_json.loads(
-                    p.read_text(encoding="utf-8"),
-                ))
-            except (OSError, _json.JSONDecodeError) as exc:
-                # 不静默跳过：扫到文件却解析失败时，返回的"无问题"实为数据缺失，
-                # 记 warning 避免把"报告损坏"伪装成"质量良好"误导用户。
-                logger.warning(
-                    "质量报告解析失败，跳过（'无问题'可能实为数据缺失）: %s: %s",
-                    p, exc,
-                )
+    reports: list[dict[str, object]] = []
+    for key in await manager.storage.list_keys(prefix):
+        if not _quality_report_key_is_safe(manager, prefix, key):
+            continue
+        report = await _read_quality_report(manager, key)
+        if report is not None:
+            reports.append(report)
 
-        if not reports:
-            return {"summary": {"total": 0}, "issues": []}
-        if len(reports) == 1:
-            return reports[0]
+    if not reports:
+        return {"summary": {"total": 0}, "issues": []}
+    if len(reports) == 1:
+        return reports[0]
 
-        # 多子目录：合并 issues 列表，聚合 summary 计数
-        merged_issues: list[dict[str, object]] = []
-        for r in reports:
-            issues = r.get("issues", [])
-            if isinstance(issues, list):
-                merged_issues.extend(issues)
-        return {
-            "summary": {"total": len(merged_issues)},
-            "issues": merged_issues,
-        }
-
-    return await asyncio.to_thread(_load)
+    # 多子目录：合并 issues 列表，聚合 summary 计数
+    merged_issues: list[dict[str, object]] = []
+    for report in reports:
+        issues = report.get("issues", [])
+        if isinstance(issues, list):
+            merged_issues.extend(issues)
+    return {
+        "summary": {"total": len(merged_issues)},
+        "issues": merged_issues,
+    }
 
 
 @router.get(
@@ -1888,34 +2330,18 @@ async def get_source_image(task_id: str, filename: str) -> FileResponse:
         )
 
     # 路径安全校验
-    if not filename or ".." in filename or filename.startswith("/"):
+    if _safe_relative_file_path(filename) is None:
         raise ApiBusinessError(
             APIErrorCode.INVALID_FILENAME, 400, "非法文件名",
         )
 
-    def _resolve() -> Path | None:
-        """同步解析并校验源文件路径。
-
-        关键（issue #22）：不对拼接路径做 resolve()。服务端源任务的
-        image_dir 是 stage 目录，其中的源文件是 `_stage_files` 用 `symlink_to`
-        指向外部真实文件的软链；resolve 跟随软链后落到 image_dir 之外 →
-        包含校验 False → 整个源文件预览 404。改为对【未跟随 symlink】
-        的词法拼接路径做越界校验（filename 上方已禁止 `..` 与前导 `/`），
-        再用 `is_file()` 跟随软链确认目标存在。stage 内软链均由本服务创建、
-        指向用户显式选定的输入文件，放行其目标是安全的。
-        """
-        img_dir = Path(task.image_dir).resolve()
-        candidate = img_dir / filename
-        # 词法包含校验：pathlib `is_relative_to` 不访问 FS、不跟随 symlink
-        if not candidate.is_relative_to(img_dir):
-            return None
-        if not candidate.is_file():  # 跟随 symlink 判断目标是否存在
-            return None
-        if candidate.suffix.lower() not in _SOURCE_FILE_EXTS:
-            return None
-        return candidate
-
-    target = await asyncio.to_thread(_resolve)
+    # 仅最终文件可为 symlink；普通嵌套目录允许，中间级 symlink 一律拒绝。
+    target = await asyncio.to_thread(
+        _resolve_lexical_file,
+        task.image_dir,
+        filename,
+        _SOURCE_FILE_EXTS,
+    )
 
     if target is None:
         raise ApiBusinessError(
@@ -1949,6 +2375,8 @@ def _has_processed_files(
     target_dir: Path,
     task: Task,
     page_names: list[str] | None = None,
+    *,
+    output_dir: Path | None = None,
 ) -> bool:
     """处理图目录是否有文件 → 决定 ``LayoutPayload.processed``（须显处理图对齐）。"""
     authoritative = any_processed_geometry_reference(target_dir)
@@ -1959,9 +2387,11 @@ def _has_processed_files(
             load_geometry_reference(target_dir, name).image_path is not None
             for name in page_names
         )
-    output_dir = Path(task.output_dir).resolve(strict=False)
+    output_root = (
+        output_dir if output_dir is not None else Path(task.output_dir)
+    ).resolve(strict=False)
     page_root = target_dir.resolve(strict=False)
-    if not page_root.is_relative_to(output_dir):
+    if not page_root.is_relative_to(output_root):
         return False
     for dirname, _tag, _suffix in _processed_source_variants(task):
         variant = Path(dirname)
@@ -2204,12 +2634,19 @@ async def get_task_layout(
         raise ApiBusinessError(
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
         )
+    prefix = await _require_output_sidecar(
+        manager,
+        task.output_dir,
+        doc_dir,
+        (".layout.json", ".ppt_layout.json"),
+        APIErrorCode.LAYOUT_NOT_FOUND,
+        "版面数据不存在",
+    )
 
-    def _load() -> LayoutPayload | None:
+    def _load(output_dir: Path) -> LayoutPayload | None:
         from docrestore.output.layout_sidecar import load_doc_layout
         from docrestore.output.ppt_layout import load_ppt_layout
 
-        output_dir = Path(task.output_dir).resolve(strict=False)
         # doc_dir 边界守卫（拒 .. / 绝对路径 / 越界，layout/code-layout 同口径）。
         target_dir = _resolve_doc_dir_target(output_dir, doc_dir)
         if target_dir is None:
@@ -2243,6 +2680,7 @@ async def get_task_layout(
                 target_dir,
                 task,
                 [page.filename for page in valid_doc_pages],
+                output_dir=output_dir,
             )
             return LayoutPayload(
                 processed=processed,
@@ -2294,6 +2732,7 @@ async def get_task_layout(
                 target_dir,
                 task,
                 [page.filename for page in valid_ppt_pages],
+                output_dir=output_dir,
             )
             return LayoutPayload(
                 processed=processed,
@@ -2318,7 +2757,8 @@ async def get_task_layout(
             )
         return None
 
-    payload = await asyncio.to_thread(_load)
+    async with manager.storage.local_workspace(prefix) as workspace:
+        payload = await asyncio.to_thread(_load, workspace)
     if payload is None:
         raise ApiBusinessError(
             APIErrorCode.LAYOUT_NOT_FOUND, 404, "版面数据不存在",
@@ -2348,11 +2788,18 @@ async def get_task_code_layout(
         raise ApiBusinessError(
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
         )
+    prefix = await _require_output_sidecar(
+        manager,
+        task.output_dir,
+        doc_dir,
+        (".code_layout.json",),
+        APIErrorCode.CODE_LAYOUT_NOT_FOUND,
+        "代码版面数据不存在",
+    )
 
-    def _load() -> CodeLayoutPayload | None:
+    def _load(output_dir: Path) -> CodeLayoutPayload | None:
         from docrestore.output.code_layout_sidecar import load_code_layout
 
-        output_dir = Path(task.output_dir).resolve(strict=False)
         # doc_dir 边界守卫（拒 .. / 绝对路径 / 越界，layout/code-layout 同口径）。
         target_dir = _resolve_doc_dir_target(output_dir, doc_dir)
         if target_dir is None:
@@ -2375,6 +2822,7 @@ async def get_task_code_layout(
             target_dir,
             task,
             geometry_pages or None,
+            output_dir=output_dir,
         )
         return CodeLayoutPayload(
             processed=processed,
@@ -2397,7 +2845,8 @@ async def get_task_code_layout(
             ],
         )
 
-    payload = await asyncio.to_thread(_load)
+    async with manager.storage.local_workspace(prefix) as workspace:
+        payload = await asyncio.to_thread(_load, workspace)
     if payload is None:
         raise ApiBusinessError(
             APIErrorCode.CODE_LAYOUT_NOT_FOUND, 404, "代码版面数据不存在",
@@ -2405,6 +2854,10 @@ async def get_task_code_layout(
     return payload
 
 
+@router.head(
+    "/tasks/{task_id}/processed-image",
+    include_in_schema=False,
+)
 @router.get("/tasks/{task_id}/processed-image")
 async def get_processed_image(
     task_id: str,
@@ -2436,16 +2889,47 @@ async def get_processed_image(
         )
 
     variants = _processed_source_variants(task)
-    target = await asyncio.to_thread(
-        _find_processed_image, task.output_dir, doc_dir, name, variants,
+    prefix = await _require_nonempty_output_prefix(
+        manager,
+        task.output_dir,
+        APIErrorCode.IMAGE_NOT_FOUND,
+        "处理图不存在",
     )
-
-    if target is None:
+    async with manager.storage.local_workspace(prefix) as workspace:
+        target = await asyncio.to_thread(
+            _find_processed_image,
+            str(workspace),
+            doc_dir,
+            name,
+            variants,
+        )
+        if target is None:
+            raise ApiBusinessError(
+                APIErrorCode.IMAGE_NOT_FOUND, 404, "处理图不存在",
+            )
+        try:
+            target_relative = target.relative_to(workspace)
+            target_key = _storage_key(
+                prefix,
+                PurePosixPath(*target_relative.parts).as_posix(),
+            )
+        except (StorageKeyInvalidError, ValueError) as exc:
+            raise ApiBusinessError(
+                APIErrorCode.IMAGE_NOT_FOUND, 404, "处理图不存在",
+            ) from exc
+    try:
+        _require_storage_child(manager, prefix, target_key)
+        if not await manager.storage.exists(target_key):
+            raise ApiBusinessError(
+                APIErrorCode.IMAGE_NOT_FOUND, 404, "处理图不存在",
+            )
+        response_path = manager.storage.path_for_key(target_key)
+    except (StorageKeyInvalidError, StorageKeyNotFoundError) as exc:
         raise ApiBusinessError(
             APIErrorCode.IMAGE_NOT_FOUND, 404, "处理图不存在",
-        )
+        ) from exc
 
-    return FileResponse(path=target)
+    return FileResponse(path=response_path)
 
 
 # ── 任务管理操作 ──────────────────────────────────────

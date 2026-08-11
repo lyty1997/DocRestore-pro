@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """OCR 引擎生命周期管理器
 
 按需切换引擎（PaddleOCR ↔ DeepSeek-OCR-2），自动管理 ppocr-server 进程。
@@ -21,21 +28,23 @@
 from __future__ import annotations
 
 import asyncio
-import atexit
-import contextlib
 import logging
 import os
 import re
-import signal
-import sys
-import time
 from collections.abc import Callable
-from types import FrameType
 
 from docrestore.ocr.base import OCREngine, _drain_stream_to_logger
 from docrestore.ocr.gpu_detect import list_gpus, pick_best_gpu
 from docrestore.ocr.router import _parse_model, create_engine
 from docrestore.pipeline.config import OCRConfig
+from docrestore.supervisor.base import (
+    ProcessSupervisor,
+    StaleProcess,
+    StaleScanRule,
+    StdioSpec,
+    SupervisedProcess,
+)
+from docrestore.supervisor.posix import default_supervisor
 
 logger = logging.getLogger(__name__)
 
@@ -44,215 +53,46 @@ ProgressFn = Callable[[str], None]
 
 
 # ─────────────────────────────────────────────────────────────
-# 进程级兜底清理（atexit / signal / PDEATHSIG / 启动扫描）
+# 残留 ppocr-server 清理（四层兜底的 D 层：启动扫描）
 # ─────────────────────────────────────────────────────────────
-# ppocr-server 是独立 session leader（start_new_session=True），
-# vLLM EngineCore 是它的子进程，属于同一进程组。只要 killpg 到整个
-# 进程组，vLLM 就会被带走。
-#
-# 清理路径分四层，依次覆盖不同退出场景：
-#   A. atexit —— uvicorn force-quit / sys.exit 等 Python 主线程结束
-#   B. PDEATHSIG(SIGKILL) —— docrestore 被 kill -9（内核自动杀 ppocr-server）
-#   C. SIGHUP handler —— 终端关闭 / SSH 断开
-#   D. startup scan —— 上次遗留（kill -9 之后 vLLM 孤儿）清理
-# 最残存的盲区仅有：docrestore 被 SIGKILL 导致 PDEATHSIG 生效但 vLLM
-# 作为 ppocr-server 子进程未继承 PDEATHSIG —— 靠 D 下次启动时兜底。
+# 进程组隔离、PDEATHSIG、atexit / SIGHUP 兜底已整体收进
+# ``docrestore.supervisor``（#11），本模块只保留"哪些 cmdline 算 ppocr 残留"
+# 这条领域知识 —— 它依赖 paddleocr / vLLM 的进程形态，不属于平台抽象。
 
-_atexit_callbacks: dict[int, Callable[[], None]] = {}
-_tracked_pgids: set[int] = set()
-_signal_handlers_installed = False
-_original_sighup_handler: (
-    Callable[[int, FrameType | None], None] | int | None
-) = None
+# ppocr-server 本体：cmdline 同时含 paddleocr 与 genai_server。
+# 孤儿 EngineCore：vLLM fork 后重写 cmdline，父进程 ppocr-server 被 PDEATHSIG
+# 杀掉后它被 init 接管，独占 GPU 显存却不含 paddleocr 关键字，需单独识别；
+# 必须 require_orphan，否则会误杀别家活着的 vLLM。
+PPOCR_STALE_RULES: tuple[StaleScanRule, ...] = (
+    StaleScanRule(all_of=("paddleocr", "genai_server")),
+    StaleScanRule(all_of=("VLLM::EngineCore",), require_orphan=True),
+)
 
 
-def _kill_pgid_sync(pgid: int, grace_seconds: float = 3.0) -> None:
-    """同步清理进程组：SIGTERM → 最长 grace_seconds → SIGKILL。
+def cleanup_stale_ppocr_servers(
+    supervisor: ProcessSupervisor | None = None,
+) -> list[int]:
+    """启动时扫描并清理残留的 paddleocr genai_server 进程组。
 
-    用于 atexit / signal handler 等同步上下文（不能 await）。
-    所有 OSError 静默吞掉，因为进程退出路径上 logging 可能已失效。
+    命中的进程按进程组去重后逐组清理（同一组内可能同时命中 server 本体与它的
+    孙进程），返回被清理的 pgid 列表。
     """
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (ProcessLookupError, OSError):
-        return
+    sup = default_supervisor() if supervisor is None else supervisor
 
-    deadline = time.monotonic() + grace_seconds
-    while time.monotonic() < deadline:
-        try:
-            os.killpg(pgid, 0)  # 探测进程组是否还存活
-        except (ProcessLookupError, OSError):
-            return
-        time.sleep(0.1)
-
-    with contextlib.suppress(ProcessLookupError, OSError):
-        os.killpg(pgid, signal.SIGKILL)
-
-
-def _prctl_set_pdeathsig() -> None:
-    """preexec_fn：设置 PR_SET_PDEATHSIG=SIGKILL。
-
-    fork 之后 exec 之前运行于子进程。Linux only；其他平台或 libc 加载
-    失败都静默跳过，绝不阻止子进程启动（失败也不影响主流程，仅失去
-    kill -9 兜底能力）。
-    """
-    if sys.platform != "linux":
-        return
-    try:
-        import ctypes
-        pr_set_pdeathsig = 1
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.prctl(pr_set_pdeathsig, signal.SIGKILL, 0, 0, 0)
-    except Exception:  # noqa: BLE001, S110 — fork 后 logging 可能死锁，只能静默
-        pass
-
-
-def _sighup_handler(
-    signum: int, frame: FrameType | None,
-) -> None:
-    """SIGHUP handler：同步清理 pgid 后转发 SIGTERM 让 uvicorn 正常关闭。"""
-    del signum, frame
-    for pgid in list(_tracked_pgids):
-        with contextlib.suppress(ProcessLookupError, OSError):
-            os.killpg(pgid, signal.SIGTERM)
-    with contextlib.suppress(ProcessLookupError, OSError):
-        os.kill(os.getpid(), signal.SIGTERM)
-
-
-def _install_signal_handlers() -> None:
-    """安装进程级 SIGHUP handler（幂等）。
-
-    SIGINT/SIGTERM 由 uvicorn 自己处理（走 lifespan shutdown + atexit 兜底），
-    我们只接管 uvicorn 不管的 SIGHUP（终端关闭 / SSH 断开）。
-    """
-    global _signal_handlers_installed, _original_sighup_handler
-    if _signal_handlers_installed:
-        return
-    _signal_handlers_installed = True
-
-    try:
-        _original_sighup_handler = signal.signal(
-            signal.SIGHUP, _sighup_handler,
-        )
-    except (OSError, ValueError):
-        # Windows 或非主线程：signal.signal 不可用
-        logger.debug("SIGHUP handler 安装失败", exc_info=True)
-
-
-def _track_pgid(pgid: int) -> None:
-    """注册 pgid 到 atexit + signal 双重清理（幂等）。"""
-    if pgid in _atexit_callbacks:
-        return
-    _tracked_pgids.add(pgid)
-
-    def _cleanup() -> None:
-        _kill_pgid_sync(pgid)
-
-    atexit.register(_cleanup)
-    _atexit_callbacks[pgid] = _cleanup
-    _install_signal_handlers()
-
-
-def _untrack_pgid(pgid: int) -> None:
-    """从进程级清理机制中移除 pgid（正常 shutdown 时调用）。"""
-    _tracked_pgids.discard(pgid)
-    cb = _atexit_callbacks.pop(pgid, None)
-    if cb is not None:
-        atexit.unregister(cb)
-
-
-def cleanup_stale_ppocr_servers() -> list[int]:
-    """启动时扫描并清理残留的 paddleocr genai_server 进程。
-
-    Linux only。遍历 /proc 找两类残留：
-    1. cmdline 含 `paddleocr` + `genai_server` 的 ppocr-server 本体
-    2. cmdline 为 `VLLM::EngineCore` 且 ppid==1 的孤儿（vLLM fork 后重写
-       cmdline，父进程 ppocr-server 被 PDEATHSIG 杀掉后它会被 init 接管，
-       独占 GPU 显存却不含 paddleocr 关键字 —— 需要单独识别）
-
-    两类命中统一按 pgid 去重后批量 killpg。返回被清理的 pgid 列表。
-    """
-    if sys.platform != "linux":
-        return []
-
-    try:
-        proc_entries = os.listdir("/proc")
-    except OSError:
-        return []
-
-    stale_pgids: set[int] = set()
-    for entry in proc_entries:
-        if not entry.isdigit():
-            continue
-        pgid = _extract_paddleocr_pgid(entry)
-        if pgid is not None:
-            stale_pgids.add(pgid)
+    stale_by_group: dict[int, StaleProcess] = {}
+    for stale in sup.scan_stale(PPOCR_STALE_RULES):
+        stale_by_group.setdefault(stale.group_token, stale)
 
     cleaned: list[int] = []
-    for pgid in stale_pgids:
+    for pgid, stale in stale_by_group.items():
         logger.warning(
             "发现残留的 paddleocr genai_server 进程组 pgid=%d，清理中...",
             pgid,
         )
-        _kill_pgid_sync(pgid)
+        sup.terminate_stale(stale)
         cleaned.append(pgid)
 
     return cleaned
-
-
-def _read_proc_stat_fields(pid_str: str) -> list[str] | None:
-    """读 /proc/{pid}/stat，按最后一个 ')' 切分后返回剩余字段。
-
-    格式：pid (comm) state ppid pgid sid ...  —— comm 可能含空格/括号。
-    返回字段：[state, ppid, pgid, sid, ...]，失败返回 None。
-    """
-    try:
-        with open(f"/proc/{pid_str}/stat", encoding="utf-8") as f:
-            stat = f.read()
-    except OSError:
-        return None
-    try:
-        rparen = stat.rindex(")")
-    except ValueError:
-        return None
-    return stat[rparen + 2:].split()
-
-
-def _extract_paddleocr_pgid(pid_str: str) -> int | None:
-    """识别残留进程并返回 pgid。
-
-    命中条件（满足任一即可）：
-    - cmdline 含 `paddleocr` + `genai_server`（ppocr-server 本体）
-    - cmdline 为 `VLLM::EngineCore` 且 ppid==1（孤儿 EngineCore）
-    """
-    try:
-        with open(f"/proc/{pid_str}/cmdline", "rb") as f:
-            cmdline = f.read().replace(b"\x00", b" ").decode(
-                "utf-8", errors="replace",
-            ).strip()
-    except OSError:
-        return None
-
-    is_ppocr = "paddleocr" in cmdline and "genai_server" in cmdline
-    is_vllm_engine = "VLLM::EngineCore" in cmdline
-
-    if not (is_ppocr or is_vllm_engine):
-        return None
-
-    fields = _read_proc_stat_fields(pid_str)
-    if fields is None or len(fields) < 3:
-        return None
-    try:
-        ppid = int(fields[1])
-        pgid = int(fields[2])
-    except ValueError:
-        return None
-
-    # 孤儿 EngineCore 必须 ppid==1 才算残留，否则可能是别家活着的 vLLM
-    if is_vllm_engine and not is_ppocr and ppid != 1:
-        return None
-
-    return pgid
 
 
 def _lookup_gpu_name(index: str) -> str:
@@ -273,9 +113,14 @@ class EngineManager:
         self,
         default_config: OCRConfig,
         gpu_lock: asyncio.Lock,
+        supervisor: ProcessSupervisor | None = None,
     ) -> None:
         self._default_config = default_config
         self._gpu_lock = gpu_lock
+        # 进程管理经 supervisor（#11）：默认取进程级单例，测试可注入隔离实例。
+        self._supervisor = (
+            default_supervisor() if supervisor is None else supervisor
+        )
         self._engine: OCREngine | None = None
         self._current_model: str = ""
         self._current_gpu: str = ""
@@ -290,7 +135,7 @@ class EngineManager:
         # #96：请求 VL 但退回本地推理时的降级原因码（空=未降级）。透到
         # /ocr/status + 任务 warnings，让"我请求 VL 却悄悄跑本地"对用户可见。
         self._degraded_reason: str = ""
-        self._ppocr_server_proc: asyncio.subprocess.Process | None = None
+        self._ppocr_server_proc: SupervisedProcess | None = None
         # 已就绪托管 server 的配置快照。保存实际 GPU/URL，供后续按进程启动
         # 身份判定复用，并把原 server URL 传给重建后的 PaddleOCR-VL worker。
         self._ppocr_server_config: OCRConfig | None = None
@@ -432,7 +277,9 @@ class EngineManager:
 
                     # 创建并初始化引擎（Protocol 统一支持 on_progress）
                     _progress("正在初始化 OCR 引擎...")
-                    engine = create_engine(target_model, config)
+                    engine = create_engine(
+                        target_model, config, self._supervisor,
+                    )
                     self._engine = engine
                     await engine.initialize(on_progress=on_progress)
                     self._current_model = target_model
@@ -683,16 +530,17 @@ class EngineManager:
         if backend_config_path:
             argv.extend(["--backend_config", backend_config_path])
 
-        self._ppocr_server_proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        self._ppocr_server_proc = await self._supervisor.spawn(
+            argv,
             env=env,
-            start_new_session=True,  # 独立进程组，方便 killpg 清理子进程
-            preexec_fn=_prctl_set_pdeathsig,  # 父进程死则子进程被内核 SIGKILL
+            stdio=StdioSpec(stdout=True, stderr=True),
+            # 独占进程组：vLLM EngineCore 是它 fork 的子进程，整组一起终止
+            isolate_group=True,
+            # 后端被 kill -9 时由内核代杀，避免 server 独占 GPU 显存成孤儿
+            die_with_parent=True,
         )
-        # start_new_session=True 保证 pid == pgid，登记到进程级兜底清理。
-        _track_pgid(self._ppocr_server_proc.pid)
+        # 登记进程级兜底（atexit / SIGHUP），关停路径由 terminate_tree 自动摘除。
+        self._supervisor.track_for_emergency_cleanup(self._ppocr_server_proc)
 
         # stdout drain 必须在 _wait_server_ready 之前挂起（#38）：启动期 vLLM /
         # 模型加载向 stdout 狂打日志，无人消费则 64KB pipe buffer 写满 → server
@@ -762,17 +610,17 @@ class EngineManager:
     async def _stop_ppocr_server(self) -> None:
         """关闭 ppocr-server 整个进程组（含 vLLM EngineCore 子进程）。
 
-        vLLM 会 fork 出 EngineCore_DP0 等子进程占用 GPU 显存，
-        仅 kill 主进程会留下孤儿进程导致后续 CUDA OOM。
-        通过 start_new_session=True + os.killpg() 清理整个进程树。
+        vLLM 会 fork 出 EngineCore_DP0 等子进程占用 GPU 显存，仅 kill 主进程会
+        留下孤儿导致后续 CUDA OOM；spawn 时的 ``isolate_group=True`` 让
+        ``terminate_tree`` 能整树带走（SIGTERM → grace → SIGKILL，取消路径也
+        强杀兜底后再重抛，并在杀完后才摘兜底名单——#26 不变式由 supervisor 保证）。
         """
         if self._ppocr_server_proc is None:
             self._ppocr_server_config = None
             return
 
         proc = self._ppocr_server_proc
-        pid = proc.pid
-        logger.info("关闭 ppocr-server 进程组 (pid=%s)...", pid)
+        logger.info("关闭 ppocr-server 进程组 (pid=%s)...", proc.pid)
 
         try:
             # 进程杀掉 → stdout/stderr EOF → drain 自然退出。这里先 cancel
@@ -783,43 +631,15 @@ class EngineManager:
                 await asyncio.gather(
                     *self._ppocr_drain_tasks, return_exceptions=True,
                 )
-            try:
-                # 向整个进程组发送 SIGTERM
-                os.killpg(pid, signal.SIGTERM)
-                await asyncio.wait_for(
-                    proc.wait(),
-                    timeout=(
-                        self._default_config.paddle_server_shutdown_timeout
-                    ),
-                )
-            except TimeoutError:
-                # vLLM 加载阶段可能不响应 SIGTERM，升级到 SIGKILL
-                logger.info(
-                    "ppocr-server 进程组未响应 SIGTERM，发送 SIGKILL",
-                )
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(pid, signal.SIGKILL)
-                await proc.wait()
-            except asyncio.CancelledError:
-                # 取消路径（应用关停 / uvicorn 二次 cancel 该协程）也必须 SIGKILL
-                # 兜底再重抛：否则 vLLM 加载期不理 SIGTERM 的进程组会成孤儿独占 GPU
-                # 显存，且下方 _untrack_pgid 会把它移出 atexit/SIGHUP 名单无人再杀。
-                logger.warning(
-                    "关闭 ppocr-server 被取消，强制 SIGKILL 兜底 (pid=%s)", pid,
-                )
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    os.killpg(pid, signal.SIGKILL)
-                raise
-            except ProcessLookupError:
-                logger.debug("ppocr-server 进程组已退出")
-            except OSError:
-                logger.debug("关闭 ppocr-server 进程组异常", exc_info=True)
+            await self._supervisor.terminate_tree(
+                proc,
+                grace_seconds=(
+                    self._default_config.paddle_server_shutdown_timeout
+                ),
+            )
         finally:
-            # killpg 升级已完成后才摘兜底名单（原实现在杀之前就 _untrack_pgid，取消
-            # 路径跳过 SIGKILL 会留下既无人杀、也不在 atexit/SIGHUP 名单的孤儿）。放到
-            # finally：无论正常 / 取消 / 异常，进程组要么已被 SIGKILL，要么在名单内等
-            # 兜底清理，二者必居其一（#26）。drain tasks / proc 句柄一并清空。
-            _untrack_pgid(pid)
+            # drain tasks / proc 句柄无论正常 / 取消 / 异常都要清空，否则下次
+            # 启动会拿到已死进程的句柄。
             self._ppocr_drain_tasks = []
             self._ppocr_server_proc = None
             self._ppocr_server_config = None
@@ -857,7 +677,7 @@ class EngineManager:
 
     @staticmethod
     async def _read_stderr_lines(
-        proc: asyncio.subprocess.Process,
+        proc: SupervisedProcess,
     ) -> list[str]:
         """非阻塞读取 stderr 中当前可用的所有行。"""
         lines: list[str] = []
@@ -877,7 +697,7 @@ class EngineManager:
 
     @staticmethod
     async def _collect_stderr_progress(
-        proc: asyncio.subprocess.Process,
+        proc: SupervisedProcess,
         stderr_buf: list[str],
         on_progress: ProgressFn | None,
     ) -> None:
@@ -893,7 +713,7 @@ class EngineManager:
 
     @staticmethod
     def _check_process_alive(
-        proc: asyncio.subprocess.Process,
+        proc: SupervisedProcess,
         stderr_buf: list[str],
     ) -> None:
         """检查子进程是否仍在运行，已退出则抛出 RuntimeError。"""
@@ -909,7 +729,7 @@ class EngineManager:
     async def _wait_server_ready(
         port: int,
         startup_timeout: int,
-        proc: asyncio.subprocess.Process,
+        proc: SupervisedProcess,
         on_progress: ProgressFn | None = None,
         *,
         connect_timeout: float = 2.0,

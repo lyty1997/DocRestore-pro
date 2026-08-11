@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+-->
+
 # Python 编码与资源安全
 
 ## Python

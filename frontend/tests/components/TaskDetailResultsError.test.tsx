@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+ */
+
 /**
  * TaskDetail 结果拉取失败透出测试（#30 U14）。
  *

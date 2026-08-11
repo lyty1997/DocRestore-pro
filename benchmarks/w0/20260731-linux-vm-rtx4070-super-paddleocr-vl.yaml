@@ -1,0 +1,478 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+
+# 本文件只保存脱敏后的可复现元数据与数值，不包含 OCR 正文、原图、裁图、
+# 用户名、hostname、绝对路径、GPU UUID 或完整环境变量。
+schema_version: 1
+
+record:
+  benchmark_id: w0-linux-vm-rtx4070-super-paddleocr-vl-20260731
+  classification: internal_benchmark_metadata
+  status: preliminary
+  environment_role: exploratory_linux_vm_gpu_passthrough_baseline
+  raw_artifacts_policy: local_only
+  release_gate_eligible: false
+
+source:
+  repository: DocRestore-pro
+  branch: dev
+  commit: 9b4ba2b26bb5fc3d0f2e8896cc4a618be544e35a
+  worktree_at_benchmark_start: clean
+  benchmark_script:
+    path: scripts/bench_ocr.py
+    sha256: 98c0c10e0fa763645f194142a2ccce461ba3fbc53b233c5113eb0b47f52ef456
+  backend_config:
+    path: backend/docrestore/resources/ppocr_vl_backend_lowmem.yaml
+    sha256: ee87914e16c81c86fcade6734cdd605bfd9ca17bf744d8c248791a3bef71e571
+  installed_pipeline_config:
+    distribution: paddlex
+    distribution_version: 3.7.2
+    resource: configs/pipelines/PaddleOCR-VL-1.6.yaml
+    sha256: af89f00e3a470066d88f429ac9d3f905cdbcddf954ee41e516bfd9767696dbd6
+  import_resolution:
+    editable_install_matches_current_checkout: false
+    benchmark_prepends_current_repository_backend: true
+
+capture:
+  benchmark_started_at_local: "2026-07-31T11:24:15.811+08:00"
+  benchmark_ended_at_local: "2026-07-31T11:27:52.981+08:00"
+  environment_inventory_captured_at: "2026-07-31T11:40:24+08:00"
+  environment_inventory_timing: post_run
+  timezone: Asia/Shanghai
+  latency_timer: time.time
+  per_page_sample_precision_seconds: 0.0001
+  percentile_method: Python statistics.quantiles
+  percentile_quantile_count: 100
+  percentile_mode: inclusive
+
+environment:
+  kind: linux_vm
+  virtualization: qemu
+  gpu_access: pci_passthrough
+  os:
+    name: Ubuntu
+    version: "24.04.3 LTS"
+    architecture: x86_64
+    kernel: 6.14.0-36-generic
+  cpu:
+    model: AMD EPYC 7K62 48-Core Processor
+    vcpus: 48
+    sockets: 1
+    cores_per_socket: 48
+    threads_per_core: 1
+    numa_nodes: 1
+  memory:
+    total_bytes: 270205042688
+    swap_total_bytes: 8589930496
+  storage_snapshot_after_run:
+    filesystem_device: /dev/vda2
+    filesystem_type: ext4
+    total_bytes: 843253854208
+    used_bytes: 435749871616
+    available_bytes: 367817728000
+    used_percent: 55
+  data_paths:
+    inputs_filesystem: ext4
+    outputs_filesystem: ext4
+    model_cache_filesystem: ext4
+    uses_mnt_c: false
+  gpu:
+    index: 0
+    model: NVIDIA GeForce RTX 4070 SUPER
+    memory_total_mib: 12282
+    driver_version: 580.95.05
+    nvidia_smi_cuda_compatibility: "13.0"
+    compute_capability: "8.9"
+
+runtime_inventory:
+  capture_timing: post_run
+  runner:
+    python: 3.12.13
+    docrestore: 1.0.0
+    pyyaml: 6.0.3
+    pydantic: 2.13.4
+  paddle_server:
+    python: 3.12.13
+    paddleocr: 3.7.0
+    paddlex: 3.7.2
+    vllm: 0.10.2
+    torch_runtime: 2.8.0+cu128
+    torch_cuda_build: "12.8"
+    transformers: 4.57.6
+    xformers: 0.0.32.post1
+    flash_attn: not_installed
+    cuda_visible_at_post_run_probe: true
+    cuda_device_count: 1
+  paddle_client:
+    python: 3.12.13
+    paddleocr: 3.7.0
+    paddlex: 3.7.2
+    paddlepaddle_gpu: 3.3.0
+    paddle_cuda_build: "12.6"
+    cudnn_build: 9.5.1
+    opencv_contrib_python: 4.10.0.84
+    pillow: 12.1.0
+    numpy: 2.3.5
+    cuda_visible_at_post_run_probe: true
+    cuda_device_count: 1
+
+models:
+  manifest_canonicalization: >-
+    Exclude .cache and .gitattributes; sort POSIX relative paths by byte order;
+    for each file emit "<sha256>  ./<relative-path>\n"; SHA-256 the concatenation.
+  vl_server_model:
+    requested_name: PaddleOCR-VL-1.6-0.9B
+    cache_component: PaddleOCR-VL-1.6
+    payload_file_count: 18
+    payload_total_bytes: 1930438032
+    payload_tree_sha256: 183bb116540fa993326993ca4516ef74be252191ae4049efaa6a5b34cc23f6fd
+    model_safetensors_sha256: 85a479d506a11e724e7285d395c551be69f41dbc16b6342d3cacfb189aed71db
+  layout_model:
+    requested_name: PP-DocLayoutV3
+    cache_component: PP-DocLayoutV3
+    payload_file_count: 4
+    payload_total_bytes: 132016958
+    payload_tree_sha256: 78835b57a3d80f700ad5e87e77bf42a25a1393759f39bd0c20d4f2a3b3cfa41b
+    inference_pdiparams_sha256: 70bd316b0582769ec968829fd1feb1a6a58b7c941b938327e551b6b12b45c137
+
+workload:
+  dataset_id: internal-w0-20-v1
+  data_classification: internal_test_assets
+  redistributable: false
+  images_root: test_images
+  subdirs:
+    - screen_photos
+    - pdf_pages
+  limit: 20
+  file_count: 20
+  total_bytes: 13479711
+  ordered_manifest_sha256: d1d1c7e655c6728f56803cb48b65e92eb88f0817395b4646ed48c0fce2b10a57
+  ordered_manifest_canonicalization: >-
+    Benchmark collection order; one line per input as
+    "<repo-relative-path> <file-sha256>\n".
+  files:
+    - path: test_images/screen_photos/1.jpg
+      size_bytes: 727162
+      sha256: b551f9c53101f0616901bde5b8172d7407cfa7d0214d772a418753801f794cea
+    - path: test_images/screen_photos/10.jpg
+      size_bytes: 736601
+      sha256: cb0b1b66cb5c2e10f05fbc12a7bb4f0bd1495a16837535c6742369a4edd5821b
+    - path: test_images/screen_photos/11.jpg
+      size_bytes: 677300
+      sha256: 8ec19ad9566c9206ea46d224ec109c49d981d33d0dd5bca57a738ff97485e6f6
+    - path: test_images/screen_photos/2.jpg
+      size_bytes: 732321
+      sha256: 2fd4b530a2afaff4783de1a3ccf06212eede4ede55bcf452bed369c1ddf806f2
+    - path: test_images/screen_photos/3.jpg
+      size_bytes: 696553
+      sha256: b1f1109b4d06599100d143176e6820901721eff0d45fe6d626fb8fbd1719a0ff
+    - path: test_images/screen_photos/4.jpg
+      size_bytes: 696112
+      sha256: 1085bf77af710c22ef16f7bd3e586a0ff2dbdd7d0e18693aa155c092019a38f1
+    - path: test_images/screen_photos/5.jpg
+      size_bytes: 782249
+      sha256: 27f378015ecde544756a36a10070c5df1aeb5d3859c1219e5990957883cab224
+    - path: test_images/screen_photos/6.jpg
+      size_bytes: 737388
+      sha256: dff3e1672618556d85a814f44e3b6611822ea0b1c429c3a068f7a5fc76c0551d
+    - path: test_images/screen_photos/7.jpg
+      size_bytes: 740614
+      sha256: 924c2061dfd74ec0a21ebeb5e5c9a026d7260d88df18c730ff871df21472b927
+    - path: test_images/screen_photos/8.jpg
+      size_bytes: 847114
+      sha256: 602cc0e629aa08201868799b5c922c2c5fbd044f33252c68ff7e26ad8e0f4092
+    - path: test_images/screen_photos/9.jpg
+      size_bytes: 841881
+      sha256: 55cf2b94e64ca5a76e69ed709d32ceb65b919f3dd7c4ae1ba7d623255d27c605
+    - path: test_images/pdf_pages/page_01.jpg
+      size_bytes: 651109
+      sha256: e39be1cc247e122e0f5b1ebfa1df1d51a50b3095d8813f2090fbbd83082cb1ba
+    - path: test_images/pdf_pages/page_02.jpg
+      size_bytes: 608654
+      sha256: 1e38f574edb8790c202f3d6a4c0606b2f8b156fb914285689be35540e2615707
+    - path: test_images/pdf_pages/page_03.jpg
+      size_bytes: 706788
+      sha256: 5cc4a3fe2e910b4a871e677309e1794e400e6f8e3eb23ef876be4af24e9d9062
+    - path: test_images/pdf_pages/page_04.jpg
+      size_bytes: 629291
+      sha256: d7a446f239e31ec94c37c5c0c3929f2498b6ff00dcabd81525f3236f830d032b
+    - path: test_images/pdf_pages/page_05.jpg
+      size_bytes: 552347
+      sha256: 54e6bff88ebbc103ede53c0dfa659258b8f420202b838d36807a50d934d8de62
+    - path: test_images/pdf_pages/page_06.jpg
+      size_bytes: 486732
+      sha256: 5539c1c18d65bf58aa1926c5bec1c33a01799eb5dc2315d639994fa8c86e3c3c
+    - path: test_images/pdf_pages/page_07.jpg
+      size_bytes: 490867
+      sha256: 8900c9f71d8f8d88f070a12e62c6bf795c5e47b13f5162ff70fed8f74712c012
+    - path: test_images/pdf_pages/page_08.jpg
+      size_bytes: 688250
+      sha256: a10ed049646eaa62d3476d3f8f1abe00d44d708d6574b28605711ed90ba67ea4
+    - path: test_images/pdf_pages/page_09.jpg
+      size_bytes: 450378
+      sha256: bbba67e464000a2f79c44321f72f7e518f1cb4b3f25f939630f4cc6b50e28136
+
+effective_config:
+  engine: paddle-ocr
+  benchmark_preset: baseline
+  model_provider_id: paddle-ocr/ppocr-v4
+  profile:
+    requested: auto
+    resolver_invoked: false
+    resolved: null
+    descriptive_label: manual_lowmem_backend_override
+    expected_product_profile_for_this_hardware: gpu_balanced
+  pipeline: vl
+  pipeline_version: v1.6
+  server_model_name: PaddleOCR-VL-1.6-0.9B
+  gpu_id: "0"
+  warmup_pages: 1
+  runs: 2
+  pages_per_run: 20
+  benchmark_batch_size: 1
+  expected_product_profile_batch_size: 2
+  paddle_ocr_batch_implementation: sequential
+  paddle_use_doc_unwarping: false
+  use_doc_orientation_classify: false
+  enable_column_filter: false
+  paddle_restart_interval: 20
+  paddle_ocr_timeout_seconds: 300
+  paddle_min_image_size: 64
+  server_port: 8119
+  server_api_version: v1
+  server_startup_timeout_seconds: 300
+  server_shutdown_timeout_seconds: 10.0
+  gpu_sample_interval_ms: 500
+  random_seed: null
+  determinism_enforced: false
+  backend_override: true
+  vllm_backend:
+    enforce_eager: true
+    gpu_memory_utilization: 0.55
+    max_model_len: 8192
+    swap_space_gib: 0
+    disable_mm_preprocessor_cache: true
+    disable_log_stats: true
+
+invocation:
+  executable: conda
+  arguments:
+    - run
+    - -n
+    - docrestore
+    - python
+    - scripts/bench_ocr.py
+    - --engine
+    - paddle-ocr
+    - --preset
+    - baseline
+    - --images-root
+    - test_images
+    - --subdirs
+    - screen_photos,pdf_pages
+    - --output
+    - output/bench/w0_linux_vm_paddle_gpu_balanced_p95_20260731_1124
+    - --gpu-id
+    - "0"
+    - --warmup
+    - "1"
+    - --runs
+    - "2"
+    - --batch-size
+    - "1"
+    - --limit
+    - "20"
+    - --gpu-sample-interval-ms
+    - "500"
+    - --backend-config
+    - backend/docrestore/resources/ppocr_vl_backend_lowmem.yaml
+
+results:
+  initialization_seconds: 58.702295780181885
+  warmup_seconds: 11.017414569854736
+  run_elapsed_seconds:
+    - 75.45775413513184
+    - 70.69891262054443
+  mean_run_elapsed_seconds: 73.07833337783813
+  mean_throughput_pages_per_second: 0.27367892883645367
+  page_latency_seconds:
+    sample_count: 40
+    mean: 3.6539
+    p50: 2.8580
+    p95: 6.7566
+    min: 1.3411
+    max: 10.4759
+    by_run:
+      - run: 1
+        sample_count: 20
+        mean: 3.7729
+        p50: 3.0166
+        p95: 6.7664
+        max: 10.4759
+      - run: 2
+        sample_count: 20
+        mean: 3.5349
+        p50: 2.6780
+        p95: 6.6281
+        max: 10.2797
+    by_input_kind:
+      screen_photos:
+        sample_count: 22
+        mean: 2.3209
+        p50: 2.1086
+        p95: 4.3156
+        max: 4.5296
+      pdf_pages:
+        sample_count: 18
+        mean: 5.2832
+        p50: 4.8755
+        p95: 10.3091
+        max: 10.4759
+    samples:
+      - {run: 1, image: test_images/screen_photos/1.jpg, elapsed_seconds: 1.7520}
+      - {run: 1, image: test_images/screen_photos/10.jpg, elapsed_seconds: 1.9340}
+      - {run: 1, image: test_images/screen_photos/11.jpg, elapsed_seconds: 1.7851}
+      - {run: 1, image: test_images/screen_photos/2.jpg, elapsed_seconds: 2.2123}
+      - {run: 1, image: test_images/screen_photos/3.jpg, elapsed_seconds: 2.1762}
+      - {run: 1, image: test_images/screen_photos/4.jpg, elapsed_seconds: 4.5296}
+      - {run: 1, image: test_images/screen_photos/5.jpg, elapsed_seconds: 1.8818}
+      - {run: 1, image: test_images/screen_photos/6.jpg, elapsed_seconds: 2.1888}
+      - {run: 1, image: test_images/screen_photos/7.jpg, elapsed_seconds: 2.8701}
+      - {run: 1, image: test_images/screen_photos/8.jpg, elapsed_seconds: 3.1631}
+      - {run: 1, image: test_images/screen_photos/9.jpg, elapsed_seconds: 2.4297}
+      - {run: 1, image: test_images/pdf_pages/page_01.jpg, elapsed_seconds: 6.0363}
+      - {run: 1, image: test_images/pdf_pages/page_02.jpg, elapsed_seconds: 6.5712}
+      - {run: 1, image: test_images/pdf_pages/page_03.jpg, elapsed_seconds: 4.9320}
+      - {run: 1, image: test_images/pdf_pages/page_04.jpg, elapsed_seconds: 4.5043}
+      - {run: 1, image: test_images/pdf_pages/page_05.jpg, elapsed_seconds: 5.4213}
+      - {run: 1, image: test_images/pdf_pages/page_06.jpg, elapsed_seconds: 2.7333}
+      - {run: 1, image: test_images/pdf_pages/page_07.jpg, elapsed_seconds: 3.1707}
+      - {run: 1, image: test_images/pdf_pages/page_08.jpg, elapsed_seconds: 4.6901}
+      - {run: 1, image: test_images/pdf_pages/page_09.jpg, elapsed_seconds: 10.4759}
+      - {run: 2, image: test_images/screen_photos/1.jpg, elapsed_seconds: 1.8349}
+      - {run: 2, image: test_images/screen_photos/10.jpg, elapsed_seconds: 1.5049}
+      - {run: 2, image: test_images/screen_photos/11.jpg, elapsed_seconds: 1.3411}
+      - {run: 2, image: test_images/screen_photos/2.jpg, elapsed_seconds: 1.7941}
+      - {run: 2, image: test_images/screen_photos/3.jpg, elapsed_seconds: 1.9688}
+      - {run: 2, image: test_images/screen_photos/4.jpg, elapsed_seconds: 4.3763}
+      - {run: 2, image: test_images/screen_photos/5.jpg, elapsed_seconds: 1.5997}
+      - {run: 2, image: test_images/screen_photos/6.jpg, elapsed_seconds: 2.0782}
+      - {run: 2, image: test_images/screen_photos/7.jpg, elapsed_seconds: 2.5099}
+      - {run: 2, image: test_images/screen_photos/8.jpg, elapsed_seconds: 2.9904}
+      - {run: 2, image: test_images/screen_photos/9.jpg, elapsed_seconds: 2.1390}
+      - {run: 2, image: test_images/pdf_pages/page_01.jpg, elapsed_seconds: 5.7530}
+      - {run: 2, image: test_images/pdf_pages/page_02.jpg, elapsed_seconds: 6.4359}
+      - {run: 2, image: test_images/pdf_pages/page_03.jpg, elapsed_seconds: 4.8190}
+      - {run: 2, image: test_images/pdf_pages/page_04.jpg, elapsed_seconds: 4.2937}
+      - {run: 2, image: test_images/pdf_pages/page_05.jpg, elapsed_seconds: 5.1187}
+      - {run: 2, image: test_images/pdf_pages/page_06.jpg, elapsed_seconds: 2.4637}
+      - {run: 2, image: test_images/pdf_pages/page_07.jpg, elapsed_seconds: 2.8460}
+      - {run: 2, image: test_images/pdf_pages/page_08.jpg, elapsed_seconds: 4.5519}
+      - {run: 2, image: test_images/pdf_pages/page_09.jpg, elapsed_seconds: 10.2797}
+  gpu_trace:
+    scope: initialization_through_shutdown
+    sample_count: 435
+    sample_interval_ms: 500
+    utilization_gpu_percent:
+      mean_all_samples: 17.90
+      p95_all_samples: 70.00
+      max: 100.00
+      mean_when_memory_used_above_1000_mib: 20.45
+    memory_used_peak_mib: 8803
+    temperature_peak_celsius: 76
+    power_draw_peak_watts: 174.50
+    final_trace_memory_used_mib: 18
+
+correctness:
+  semantic_quality_reviewed: false
+  export_contract_tested: false
+  output_contract:
+    timed_pages: 40
+    nonempty_result_mmd: 40
+    parseable_coordinates_json: 40
+    coordinates_schema_valid: 40
+    coordinate_entries: 554
+    coordinate_space_counts:
+      input: 40
+  repeatability:
+    compared_page_pairs: 20
+    byte_identical_page_pairs: 15
+    nonidentical_page_pairs: 5
+    sequence_similarity_min: 0.992864
+    sequence_similarity_max: 0.999395
+    nonidentical_outputs:
+      - {output: 10_OCR, sequence_similarity: 0.992864}
+      - {output: 5_OCR, sequence_similarity: 0.997662}
+      - {output: page_06_OCR, sequence_similarity: 0.999288}
+      - {output: page_07_OCR, sequence_similarity: 0.999233}
+      - {output: page_08_OCR, sequence_similarity: 0.999395}
+
+cleanup:
+  evidence_kind: post_run_operator_observation
+  paddleocr_orphan_processes: 0
+  vllm_orphan_processes: 0
+  worker_orphan_processes: 0
+  benchmark_orphan_processes: 0
+  server_port_8119_listening: false
+  gpu_memory_used_after_shutdown_mib: 15
+
+evidence:
+  retention: local_only
+  raw_root: output/bench/w0_linux_vm_paddle_gpu_balanced_p95_20260731_1124
+  raw_root_git_ignored: true
+  contains_ocr_text_and_derived_images: true
+  commit_raw_root: false
+  primary_files:
+    summary_json:
+      path: output/bench/w0_linux_vm_paddle_gpu_balanced_p95_20260731_1124/summary.json
+      size_bytes: 584
+      sha256: e289c4c41e7ba887e8dcab59c9949bbbd73ba13ff08a8ecdab6387154511a183
+    per_page_csv:
+      path: output/bench/w0_linux_vm_paddle_gpu_balanced_p95_20260731_1124/per_page.csv
+      size_bytes: 1752
+      sha256: df9d3efc277b0304ae01dcc8da50501726488009e33107787a18ab17529e547c
+    gpu_trace_csv:
+      path: output/bench/w0_linux_vm_paddle_gpu_balanced_p95_20260731_1124/gpu_trace.csv
+      size_bytes: 25315
+      sha256: 2437eaad2e64484b486274eac85cb73e045196364c864852618ad0a38a0eee3d
+  tree_manifest_canonicalization: >-
+    Sort POSIX relative paths by byte order; for each file emit
+    "<sha256>  ./<relative-path>\n"; SHA-256 the concatenation.
+  full_tree:
+    file_count: 171
+    total_file_bytes: 2374343
+    manifest_sha256: 3518be11ec52980a3e3b6abe4917ab24d5186e32da809b984992b43ba357cc90
+  pages_ocr_tree:
+    file_count: 168
+    total_file_bytes: 2346692
+    manifest_sha256: 3e2e3bbc31d406f103788b38f243dfe77df0690e9f9883fc222d391220d8bf9d
+
+comparison_contract:
+  final_w0_eligible: false
+  reason: not_a_same_machine_native_linux_vs_wsl2_pair
+  required_equal_for_future_wsl_run:
+    - source.commit
+    - source.benchmark_script.sha256
+    - source.backend_config.sha256
+    - source.installed_pipeline_config.sha256
+    - models.vl_server_model.payload_tree_sha256
+    - models.layout_model.payload_tree_sha256
+    - workload.ordered_manifest_sha256
+    - effective_config
+    - capture.percentile_method
+    - capture.percentile_mode
+  thresholds:
+    wsl_throughput_ratio_min: 0.90
+    wsl_p95_ratio_max: 1.15
+
+limitations:
+  - This is a QEMU/KVM GPU-passthrough Linux VM, not a bare-metal Linux result.
+  - The benchmark manually overrides the low-memory backend; the hardware profile resolver was not invoked.
+  - Batch size 1 was selected for real per-page latency; current Paddle batch execution remains sequential.
+  - The last timed page of each run includes the current client worker restart policy cost.
+  - GPU trace covers initialization, CPU processing, idle gaps, inference, and shutdown.
+  - Dependency and model inventories were captured after the run and are evidence, not rebuild locks.
+  - The docrestore editable install points to another checkout, but this runner prepends the current backend.
+  - PDF page inputs are Git-ignored and must be provisioned separately with matching hashes.
+  - CPU phase timing, host RSS, disk I/O, semantic quality, exports, and 50-task stability were not measured.
+  - Raw OCR artifacts remain local because they contain recognized text and derived images.

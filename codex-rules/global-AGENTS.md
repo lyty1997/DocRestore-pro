@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+-->
+
 # DocRestore Codex 规则入口
 
 本文件只定义规则加载顺序，不重复项目规范。根目录 `AGENTS.md` 定义项目边界，`docs/` 是设计

@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """output_dir 边界守卫单测 + create 端点接线（#34 任意目录删除防护）。
 
 两道防线：
@@ -31,6 +38,7 @@ from pathlib import Path
 import pytest
 from httpx import AsyncClient
 
+from docrestore.api import routes
 from docrestore.api.errors import APIErrorCode, ApiBusinessError
 from docrestore.api.routes import _resolve_output_dir
 from docrestore.api.schemas import CreateTaskRequest
@@ -40,6 +48,19 @@ from docrestore.pipeline.path_guard import (
     resolve_work_root,
     validate_output_dir,
 )
+from docrestore.pipeline.task_manager import TaskManager
+from docrestore.storage.base import StorageArea
+from docrestore.storage.local import LocalFileSystemStorage
+
+
+def _manager_with_output_root(tmp_path: Path, output_root: Path) -> TaskManager:
+    """构造只用于路由 helper 的最小 TaskManager Storage owner。"""
+    manager = object.__new__(TaskManager)
+    manager._storage = LocalFileSystemStorage({
+        StorageArea.OUTPUTS: output_root,
+        StorageArea.UPLOADS: tmp_path / "uploads",
+    })
+    return manager
 
 
 class TestValidateOutputDir:
@@ -137,41 +158,51 @@ class TestResolveWorkRoot:
 class TestResolveOutputDirHelper:
     """routes._resolve_output_dir：空串→None、越界→ApiBusinessError 400。"""
 
-    def test_blank_becomes_none(self) -> None:
+    def test_blank_becomes_none(self, tmp_path: Path) -> None:
         """纯空白 output_dir 归一为 None（让 create_task 走安全默认）。"""
         req = CreateTaskRequest.model_validate(
             {"image_dir": "in", "output_dir": "   "},
         )
-        assert _resolve_output_dir(req) is None
+        manager = _manager_with_output_root(tmp_path, tmp_path / "outputs")
+        assert _resolve_output_dir(req, manager) is None
 
-    def test_none_stays_none(self) -> None:
+    def test_none_stays_none(self, tmp_path: Path) -> None:
         """未提供 output_dir → None。"""
         req = CreateTaskRequest.model_validate({"image_dir": "in"})
-        assert _resolve_output_dir(req) is None
+        manager = _manager_with_output_root(tmp_path, tmp_path / "outputs")
+        assert _resolve_output_dir(req, manager) is None
 
     def test_inbounds_passes_through(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """根下的合法 output_dir 原样透传（去空白后）。"""
-        monkeypatch.setenv("DOCRESTORE_WORK_ROOT", str(tmp_path))
-        target = str(tmp_path / "out")
+        storage_root = tmp_path / "storage-root"
+        monkeypatch.setenv(
+            "DOCRESTORE_WORK_ROOT",
+            str(tmp_path / "different-env-root"),
+        )
+        manager = _manager_with_output_root(tmp_path, storage_root)
+        target = str(storage_root / "out")
         req = CreateTaskRequest.model_validate(
             {"image_dir": "in", "output_dir": target},
         )
-        assert _resolve_output_dir(req) == target
+        assert _resolve_output_dir(req, manager) == target
 
     def test_outbounds_raises_400(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """越界 output_dir → ApiBusinessError(OUTPUT_DIR_REJECTED, 400)。"""
-        root = tmp_path / "root"
-        root.mkdir()
-        monkeypatch.setenv("DOCRESTORE_WORK_ROOT", str(root))
+        storage_root = tmp_path / "storage-root"
+        env_root = tmp_path / "different-env-root"
+        storage_root.mkdir()
+        env_root.mkdir()
+        monkeypatch.setenv("DOCRESTORE_WORK_ROOT", str(env_root))
+        manager = _manager_with_output_root(tmp_path, storage_root)
         req = CreateTaskRequest.model_validate(
-            {"image_dir": "in", "output_dir": str(tmp_path / "outside")},
+            {"image_dir": "in", "output_dir": str(env_root / "outside")},
         )
         with pytest.raises(ApiBusinessError) as ei:
-            _resolve_output_dir(req)
+            _resolve_output_dir(req, manager)
         assert ei.value.status_code == 400
         assert ei.value.code is APIErrorCode.OUTPUT_DIR_REJECTED
 
@@ -198,6 +229,11 @@ class TestCreateEndpointBoundary:
         root = tmp_path / "root"
         root.mkdir()
         monkeypatch.setenv("DOCRESTORE_WORK_ROOT", str(root))
+        assert routes._task_manager is not None
+        routes._task_manager._storage = LocalFileSystemStorage({
+            StorageArea.OUTPUTS: root,
+            StorageArea.UPLOADS: tmp_path / "uploads",
+        })
         resp = await api_client.post(
             "/api/v1/tasks",
             json={

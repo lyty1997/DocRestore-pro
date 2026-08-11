@@ -1,3 +1,12 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ */
+
 /**
  * 可拖拽调整宽度 + 可折叠的侧边栏组件
  *
@@ -205,8 +214,8 @@ export function Sidebar({
           >
             {t("sidebar.apiToken")}
           </button>
-          <p>&copy; 2026 Vincent-lu (lyty1997)</p>
-          <p>Apache License 2.0</p>
+          <p>{t("sidebar.copyright")}</p>
+          <p>{t("sidebar.licenseSummary")}</p>
         </footer>
       )}
 

@@ -14,6 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # 已知问题
 
 ## #41 identity 坐标空间重复保存 bbox 底图（2026-07-22，已修复）
@@ -41,6 +50,16 @@ strict mypy 通过。相同 5 页在 schema v5 基线与当前 v6 重跑间，`r
 `label+bbox` 摘要均 `5/5` 相同，bbox 总数保持 `40`；v6 全部声明 `input` 且不生成坐标 PNG。输入共
 约 7.48 MB，旧流程两轮重复 PNG 共 `74,672,096 B`，当前为 `0 B`。仓库快照不保存相机文件名或 OCR
 正文，并由验收脚本重新校验逐页摘要、计数和零复制约束。
+
+**后续评审补强（2026-07-26）**：稳定的 cropped 路径本身不能证明它仍属于当前源图。源图替换后的
+首轮重跑可能写出“不再需要侧栏裁剪”的新 base cache，却留下上一代 cropped PNG/OCR；旧实现下一次
+resume 只分别校验新 base 与旧 cropped 自身，仍会返回上一页正文和 bbox。现改为先从绑定当前源图的
+base bbox 重放裁剪决策：无需裁剪就只返回 base；仍需裁剪时，还要逐像素确认 cropped PNG 等于当前
+坐标图按当前裁剪框所得结果，之后才校验并复用 cropped manifest，否则重建第二遍输入与 OCR。
+同轮发现 `create-geometry` 虽会对输入和 Markdown 独立取摘要，却丢弃 v6 manifest 自带的
+`input_sha256` / `result_sha256`，串页清单也能被重组为表面自洽的快照；现对每份 v6 清单先核对实际
+输入与对应 before/after Markdown，缺字段或摘要不一致均在写快照前 fail-closed，旧 schema 基线仍只作
+兼容读取。
 
 ## 已裁剪照片仍可能被自动正文裁剪误判（2026-07-22，已修复）
 
@@ -1577,3 +1596,155 @@ PYTHONPATH=backend /home/lyty/work/ai/env/anaconda3/envs/docrestore/bin/python -
 - **data-models.md**：⑦ PipelineResult.warnings 记为 `list[str]` 且缺 error 字段，实际是结构化 `list[PipelineWarning]`（code+params，#96 i18n）+ error 部分失败占位契约；⑧ LLMConfig.timeout 记默认 600s，实际 60s + `timeout_per_1k_chars_s`/`timeout_max_s` 线性放大（偏差 10 倍，误导调参）。
 
 处理：逐条对照当前代码核实后更新文档到实现，连带修 pipeline.md §8.6 同类"MVP 错误"陈述；`scripts/check_docs_links.py` + typos 通过。本质是存量清欠——"接口变更必须同步文档"的维护规则已有，后续靠评审 checklist 执行。
+
+## 验收替身写继承管道，SIGPIPE 把"孤儿存活"掩盖成"自己就清理干净了"（#11，2026-07-26）
+
+**现象**：`scripts/verify_supervisor_orphan.py` 第一版跑出来"启动扫描命中孤儿进程组"FAIL，但紧接着的
+"启动扫描后 engine 已被清理"却 PASS —— 扫描明明返回空列表，孙进程却确实消失了，两条判定自相矛盾；
+且重复跑时结果在"存活"与"消失"之间摆动。
+
+**根因**：替身链是 verifier → backend → server → engine，engine 的 stdout 是**从 server 继承来的管道**，
+读端在 backend 手里。engine 启动时 `print("engine ready", flush=True)`；如果 `kill -9 backend` 发生在
+这次写之前（Python 解释器启动约几十毫秒，是个真实竞态），读端已关闭 → 写触发 **SIGPIPE，默认动作直接终止**。
+于是 engine 自己死了，看上去像"根本不需要启动扫描兜底"，把本来要验的性质（孤儿存活 → 靠 D 层清理）
+整条掩盖掉。
+
+**修复**：engine 替身不再写继承管道，`Popen(..., stdout=DEVNULL, stderr=DEVNULL)`；顺带消掉
+engine 与 server 抢同一条 stdout 导致 backend `json.loads` 解析到错行的隐患。
+
+**教训**：
+- 验收脚本里的替身进程**不要往继承来的管道写日志**——父进程一死，替身会因 SIGPIPE 自杀，
+  而自杀的表现常常与"被正确清理"难以区分，属于会给出假绿/假红的观测装置缺陷。
+- 两条判定互相矛盾（一条说没清理、一条说清理了）时，先怀疑**观测装置**而不是被测实现；
+  这里正是"扫描没命中"与"进程消失了"同时成立，指向第三方原因。
+
+## pre-commit 全量门禁被类型桩和二进制文件误报阻塞（#28 后续补强，已修复 2026-07-30）
+
+**现象**：
+
+- `mypy` 同时暴露 5 处存量问题：用 `torch.FloatTensor` / `torch.LongTensor` 作为静态窄类型后，
+  `torch.full()`、`unsqueeze()` 等在当前 PyTorch 类型桩中返回通用 `torch.Tensor`；第三方
+  `AutoTokenizer.from_pretrained()` 又缺少完整类型签名；可选 `torch` 导入把同一名称先推断为模块、
+  再赋值 `None`，严格模式均拒绝。
+- pre-commit 的 `typos` hook 用宽泛路径接收全部普通文件，又没有声明文件类型。目录遍历时 typos
+  会自行跳过二进制，但 pre-commit 把两个 PNG Logo 作为显式参数传入后，PNG 数据块被误判为大量拼写错误。
+- 在脏工作区并行启动两个 pre-commit 进程时，两者会竞争各自的临时 stash/restore；本次曾让两个 PNG
+  工作区文件被错误恢复，虽已按 Git binary diff 反向恢复并核对与 `HEAD` 哈希一致，但该执行方式不安全。
+
+**修复与约束**：
+
+- OCR 张量的公共接口与局部变量统一标注为 `torch.Tensor`，运行时构造器和 dtype 不变；仅在
+  `AutoTokenizer` 无类型工厂调用处加入带说明的单点 `no-untyped-call` 忽略，并立即收窄到公开基类。
+  可选 `torch` 测试改用 `pytest.importorskip()`，不再制造 `Module | None` 赋值冲突。
+- mypy hook 固定执行 `mypy --strict backend tests scripts` 且不接收分批文件名，与
+  `scripts/check_quality.sh` 使用同一全项目检查集合，避免 pre-commit 分批语义再次漂移。
+- typos hook 增加 `types: [text]`；当前 547 个范围内 tracked 文件中只排除两个 PNG，其余 545 个文本
+  文件仍受检查。不要用 Logo 文件名白名单掩盖后续新增二进制资产。
+- 同一工作区的 pre-commit 必须串行执行，尤其在存在未提交改动时；不得并行运行不同 hook 或
+  `--all-files` 实例。
+
+## 输入手动裁剪的 stage 预览与整图视口不同步（review P2，已修复 2026-07-31）
+
+**现象**：
+
+- “服务器浏览 → 使用选中文件”会由 `_stage_files` 在 stage 根下创建指向原目录的最终级软链。
+  `/crop/detect` 能列出并解码这些图片，但旧 `/crop/image` 先解析最终软链、再要求真实目标仍位于
+  stage 根内，导致缩略图和裁剪编辑器全部 404。
+- 已有普通裁剪框时点击“保持整图”，提交状态虽已切为全幅 sentinel，`CropZoomViewport` 却仍停在旧框
+  的局部缩放。`initialRegion` 只在组件挂载时使用，同文件名的 `key` 不变，因此不会自动重置视口。
+
+**修复与约束**：
+
+- 新增共用词法文件解析器：只解析真实根目录，显式拒绝空名、绝对路径和 `..`；普通嵌套目录逐级要求
+  `resolve(strict=True)` 后仍等于词法路径，从而同时拒绝根内、根外中间软链和 Windows junction；
+  最终文件可为 stage 软链，但链接名与真实目标都必须是白名单后缀普通文件，断链、目录目标和
+  `alias.jpg -> secret.env` 均 fail-closed。边界校验完成后返回当时解析出的真实目标，避免响应前替换
+  stage 叶子软链而改变读取对象；`/crop/image` 与任务源文件端点共用该边界。
+- 叶子软链例外依赖当前鉴权后的单用户自部署信任模型；原始 `image_dir` 参数不能证明链接创建者。
+  多租户形态必须改为不透明 stage handle + 服务端清单，不能把本机路径当租户隔离边界。
+- “保持整图”构造一次 `fullBox`，既写入 `boxes`，也立即调用 `zoomRef.current?.refit(fullBox)`；
+  视口与提交状态在同一交互中同步，不依赖重新挂载或窗口 resize。
+- 回归覆盖标准 `_stage_files` → 裁剪解析流程及 11 类路径边界，并在 CropPanel 用真实 ref handle 形状
+  断言全幅框立即传给 `refit`。
+
+## 商业二进制 Logo 被文本 SPDX 门禁误拒（已修复 2026-07-31）
+
+**现象**：两张替换 Logo 都是有效 PNG，但它们沿用公开基线中的路径，Git 状态为 `M`。旧许可门禁把
+所有修改路径统一归类为 mixed 文本并尝试 UTF-8 读取，因而报
+`text license class mixed is not UTF-8`。把路径放进 `SPECIAL_PATHS` 或按 `.png` 全局跳过虽能消红，
+却会让删除、改名、伪造和其他未审图片一起绕过。
+
+**处理**：新增仅含 `logo_dark.png` / `logo_light.png` 两个精确路径的商业二进制清单，并绑定当前
+payload 的 raw SHA-256。仓库契约无条件校验资产存在、非 symlink、普通文件、PNG 签名和内容哈希；
+路径变化还必须在 `OPEN_SOURCE_PROVENANCE.md` 同时出现精确路径与哈希，删除明确报错。近似文件名、
+其他 PNG 和新增二进制仍走原许可分类，不获得扩展名级豁免。
+
+**边界**：当前替换文件不再携带旧公开 light Logo 的 Google C2PA/SynthID 元数据，但元数据消失不证明
+作者身份或独占商标权。该放行只解决源码树许可门禁；正式品牌发布前仍须留存设计源文件、创作/委托记录、
+工具条款、第三方素材清单和必要转让。
+
+## Storage 收口中的路径别名、取消删除与“空结果”假成功（#10，已修复 2026-07-31）
+
+**现象**：
+
+- 旧 #20 以词法 `normpath(output_dir)` 协调共享、resume 与删除；同一物理目录可借目录软链形成不同
+  字符串，绕过 marker 后误删或并发覆写。`list_keys(taskA)` 也可能把指向同一受管根内 taskB 的叶子
+  软链解析成兄弟 key，泄漏到质量报告或下载扫描。
+- `rmtree` 经 `asyncio.to_thread` 启动后，取消外层 coroutine 并不会停止线程。若此时提前清 marker，
+  新任务或 shutdown 可复用同一 prefix，与仍在运行的物理删除并发。
+- upload、complete、单文件 delete 未统一拿会话锁，排队上传可在 complete 已返回后继续提交；
+  TTL/shutdown 又用原始目录字符串比对任务引用，`dir/.` 或目录软链别名会漏保护。
+- 上传请求在写完部分 chunk 后被取消时，半文件既没有会话元数据也没有后续清理入口；TTL 先取任务
+  引用 snapshot、`POST /tasks` 随后才登记任务时，还可能按旧 snapshot 删除刚被认领的上传目录。
+- lifespan shutdown 原先是一条连续 await 链；NER、TaskManager 或上传清理任一失败，会跳过后续
+  Pipeline / DB 释放，并可能遗留指向已关闭 app 的全局 manager。
+- 质量报告读取把 Storage `OSError` 与 JSON 损坏一起吞掉，最终 `200 total=0` 会把“磁盘读取失败”
+  伪装成“没有质量问题”；损坏 `output_dir` 的软链环还可能让路径解析异常漏成非预期 500。
+
+**修复与约束**：
+
+- 生命周期协调统一使用 `LocalFileSystemStorage.key_for_path()` 得到的 canonical prefix；任何对象还要
+  同时满足“词法 key 属于当前 prefix”和“解析后路径属于当前 prefix”。`list_keys(prefix)` 的返回值
+  不得出现兄弟 key，即使软链目标仍在同一受管根内。
+- TaskManager 是完整 Pipeline 输出工作区的 owner；正常、异常、取消路径均在终态提交前完成
+  `absorb`。删除事务固定为 Storage → DB → 内存；取消删除时 `shield` 并等待物理删除真正结束后再
+  清 marker。该事务取代 #20 的“先摘记录再 rmtree”旧策略。
+- upload / complete / 单文件 delete 共用 session lock，拿锁后重验会话身份与 `completed`；
+  TTL/shutdown 的引用集合先 canonicalize，清理取消同样等待实际 `delete_prefix` 收尾。上传取消、
+  异常或 absorb 失败会在释放锁前回滚当前半文件和本请求所有尚未登记的已完成文件；任务认领也持
+  同一锁完成登记，TTL 清理拿锁后再取一次引用，让清理与认领形成确定性先后关系。
+- shutdown 把每个资源释放动作隔离执行，前一步失败只记录，后续 manager、上传、Pipeline、DB 仍按
+  顺序尝试；全部完成后传播最早异常，并在 `finally` 中无条件清除全局 manager。
+- 数据损坏（JSON/UTF-8）可以记录并跳过；权限、磁盘、设备等 I/O 失败必须上抛，不得降级成空结果。
+  安全边界的 `Path.resolve()` 同时捕获 `OSError` / `RuntimeError`，再按端点原有 400/404 契约映射。
+- `image_dir` 仍不纳入 outputs Storage，但不能再笼统称为全链路只读：照片/源图 API 直读，PDF/PPTX
+  ingest 现有派生 PNG 写入是明确例外；输入全量纳管留后续 issue。
+
+**回归**：`tests/pipeline/test_task_manager.py` 覆盖三模式工作区、canonical 共享、取消收尾和删除事务；
+`tests/api/test_upload.py` 覆盖会话串行化、上传取消整批回滚、删除取消、等价引用和任务认领竞态；
+`tests/api/test_storage_routes.py` 覆盖跨任务软链、FileResponse、路径解析与 I/O 失败；
+`tests/api/test_storage_wiring.py` 覆盖 shutdown 前序失败仍释放后续资源；`tests/storage/test_local_storage.py`
+锁定 `list_keys` 不泄漏兄弟 prefix。
+
+## 离线备份元数据未认证、snapshot 脱离 HEAD 与原子写 symlink（#50，已修复 2026-08-11）
+
+**现象与风险**：
+
+- bundle 与 benchmark 密文各自有 HMAC，但明文 `manifest.json` / `verification.json` 没有认证。攻击者可
+  同步替换 snapshot 和清单中的 SHA-256，或伪造“工作树干净”“远端 CI 已通过”，旧 verify 仍可能通过。
+- `git ls-files` 只用于枚举，随后 `copy2` 读取工作树；`--allow-dirty` 会把未提交 snapshot 当作已提交
+  证据，父目录 symlink 还可能把仓外明文带入备份。bundle 与 fetch 也会把非 `HEAD` symbolic ref 展平
+  成 direct ref，而旧摘要只比较 refname + object-id，无法发现语义丢失。
+- JSON 原子写使用可预测的 `.verification.json.tmp` 并跟随既有 symlink。对外部备份目录执行 verify 时，
+  可覆盖当前用户有权写入的任意仓外文件。密文目标与临时明文恢复根还可相同或互相嵌套，使崩溃残留的
+  明文落到备份介质。
+
+**修复与约束**：schema v2 为 manifest 与 verification 分别增加带随机盐的 PBKDF2-HMAC-SHA256
+sidecar，任何清单字段或 snapshot 摘要在使用前先认证；snapshot 直接从记录的 `HEAD` blob 导出，并在
+恢复仓反查 blob identity。恢复时重建并核对非 `HEAD` symbolic refs 与 `HEAD` 目标。JSON 写入改用
+同目录 `mkstemp` / `O_EXCL` 随机临时文件后原子替换；密文目标、恢复根和源码树必须两两无包含关系。
+OpenSSL 流式 stderr 改写入受管临时文件，避免 `PIPE` 无人持续 drain 导致背压卡死。
+
+**回归**：`tests/scripts/test_offline_backup.py` 共 11 项，覆盖联合篡改 manifest + snapshot、篡改既有
+verification、dirty snapshot 必须来自 HEAD、固定临时名 symlink、三种目录重叠、symbolic ref 往返、
+密文/证据恢复、口令权限与路径穿越。

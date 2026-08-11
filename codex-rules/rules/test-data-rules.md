@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+-->
+
 # 测试数据规则
 
 - 测试图片路径为 `test_images/`，必须兼容 `.JPG`、`.jpg` 等后缀大小写。

@@ -1,3 +1,12 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # DocRestore
 
 将一组文档屏幕拍摄照片（或 PDF）还原为原文格式的 Markdown 文档，并可按需导出为 docx / pdf / xlsx / pptx。
@@ -347,6 +356,18 @@ docrestore/
 
 **功能专题（中文）**：[PDF 输入](docs/zh/pdf-mode.md) · [PPT 还原](docs/zh/ppt-mode.md) · [PPT 版面导出](docs/zh/ppt-layout-export.md) · [多格式导出](docs/zh/export-mode.md) · [光标↔bbox 高亮](docs/zh/cursor-bbox-highlight.md) · [代码源图放大镜](docs/zh/code-source-magnifier.md) · [正文区裁剪](docs/zh/doc-content-crop.md)
 
-## License
+## 许可状态 / License status
 
-Apache License 2.0
+DocRestore Pro 是混合许可的闭源商业软件。除文件头、
+[开源来源记录](OPEN_SOURCE_PROVENANCE.md)和
+[第三方声明](THIRD_PARTY_NOTICES.md)明确列出的 Apache-2.0 基线及第三方组件外，DocRestore Pro
+的私有期自研代码与修改适用
+[`LicenseRef-DocRestore-Commercial`](LICENSES/LicenseRef-DocRestore-Commercial.txt)，保留所有权利。
+仅取得本仓库或源码副本不会自动获得使用、复制、修改或分发专有材料的许可。
+
+截至
+[`19ca6b1`](https://github.com/lyty1997/DocRestore/tree/19ca6b1444758d076d5c3e66b78f68d0066a4694)
+的历史公开版本继续按 Apache License 2.0 提供，既有开源权利不受本次迁移影响。许可证作用域以根
+[`LICENSE`](LICENSE)为准；正式对外发行仍须先完成第三方依赖清单、发行物 SBOM 与经律师审核的 EULA。
+完整边界和发行门禁见
+[开源基线与商业闭源边界](docs/zh/commercial-boundary.md)。

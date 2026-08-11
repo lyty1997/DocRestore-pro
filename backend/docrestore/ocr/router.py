@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """OCR 路由器：统一多引擎调用接口（类似 litellm）"""
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from docrestore.ocr.base import OCREngine
     from docrestore.pipeline.config import OCRConfig
+    from docrestore.supervisor.base import ProcessSupervisor
 
 
 def _parse_model(model: str) -> tuple[str, str]:
@@ -50,12 +58,17 @@ def _parse_model(model: str) -> tuple[str, str]:
     return provider, model_name
 
 
-def create_engine(model: str, config: OCRConfig) -> OCREngine:
+def create_engine(
+    model: str,
+    config: OCRConfig,
+    supervisor: ProcessSupervisor | None = None,
+) -> OCREngine:
     """创建 OCR 引擎实例
 
     Args:
         model: 模型标识符，格式 "provider/model-name"
         config: OCR 配置对象
+        supervisor: 进程管理实现；``None`` 时引擎自取进程级单例
 
     Returns:
         OCR 引擎实例
@@ -79,11 +92,11 @@ def create_engine(model: str, config: OCRConfig) -> OCREngine:
                 "PaddleOCR basic pipeline 不支持 paddle_use_doc_unwarping",
             )
         from docrestore.ocr.paddle_ocr import PaddleOCREngine
-        return PaddleOCREngine(config)
+        return PaddleOCREngine(config, supervisor)
 
     if provider in ("deepseek", "deepseek-ocr-2"):
         from docrestore.ocr.deepseek_ocr2 import DeepSeekOCR2Engine
-        return DeepSeekOCR2Engine(config)
+        return DeepSeekOCR2Engine(config, supervisor)
 
     msg = f"不支持的 OCR provider: {provider}"
     raise ValueError(msg)

@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """NoRepeatNGramLogitsProcessor 单元测试
 
 验证：
@@ -42,7 +49,7 @@ from docrestore.ocr.ngram_filter import (  # noqa: E402
 )
 
 
-def _make_scores(vocab_size: int = 100, value: float = 0.0) -> torch.FloatTensor:
+def _make_scores(vocab_size: int = 100, value: float = 0.0) -> torch.Tensor:
     """构造形如 logits 的 FloatTensor。"""
     return torch.full((vocab_size,), value, dtype=torch.float32)
 
