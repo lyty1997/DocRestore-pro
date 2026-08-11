@@ -4415,9 +4415,9 @@ GPU/外部工具、Logo/图标和测试素材，区分“可以闭源商用”�
 
 **完成内容**：
 
-- `913ad442f22e653757ab5cc228b1531c5307d65c` 固化仓库级商业许可、第三方审计、文件头、产品许可表面
+- `20edfc7af9e205a06fa5c2db92f831aa0562fec1` 固化仓库级商业许可、第三方审计、文件头、产品许可表面
   与许可门禁，作为正式 `LICENSE_MIGRATION_SHA`。
-- `a18e962` 独立删除 MinerU 安装/评测链及当前引用；`6736a71` 独立提交 Windows 外壳 + 托管 WSL2
+- `7817025` 独立删除 MinerU 安装/评测链及当前引用；`b27f4aa` 独立提交 Windows 外壳 + 托管 WSL2
   产品架构和同步文档。
 - `OPEN_SOURCE_PROVENANCE.md`、商业边界事实源和许可证检查器改为校验真实迁移 SHA 是当前 `HEAD`
   的祖先；外部发行 `C0_SHA` 继续保持 pending。
@@ -4670,10 +4670,17 @@ conda run -n docrestore python scripts/bench_ocr.py \
   strict 313 文件、Ruff、typos、密钥扫描、文档链接和许可边界全绿；Python 为
   `2168 passed / 27 skipped`，前端为 `42 files / 344 tests passed`，lint 仅有 2 条既有 Fast Refresh
   warning、无 error。27 个 skip 中 19 个是已登记的真实 OCR fixture 缺失基线，未扩大零覆盖面。
+- 首次 `dev` push 被 GitHub `GH007` 邮箱隐私保护拒绝，远端未发生变化。仅对 10 个未推送提交重建
+  作者/提交者邮箱为 `56671513+lyty1997@users.noreply.github.com`，逐条确认 tree、message、姓名与时间
+  均未变化，并把许可证迁移锚点更新为新祖先 `20edfc7`。历史 benchmark 与 schema v1 恢复证据仍保留
+  实际运行时的旧 SHA `9b4ba2b26bb5fc3d0f2e8896cc4a618be544e35a` /
+  `3d9935bc9d88909e9cf49cd708b702df86a10003`；对应待发布的同 tree 提交为
+  `ac922f47257bf330563018dc177a973224c85329` / `70a03640f85de85768a33ede7c522dba81d9dc04`。
 - 已发现本人局域网 NAS 这一独立 CIFS 存储，但当前以只读方式挂载；把含私有 Git 历史和 OCR/输入证据
   的**加密密文**写入该具体外部位置仍需用户明确授权，故尚未把 #50 标记完成，也未开始 #10。
-- 本轮没有 push、Release、tag、公开 registry/remote 或第三方网盘上传；恢复口令未写入仓库、日志或
-  对话输出。Windows 设备侧传输与复验继续作为设备就绪后的条件项。
+- 本轮不创建 Release/tag，也不向公开 registry/remote 或第三方网盘上传；远端操作仅限私有
+  `DocRestore-pro` 的 `dev -> main` 流程。恢复口令未写入仓库、日志或对话输出；Windows 设备侧传输与
+  复验继续作为设备就绪后的条件项。
 
 ## 2026-07-31 · issue #10：Storage 生产调用点收口
 

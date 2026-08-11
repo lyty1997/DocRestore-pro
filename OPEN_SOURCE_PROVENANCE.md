@@ -15,7 +15,7 @@
 | First private-successor commit | `fffb3d545436a848c3fcb33424f3743902a78ee7` |
 | Original license | Apache License 2.0 |
 | Preserved license text | [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt) |
-| Repository license migration commit | `LICENSE_MIGRATION_SHA = 913ad442f22e653757ab5cc228b1531c5307d65c` |
+| Repository license migration commit | `LICENSE_MIGRATION_SHA = 20edfc7af9e205a06fa5c2db92f831aa0562fec1` |
 | External release approval | `C0_SHA = pending` |
 
 The public `main` and `dev` references above have the same file tree. The

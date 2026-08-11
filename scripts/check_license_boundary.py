@@ -19,7 +19,7 @@ from typing import Literal, cast
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = "19ca6b1444758d076d5c3e66b78f68d0066a4694"
-LICENSE_MIGRATION_SHA = "913ad442f22e653757ab5cc228b1531c5307d65c"
+LICENSE_MIGRATION_SHA = "20edfc7af9e205a06fa5c2db92f831aa0562fec1"
 
 COMMERCIAL_MARKER = (
     "SPDX-License-Identifier: LicenseRef-DocRestore-Commercial"
