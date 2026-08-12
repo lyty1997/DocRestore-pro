@@ -1470,6 +1470,20 @@ Python 3.12.13，`requires-python = ">=3.11"` 只是允许的下限、并未被�
 也不影响 CI 里实际跑代码的解释器版本）。改完本地 `mypy --strict` **98 个源文件全绿**，
 之前被 abort 挡住、从未被真正检查过的文件也一并过了。
 
+**Linux runtime 后续更新（2026-08-12）**：runtime stager 已把 production control ABI 固定为
+Python 3.12，但 CI Quality lane 仍停在 3.11。fixture 会从 pytest 解释器的已安装 distribution 重打
+`pydantic-core`，于是生成 `cp311` wheel 后交给固定 3.12 control 安装，门禁正确拒绝，却让 CI 在进入
+业务断言前失败。Quality lane 现对齐 Python 3.12；另保留 Python 3.11 backend compatibility lane。
+该 lane 仍运行完整 `test_dependencies.py` 和 staging 的其余门禁，只让五项必须把当前解释器 native
+wheel 安装进固定 3.12 control 的完整构建用例按 `cache_tag` 明确 skip，继续为
+`requires-python >=3.11` 的应用与非 ABI 专属边界提供真实执行证据，不能用伪造 native wheel tag
+代替兼容性。
+同轮确认 GitHub runner 预装的 `python-is-python3` 会增加 `/usr/bin/python` alias；CPython 按 venv
+launcher basename 优先选中该路径，使 `sys._base_executable` 偏离冻结的 `/usr/bin/python3`。两个 CI
+lane 都先移除该 alias，并断言 `/usr/bin/python3 -> python3.12` 与版本化 executable 存在，而不是把
+隐式路径加入 allowlist；production 继续复核终端 hash/size/mode、stdlib 与 ELF 身份，未放宽 rootfs
+边界。
+
 ## 本机 `bash scripts/check_quality.sh` 裸 `pytest` 步骤 ModuleNotFoundError（机器局部问题，非回归）
 
 现象：直接跑 `bash scripts/check_quality.sh`，`pytest --tb=short` 步骤在收集阶段对多个较新模块

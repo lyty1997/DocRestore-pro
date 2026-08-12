@@ -14,6 +14,7 @@ from importlib import metadata
 import os
 import stat
 import subprocess
+import sys
 import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -43,6 +44,10 @@ _RUNTIME_MODULES = (
 )
 _PRUNABLE_CONTROL_PARTS = frozenset(
     {"benchmark", "benchmarks", "examples", "test", "tests"},
+)
+_CP312_WHEEL_FIXTURE_ONLY = pytest.mark.skipif(
+    sys.implementation.cache_tag != "cpython-312",
+    reason="完整 staging fixture 必须从当前 3.12 解释器重打 native wheel",
 )
 
 
@@ -423,6 +428,7 @@ def test_local_build_commands_clear_loader_and_tool_injection(
     assert observed["PIP_NO_INPUT"] == "1"
 
 
+@_CP312_WHEEL_FIXTURE_ONLY
 def test_builds_offline_prefix_with_complete_allowlist(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -862,6 +868,7 @@ def test_removes_only_direct_dist_info_direct_url_metadata(tmp_path: Path) -> No
     staging_module._verify_control_distribution_files(fixture.control)
 
 
+@_CP312_WHEEL_FIXTURE_ONLY
 def test_full_build_preserves_package_resource_and_nested_license(
     tmp_path: Path,
 ) -> None:
@@ -995,6 +1002,7 @@ def test_rejects_special_file_before_forbidden_subtree_deletion(
     assert fixture.test_file.is_file()
 
 
+@_CP312_WHEEL_FIXTURE_ONLY
 def test_two_targets_generate_identical_manifests(tmp_path: Path) -> None:
     """相同显式输入不能把随机 staging/target 路径写入 manifest。"""
     _, first_spec = _make_sources(tmp_path)
@@ -1048,6 +1056,7 @@ def test_rejects_runtime_and_core_version_drift_before_target(tmp_path: Path) ->
     assert not spec.target.exists()
 
 
+@_CP312_WHEEL_FIXTURE_ONLY
 def test_rejects_host_wheel_that_cannot_self_verify(tmp_path: Path) -> None:
     """存在 host.py 但没有真实 verifier 的空壳 wheel 不能通过 staging。"""
     source, spec = _make_sources(tmp_path)
@@ -1065,6 +1074,7 @@ def test_rejects_host_wheel_that_cannot_self_verify(tmp_path: Path) -> None:
     assert not spec.target.exists()
 
 
+@_CP312_WHEEL_FIXTURE_ONLY
 def test_accepts_existing_empty_target(tmp_path: Path) -> None:
     """已存在空目录可被完整 prefix 原子替换。"""
     _, spec = _make_sources(tmp_path)

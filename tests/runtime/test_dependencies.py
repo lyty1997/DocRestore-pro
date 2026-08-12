@@ -13,6 +13,7 @@ import pytest
 
 from docrestore.runtime import dependencies as dependencies_module
 from docrestore.runtime.dependencies import (
+    GUEST_PYTHON_BASE_EXECUTABLE,
     GUEST_PYTHON_EXECUTABLE,
     ProjectedTreeDigest,
     RuntimeDependencies,
@@ -159,8 +160,11 @@ def test_system_control_contract_records_probe_stdlib_and_elf(
         check=True,
         capture_output=True,
         text=True,
+        env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
     )
     normalise_control_pyvenv(control / "pyvenv.cfg")
+    probe = dependencies_module._probe_control_python(control / "bin/python")
+    assert probe.base_executable == GUEST_PYTHON_BASE_EXECUTABLE
     contract = build_python_dependencies(
         control / "bin/python",
         wheels=(

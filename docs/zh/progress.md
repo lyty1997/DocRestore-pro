@@ -40,6 +40,15 @@ checkout 的旧 editable 安装；以项目 Python 3.12 和显式 `PYTHONPATH=ba
 没有用修改 staging 或测试 fallback 掩盖环境污染。此次仍未实现或声称 Windows 导入、launcher、注册表、
 WebView2 或真机生命周期；真实 GPU/Office、完整模型供应链与 C0 继续保持 Open。
 
+首次 push 触发的 CI run `31588974409` 中 Diagram 成功，Quality 在后端测试阶段失败：runner 仍用
+Python 3.11 重打出 `cp311` native wheel，却把它交给固定 `/usr/bin/python3.12` 的 control；另一个
+runner 差异是 `python-is-python3` 提供 `/usr/bin/python` alias，使 `sys._base_executable` 偏离固定
+`python3` symlink。修复不放宽 production
+ABI：Quality lane 改用 3.12，新增全量 3.11 backend compatibility lane；其中只有五项需要从当前
+解释器重打 `cp312` native wheel 的完整 staging 用例按 `cache_tag` 明确 skip，其余 runtime 测试照常
+执行。两个 lane 均先移除该兼容 alias 并断言固定 `python3 -> python3.12`；base probe 仍只接受
+`/usr/bin/python3`，没有新增 production allowlist。最终 CI 结论在后续 push 验证后补记。
+
 ## 2026-08-12 · issues #46/#48：Linux-only production runtime 与内部 rootfs 制品
 
 按 `#10/#8 → #46 → #48` 的依赖链推进，但明确不实现 Windows 导入、launcher、注册表、WebView2、

@@ -68,6 +68,9 @@ host 启动前校验 schema、版本、路径、类型和 SHA-256。结构无效
   `/usr/lib/python3.12`；补丁版本不写死在代码中，由构建时 metadata 和 base provenance 精确绑定；
 - stager 拒绝 Conda、用户 HOME、`/usr/local` 或其他隐式 base Python，严格重写 `pyvenv.cfg`，
   并校验隔离模式下的 `sys.base_prefix`、`sys._base_executable`、stdlib 与 `sys.path`；
+  `sys._base_executable` 必须精确为 `/usr/bin/python3`，并证明该 symlink 指向 `python3.12` 且与版本化
+  executable 的逐字节身份一致。builder/rootfs 不得额外提供会让 CPython 优先选中未声明路径的
+  `/usr/bin/python` alias，也不接受 `/usr/local`、Conda、其他目录或其他 Python 次版本；
 - `runtime-dependencies.json` 记录 control executable 哈希、`/usr/bin/python3` symlink 原始 target 与终端
   身份、Python ABI、stdlib 投影整树摘要、ELF interpreter 及 executable 直接 `DT_NEEDED` 的解析
   路径/哈希；控制面解释器不允许 `RPATH` 或 `RUNPATH`；

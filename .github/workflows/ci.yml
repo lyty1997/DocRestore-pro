@@ -31,7 +31,20 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          # production control/staging 的 ABI 已冻结为 3.12；fixture 会从当前
+          # 解释器重打 native wheel，主质量 lane 必须与该事实源一致。
+          python-version: "3.12"
+
+      - name: Align fixed rootfs Python base
+        run: |
+          if dpkg-query -W -f='${db:Status-Status}' python-is-python3 2>/dev/null \
+            | grep -q 'installed'; then
+            sudo apt-get remove -y python-is-python3
+          fi
+          test ! -e /usr/bin/python
+          test ! -L /usr/bin/python
+          test "$(readlink /usr/bin/python3)" = "python3.12"
+          test -x /usr/bin/python3.12
 
       - name: Set up Node
         uses: actions/setup-node@v5
@@ -57,6 +70,39 @@ jobs:
 
       - name: Run quality gate
         run: bash scripts/check_quality.sh
+
+  python311:
+    name: Python 3.11 compatibility
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Align fixed rootfs Python base
+        run: |
+          if dpkg-query -W -f='${db:Status-Status}' python-is-python3 2>/dev/null \
+            | grep -q 'installed'; then
+            sudo apt-get remove -y python-is-python3
+          fi
+          test ! -e /usr/bin/python
+          test ! -L /usr/bin/python
+          test "$(readlink /usr/bin/python3)" = "python3.12"
+          test -x /usr/bin/python3.12
+
+      - name: Install backend dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Run backend compatibility tests
+        # 五项完整 staging 用例会按 cache_tag 明确 skip：它们刻意向固定
+        # /usr/bin/python3.12 安装当前解释器的 native wheel，由 3.12 Quality lane 验证。
+        # 其余 backend/runtime/staging/dependencies 测试必须在 3.11 全量执行。
+        run: python -m pytest --tb=short
 
   diagrams:
     name: Diagram compile check
