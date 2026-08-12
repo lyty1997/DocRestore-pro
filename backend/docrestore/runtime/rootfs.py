@@ -58,16 +58,25 @@ _SAFE_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]{0,127}$")
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _BUILDER_SOURCE = "docrestore-rootfs-builder"
 _BUILDER_LICENSE = "LicenseRef-DocRestore-Commercial"
-_DEFAULT_CONTENT_MARKERS = (
-    b"-----BEGIN PRIVATE KEY-----",  # pragma: allowlist secret
-    b"-----BEGIN ENCRYPTED PRIVATE KEY-----",  # pragma: allowlist secret
-    b"-----BEGIN RSA PRIVATE KEY-----",  # pragma: allowlist secret
-    b"-----BEGIN DSA PRIVATE KEY-----",  # pragma: allowlist secret
-    b"-----BEGIN EC PRIVATE KEY-----",  # pragma: allowlist secret
-    b"-----BEGIN OPENSSH PRIVATE KEY-----",  # pragma: allowlist secret
-    b"-----BEGIN PGP PRIVATE KEY BLOCK-----",  # pragma: allowlist secret
-    b"sourceMappingURL=data:",
+# 默认签名也会扫描安装后的 builder 源码，因此必须分段构造，不能让完整签名
+# 以连续字节落入 wheel；扫描范围仍覆盖全部 prefix 文件，不设置源码例外。
+_DEFAULT_CONTENT_MARKERS = tuple(
+    b"-----" + b"BEGIN " + label + b"-----"
+    for label in (
+        b"PRIVATE KEY",
+        b"ENCRYPTED PRIVATE KEY",
+        b"RSA PRIVATE KEY",
+        b"DSA PRIVATE KEY",
+        b"EC PRIVATE KEY",
+        b"OPENSSH PRIVATE KEY",
+        b"PGP PRIVATE KEY BLOCK",
+    )
 )
+# 内联 source map 需要大小写/ASCII 空白等价识别。名称与 scheme 同样分段
+# 构造，避免规则源码随 wheel 安装后成为自己的命中 payload。
+_INLINE_SOURCE_MAP_NAME = b"source" + b"mappingurl"
+_INLINE_SOURCE_MAP_SCHEME = b"da" + b"ta:"
+_INLINE_SOURCE_MAP_WHITESPACE = frozenset(b" \t\n\v\f\r")
 _FORBIDDEN_PATH_PARTS = frozenset(
     {
         ".git",
@@ -143,6 +152,74 @@ _ALLOWED_PAX_HEADERS = frozenset({"linkpath", "mtime", "path", "size"})
 
 class RootfsArtifactError(RuntimeError):
     """输入、rootfs 或审计 sidecar 不满足 fail-closed 契约。"""
+
+
+class _ContentScanner:
+    """跨 chunk 执行精确 marker 与内联 source-map 语义扫描。"""
+
+    def __init__(self, markers: Sequence[bytes]) -> None:
+        self._markers = tuple(marker for marker in markers if marker)
+        self._overlap = (
+            max(
+                (len(marker) for marker in self._markers),
+                default=1,
+            )
+            - 1
+        )
+        self._tail = b""
+        self._inline_stage = 0
+        self._inline_index = 0
+
+    @staticmethod
+    def _ascii_lower(byte: int) -> int:
+        return byte + 32 if 65 <= byte <= 90 else byte
+
+    def _restart_inline_name(self, byte: int) -> None:
+        self._inline_stage = 0
+        self._inline_index = 1 if byte == _INLINE_SOURCE_MAP_NAME[0] else 0
+
+    def _advance_inline_name(self, byte: int) -> None:
+        if byte != _INLINE_SOURCE_MAP_NAME[self._inline_index]:
+            self._restart_inline_name(byte)
+            return
+        self._inline_index += 1
+        if self._inline_index == len(_INLINE_SOURCE_MAP_NAME):
+            self._inline_stage = 1
+            self._inline_index = 0
+
+    def _scan_inline_source_map(self, payload: bytes) -> None:
+        for raw_byte in payload:
+            byte = self._ascii_lower(raw_byte)
+            if self._inline_stage == 0:
+                self._advance_inline_name(byte)
+                continue
+
+            if self._inline_stage == 1:
+                if raw_byte in _INLINE_SOURCE_MAP_WHITESPACE:
+                    continue
+                if raw_byte == ord("="):
+                    self._inline_stage = 2
+                    self._inline_index = 0
+                    continue
+                self._restart_inline_name(byte)
+                continue
+
+            if self._inline_index == 0 and raw_byte in _INLINE_SOURCE_MAP_WHITESPACE:
+                continue
+            if byte == _INLINE_SOURCE_MAP_SCHEME[self._inline_index]:
+                self._inline_index += 1
+                if self._inline_index == len(_INLINE_SOURCE_MAP_SCHEME):
+                    raise RootfsArtifactError("泄漏扫描命中禁止内容")
+            else:
+                self._restart_inline_name(byte)
+
+    def scan(self, payload: bytes) -> None:
+        """扫描一段输入，并保留精确及语义模式的跨段上下文。"""
+        combined = self._tail + payload
+        if any(marker in combined for marker in self._markers):
+            raise RootfsArtifactError("泄漏扫描命中禁止内容")
+        self._tail = combined[-self._overlap :] if self._overlap > 0 else b""
+        self._scan_inline_source_map(payload)
 
 
 def _public_text(value: str, *, label: str, max_length: int = 512) -> str:
@@ -858,10 +935,12 @@ def _forbidden_path(path: PurePosixPath, *, is_directory: bool) -> bool:
     if any(part in _FORBIDDEN_PATH_PARTS for part in lowered_parts):
         return True
     name = lowered_parts[-1]
+    suffix_parts = name.split(".")[1:]
     if (
         name in _FORBIDDEN_CREDENTIAL_NAMES
         or name in _FORBIDDEN_SOURCE_NAMES
         or name.startswith(".env.")
+        or "map" in suffix_parts
         or any(name.endswith(suffix) for suffix in _FORBIDDEN_FILE_SUFFIXES)
     ):
         return True
@@ -890,16 +969,9 @@ def _forbidden_path(path: PurePosixPath, *, is_directory: bool) -> bool:
 
 def _scan_markers(handle: IO[bytes], markers: Sequence[bytes]) -> None:
     """跨 chunk 扫描敏感哨兵，不在异常中回显命中值。"""
-    effective = tuple(marker for marker in markers if marker)
-    if not effective:
-        return
-    overlap = max(len(marker) for marker in effective) - 1
-    tail = b""
+    scanner = _ContentScanner(markers)
     while chunk := handle.read(1 << 20):
-        combined = tail + chunk
-        if any(marker in combined for marker in effective):
-            raise RootfsArtifactError("泄漏扫描命中禁止内容")
-        tail = combined[-overlap:] if overlap > 0 else b""
+        scanner.scan(chunk)
 
 
 def _copy_payload(
@@ -911,18 +983,14 @@ def _copy_payload(
 ) -> tuple[str, int]:
     digest = hashlib.sha256()
     total = 0
-    overlap = max((len(marker) for marker in markers if marker), default=1) - 1
-    tail = b""
+    scanner = _ContentScanner(markers)
     try:
         with destination.open("xb") as target:
             while chunk := source.read(1 << 20):
                 total += len(chunk)
                 if total > size_limit:
                     raise RootfsArtifactError("输入文件超过大小上限")
-                combined = tail + chunk
-                if any(marker in combined for marker in markers if marker):
-                    raise RootfsArtifactError("泄漏扫描命中禁止内容")
-                tail = combined[-overlap:] if overlap > 0 else b""
+                scanner.scan(chunk)
                 digest.update(chunk)
                 target.write(chunk)
     except OSError as exc:
@@ -1113,8 +1181,7 @@ def _read_base_archive(  # noqa: C901 — tar 类型与链接图均需逐分支�
 
 
 def _scan_bytes(payload: bytes, markers: Sequence[bytes]) -> None:
-    if any(marker and marker in payload for marker in markers):
-        raise RootfsArtifactError("泄漏扫描命中禁止内容")
+    _ContentScanner(markers).scan(payload)
 
 
 def _attach_base_provenance(
@@ -1173,6 +1240,19 @@ def _materialise_hardlinks(entries: Mapping[PurePosixPath, _Entry]) -> None:
         entry.kind = "file"
         entry.payload = target.payload
         entry.linkname = ""
+
+
+def _validate_materialised_expanded_bytes(
+    entries: Mapping[PurePosixPath, _Entry],
+) -> None:
+    """按最终 regular 路径计费，拒绝 hardlink 物化造成的逻辑放大。"""
+    total_bytes = 0
+    for entry in entries.values():
+        if entry.kind != "file":
+            continue
+        if entry.size < 0 or total_bytes + entry.size > _MAX_EXPANDED_BYTES:
+            raise RootfsArtifactError("base tar 展开大小超过上限")
+        total_bytes += entry.size
 
 
 def _read_entry_text(
@@ -2431,6 +2511,9 @@ def build_rootfs_artifact(spec: RootfsArtifactSpec) -> RootfsArtifactResult:
         _attach_base_provenance(entries, inputs.provenance)
         _validate_symlink_graph(entries)
         _materialise_hardlinks(entries)
+        # fixed overlay 会替换部分 base 路径；逻辑展开上限必须先覆盖全部
+        # 原始输入，并按物化后的每个 regular 路径分别计费。
+        _validate_materialised_expanded_bytes(entries)
         _synthesise_base_parents(entries, spec)
         _verify_python_base_contract(entries, inputs)
         passwd, group, shadow, gshadow = _validate_base_wsl(entries)

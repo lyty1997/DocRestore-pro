@@ -41,6 +41,7 @@ _PYTHON_EXECUTABLE = b"fixture-python-3.12-elf\n"
 _PYTHON_STDLIB_FILE = b"name = 'fixture-os'\n"
 _ELF_LOADER = b"fixture-elf-loader\n"
 _LIBC = b"fixture-libc\n"
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,7 +210,7 @@ def _prefix_records(prefix: Path) -> list[dict[str, object]]:
                 "size": path_stat.st_size,
             },
         )
-    return records
+    return sorted(records, key=lambda record: str(record["path"]))
 
 
 def _fixture_stdlib_digest(
@@ -365,7 +366,12 @@ def _runtime_dependencies(members: list[_BaseMember]) -> dict[str, object]:
     }
 
 
-def _make_prefix(root: Path, contract_members: list[_BaseMember]) -> Path:
+def _make_prefix(
+    root: Path,
+    contract_members: list[_BaseMember],
+    *,
+    include_real_package_tree: bool = False,
+) -> Path:
     prefix = root / "runtime-prefix"
     _write_file(prefix / "bin/runtime-host", b"#!/bin/sh\nexit 0\n", mode=0o755)
     _write_file(
@@ -391,6 +397,25 @@ def _make_prefix(root: Path, contract_members: list[_BaseMember]) -> Path:
         / f"docrestore-{_VERSION}.dist-info/METADATA",
         metadata,
     )
+    if include_real_package_tree:
+        package_source = _PROJECT_ROOT / "backend/docrestore"
+        package_target = (
+            prefix / "runtime/control/lib/python3.12/site-packages/docrestore"
+        )
+        for source in sorted(package_source.rglob("*")):
+            relative = source.relative_to(package_source)
+            if "__pycache__" in relative.parts or source.suffix in {".pyc", ".pyo"}:
+                continue
+            if source.is_symlink():
+                raise AssertionError("真实 package tree 不应包含 symlink")
+            if not source.is_file():
+                continue
+            source_mode = source.stat(follow_symlinks=False).st_mode
+            _write_file(
+                package_target / relative,
+                source.read_bytes(),
+                mode=0o755 if source_mode & 0o111 else 0o644,
+            )
     _write_file(
         prefix / "libexec/docrestore/paddle_ocr_worker.py",
         b"PROTOCOL = 'jsonl-v1'\n",
@@ -491,6 +516,7 @@ def _make_fixture(
     *,
     members: list[_BaseMember] | None = None,
     contract_members: list[_BaseMember] | None = None,
+    include_real_package_tree: bool = False,
 ) -> _ArtifactFixture:
     actual_members = members if members is not None else _default_base_members()
     python_contract_members = (
@@ -502,7 +528,11 @@ def _make_fixture(
     _write_base_tar(base, actual_members)
     notice = source / "notices/base.txt"
     _write_file(notice, _NOTICE)
-    prefix = _make_prefix(tmp_path, python_contract_members)
+    prefix = _make_prefix(
+        tmp_path,
+        python_contract_members,
+        include_real_package_tree=include_real_package_tree,
+    )
     provenance_payload = {
         "components": [
             {
@@ -659,6 +689,99 @@ def test_double_clean_build_is_byte_identical_and_auditable(tmp_path: Path) -> N
     assert b"Do not publish" in (first / INTERNAL_MARKER_FILENAME).read_bytes()
 
 
+def test_real_package_tree_full_scan_does_not_self_trigger(tmp_path: Path) -> None:
+    fixture = _make_fixture(
+        tmp_path,
+        include_real_package_tree=True,
+    )
+
+    result = build_rootfs_artifact(fixture.spec(tmp_path / "artifact"))
+
+    installed_rootfs = (
+        f"opt/docrestore/releases/{_VERSION}/runtime/control/lib/python3.12/"
+        "site-packages/docrestore/runtime/rootfs.py"
+    )
+    with tarfile.open(result.artifact_path, mode="r:gz") as archive:
+        assert archive.getmember(installed_rootfs).isreg()
+        assert (
+            _read_tar_file(archive, installed_rootfs)
+            == (_PROJECT_ROOT / "backend/docrestore/runtime/rootfs.py").read_bytes()
+        )
+
+
+@pytest.mark.parametrize(
+    ("case", "payload"),
+    [
+        (
+            "spaces",
+            b"//# sourceMappingURL = data:application/json;base64,e30=\n",
+        ),
+        (
+            "case-tabs",
+            b"/*# SOURCEMAPPINGURL\t=\tDATA:application/json;base64,e30= */\n",
+        ),
+        (
+            "line-whitespace",
+            b"/*# sourceMappingURL\r\n=\nDATA:application/json;base64,e30= */\n",
+        ),
+        (
+            "chunk-boundary",
+            b"x" * ((1 << 20) - 8)
+            + b"sourceMappingURL = data:application/json;base64,e30=\n",
+        ),
+    ],
+)
+def test_rejects_inline_source_map_semantic_variants(
+    tmp_path: Path,
+    case: str,
+    payload: bytes,
+) -> None:
+    fixture = _make_fixture(
+        tmp_path,
+        members=[
+            *_default_base_members(),
+            _BaseMember(f"usr/lib/{case}.js", "file", payload),
+        ],
+    )
+
+    with pytest.raises(RootfsArtifactError, match="泄漏扫描"):
+        build_rootfs_artifact(fixture.spec(tmp_path / "artifact"))
+
+
+def test_allows_external_source_map_reference(tmp_path: Path) -> None:
+    payload = b"//# SOURCEMAPPINGURL\t= app.js.map\n"
+    fixture = _make_fixture(
+        tmp_path,
+        members=[
+            *_default_base_members(),
+            _BaseMember("usr/lib/app.js", "file", payload),
+        ],
+    )
+
+    result = build_rootfs_artifact(fixture.spec(tmp_path / "artifact"))
+
+    with tarfile.open(result.artifact_path, mode="r:gz") as archive:
+        assert _read_tar_file(archive, "usr/lib/app.js") == payload
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["usr/lib/app.js.map.gz", "usr/lib/app.css.MAP.br"],
+)
+def test_rejects_compound_source_map_suffix(
+    tmp_path: Path,
+    path: str,
+) -> None:
+    """任一复合 suffix 中的 .map 段都必须触发 rootfs 排除规则。"""
+    fixture = _make_fixture(
+        tmp_path,
+        members=[*_default_base_members(), _BaseMember(path, "file", b"map")],
+    )
+
+    with pytest.raises(RootfsArtifactError, match="发行排除规则"):
+        build_rootfs_artifact(fixture.spec(tmp_path / "artifact"))
+
+
 @pytest.mark.parametrize(
     ("member", "reason"),
     [
@@ -770,6 +893,22 @@ def test_rejects_leak_marker_archive_bomb_and_nonempty_target(
     with pytest.raises(RootfsArtifactError, match="泄漏扫描"):
         build_rootfs_artifact(leaked.spec(tmp_path / "leaked-output"))
 
+    default_marker = _make_fixture(
+        tmp_path / "default-marker",
+        members=[
+            *_default_base_members(),
+            _BaseMember(
+                "etc/private-key",
+                "file",
+                b"-----BEGIN PRIVATE KEY-----",  # pragma: allowlist secret
+            ),
+        ],
+    )
+    with pytest.raises(RootfsArtifactError, match="泄漏扫描"):
+        build_rootfs_artifact(
+            default_marker.spec(tmp_path / "default-marker-output"),
+        )
+
     bomb = _make_fixture(tmp_path / "bomb")
     monkeypatch.setattr("docrestore.runtime.rootfs._MAX_EXPANDED_BYTES", 8)
     with pytest.raises(RootfsArtifactError, match="展开大小"):
@@ -782,6 +921,24 @@ def test_rejects_leak_marker_archive_bomb_and_nonempty_target(
     with pytest.raises(RootfsArtifactError, match="为空目录"):
         build_rootfs_artifact(nonempty.spec(target))
     assert (target / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_rejects_hardlink_materialisation_above_expanded_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    members = _default_base_members()
+    unique_regular_bytes = sum(
+        len(member.payload) for member in members if member.kind == "file"
+    )
+    fixture = _make_fixture(tmp_path, members=members)
+    monkeypatch.setattr(
+        "docrestore.runtime.rootfs._MAX_EXPANDED_BYTES",
+        unique_regular_bytes,
+    )
+
+    with pytest.raises(RootfsArtifactError, match="展开大小"):
+        build_rootfs_artifact(fixture.spec(tmp_path / "artifact"))
 
 
 def test_rejects_symlink_notice_input(tmp_path: Path) -> None:

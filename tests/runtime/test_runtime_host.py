@@ -8,10 +8,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import socket
 import tempfile
 from typing import Any, cast
 
 import pytest
+from starlette.types import Receive, Scope, Send
 
 from docrestore.runtime.config import RuntimeSettings
 from docrestore.runtime.dependencies import RuntimeDependenciesError
@@ -21,6 +23,7 @@ from docrestore.runtime.host import (
     _build_production_app,
     _parser,
     _prepare_serve,
+    _require_successful_server_lifecycle,
     _serve,
     main,
 )
@@ -424,6 +427,7 @@ def test_prepared_serve_moves_cwd_and_bounds_uvicorn_shutdown(
 
         assert _serve(settings, verified) == 0
         assert captured["timeout_graceful_shutdown"] == 47
+        assert captured["lifespan"] == "on"
         assert captured["ran"] is True
     finally:
         os.environ.clear()
@@ -489,6 +493,181 @@ def test_serve_reports_start_failed_when_uvicorn_never_started(
     assert json.loads(captured.out)["code"] == "RUNTIME_START_FAILED"
     assert str(prefix) not in captured.out
     assert captured.err == ""
+
+
+def test_serve_reports_shutdown_failed_from_uvicorn_lifespan_state(
+    runtime_prefix: tuple[Path, dict[str, Any]],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Uvicorn 正常返回也不能吞掉应用资源关闭失败。"""
+    prefix, _payload = runtime_prefix
+    arguments, _roots = _serve_arguments(prefix, tmp_path)
+    monkeypatch.setattr(
+        "docrestore.runtime.host.verify_runtime_dependencies",
+        lambda _prefix: None,
+    )
+    monkeypatch.setattr(
+        "docrestore.runtime.host._require_isolated_wrapper",
+        lambda _settings: None,
+    )
+    from docrestore.runtime import logging as runtime_logging
+
+    monkeypatch.setattr(
+        runtime_logging,
+        "install_runtime_log_redaction",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "docrestore.runtime.host._build_production_app",
+        lambda *_args: object(),
+    )
+
+    class FakeConfig:
+        def __init__(self, _application: object, **_kwargs: object) -> None:
+            return
+
+    class FakeLifespan:
+        shutdown_failed = True
+
+    class FakeServer:
+        def __init__(self, _config: object) -> None:
+            self.started = False
+            self.lifespan = FakeLifespan()
+
+        def run(self) -> None:
+            self.started = True
+
+    import uvicorn
+
+    monkeypatch.setattr(uvicorn, "Config", FakeConfig)
+    monkeypatch.setattr(uvicorn, "Server", FakeServer)
+    previous_environment = dict(os.environ)
+    previous_tempdir = tempfile.tempdir
+    try:
+        exit_code = main(arguments)
+        captured = capsys.readouterr()
+    finally:
+        os.environ.clear()
+        os.environ.update(previous_environment)
+        tempfile.tempdir = previous_tempdir
+
+    assert exit_code != 0
+    assert json.loads(captured.out)["code"] == "RUNTIME_SHUTDOWN_FAILED"
+    assert str(prefix) not in captured.out
+    assert captured.err == ""
+
+
+def test_real_uvicorn_shutdown_failed_state_is_rejected() -> None:
+    """锁定 Uvicorn 把 lifespan shutdown 失败收敛为状态的真实语义。"""
+
+    async def failing_shutdown_app(
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        assert scope["type"] == "lifespan"
+        startup = await receive()
+        assert startup["type"] == "lifespan.startup"
+        await send({"type": "lifespan.startup.complete"})
+        shutdown = await receive()
+        assert shutdown["type"] == "lifespan.shutdown"
+        await send(
+            {
+                "type": "lifespan.shutdown.failed",
+                "message": "RUNTIME_SHUTDOWN_FAILED",
+            },
+        )
+
+    import uvicorn
+
+    class ImmediateExitServer(uvicorn.Server):
+        async def startup(
+            self,
+            sockets: list[socket.socket] | None = None,
+        ) -> None:
+            """保留真实 lifespan startup，仅跳过受限测试环境的 socket bind。"""
+            del sockets
+            await self.lifespan.startup()
+            if self.lifespan.should_exit:
+                self.should_exit = True
+                return
+            self.servers = []
+            self.started = True
+
+        async def main_loop(self) -> None:
+            return
+
+    server = ImmediateExitServer(
+        uvicorn.Config(
+            failing_shutdown_app,
+            host="127.0.0.1",
+            port=0,
+            lifespan="on",
+            log_config=None,
+        ),
+    )
+    server.run()
+
+    assert server.started is True
+    assert server.lifespan.shutdown_failed is True
+    with pytest.raises(RuntimeHostError) as raised:
+        _require_successful_server_lifecycle(server)
+    assert raised.value.code == "RUNTIME_SHUTDOWN_FAILED"
+
+
+def test_real_uvicorn_shutdown_task_error_is_rejected() -> None:
+    """lifespan 未能发送 shutdown.failed 时仍须由 error_occurred 失败关闭。"""
+
+    async def failing_shutdown_app(
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        assert scope["type"] == "lifespan"
+        startup = await receive()
+        assert startup["type"] == "lifespan.startup"
+        await send({"type": "lifespan.startup.complete"})
+        shutdown = await receive()
+        assert shutdown["type"] == "lifespan.shutdown"
+        raise RuntimeError("fixture shutdown task failure")
+
+    import uvicorn
+
+    class ImmediateExitServer(uvicorn.Server):
+        async def startup(
+            self,
+            sockets: list[socket.socket] | None = None,
+        ) -> None:
+            del sockets
+            await self.lifespan.startup()
+            if self.lifespan.should_exit:
+                self.should_exit = True
+                return
+            self.servers = []
+            self.started = True
+
+        async def main_loop(self) -> None:
+            return
+
+    server = ImmediateExitServer(
+        uvicorn.Config(
+            failing_shutdown_app,
+            host="127.0.0.1",
+            port=0,
+            lifespan="on",
+            log_config=None,
+        ),
+    )
+    server.run()
+
+    assert server.started is True
+    assert server.lifespan.shutdown_failed is False
+    assert server.lifespan.error_occurred is True
+    with pytest.raises(RuntimeHostError) as raised:
+        _require_successful_server_lifecycle(server)
+    assert raised.value.code == "RUNTIME_SHUTDOWN_FAILED"
 
 
 def test_production_assembly_binds_explicit_ocr_runtime(

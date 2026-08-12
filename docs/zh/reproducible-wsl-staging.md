@@ -124,7 +124,9 @@ OOBE、快捷方式或 Windows Terminal profile。
 - symlink 可指向 guest root 内的绝对或相对目标，但词法解析不得越过 guest root；
 - hardlink 只能指向 archive 内最终可解析的 regular file；拒绝绝对/越界目标、缺失目标和循环；
 - 任一 member 的祖先若是 symlink、hardlink 或 regular file即失败，避免解包次序造成 link traversal；
-- 限制 member 数量与展开后总字节数，防止 archive bomb；
+- 限制 member 数量与展开后总字节数，防止 archive bomb；展开后总字节按最终会写入 `.wsl` 的每个
+  regular 路径分别计费。由于构建器会把 base hardlink 物化为普通文件，每个 hardlink 路径都必须按其
+  最终目标的完整大小重复计入，且在 fixed overlay 覆盖任何 base 输入前完成上限校验；
 - 整个输入（包括随后被 overlay 替换的文件）先完成 provenance、泄漏与 WSL 禁止项检查。
 
 构建器绝不把 device/FIFO “复制成普通文件”，也不执行 archive 内脚本、package manager 或 maintainer
@@ -222,7 +224,13 @@ SHA-256、size、uid、gid、mode、mtime、source、version、license；generat
 
 路径门禁至少拒绝源码控制目录、内部设计、tests/benchmark、`test_images`、source map、bytecode、debug
 符号、package manager/build cache、离线安装包、凭据和私钥路径。内容门禁扫描 private-key header、内联
-source map、构建绝对路径和 provenance 提供的精确 sentinel；命中时只报告稳定原因，不回显 secret。
+source map、构建绝对路径和 provenance 提供的精确 sentinel；内联 source map 按指令名与 `data:`
+大小写无关、`=` 两侧 ASCII 空白等价的语义识别，普通外部 `.map` 引用不应误报。命中时只报告稳定原因，
+不回显 secret。路径判断须检查全部复合 suffix：任一独立 `.map` 段都属于 source map，即
+`.js.map.gz`、`.css.map.br` 和大小写变体即使外层还有压缩扩展名也必须拒绝。
+rootfs builder 自身随 DocRestore wheel 安装进入 runtime prefix，同样属于被扫描内容；默认签名不得以连续
+字节出现在任何会被 wheel 打包的源码中，也不得为规避自命中而跳过 builder 或其他单个文件。无 GPU 门禁
+必须覆盖实际安装后的 DocRestore package tree，证明完整 prefix 扫描不会被扫描器自己的规则阻断。
 
 构建结束后重新读取 `.wsl` 并验证：member 集与 inventory 一致、配置/marker 字节正确、没有
 `/etc/resolv.conf`、kernel/initramfs、危险类型或链接逃逸。只有这一复核通过才原子完成 target。
@@ -236,10 +244,13 @@ SBOM、签名和真实安装包复核仍未完成，`C0` 保持关闭。CLI 不�
 每次无 GPU 构建至少执行：
 
 - 恶意 tar 的 traversal、device/FIFO、hardlink/symlink escape 和 archive bomb 失败用例；
+- hardlink 物化后的逐路径逻辑展开量超过上限时失败，即使 tar 中唯一 regular payload 本身没有超限；
 - 缺 root、密码 hash、`resolv.conf`、kernel/initramfs、provenance 缺口和泄漏 sentinel 失败用例；
+- 内联 source map 的大小写、空白及跨流式读取边界变体失败，普通外部 source map 引用通过；
 - `/usr/bin/python3.12`、`/usr/bin/python3` symlink、stdlib 投影、ELF identity 或 architecture/machine
   任一不匹配的失败用例；
 - prefix 篡改、任意 overlay、非空 target 和 symlink 输入 fail-closed；
+- 实际安装后的 DocRestore package tree 全文件泄漏扫描通过，且不为 builder 源码设置扫描例外；
 - 两个不同绝对 `source_root`、prefix 与 target 的独立构建逐文件 hash 完全一致；
 - `.wsl` 重开验证固定配置、用户、权限、marker、inventory、SBOM 和 notices。
 

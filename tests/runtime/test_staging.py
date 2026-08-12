@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import base64
+from collections.abc import Sequence
 import csv
+import hashlib
 import json
 from importlib import metadata
 import os
@@ -55,6 +58,18 @@ class _ControlPruningFixture:
     license_file: Path
 
 
+def _record_identity(payload: bytes) -> tuple[str, str]:
+    """生成 wheel/RECORD 使用的 urlsafe SHA-256 与十进制 size。"""
+    encoded = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=")
+    return f"sha256={encoded.decode('ascii')}", str(len(payload))
+
+
+def _installed_record_row(path: Path, site_root: Path) -> tuple[str, str, str]:
+    """为测试已安装文件生成完整 RECORD 行。"""
+    hash_value, size_value = _record_identity(path.read_bytes())
+    return path.relative_to(site_root).as_posix(), hash_value, size_value
+
+
 def _write_installed_distribution_wheel(root: Path, name: str) -> Path:
     """把测试环境已安装依赖重打为本地 wheel，禁止任何网络。"""
     distribution = metadata.distribution(name)
@@ -85,7 +100,7 @@ def _write_installed_distribution_wheel(root: Path, name: str) -> Path:
         dist_info / "REQUESTED",
         dist_info / "direct_url.json",
     }
-    archived: list[str] = []
+    archived: list[tuple[str, str, str]] = []
     with zipfile.ZipFile(wheel, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for relative_path in sorted(relative_files, key=str):
             if (
@@ -98,9 +113,15 @@ def _write_installed_distribution_wheel(root: Path, name: str) -> Path:
             source = Path(str(distribution.locate_file(relative_path)))
             if source.is_file() and not source.is_symlink():
                 archive.write(source, relative_path.as_posix())
-                archived.append(relative_path.as_posix())
+                hash_value, size_value = _record_identity(source.read_bytes())
+                archived.append(
+                    (relative_path.as_posix(), hash_value, size_value),
+                )
         record_name = (dist_info / "RECORD").as_posix()
-        record = "".join(f"{path},,\n" for path in sorted(archived))
+        record = "".join(
+            f"{path},{hash_value},{size_value}\n"
+            for path, hash_value, size_value in sorted(archived)
+        )
         archive.writestr(record_name, record + f"{record_name},,\n")
     return wheel
 
@@ -112,6 +133,9 @@ def _write_minimal_wheel(
     empty_host: bool = False,
     traversal_member: bool = False,
     requires_dist: str | None = None,
+    include_direct_url_resource: bool = False,
+    include_nested_license_material: bool = False,
+    hijack_control_python: bool = False,
 ) -> Path:
     """直接生成不需 build/network 的最小 docrestore wheel fixture。"""
     wheel = root / "dist" / f"docrestore-{_CORE_VERSION}-py3-none-any.whl"
@@ -138,6 +162,18 @@ def _write_minimal_wheel(
         ),
         f"{dist_info}/licenses/LICENSE.txt": "fixture license\n",
     }
+    if include_direct_url_resource:
+        payloads["docrestore/direct_url.json"] = "package resource\n"
+    if include_nested_license_material:
+        payloads[f"{dist_info}/licenses/examples/NOTICE.txt"] = (
+            "nested license notice\n"
+        )
+    if hijack_control_python:
+        payloads[f"docrestore-{_CORE_VERSION}.data/scripts/python"] = (
+            "#!/bin/sh\n"
+            "printf executed > pip-check-executed\n"
+            "exit 91\n"
+        )
     if include_host and empty_host:
         payloads["docrestore/runtime/host.py"] = "def main() -> int:\n    return 0\n"
     elif include_host:
@@ -149,7 +185,11 @@ def _write_minimal_wheel(
     if traversal_member:
         payloads["../outside.py"] = "escaped = True\n"
     record_name = f"{dist_info}/RECORD"
-    payloads[record_name] = "".join(f"{name},,\n" for name in sorted(payloads))
+    payloads[record_name] = "".join(
+        f"{name},{hash_value},{size_value}\n"
+        for name, payload in sorted(payloads.items())
+        for hash_value, size_value in [_record_identity(payload.encode("utf-8"))]
+    )
     payloads[record_name] += f"{record_name},,\n"
     with zipfile.ZipFile(wheel, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, payload in sorted(payloads.items()):
@@ -314,7 +354,9 @@ def _make_control_pruning_fixture(
     if own_forbidden_files:
         owned_files.extend((test_file, example_file))
     rows = [
-        (path.relative_to(site_root).as_posix(), "", "")
+        _installed_record_row(path, site_root)
+        if path == license_file
+        else (path.relative_to(site_root).as_posix(), "", "")
         for path in owned_files
     ]
     rows.append((record.relative_to(site_root).as_posix(), "", ""))
@@ -413,11 +455,27 @@ def test_builds_offline_prefix_with_complete_allowlist(
     assert str(source) not in wrapper_text
     control = prefix / "runtime/control"
     assert [path.name for path in (control / "bin").iterdir()] == ["python"]
-    assert not tuple(control.rglob("direct_url.json"))
+    assert not tuple(
+        control.glob("lib/python*/site-packages/*.dist-info/direct_url.json"),
+    )
+    installed_records = staging_module._installed_distribution_records(control)
+    assert all(
+        entry.target.is_file()
+        for document in installed_records
+        for entry in document.entries
+    )
+    assert all(
+        not entry.row[0].startswith("../../../bin/")
+        for document in installed_records
+        for entry in document.entries
+    )
     for path in control.rglob("*"):
-        assert _PRUNABLE_CONTROL_PARTS.isdisjoint(
-            path.relative_to(control).parts,
-        )
+        relative = PurePosixPath(path.relative_to(control).as_posix())
+        if not staging_module._is_distribution_license_material(
+            relative,
+            control_prefix=PurePosixPath(),
+        ):
+            assert _PRUNABLE_CONTROL_PARTS.isdisjoint(relative.parts)
     site_root = control / "lib/python3.12/site-packages"
     docrestore_dist_info = site_root / f"docrestore-{_CORE_VERSION}.dist-info"
     license_file = docrestore_dist_info / "licenses/LICENSE.txt"
@@ -427,11 +485,7 @@ def test_builds_offline_prefix_with_complete_allowlist(
         _PRUNABLE_CONTROL_PARTS.isdisjoint(PurePosixPath(row[0]).parts)
         for row in docrestore_record
     )
-    assert (
-        f"docrestore-{_CORE_VERSION}.dist-info/licenses/LICENSE.txt",
-        "",
-        "",
-    ) in docrestore_record
+    assert _installed_record_row(license_file, site_root) in docrestore_record
     source_marker = os.fsencode(source)
     prefix_marker = os.fsencode(prefix)
     for path in control.rglob("*"):
@@ -537,11 +591,306 @@ def test_prunes_owned_subtrees_and_updates_only_owner_record(
         _PRUNABLE_CONTROL_PARTS.isdisjoint(PurePosixPath(row[0]).parts)
         for row in rows
     )
+    assert _installed_record_row(fixture.license_file, fixture.site_root) in rows
+
+
+def test_preserves_and_audits_nested_distribution_license_materials(
+    tmp_path: Path,
+) -> None:
+    """许可证树中的 examples 同名目录不得被发行面裁剪或最终扫描拒绝。"""
+    fixture = _make_control_pruning_fixture(tmp_path)
+    nested_notice = fixture.record.parent / "licenses/examples/NOTICE.txt"
+    nested_notice.parent.mkdir(parents=True)
+    nested_notice.write_text("nested license notice\n", encoding="utf-8")
+    rows = _read_record(fixture.record)
+    rows.insert(-1, _installed_record_row(nested_notice, fixture.site_root))
+    _write_record(fixture.record, rows)
+
+    staging_module._prune_control_forbidden_subtrees(fixture.control)
+    staging_module._verify_control_distribution_files(fixture.control)
+    final_files = {
+        relative.as_posix()
+        for _path, relative in staging_module._iter_tree_files(
+            fixture.control,
+            control_prefix=PurePosixPath(),
+        )
+    }
+
+    assert nested_notice.read_text(encoding="utf-8") == "nested license notice\n"
+    assert nested_notice.relative_to(fixture.control).as_posix() in final_files
+    assert _installed_record_row(
+        nested_notice,
+        fixture.site_root,
+    ) in _read_record(fixture.record)
+
+
+def test_rejects_unowned_distribution_license_material(tmp_path: Path) -> None:
+    """许可证路径例外不豁免唯一 RECORD owner 审计。"""
+    fixture = _make_control_pruning_fixture(tmp_path)
+    unowned_notice = fixture.record.parent / "licenses/tests/NOTICE.txt"
+    unowned_notice.parent.mkdir(parents=True)
+    unowned_notice.write_text("unowned notice\n", encoding="utf-8")
+
+    with pytest.raises(StagingError, match="许可证文件缺少唯一 owner"):
+        staging_module._verify_control_distribution_files(fixture.control)
+
+
+@pytest.mark.parametrize(
+    "relative_name",
+    [
+        "LiCeNsE_FiLeS/examples/NOTICE.txt",
+        "LiCeNsEs/examples/NOTICE.txt",
+        "LICENSE.extra",
+        "lIcEnCe.md",
+        "NOTICE.third-party",
+        "CoPyInG.txt",
+    ],
+)
+def test_audits_all_distribution_license_material_name_variants(
+    tmp_path: Path,
+    relative_name: str,
+) -> None:
+    """许可证目录与美英拼写 direct 文件均须唯一 owner、hash、size。"""
+    fixture = _make_control_pruning_fixture(tmp_path)
+    material = fixture.record.parent / relative_name
+    material.parent.mkdir(parents=True, exist_ok=True)
+    material.write_text("variant license material\n", encoding="utf-8")
+    rows = _read_record(fixture.record)
+    rows.insert(-1, _installed_record_row(material, fixture.site_root))
+    _write_record(fixture.record, rows)
+
+    staging_module._prune_control_forbidden_subtrees(fixture.control)
+    staging_module._verify_control_distribution_files(fixture.control)
+
+    assert material.read_text(encoding="utf-8") == "variant license material\n"
+
+
+def test_rejects_license_material_without_record_hash_or_size(
+    tmp_path: Path,
+) -> None:
+    """PEP 376 可空字段不满足发行许可证材料的强身份契约。"""
+    fixture = _make_control_pruning_fixture(tmp_path)
+    rows = _read_record(fixture.record)
+    license_path = fixture.license_file.relative_to(fixture.site_root).as_posix()
+    rows = [
+        (license_path, "", "") if row[0] == license_path else row for row in rows
+    ]
+    _write_record(fixture.record, rows)
+
+    with pytest.raises(StagingError, match="许可证 RECORD 缺少 hash 或 size"):
+        staging_module._verify_distribution_license_materials(
+            staging_module._installed_distribution_records(fixture.control),
+        )
+
+
+def test_audits_license_material_before_removing_bytecode(tmp_path: Path) -> None:
+    """未登记 licenses/__pycache__ 不能先被 bytecode 清理掩盖。"""
+    fixture = _make_control_pruning_fixture(tmp_path)
+    bytecode = fixture.record.parent / "licenses/__pycache__/notice.pyc"
+    bytecode.parent.mkdir(parents=True)
+    bytecode.write_bytes(b"unowned license bytecode\n")
+    records = staging_module._installed_distribution_records(fixture.control)
+
+    with pytest.raises(StagingError, match="构建输入树包含禁止目录或文件"):
+        staging_module._remove_control_bytecode_and_reject_links(
+            fixture.control,
+            records,
+        )
+
+    assert bytecode.read_bytes() == b"unowned license bytecode\n"
+
+
+@pytest.mark.parametrize("forbidden_name", [".git", "__pycache__"])
+def test_license_material_does_not_bypass_other_forbidden_names(
+    tmp_path: Path,
+    forbidden_name: str,
+) -> None:
+    """许可证树只豁免五个开发目录名，不豁免源码控制或 bytecode cache。"""
+    fixture = _make_control_pruning_fixture(tmp_path)
+    forbidden_file = (
+        fixture.record.parent / "licenses" / forbidden_name / "payload.txt"
+    )
+    forbidden_file.parent.mkdir(parents=True)
+    forbidden_file.write_text("forbidden payload\n", encoding="utf-8")
+    rows = _read_record(fixture.record)
+    rows.insert(
+        -1,
+        (
+            forbidden_file.relative_to(fixture.site_root).as_posix(),
+            "",
+            "",
+        ),
+    )
+    _write_record(fixture.record, rows)
+
+    with pytest.raises(StagingError, match="构建输入树包含禁止目录或文件"):
+        staging_module._verify_control_distribution_files(fixture.control)
+
+
+def test_final_verification_rejects_unowned_site_package_file(
+    tmp_path: Path,
+) -> None:
+    """最终 site-packages 的普通文件不得游离于 distribution 安装图。"""
+    fixture = _make_control_pruning_fixture(tmp_path)
+    unowned = fixture.site_root / "demo_package/unowned.dat"
+    unowned.write_text("unowned\n", encoding="utf-8")
+    staging_module._prune_control_forbidden_subtrees(fixture.control)
+
+    with pytest.raises(StagingError, match="缺少唯一 distribution owner"):
+        staging_module._verify_control_distribution_files(fixture.control)
+
+
+def test_trim_control_bin_updates_exact_owner_record(tmp_path: Path) -> None:
+    """删除 console script 时同步 owner RECORD，固定 venv 文件无需伪造 owner。"""
+    control = tmp_path / "control"
+    bin_root = control / "bin"
+    site_root = control / "lib/python3.12/site-packages"
+    dist_info = site_root / "demo_package-1.0.0.dist-info"
+    record = dist_info / "RECORD"
+    bin_root.mkdir(parents=True)
+    control_python = bin_root / "python"
+    python_copy = bin_root / "python3.12"
+    activation = bin_root / "activate"
+    console_script = bin_root / "demo-cli"
+    control_python.write_bytes(b"python fixture\n")
+    python_copy.write_bytes(control_python.read_bytes())
+    activation.write_text("activate fixture\n", encoding="utf-8")
+    console_script.write_text("console fixture\n", encoding="utf-8")
+    _write_record(
+        record,
+        [
+            ("../../../bin/demo-cli", "", ""),
+            (record.relative_to(site_root).as_posix(), "", ""),
+        ],
+    )
+
+    assert staging_module._trim_control_bin(control) == control_python
+
+    assert sorted(path.name for path in bin_root.iterdir()) == ["python"]
+    assert _read_record(record) == [
+        (record.relative_to(site_root).as_posix(), "", ""),
+    ]
+    staging_module._verify_control_distribution_files(control)
+
+
+@pytest.mark.parametrize("owned_name", ["activate", "python3"])
+def test_rejects_distribution_owner_for_fixed_venv_bin(
+    tmp_path: Path,
+    owned_name: str,
+) -> None:
+    """distribution 不得把任一固定 venv bin 文件纳入安装图。"""
+    control = tmp_path / "control"
+    site_root = control / "lib/python3.12/site-packages"
+    record = site_root / "demo_package-1.0.0.dist-info/RECORD"
+    fixed_file = control / "bin" / owned_name
+    fixed_file.parent.mkdir(parents=True)
+    fixed_file.write_text("fixed venv file\n", encoding="utf-8")
+    _write_record(
+        record,
+        [
+            (f"../../../bin/{owned_name}", "", ""),
+            (record.relative_to(site_root).as_posix(), "", ""),
+        ],
+    )
+
+    records = staging_module._installed_distribution_records(control)
+    with pytest.raises(StagingError, match="不得拥有固定 venv bin 文件"):
+        staging_module._reject_distribution_owned_fixed_venv_bin(
+            control,
+            records,
+        )
+
+
+@pytest.mark.parametrize("mutation", ["content", "mode"])
+def test_control_python_identity_detects_same_inode_changes(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    """descriptor identity 同时覆盖同 inode 内容 hash 与 mode 变化。"""
+    control_python = tmp_path / "python"
+    control_python.write_bytes(b"python-a\n")
+    expected = staging_module._control_python_identity(control_python)
+    original_inode = control_python.stat().st_ino
+    if mutation == "content":
+        control_python.write_bytes(b"python-b\n")
+    else:
+        control_python.chmod(0o755)
+    assert control_python.stat().st_ino == original_inode
+
+    with pytest.raises(StagingError, match="wheel 安装期间发生变化"):
+        staging_module._verify_control_python_identity(control_python, expected)
+
+
+def test_final_record_verification_rejects_missing_target(tmp_path: Path) -> None:
+    """非裁剪目标也不能在最终 RECORD 中成为不存在的悬空声明。"""
+    fixture = _make_control_pruning_fixture(tmp_path)
+    rows = _read_record(fixture.record)
+    rows.insert(-1, ("demo_package/missing.py", "", ""))
+    _write_record(fixture.record, rows)
+
+    with pytest.raises(StagingError, match="无法复核 RECORD 声明文件"):
+        staging_module._verify_control_distribution_files(fixture.control)
+
+
+def test_removes_only_direct_dist_info_direct_url_metadata(tmp_path: Path) -> None:
+    """PEP 610 元数据按精确目标删除，包内同名资源与 RECORD 行必须保留。"""
+    fixture = _make_control_pruning_fixture(tmp_path)
+    package_resource = fixture.site_root / "demo_package/direct_url.json"
+    metadata = fixture.record.parent / "direct_url.json"
+    package_resource.write_text("package resource\n", encoding="utf-8")
+    metadata.write_text("{}\n", encoding="utf-8")
+    rows = _read_record(fixture.record)
+    rows[-1:-1] = [
+        (package_resource.relative_to(fixture.site_root).as_posix(), "", ""),
+        (metadata.relative_to(fixture.site_root).as_posix(), "", ""),
+    ]
+    _write_record(fixture.record, rows)
+
+    staging_module._prune_control_forbidden_subtrees(fixture.control)
+    staging_module._remove_direct_url_records(fixture.control)
+
+    assert package_resource.read_text(encoding="utf-8") == "package resource\n"
+    assert not metadata.exists()
+    final_rows = _read_record(fixture.record)
     assert (
-        fixture.license_file.relative_to(fixture.site_root).as_posix(),
+        package_resource.relative_to(fixture.site_root).as_posix(),
         "",
         "",
-    ) in rows
+    ) in final_rows
+    metadata_record_path = metadata.relative_to(fixture.site_root).as_posix()
+    assert all(row[0] != metadata_record_path for row in final_rows)
+    staging_module._verify_control_distribution_files(fixture.control)
+
+
+def test_full_build_preserves_package_resource_and_nested_license(
+    tmp_path: Path,
+) -> None:
+    """真实 pip 安装与完整 staging 仍保留同名包资源及嵌套许可证材料。"""
+    source, spec = _make_sources(tmp_path)
+    wheel = _write_minimal_wheel(
+        source,
+        include_direct_url_resource=True,
+        include_nested_license_material=True,
+    )
+    replacement = replace(
+        spec,
+        wheels=(wheel.relative_to(source), *spec.wheels[1:]),
+    )
+
+    result = build_runtime_prefix(replacement)
+
+    site_root = result.prefix / "runtime/control/lib/python3.12/site-packages"
+    package_resource = site_root / "docrestore/direct_url.json"
+    nested_notice = (
+        site_root
+        / f"docrestore-{_CORE_VERSION}.dist-info/licenses/examples/NOTICE.txt"
+    )
+    assert package_resource.read_text(encoding="utf-8") == "package resource\n"
+    assert nested_notice.read_text(encoding="utf-8") == "nested license notice\n"
+    assert not tuple(site_root.glob("*.dist-info/direct_url.json"))
+    staging_module._verify_control_distribution_files(
+        result.prefix / "runtime/control",
+    )
 
 
 def test_rejects_unowned_forbidden_file_without_deleting(
@@ -828,6 +1177,80 @@ def test_rejects_inline_sourcemap(tmp_path: Path) -> None:
         build_runtime_prefix(spec)
 
     assert not spec.target.exists()
+
+
+@pytest.mark.parametrize("filename", ["APP.JS", "APP.MJS", "APP.CSS"])
+def test_rejects_inline_sourcemap_with_uppercase_suffix_and_whitespace(
+    tmp_path: Path,
+    filename: str,
+) -> None:
+    """扩展名大小写和 sourceMappingURL 空白都不能绕过内联 map 扫描。"""
+    source, spec = _make_sources(tmp_path)
+    asset = source / "frontend-dist/assets" / filename
+    asset.write_text(
+        "//# sourceMappingURL \t= \tdata:application/json;base64,AAAA\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(StagingError, match="内联 source map"):
+        build_runtime_prefix(spec)
+
+    assert not spec.target.exists()
+
+
+@pytest.mark.parametrize("filename", ["app.js.map.gz", "app.css.MAP.br"])
+def test_excludes_frontend_compound_source_map_suffix(
+    tmp_path: Path,
+    filename: str,
+) -> None:
+    """压缩后缀不能把复合路径中的独立 .map 段带入发行树。"""
+    source = tmp_path / "frontend"
+    assets = source / "assets"
+    assets.mkdir(parents=True)
+    (source / "index.html").write_text("<!doctype html>\n", encoding="utf-8")
+    (assets / filename).write_text("source map fixture\n", encoding="utf-8")
+    target = tmp_path / "frontend-copy"
+
+    excluded = staging_module._copy_frontend(source, target)
+
+    assert excluded == (f"assets/{filename}",)
+    assert not (target / "assets" / filename).exists()
+
+
+def test_rejects_wheel_replacing_control_python_before_pip_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """恶意 .data/scripts/python 必须在再次执行解释器前失败关闭。"""
+    source = tmp_path / "source"
+    source.mkdir()
+    wheel = _write_minimal_wheel(source, hijack_control_python=True)
+    metadata_row = staging_module._read_wheel_metadata(wheel)
+    prefix = tmp_path / "prefix"
+    prefix.mkdir()
+    calls: list[tuple[str, ...]] = []
+    original_run_checked = staging_module._run_checked
+
+    def observed_run_checked(
+        args: Sequence[str],
+        *,
+        cwd: Path,
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append(tuple(args))
+        return original_run_checked(args, cwd=cwd)
+
+    monkeypatch.setattr(staging_module, "_run_checked", observed_run_checked)
+
+    with pytest.raises(StagingError, match="control Python 在 wheel 安装期间发生变化"):
+        staging_module._create_control_environment(
+            prefix=prefix,
+            python_executable=Path(GUEST_PYTHON_EXECUTABLE),
+            wheels=(metadata_row,),
+        )
+
+    assert len(calls) == 2
+    assert not any(call[-1] == "check" for call in calls)
+    assert not (prefix / "pip-check-executed").exists()
 
 
 def test_rejects_wheel_archive_path_traversal(tmp_path: Path) -> None:

@@ -76,6 +76,25 @@ _CONTROL_PRUNABLE_TREE_PARTS = frozenset(
         "tests",
     },
 )
+_FIXED_VENV_BIN_FILES = frozenset(
+    {
+        "Activate.ps1",
+        "activate",
+        "activate.csh",
+        "activate.fish",
+        "python",
+        "python3",
+        "python3.12",
+    },
+)
+_DISTRIBUTION_LICENSE_TREE_NAMES = frozenset({"license_files", "licenses"})
+_DISTRIBUTION_LICENSE_FILE_PREFIXES = (
+    "copying",
+    "licence",
+    "license",
+    "notice",
+)
+_BYTECODE_SUFFIXES = frozenset({".pyc", ".pyo"})
 _CONFIG_SUFFIXES = frozenset({".ini", ".json", ".toml", ".yaml", ".yml"})
 _SAFE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
 _SAFE_WHEEL_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*\.whl$")
@@ -190,6 +209,17 @@ class _InstalledDistributionRecord:
     entries: tuple[_InstalledRecordEntry, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _ControlPythonIdentity:
+    """wheel 安装前后必须保持不变的 control Python 文件身份。"""
+
+    device: int
+    inode: int
+    mode: int
+    size: int
+    sha256: str
+
+
 def _sha256_file(path: Path) -> str:
     """分块计算普通文件的 SHA-256。"""
     digest = hashlib.sha256()
@@ -197,6 +227,82 @@ def _sha256_file(path: Path) -> str:
         while chunk := handle.read(1 << 20):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _control_python_identity(path: Path) -> _ControlPythonIdentity:
+    """由外层 builder 安全读取 control Python 的稳定文件身份。"""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise StagingError("无法安全打开 control Python") from exc
+    try:
+        try:
+            before = os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode):
+                raise StagingError("control Python 不是普通文件")
+            digest = hashlib.sha256()
+            with os.fdopen(descriptor, "rb", closefd=False) as handle:
+                while chunk := handle.read(1 << 20):
+                    digest.update(chunk)
+            after = os.fstat(descriptor)
+        except OSError as exc:
+            raise StagingError("无法读取 control Python 身份") from exc
+        before_identity = (
+            before.st_dev,
+            before.st_ino,
+            before.st_mode,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+        )
+        after_identity = (
+            after.st_dev,
+            after.st_ino,
+            after.st_mode,
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+        )
+        if before_identity != after_identity:
+            raise StagingError("control Python 在身份读取期间发生变化")
+        try:
+            path_stat = path.stat(follow_symlinks=False)
+        except OSError as exc:
+            raise StagingError("无法复核 control Python 路径身份") from exc
+        path_identity = (
+            path_stat.st_dev,
+            path_stat.st_ino,
+            path_stat.st_mode,
+            path_stat.st_size,
+            path_stat.st_mtime_ns,
+            path_stat.st_ctime_ns,
+        )
+        if not stat.S_ISREG(path_stat.st_mode) or path_identity != after_identity:
+            raise StagingError("control Python 路径在身份读取期间发生替换")
+        return _ControlPythonIdentity(
+            device=after.st_dev,
+            inode=after.st_ino,
+            mode=stat.S_IMODE(after.st_mode),
+            size=after.st_size,
+            sha256=digest.hexdigest(),
+        )
+    finally:
+        os.close(descriptor)
+
+
+def _verify_control_python_identity(
+    path: Path,
+    expected: _ControlPythonIdentity,
+) -> None:
+    """拒绝 wheel 安装对下一次将执行的 control Python 做任何修改。"""
+    if _control_python_identity(path) != expected:
+        raise StagingError("control Python 在 wheel 安装期间发生变化")
+
+
+def _has_source_map_suffix(path: Path | PurePosixPath) -> bool:
+    """识别任一大小写无关的复合 ``.map`` suffix 段。"""
+    return "map" in path.name.lower().split(".")[1:]
 
 
 def _normalise_distribution_name(name: str) -> str:
@@ -416,7 +522,42 @@ def _copy_regular_file(source: Path, target: Path, *, mode: int = 0o644) -> None
         os.close(descriptor)
 
 
-def _iter_tree_files(root: Path) -> Iterator[tuple[Path, PurePosixPath]]:
+def _is_distribution_license_material(
+    relative: PurePosixPath,
+    *,
+    control_prefix: PurePosixPath | None,
+) -> bool:
+    """判断路径是否属于 control 直接 dist-info 的许可证树。"""
+    if control_prefix is None:
+        return False
+    prefix_parts = control_prefix.parts
+    if relative.parts[: len(prefix_parts)] != prefix_parts:
+        return False
+    parts = relative.parts[len(prefix_parts) :]
+    if (
+        len(parts) < 5
+        or parts[0] != "lib"
+        or not parts[1].startswith("python")
+        or parts[2] != "site-packages"
+        or not parts[3].endswith(".dist-info")
+        or parts[3] == ".dist-info"
+    ):
+        return False
+    material_parts = parts[4:]
+    first = material_parts[0].casefold()
+    if first in _DISTRIBUTION_LICENSE_TREE_NAMES:
+        return True
+    return len(material_parts) == 1 and first.startswith(
+        _DISTRIBUTION_LICENSE_FILE_PREFIXES,
+    )
+
+
+def _iter_tree_files(
+    root: Path,
+    *,
+    control_prefix: PurePosixPath | None = None,
+    inside_distribution_license_tree: bool = False,
+) -> Iterator[tuple[Path, PurePosixPath]]:
     """按路径排序遍历普通文件；遇到 symlink/特殊文件立即失败。"""
 
     def walk(
@@ -437,7 +578,17 @@ def _iter_tree_files(root: Path) -> Iterator[tuple[Path, PurePosixPath]]:
                 raise StagingError("无法读取构建输入树条目") from exc
             if stat.S_ISLNK(entry_stat.st_mode):
                 raise StagingError("构建输入树不得包含符号链接")
-            if entry.name in _FORBIDDEN_TREE_PARTS:
+            preserved_license = _is_distribution_license_material(
+                relative,
+                control_prefix=control_prefix,
+            )
+            if (
+                entry.name in _FORBIDDEN_TREE_PARTS
+                and not (
+                    (preserved_license or inside_distribution_license_tree)
+                    and entry.name in _CONTROL_PRUNABLE_TREE_PARTS
+                )
+            ):
                 raise StagingError("构建输入树包含禁止目录或文件")
             entry_path = Path(entry.path)
             if stat.S_ISDIR(entry_stat.st_mode):
@@ -459,10 +610,10 @@ def _copy_frontend(source: Path, target: Path) -> tuple[str, ...]:
     excluded: list[str] = []
     copied = 0
     for source_file, relative in _iter_tree_files(source):
-        if source_file.suffix.lower() == ".map":
+        if _has_source_map_suffix(source_file):
             excluded.append(relative.as_posix())
             continue
-        if source_file.suffix in {".css", ".js", ".mjs"}:
+        if source_file.suffix.lower() in {".css", ".js", ".mjs"}:
             try:
                 payload = source_file.read_bytes()
             except OSError as exc:
@@ -510,27 +661,10 @@ def _run_checked(args: Sequence[str], *, cwd: Path) -> subprocess.CompletedProce
         raise StagingError(f"本地构建命令失败: {Path(args[0]).name}") from exc
 
 
-def _repair_record_after_direct_url_removal(direct_url: Path) -> None:
-    """删除 pip 的本机路径记录，并同步移除 RECORD 条目。"""
-    dist_info = direct_url.parent
-    record = dist_info / "RECORD"
-    relative_name = direct_url.name
-    direct_url.unlink()
-    if not record.is_file():
-        return
-    try:
-        with record.open(newline="", encoding="utf-8") as handle:
-            rows = list(csv.reader(handle))
-        kept = [row for row in rows if not row or not row[0].endswith(relative_name)]
-        with record.open("w", newline="", encoding="utf-8") as handle:
-            csv.writer(handle, lineterminator="\n").writerows(kept)
-    except (OSError, UnicodeError, csv.Error) as exc:
-        raise StagingError("无法清理 wheel 本机来源记录") from exc
-
-
 def _walk_control_tree_for_pruning(
     directory: Path,
     *,
+    relative_dir: PurePosixPath,
     inside_candidate: bool,
     candidates: list[Path],
 ) -> None:
@@ -541,6 +675,7 @@ def _walk_control_tree_for_pruning(
     except OSError as exc:
         raise StagingError("无法遍历 control venv") from exc
     for entry in entries:
+        relative = relative_dir / entry.name
         if any(ord(character) < 32 for character in entry.name):
             raise StagingError("control venv 路径含控制字符")
         try:
@@ -551,18 +686,29 @@ def _walk_control_tree_for_pruning(
             raise StagingError("control venv 不得包含符号链接")
 
         entry_path = Path(entry.path)
+        is_license_material = _is_distribution_license_material(
+            relative,
+            control_prefix=PurePosixPath(),
+        )
         if stat.S_ISDIR(entry_stat.st_mode):
-            is_candidate = entry.name in _CONTROL_PRUNABLE_TREE_PARTS
+            is_candidate = (
+                entry.name in _CONTROL_PRUNABLE_TREE_PARTS
+                and not is_license_material
+            )
             if is_candidate and not inside_candidate:
                 candidates.append(entry_path)
             _walk_control_tree_for_pruning(
                 entry_path,
+                relative_dir=relative,
                 inside_candidate=inside_candidate or is_candidate,
                 candidates=candidates,
             )
         elif not stat.S_ISREG(entry_stat.st_mode):
             raise StagingError("control venv 不得包含特殊文件")
-        elif entry.name in _CONTROL_PRUNABLE_TREE_PARTS:
+        elif (
+            entry.name in _CONTROL_PRUNABLE_TREE_PARTS
+            and not is_license_material
+        ):
             raise StagingError("control venv 禁止项必须是可归属目录")
 
 
@@ -578,6 +724,7 @@ def _scan_control_tree_before_pruning(control: Path) -> tuple[Path, ...]:
         raise StagingError("control venv 不是目录")
     _walk_control_tree_for_pruning(
         control,
+        relative_dir=PurePosixPath(),
         inside_candidate=False,
         candidates=candidates,
     )
@@ -728,18 +875,22 @@ def _installed_distribution_records(
 def _verify_record_owned_file(
     path: Path,
     entry: _InstalledRecordEntry,
+    *,
+    require_hash_and_size: bool = False,
 ) -> None:
     """用 RECORD 中存在的 size/hash 复核待裁剪普通文件。"""
     try:
         path_stat = path.stat(follow_symlinks=False)
     except OSError as exc:
-        raise StagingError("无法复核待裁剪 control 文件") from exc
+        raise StagingError("无法复核 RECORD 声明文件") from exc
     if not stat.S_ISREG(path_stat.st_mode):
-        raise StagingError("待裁剪 control 项不是普通文件")
+        raise StagingError("RECORD 声明目标不是普通文件")
 
     hash_value, size_value = entry.row[1:]
+    if require_hash_and_size and (not hash_value or not size_value):
+        raise StagingError("distribution 许可证 RECORD 缺少 hash 或 size")
     if size_value and int(size_value) != path_stat.st_size:
-        raise StagingError("待裁剪文件与 distribution RECORD size 不一致")
+        raise StagingError("声明文件与 distribution RECORD size 不一致")
     if not hash_value:
         return
 
@@ -755,7 +906,7 @@ def _verify_record_owned_file(
     except (OSError, TypeError, ValueError) as exc:
         raise StagingError("无法复核 distribution RECORD hash") from exc
     if actual != expected:
-        raise StagingError("待裁剪文件与 distribution RECORD hash 不一致")
+        raise StagingError("声明文件与 distribution RECORD hash 不一致")
 
 
 def _rewrite_record_without_targets(
@@ -821,6 +972,105 @@ def _record_owner_index(
         for entry in document.entries:
             owners.setdefault(entry.target, []).append((document, entry))
     return owners
+
+
+def _reject_distribution_owned_fixed_venv_bin(
+    control: Path,
+    records: Sequence[_InstalledDistributionRecord],
+) -> None:
+    """固定 venv bin 文件不得被任何 wheel distribution 声明或替换。"""
+    owners = _record_owner_index(records)
+    bin_root = control / "bin"
+    if any(owners.get(bin_root / name) for name in _FIXED_VENV_BIN_FILES):
+        raise StagingError("distribution 不得拥有固定 venv bin 文件")
+
+
+def _distribution_license_material_files(
+    document: _InstalledDistributionRecord,
+) -> tuple[Path, ...]:
+    """枚举 direct dist-info 下全部受保护许可证材料。"""
+    dist_info = document.path.parent
+    materials: list[Path] = []
+    try:
+        with os.scandir(dist_info) as iterator:
+            entries = sorted(iterator, key=lambda entry: entry.name)
+    except OSError as exc:
+        raise StagingError("distribution 许可证材料不可访问") from exc
+    for entry in entries:
+        name = entry.name.casefold()
+        is_tree = name in _DISTRIBUTION_LICENSE_TREE_NAMES
+        is_direct_file = name.startswith(_DISTRIBUTION_LICENSE_FILE_PREFIXES)
+        if not is_tree and not is_direct_file:
+            continue
+        try:
+            entry_stat = entry.stat(follow_symlinks=False)
+        except OSError as exc:
+            raise StagingError("distribution 许可证材料不可访问") from exc
+        entry_path = Path(entry.path)
+        if stat.S_ISLNK(entry_stat.st_mode):
+            raise StagingError("distribution 许可证材料不得为符号链接")
+        if is_tree:
+            if not stat.S_ISDIR(entry_stat.st_mode):
+                raise StagingError("distribution 许可证树不是普通目录")
+            materials.extend(
+                path
+                for path, _relative in _iter_tree_files(
+                    entry_path,
+                    inside_distribution_license_tree=True,
+                )
+            )
+            continue
+        if not stat.S_ISREG(entry_stat.st_mode):
+            raise StagingError("distribution 许可证命名材料不是普通文件")
+        materials.append(entry_path)
+    return tuple(sorted(materials))
+
+
+def _verify_distribution_license_materials(
+    records: Sequence[_InstalledDistributionRecord],
+) -> None:
+    """独立复核全部许可证材料的 owner、类型与完整 RECORD 身份。"""
+    owners = _record_owner_index(records)
+    for document in records:
+        for path in _distribution_license_material_files(document):
+            path_owners = owners.get(path, [])
+            if len(path_owners) != 1 or path_owners[0][0].path != document.path:
+                raise StagingError("distribution 许可证文件缺少唯一 owner")
+            _owner, entry = path_owners[0]
+            _verify_record_owned_file(
+                path,
+                entry,
+                require_hash_and_size=True,
+            )
+            if path.suffix.casefold() in _BYTECODE_SUFFIXES:
+                raise StagingError("distribution 许可证材料不得包含 bytecode")
+
+
+def _verify_site_packages_file_ownership(
+    control: Path,
+    records: Sequence[_InstalledDistributionRecord],
+) -> None:
+    """最终要求 site-packages 每个物理普通文件恰好一个 RECORD owner。"""
+    owners = _record_owner_index(records)
+    site_roots = _control_site_package_roots(control)
+    for path, _relative in _iter_tree_files(
+        control,
+        control_prefix=PurePosixPath(),
+    ):
+        if not any(path.is_relative_to(site_root) for site_root in site_roots):
+            continue
+        if len(owners.get(path, [])) != 1:
+            raise StagingError("site-packages 文件缺少唯一 distribution owner")
+
+
+def _verify_control_distribution_files(control: Path) -> None:
+    """最终复核所有 RECORD 目标存在且仍为声明的普通文件。"""
+    records = _installed_distribution_records(control)
+    for document in records:
+        for entry in document.entries:
+            _verify_record_owned_file(entry.target, entry)
+    _verify_distribution_license_materials(records)
+    _verify_site_packages_file_ownership(control, records)
 
 
 def _forbidden_subtree_files(candidates: Sequence[Path]) -> set[Path]:
@@ -919,19 +1169,80 @@ def _prune_control_forbidden_subtrees(control: Path) -> None:
     _verify_control_pruning(control, candidates)
 
 
+def _control_bin_owner_record(
+    entry: Path,
+    *,
+    owners: dict[
+        Path,
+        list[tuple[_InstalledDistributionRecord, _InstalledRecordEntry]],
+    ],
+    control_python_sha256: str,
+) -> Path | None:
+    """验证单个待删 bin 文件，返回需要同步的 owner RECORD。"""
+    path_owners = owners.get(entry, [])
+    if path_owners:
+        if len(path_owners) != 1:
+            raise StagingError("control console script 缺少唯一 owner")
+        document, record_entry = path_owners[0]
+        _verify_record_owned_file(entry, record_entry)
+        return document.path
+
+    if entry.name not in _FIXED_VENV_BIN_FILES:
+        raise StagingError("control bin 未登记文件不在 venv 固定集合")
+    try:
+        entry_stat = entry.stat(follow_symlinks=False)
+    except OSError as exc:
+        raise StagingError("control venv bin 条目不可访问") from exc
+    if not stat.S_ISREG(entry_stat.st_mode):
+        raise StagingError("control venv 固定 bin 文件类型异常")
+    if (
+        entry.name.startswith("python")
+        and _sha256_file(entry) != control_python_sha256
+    ):
+        raise StagingError("control venv Python 副本内容不一致")
+    return None
+
+
 def _trim_control_bin(control: Path) -> Path:
-    """控制面只保留复制的 Python，不保留带绝对 shebang 的安装脚本。"""
+    """只保留复制的 Python，并同步删除 console script 的 RECORD 行。"""
     bin_root = control / "bin"
     control_python = bin_root / "python"
     if not control_python.is_file() or control_python.is_symlink():
         raise StagingError("control venv 未生成独立普通文件 python")
 
-    for entry in tuple(bin_root.iterdir()):
-        if entry.name == "python":
-            continue
-        if entry.is_dir() and not entry.is_symlink():
+    records = _installed_distribution_records(control)
+    owners = _record_owner_index(records)
+    removals: dict[Path, set[Path]] = {}
+    entries_to_remove = [
+        entry for entry in sorted(bin_root.iterdir()) if entry.name != "python"
+    ]
+    control_python_sha256 = _sha256_file(control_python)
+    for entry in entries_to_remove:
+        try:
+            entry_stat = entry.stat(follow_symlinks=False)
+        except OSError as exc:
+            raise StagingError("control venv bin 条目不可访问") from exc
+        if stat.S_ISDIR(entry_stat.st_mode):
             raise StagingError("control venv bin 出现非预期目录")
-        entry.unlink()
+        owner_record = _control_bin_owner_record(
+            entry,
+            owners=owners,
+            control_python_sha256=control_python_sha256,
+        )
+        if owner_record is not None:
+            removals.setdefault(owner_record, set()).add(entry)
+
+    documents_by_path = {document.path: document for document in records}
+    for record_path in sorted(removals):
+        _rewrite_record_without_targets(
+            documents_by_path[record_path],
+            frozenset(removals[record_path]),
+        )
+    try:
+        for entry in entries_to_remove:
+            entry.unlink()
+    except OSError as exc:
+        raise StagingError("无法删除已登记 control bin 文件") from exc
 
     lib64 = control / "lib64"
     if lib64.is_symlink() and os.readlink(lib64) == "lib":
@@ -939,8 +1250,12 @@ def _trim_control_bin(control: Path) -> Path:
     return control_python
 
 
-def _remove_control_bytecode_and_reject_links(control: Path) -> None:
-    """移除目标路径敏感 bytecode，并拒绝其余 symlink。"""
+def _remove_control_bytecode_and_reject_links(
+    control: Path,
+    records: Sequence[_InstalledDistributionRecord],
+) -> None:
+    """审计许可证材料后移除目标路径敏感 bytecode，并拒绝其余 symlink。"""
+    _verify_distribution_license_materials(records)
     walk = os.walk(control, topdown=False, followlinks=False)
     for directory, directory_names, filenames in walk:
         directory_path = Path(directory)
@@ -949,7 +1264,7 @@ def _remove_control_bytecode_and_reject_links(control: Path) -> None:
             file_stat = file_path.lstat()
             if stat.S_ISLNK(file_stat.st_mode):
                 raise StagingError("control venv 不得包含符号链接")
-            if filename.endswith(".pyc"):
+            if Path(filename).suffix.casefold() in _BYTECODE_SUFFIXES:
                 file_path.unlink()
         for directory_name in directory_names:
             child = directory_path / directory_name
@@ -981,9 +1296,40 @@ def _remove_control_packaging_tools(control: Path) -> None:
 
 
 def _remove_direct_url_records(control: Path) -> None:
-    """去掉 pip 写入的本机 wheel 绝对来源。"""
-    for direct_url in sorted(control.rglob("direct_url.json")):
-        _repair_record_after_direct_url_removal(direct_url)
+    """精确移除直接 dist-info 的 PEP 610 本机来源及其 RECORD 行。"""
+    records = _installed_distribution_records(control)
+    owners = _record_owner_index(records)
+    removals: dict[Path, set[Path]] = {}
+    targets: list[Path] = []
+    for document in records:
+        direct_url = document.path.parent / "direct_url.json"
+        try:
+            direct_url_stat = direct_url.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise StagingError("distribution direct_url.json 不可访问") from exc
+        if not stat.S_ISREG(direct_url_stat.st_mode):
+            raise StagingError("distribution direct_url.json 不是普通文件")
+        path_owners = owners.get(direct_url, [])
+        if len(path_owners) != 1 or path_owners[0][0].path != document.path:
+            raise StagingError("distribution direct_url.json 缺少精确 owner")
+        _owner, entry = path_owners[0]
+        _verify_record_owned_file(direct_url, entry)
+        removals.setdefault(document.path, set()).add(direct_url)
+        targets.append(direct_url)
+
+    documents_by_path = {document.path: document for document in records}
+    for record_path in sorted(removals):
+        _rewrite_record_without_targets(
+            documents_by_path[record_path],
+            frozenset(removals[record_path]),
+        )
+    try:
+        for target in targets:
+            target.unlink()
+    except OSError as exc:
+        raise StagingError("无法删除 distribution direct_url.json") from exc
 
 
 def _normalise_pyvenv(control: Path) -> None:
@@ -997,7 +1343,10 @@ def _normalise_pyvenv(control: Path) -> None:
 def _reject_embedded_staging_path(control: Path, staging_root: Path) -> None:
     """扫描控制面文件，拒绝构建临时绝对路径泄漏。"""
     staging_marker = os.fsencode(staging_root)
-    for file_path, _ in _iter_tree_files(control):
+    for file_path, _ in _iter_tree_files(
+        control,
+        control_prefix=PurePosixPath(),
+    ):
         try:
             if staging_marker in file_path.read_bytes():
                 raise StagingError("control venv 残留 staging 绝对路径")
@@ -1009,10 +1358,12 @@ def _normalise_control_environment(control: Path, staging_root: Path) -> Path:
     """移除目标路径相关激活脚本/bytecode，并拒绝残留 symlink。"""
     control_python = _trim_control_bin(control)
     _prune_control_forbidden_subtrees(control)
-    _remove_control_bytecode_and_reject_links(control)
+    records = _installed_distribution_records(control)
+    _remove_control_bytecode_and_reject_links(control, records)
     _remove_control_packaging_tools(control)
     _remove_direct_url_records(control)
     _normalise_pyvenv(control)
+    _verify_control_distribution_files(control)
     _reject_embedded_staging_path(control, staging_root)
     return control_python
 
@@ -1037,6 +1388,7 @@ def _create_control_environment(
         cwd=prefix,
     )
     control_python = control / "bin/python"
+    python_identity = _control_python_identity(control_python)
     install_args = (
         str(control_python),
         "-I",
@@ -1050,6 +1402,9 @@ def _create_control_environment(
         *(str(wheel.source_path) for wheel in wheels),
     )
     _run_checked(install_args, cwd=prefix)
+    _verify_control_python_identity(control_python, python_identity)
+    installed_records = _installed_distribution_records(control)
+    _reject_distribution_owned_fixed_venv_bin(control, installed_records)
     _run_checked(
         (str(control_python), "-I", "-m", "pip", "--isolated", "check"),
         cwd=prefix,
@@ -1122,7 +1477,10 @@ def _role_for_path(relative: PurePosixPath) -> str:
 def _manifest_file_records(prefix: Path) -> tuple[FileRecord, ...]:
     """枚举 manifest 自身之外的完整普通文件 allowlist。"""
     records: list[FileRecord] = []
-    for path, relative in _iter_tree_files(prefix):
+    for path, relative in _iter_tree_files(
+        prefix,
+        control_prefix=CONTROL_RELATIVE_PATH,
+    ):
         if relative == MANIFEST_RELATIVE_PATH:
             continue
         path_stat = path.stat(follow_symlinks=False)
@@ -1464,7 +1822,12 @@ def build_runtime_prefix(spec: StagingSpec) -> StagingResult:
         _write_json(manifest_path, manifest)
 
         _verify_staged_runtime(staging)
-        final_files = tuple(_iter_tree_files(staging))
+        final_files = tuple(
+            _iter_tree_files(
+                staging,
+                control_prefix=CONTROL_RELATIVE_PATH,
+            ),
+        )
         expected_count = len(records) + 1
         if len(final_files) != expected_count:
             raise StagingError("manifest allowlist 与 staging 文件集不一致")

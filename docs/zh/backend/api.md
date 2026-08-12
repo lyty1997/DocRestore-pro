@@ -72,7 +72,11 @@ production lifecycle 额外执行 fail-closed 约束：启动段失败时只记�
 供定位。应用资源关闭使用 `api.app.PRODUCTION_SHUTDOWN_STEP_TIMEOUT_SECONDS` 定义的逐步骤有界等待，
 某一步超时或异常仍继续释放后续资源，production 日志只包含稳定码 `RUNTIME_SHUTDOWN_FAILED` 与固定步骤名。
 该常量只约束 FastAPI lifespan 内的资源关闭，不复用、也不替代 Uvicorn 的连接级 graceful shutdown
-配置。
+配置。production host 强制启用 ASGI lifespan。Uvicorn 会把应用发出的
+`lifespan.shutdown.failed` 收敛为 server 状态后正常返回；若 lifespan task 在发送该消息前异常退出，则只置
+`error_occurred`。host 必须在 `Server.run()` 返回后同时检查这些状态：startup 失败映射
+`RUNTIME_START_FAILED`，shutdown failed 或已启动后的 lifespan error 映射
+`RUNTIME_SHUTDOWN_FAILED` 并非零退出，不能仅凭 `server.started` 把清理失败误报为成功。
 
 device token 文件是鉴权边界，不按普通配置文件读取或覆盖。已有文件必须是不经过 symlink 的单链接普通文件；
 POSIX 下 owner 必须是当前进程用户、mode 必须为 `0600`，内容必须满足生成器的 URL-safe 长度与字符集。

@@ -501,6 +501,24 @@ def _build_production_app(
     )
 
 
+def _require_successful_server_lifecycle(server: object) -> None:
+    """把 Uvicorn 收敛的 lifespan 失败状态映射为稳定进程错误。"""
+    lifespan = getattr(server, "lifespan", None)
+    started = bool(getattr(server, "started", False))
+    if bool(getattr(lifespan, "startup_failed", False)) or not started:
+        raise RuntimeHostError(
+            RuntimeCode.START_FAILED.value,
+            "uvicorn runtime host 未成功启动",
+        )
+    if bool(getattr(lifespan, "shutdown_failed", False)) or bool(
+        getattr(lifespan, "error_occurred", False),
+    ):
+        raise RuntimeHostError(
+            RuntimeCode.SHUTDOWN_FAILED.value,
+            "uvicorn runtime host 资源关闭失败",
+        )
+
+
 def _serve(
     settings: RuntimeSettings,
     verified: VerifiedRuntimeManifest,
@@ -525,6 +543,7 @@ def _serve(
             application,
             host=settings.bind_host,
             port=settings.port,
+            lifespan="on",
             timeout_graceful_shutdown=settings.graceful_shutdown_timeout,
         )
         server = uvicorn.Server(server_config)
@@ -538,11 +557,7 @@ def _serve(
                     RuntimeCode.START_FAILED.value,
                     "uvicorn runtime host 启动或运行失败",
                 ) from exc
-            if not getattr(server, "started", False):
-                raise RuntimeHostError(
-                    RuntimeCode.START_FAILED.value,
-                    "uvicorn runtime host 未成功启动",
-                )
+            _require_successful_server_lifecycle(server)
         finally:
             context.mark_stopping()
     return 0

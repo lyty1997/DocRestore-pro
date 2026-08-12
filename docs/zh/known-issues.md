@@ -1785,6 +1785,31 @@ verification、dirty snapshot 必须来自 HEAD、固定临时名 symlink、三�
 探针清理、固定 release 路径、hardlink/owner 无修改与 Uvicorn 假成功；API lifecycle 测试覆盖逐步超时
 继续清理和 production 日志不泄漏 sentinel。
 
+**后续发行复核补强（2026-08-12）**：首次实现仍有几组不能视为取舍的边界缺陷，现已继续收口：
+
+- rootfs 默认内容哨兵以连续字节存在于随 wheel 安装的 builder 源码中，导致完整 prefix 必然扫描命中
+  自身。签名现由源码分段在运行时构造，不跳过任何文件；回归把真实 `backend/docrestore` package tree
+  放入安装布局后走完整 builder。hardlink 完成解析并物化为普通文件后，必须按每个最终 regular 路径
+  重新累计逻辑展开量，再执行 fixed overlay；共享 payload 不能让最终归档绕过展开上限。
+- source map 内容扫描以流式状态机统一大小写、ASCII 空白和 chunk 边界语义；路径门禁检查全部复合
+  suffix，`.map.gz` / `.map.br` 同样拒绝。外部 `.map` URL 可以通过，但内联 `data:` 与实际 map 文件
+  不能交付。
+- staging 删除 console script 前先按精确路径找到唯一 RECORD owner、核对 hash/size 并原子重写；最终
+  每条 RECORD 目标必须存在，site-packages 每个普通文件必须有唯一 owner。`direct_url.json` 只允许清理
+  direct dist-info 的 PEP 610 文件，不能按 basename 误删包资源。许可证识别覆盖 `licenses/`、
+  `license_files/` 与 direct `LICENSE` / `LICENCE` / `NOTICE` / `COPYING*`，在任何 bytecode 或开发目录
+  清理前先验证唯一 owner 与非空 hash/size；许可证材料中的合法 `examples/tests` 不裁剪，其余禁止目录
+  仍拒绝。wheel 安装前后的 control Python 还绑定 descriptor/inode/mode/size/SHA-256，并在再次运行前
+  拒绝 distribution 声明固定 venv `bin`，避免安装输入先覆盖解释器、后由 `pip check` 执行。
+- production 日志必须在 `Logger.makeRecord` 合并 `extra` 后统一处理，否则 Uvicorn `color_message` 可绕过
+  脱敏；异常记录整条收敛为稳定码与进程内 HMAC，且清空 traceback、`exc_text`、`stack_info`，同时保留
+  AccessFormatter 五元组和 DefaultFormatter 彩色模板的安全结构。明确的客户文件名参数传 `PathLike`，
+  不能靠有限扩展名列表猜测代码文件名。Uvicorn shutdown 失败可能只落在 `shutdown_failed` 或
+  `error_occurred` 而正常返回；host 强制 `lifespan=on` 并检查两者，以 `RUNTIME_SHUTDOWN_FAILED` 非零退出。
+
+这些回归只闭合 Linux 构建/日志/生命周期的工程边界，不改变下节登记的模型、外部 OCR runtime、真实
+GPU/Office、Windows 实机与 C0 阻塞状态。
+
 ## Linux staging 可验证，但生产模型与外部 OCR runtime 尚未闭合（#46/#48，2026-08-12，Open）
 
 **已闭合的阶段边界**：Linux host、prefix stager 和内部 rootfs builder 已能在不依赖源码树、caller cwd、

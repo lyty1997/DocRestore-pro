@@ -204,8 +204,13 @@ map、cache、凭据、客户输入或输出。`runtime-dependencies.json` 保�
 目录，因此不能在 wheel 输入审计阶段仅因这些成员存在而拒绝整个依赖。stager 必须在离线安装和 `pip check`
 成功后、生成 dependencies/manifest 前，对已安装 control tree 执行一次失败关闭的发行面裁剪：
 
-- 只裁剪目录名与上述五个名称完全相等的 subtree；不得用模糊匹配扩大删除面，`.dist-info/licenses/`、
-  `LICENSE*`、`NOTICE*` 和其他非命中项必须保留；
+- 只裁剪目录名与上述五个名称完全相等的 subtree；不得用模糊匹配扩大删除面。每个 site-packages 直接
+  `.dist-info/licenses/`、`.dist-info/license_files/` 的完整后代，以及该 `.dist-info` 的直接
+  `LICENSE*`、`LICENCE*`、`NOTICE*`、`COPYING*` 文件都是许可证材料，以上目录名和文件名前缀按大小写
+  不敏感匹配；即使其中存在 `test`、`examples` 等同名目录也必须保留。每份许可证材料必须由所属
+  distribution 的唯一 `RECORD` 行声明，且 hash 与 size 都不得省略并须匹配。它们仍须通过普通文件类型、
+  symlink/特殊文件拒绝、路径边界和 manifest allowlist 的独立安全审计，`.git`、`__pycache__`、bytecode、
+  `node_modules` 等其他禁止项不因位于许可证树而豁免；
 - 删除任何 subtree 前，先完整遍历 control tree，拒绝 symlink、socket、FIFO、device 等特殊文件；禁止用
   “反正随后会删除”掩盖异常文件类型；
 - 每个已安装 `.dist-info` 必须有且只有一个位置正常、CSV 三列结构正常的 `RECORD`。每条路径按其
@@ -214,7 +219,25 @@ map、cache、凭据、客户输入或输出。`runtime-dependencies.json` 保�
 - 待删 subtree 中的每个普通文件必须由恰好一个 distribution `RECORD` 声明；无 owner、多 owner、
   `RECORD` 声明了 subtree 内不存在的文件，或 subtree 为空而无法证明归属时都失败关闭。全部检查通过后，
   才从各自 owner 的 `RECORD` 精确删除对应行并删除目录；其他行及许可证文件不变；
-- 裁剪后继续使用与 manifest 相同的禁止路径扫描，保证最终 prefix 与 `RECORD` 都不再包含上述开发目录。
+- `control/bin/` 最终只保留复制的 Python；删除 pip 生成的 console script 前，必须按解析后的精确目标找到
+  唯一 owner、校验 `RECORD` 中存在的 hash/size，并同步移除该 owner `RECORD` 的精确行。不得只删物理
+  文件而留下失真的安装图；
+- 外层 builder 在执行 wheel 安装前，须以不跟随 symlink 的 descriptor 记录 `control/bin/python` 的普通
+  文件类型、mode、device/inode、size 与 SHA-256；安装返回后立即用同一规则复核，并在再次执行该路径做
+  `pip check` 前解析全部 `RECORD`。任一 identity 变化，或任一 distribution 声明拥有 `python`、Python
+  alias、activation script 等 venv 固定 bin 文件，都必须失败关闭；wheel 的 `.data/scripts/python` 不得
+  获得一次作为解释器执行的机会；
+- 只删除 site-packages 直接 `*.dist-info/direct_url.json` 这一 PEP 610 安装来源元数据，并按解析后的
+  精确目标同步 owner `RECORD`；不得用 basename 或后缀匹配删除包内同名资源；
+- 裁剪后继续使用与 manifest 相同的禁止路径扫描，并重新解析全部 `RECORD`：除规范的 `RECORD` 自身外，
+  每一行必须指向仍存在的普通文件，保证最终 prefix 与安装图都不再包含被裁剪目标。许可证目录的路径名
+  例外只免于开发目录裁剪，不豁免文件类型、RECORD 归属与内容 allowlist 检查。任何 bytecode 删除前必须
+  先完成许可证材料审计，防止未登记的 `licenses/__pycache__` 或 `.pyc` 被删除后逃过 owner 检查；最终
+  site-packages 中每个物理普通文件都必须恰好有一个 `RECORD` owner，不设置隐式例外。
+
+frontend 复制阶段对 `.js`、`.mjs`、`.css` 扩展名按 ASCII 大小写不敏感识别；这些文件中的内联
+`sourceMappingURL` 允许常规空白但一律拒绝，不能依赖 Vite 当前恰好输出小写扩展名或无空白格式。任一
+复合 suffix 中出现独立 `.map` 段的文件也必须排除，包括 `.js.map.gz`、`.css.map.br` 及大小写变体。
 
 这一步只缩小内部 Linux prefix 的第三方交付面，不改变依赖许可证判断，也不代表这些 wheel 已通过 `C0`
 再分发审核。

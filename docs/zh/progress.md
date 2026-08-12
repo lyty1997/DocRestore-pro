@@ -9,6 +9,37 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-12 · issues #46/#48：发行门禁复核缺陷收口
+
+对 Linux-only runtime 与内部 rootfs 制品做完整构建链复核后，确认并修复九类不能作为取舍接受的缺陷。
+rootfs builder 不再把连续的默认敏感内容签名打进自身 wheel，完整 prefix 扫描无需设置源码例外；base tar
+的 hardlink 在物化为普通文件后按每个最终路径重新计入逻辑展开上限。source map 门禁统一识别大小写、
+`=` 两侧空白、跨扫描 chunk 的内联 `data:`，并拒绝 `.js.map.gz` / `.css.map.br` 等复合 suffix，不能靠
+压缩外层或格式差异绕过。
+
+staging 对 wheel 安装前后的 control Python 绑定 descriptor、inode、mode、size 与 SHA-256，并在再次
+执行该解释器前拒绝任何 distribution 声明固定 venv `bin`；console script 删除会先核验唯一 RECORD
+owner 与 hash/size、原子同步 RECORD，再删除物理文件，最终所有 RECORD 目标与 site-packages 普通文件
+都必须形成一对一闭环。PEP 610 清理只处理直接 `*.dist-info/direct_url.json`，包内同名资源保留；
+`licenses/`、`license_files/` 及直接 `LICENSE` / `LICENCE` / `NOTICE` / `COPYING*` 材料在任何 bytecode
+或开发子树裁剪前先验唯一 owner 与非空 hash/size，许可证目录中的合法 `examples/tests` 保留，其余
+`.git` / `__pycache__` 等仍 fail-closed。
+
+production 日志脱敏移到 `Logger.makeRecord` 的 post-`extra` 边界：异常正文、traceback、`exc_text`、
+`stack_info` 与预格式化 traceback 全部收敛为稳定码和进程随机密钥 HMAC 引用，同时保持真实 Uvicorn
+`AccessFormatter` 五元组及 TTY `DefaultFormatter.color_message` 契约。明确的客户代码文件名调用点改传
+`PathLike`，`.cc` / `.py` / `BUILD` / `Makefile` 均不再落盘。host 强制 `lifespan=on`，除 startup 状态外
+还检查 Uvicorn 的 `shutdown_failed` 与 `error_occurred`，资源关闭失败以
+`RUNTIME_SHUTDOWN_FAILED` 非零退出。
+
+项目 Python 3.12 下 staging + rootfs 聚焦回归为 `81 passed`，完整 runtime 为 `168 passed`；全量后端
+为 `2390 passed, 27 skipped`，其中 19 项仍是既有 OCR fixture 缺失零执行，基线没有扩大。全仓 strict
+mypy 检查 338 个文件、Ruff、typos、前端 typecheck/lint/Vitest `345 passed`、密钥扫描、文档链接、
+license boundary 与 `git diff --check` 全部通过。质量脚本最后的裸 `pytest` 仍会命中机器上指向另一
+checkout 的旧 editable 安装；以项目 Python 3.12 和显式 `PYTHONPATH=backend` 跑上述全量回归通过，
+没有用修改 staging 或测试 fallback 掩盖环境污染。此次仍未实现或声称 Windows 导入、launcher、注册表、
+WebView2 或真机生命周期；真实 GPU/Office、完整模型供应链与 C0 继续保持 Open。
+
 ## 2026-08-12 · issues #46/#48：Linux-only production runtime 与内部 rootfs 制品
 
 按 `#10/#8 → #46 → #48` 的依赖链推进，但明确不实现 Windows 导入、launcher、注册表、WebView2、
