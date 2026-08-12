@@ -47,7 +47,9 @@ runner 差异是 `python-is-python3` 提供 `/usr/bin/python` alias，使 `sys._
 ABI：Quality lane 改用 3.12，新增全量 3.11 backend compatibility lane；其中只有五项需要从当前
 解释器重打 `cp312` native wheel 的完整 staging 用例按 `cache_tag` 明确 skip，其余 runtime 测试照常
 执行。两个 lane 均先移除该兼容 alias 并断言固定 `python3 -> python3.12`；base probe 仍只接受
-`/usr/bin/python3`，没有新增 production allowlist。最终 CI 结论在后续 push 验证后补记。
+`/usr/bin/python3`，没有新增 production allowlist。后续 CI run `31590919063`（head `6a0186e`）最终为
+`success`：Quality gates（4m44s）、Python 3.11 compatibility（1m46s）和 Diagram compile check（45s）
+三个 job 全部通过。
 
 ## 2026-08-12 · issues #46/#48：Linux-only production runtime 与内部 rootfs 制品
 
