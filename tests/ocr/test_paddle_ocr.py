@@ -24,8 +24,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import hashlib
 import json
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -35,6 +37,8 @@ from docrestore.models import LayoutRegion, PageOCR, TextLine
 from docrestore.ocr.base import OCR_RESULT_FILENAME, WorkerBackedOCREngine
 from docrestore.ocr.paddle_ocr import PaddleOCREngine
 from docrestore.pipeline.config import OCRConfig
+from docrestore.supervisor.base import ProcessTerminationError
+from tests.ocr.conftest import SpySupervisor, make_supervised_process
 
 _TEST_GEOMETRY_FINGERPRINT = "a" * 64
 _TEST_RUNTIME_VERSIONS = {
@@ -42,6 +46,25 @@ _TEST_RUNTIME_VERSIONS = {
     "paddlex": "3.7.2",
     "paddlepaddle": "3.3.0",
 }
+
+
+class _RecordingLifecycleObserver:
+    """记录 Paddle worker 内部重启边界。"""
+
+    def __init__(self, *, fail_notification: bool = False) -> None:
+        self.events: list[object] = []
+        self._fail_notification = fail_notification
+
+    def on_switch_starting(self) -> None:
+        self.events.append("starting")
+
+    def on_switch_ready(self, runtime_versions: Mapping[str, str]) -> None:
+        self.events.append(("ready", dict(runtime_versions)))
+
+    def on_switch_failed(self) -> None:
+        self.events.append("failed")
+        if self._fail_notification:
+            raise RuntimeError("observer-sensitive-failure")
 
 
 def _geometry_init_response(**extra: object) -> dict[str, object]:
@@ -124,6 +147,123 @@ def paddle_config() -> OCRConfig:
         paddle_python="/fake/conda/bin/python",
         paddle_ocr_timeout=60,
     )
+
+
+@pytest.mark.asyncio
+async def test_production_worker_isolated_dies_with_parent_and_tracks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Paddle client worker 在 production 与 server 一样受 host 所有权约束。"""
+    python_path = tmp_path / "python"
+    python_path.write_text("", encoding="utf-8")
+    worker = tmp_path / "worker.py"
+    worker.write_text("", encoding="utf-8")
+    proc = make_supervised_process(
+        isolate_group=True,
+        stdout=AsyncMock(),
+        stderr=None,
+    )
+    supervisor = SpySupervisor(proc)
+    config = OCRConfig(
+        production_runtime=True,
+        paddle_python=str(python_path),
+        paddle_worker_script=str(worker),
+    )
+    engine = PaddleOCREngine(config, supervisor)
+
+    async def run_in_place(
+        func: object,
+        *args: object,
+        **kwargs: object,
+    ) -> object:
+        assert callable(func)
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", run_in_place)
+    await engine._start_worker_process()  # noqa: SLF001
+
+    call = supervisor.spawn_calls[0]
+    assert call["isolate_group"] is True
+    assert call["die_with_parent"] is True
+    assert supervisor.tracked == [proc]
+    assert call["argv"] == [
+        str(python_path),
+        "-B",
+        "-I",
+        str(worker),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_development_paddle_worker_keeps_single_process_semantics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#46 只收紧 production，源码开发 worker 不改为独占组。"""
+    python_path = tmp_path / "python"
+    python_path.write_text("", encoding="utf-8")
+    worker = tmp_path / "worker.py"
+    worker.write_text("", encoding="utf-8")
+    proc = make_supervised_process(
+        isolate_group=False,
+        stdout=AsyncMock(),
+        stderr=None,
+    )
+    supervisor = SpySupervisor(proc)
+    engine = PaddleOCREngine(
+        OCRConfig(
+            paddle_python=str(python_path),
+            paddle_worker_script=str(worker),
+        ),
+        supervisor,
+    )
+
+    async def run_in_place(
+        func: object,
+        *args: object,
+        **kwargs: object,
+    ) -> object:
+        assert callable(func)
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", run_in_place)
+    await engine._start_worker_process()  # noqa: SLF001
+
+    call = supervisor.spawn_calls[0]
+    assert call["isolate_group"] is False
+    assert call["die_with_parent"] is False
+    assert supervisor.tracked == []
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_worker_keeps_handle_and_blocks_restart() -> None:
+    """worker KILL 未确认时保留句柄，当前 engine 实例不得再 spawn。"""
+    proc = make_supervised_process(isolate_group=True)
+    supervisor = SpySupervisor(proc)
+    supervisor.terminate_error = ProcessTerminationError(proc.pid)
+    engine = PaddleOCREngine(
+        OCRConfig(
+            paddle_pipeline="basic",
+            production_runtime=True,
+        ),
+        supervisor,
+    )
+    engine._process = proc  # noqa: SLF001
+    engine._ready = True  # noqa: SLF001
+
+    with pytest.raises(ProcessTerminationError) as caught:
+        await engine.shutdown(force=True)
+
+    assert caught.value.process_id == proc.pid
+    assert engine._process is proc  # noqa: SLF001
+    assert engine.termination_failure_process_id == proc.pid
+    assert not engine.is_ready
+    assert supervisor.untracked == []
+
+    with pytest.raises(ProcessTerminationError):
+        await engine._start_worker_process()  # noqa: SLF001
+    assert supervisor.spawn_calls == []
 
 
 class MockProcess:
@@ -267,6 +407,94 @@ def test_structure_profile_passes_sweetspot_models_on_cpu() -> None:
     # structure 不复用 vl 的 server 透传字段。
     assert "server_url" not in init_cmd
     assert "pipeline_version" not in init_cmd
+
+
+def test_production_init_binds_complete_paddle_profile() -> None:
+    """production worker 初始化只能接收已验证 profile 的显式模型槽位。"""
+    config = OCRConfig(
+        model="paddle-ocr/docrestore-paddle-suite",
+        production_runtime=True,
+        paddle_profile_path="/release/share/docrestore/paddle-runtime.json",
+        paddle_profile_id="docrestore-paddle-suite",
+        paddle_profile_revision="paddleocr-3.7.0-v1",
+        paddle_profile_manifest_digest="a" * 64,
+        paddle_server_model_name="PaddleOCR-VL-1.6-0.9B",
+        paddle_server_model_dir="/release/models/vl-recognition",
+        paddle_basic_text_det_model="detector",
+        paddle_basic_text_det_model_dir="/release/models/detector",
+        paddle_basic_text_rec_model="recognizer",
+        paddle_basic_text_rec_model_dir="/release/models/recognizer",
+        paddle_structure_layout_model_dir="/release/models/structure-layout",
+        paddle_structure_text_det_model_dir="/release/models/detector",
+        paddle_structure_text_rec_model_dir="/release/models/recognizer",
+        paddle_vl_layout_model="vl-layout",
+        paddle_vl_layout_model_dir="/release/models/vl-layout",
+        paddle_doc_unwarping_model="uvdoc",
+        paddle_doc_unwarping_model_dir="/release/models/uvdoc",
+    )
+
+    engine = PaddleOCREngine(config)
+    init_cmd = engine._build_init_cmd()
+    environment = engine._build_subprocess_env()
+
+    assert init_cmd["profile_id"] == "docrestore-paddle-suite"
+    assert init_cmd["profile_revision"] == "paddleocr-3.7.0-v1"
+    assert init_cmd["profile_manifest_digest"] == "a" * 64
+    assert init_cmd["server_model_name"] == "PaddleOCR-VL-1.6-0.9B"
+    assert init_cmd["pipeline_version"] == "v1.6"
+    assert init_cmd["server_model_dir"] == "/release/models/vl-recognition"
+    assert init_cmd["basic_text_det_model_dir"] == "/release/models/detector"
+    assert init_cmd["structure_text_rec_model_dir"] == (
+        "/release/models/recognizer"
+    )
+    assert init_cmd["vl_layout_model_dir"] == "/release/models/vl-layout"
+    assert init_cmd["doc_unwarping_model_dir"] == "/release/models/uvdoc"
+    assert environment["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] == "True"
+    assert environment["HF_HUB_OFFLINE"] == "1"
+    assert environment["TRANSFORMERS_OFFLINE"] == "1"
+
+
+def test_production_worker_environment_drops_host_secrets_and_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """worker 只继承固定 roots/locale，不接收 token、代理或编译器注入。"""
+    contaminated = {
+        "DOCRESTORE_API_TOKEN": "fixture-token",
+        "OPENAI_API_KEY": "fixture-provider-key",
+        "HTTP_PROXY": "http://user:secret@proxy.invalid",
+        "HTTPS_PROXY": "http://user:secret@proxy.invalid",
+        "ALL_PROXY": "socks5://user:secret@proxy.invalid",
+        "CC": "/fixture/cc",
+        "CXX": "/fixture/cxx",
+        "PYTHONPATH": "/fixture/python",
+        "CONDA_PREFIX": "/fixture/conda",
+        "LD_PRELOAD": "/fixture/libinject.so",
+    }
+    for name, value in contaminated.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("PATH", "/fixture/bin")
+    monkeypatch.setenv("NO_PROXY", "internal.customer.invalid")
+    monkeypatch.setenv("DOCRESTORE_CACHE_ROOT", "/runtime/cache")
+    monkeypatch.setenv("LANG", "C.UTF-8")
+    monkeypatch.setenv("VLLM_NO_USAGE_STATS", "0")
+    engine = PaddleOCREngine(
+        OCRConfig(
+            model="paddle-ocr/docrestore-paddle-suite",
+            production_runtime=True,
+            gpu_id="2",
+        ),
+    )
+
+    environment = engine._build_subprocess_env()
+
+    assert not contaminated.keys() & environment.keys()
+    assert environment["PATH"] == "/usr/bin:/bin:/usr/sbin"
+    assert environment["NO_PROXY"] == "localhost,127.0.0.1,::1"
+    assert environment["no_proxy"] == "localhost,127.0.0.1,::1"
+    assert environment["DOCRESTORE_CACHE_ROOT"] == "/runtime/cache"
+    assert environment["LANG"] == "C.UTF-8"
+    assert environment["CUDA_VISIBLE_DEVICES"] == "2"
+    assert environment["VLLM_NO_USAGE_STATS"] == "1"
 
 
 @pytest.mark.asyncio
@@ -787,6 +1015,7 @@ async def test_restart_worker_uses_force_shutdown(
     """
     # initialize 两次响应（原始 + 重启后）
     mock_process.set_responses([{"ok": True}, {"ok": True}])
+    observer = _RecordingLifecycleObserver()
 
     original_exists = Path.exists
 
@@ -802,8 +1031,12 @@ async def test_restart_worker_uses_force_shutdown(
             return_value=mock_process,
         ),
     ):
-        engine = PaddleOCREngine(paddle_config)
+        engine = PaddleOCREngine(
+            paddle_config,
+            lifecycle_observer=observer,
+        )
         await engine.initialize()
+        assert observer.events == []
 
         # 记录 initialize 后所有 write 调用的 cmd 字段
         sent_cmds_before = [
@@ -824,6 +1057,163 @@ async def test_restart_worker_uses_force_shutdown(
         )
         # initialize 命令被重新发送
         assert "initialize" in new_cmds
+        assert observer.events == [
+            "starting",
+            ("ready", _TEST_RUNTIME_VERSIONS),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_restart_failure_observer_cannot_replace_cancelled_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """重启取消必须原样传播，failure observer 异常只记稳定码。"""
+    observer = _RecordingLifecycleObserver(fail_notification=True)
+    engine = PaddleOCREngine(
+        OCRConfig(
+            paddle_pipeline="basic",
+            production_runtime=True,
+        ),
+        lifecycle_observer=observer,
+    )
+    shutdown = AsyncMock()
+    initialize = AsyncMock(side_effect=asyncio.CancelledError())
+    caplog.set_level(logging.ERROR, logger="docrestore.ocr.base")
+
+    with (
+        patch.object(engine, "shutdown", shutdown),
+        patch.object(engine, "initialize", initialize),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await engine._restart_worker()
+
+    assert observer.events == ["starting", "failed"]
+    assert shutdown.await_count == 2
+    assert "code=OCR_WORKER_RESTART_NOTIFICATION_FAILED" in caplog.text
+    assert "observer-sensitive-failure" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_planned_restart_runs_at_configured_page_threshold(
+    tmp_path: Path,
+) -> None:
+    """已完成 20 张后的下一请求必须先走计划重启。"""
+    engine = PaddleOCREngine(OCRConfig(
+        paddle_pipeline="basic",
+        paddle_restart_interval=20,
+    ))
+    engine._ocr_count = 20
+    restart = AsyncMock()
+    send = AsyncMock(return_value={
+        "ok": True,
+        "raw_text": "page",
+        "image_size": [10, 10],
+        "text_lines": [],
+    })
+
+    with (
+        patch.object(engine, "_resync_if_needed", new=AsyncMock()),
+        patch.object(engine, "_restart_worker", restart),
+        patch.object(engine, "_send_ocr_cmd", send),
+        patch.object(
+            engine,
+            "_sample_layout_colors",
+            new=AsyncMock(return_value=[]),
+        ),
+    ):
+        result = await engine.ocr(tmp_path / "page.png", tmp_path)
+
+    restart.assert_awaited_once()
+    send.assert_awaited_once()
+    assert result.raw_text == "page"
+
+
+@pytest.mark.asyncio
+async def test_timeout_restart_emits_starting_then_ready(
+    tmp_path: Path,
+) -> None:
+    """OCR 超时重试使用真实 worker lifecycle observer 边界。"""
+    observer = _RecordingLifecycleObserver()
+    engine = PaddleOCREngine(
+        OCRConfig(paddle_pipeline="basic", paddle_restart_interval=0),
+        lifecycle_observer=observer,
+    )
+    engine._ready = True
+    engine._process = MagicMock(returncode=None)
+
+    async def shutdown(*, force: bool = False) -> None:
+        assert force is True
+        engine._ready = False
+        engine._process = None
+
+    async def initialize(_on_progress: object = None) -> None:
+        engine._ready = True
+        engine._process = MagicMock(returncode=None)
+        engine._runtime_versions = dict(_TEST_RUNTIME_VERSIONS)
+
+    send = AsyncMock(side_effect=[
+        RuntimeError("PaddleOCR worker 响应超时(1s)"),
+        {
+            "ok": True,
+            "raw_text": "retried",
+            "image_size": [10, 10],
+            "text_lines": [],
+        },
+    ])
+    with (
+        patch.object(engine, "_resync_if_needed", new=AsyncMock()),
+        patch.object(engine, "shutdown", shutdown),
+        patch.object(engine, "initialize", initialize),
+        patch.object(engine, "_send_ocr_cmd", send),
+        patch.object(
+            engine,
+            "_sample_layout_colors",
+            new=AsyncMock(return_value=[]),
+        ),
+    ):
+        result = await engine.ocr(tmp_path / "page.png", tmp_path)
+
+    assert result.raw_text == "retried"
+    assert observer.events == [
+        "starting",
+        ("ready", _TEST_RUNTIME_VERSIONS),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resync_restart_emits_starting_then_ready() -> None:
+    """resync 状态不完整的重启也不得绕过 observer。"""
+    observer = _RecordingLifecycleObserver()
+    engine = PaddleOCREngine(
+        OCRConfig(paddle_pipeline="basic"),
+        lifecycle_observer=observer,
+    )
+    engine._ready = True
+    engine._process = MagicMock(returncode=None)
+    engine._pending_resync = True
+    engine._pending_seq = None
+
+    async def shutdown(*, force: bool = False) -> None:
+        assert force is True
+        engine._ready = False
+        engine._process = None
+
+    async def initialize(_on_progress: object = None) -> None:
+        engine._ready = True
+        engine._process = MagicMock(returncode=None)
+        engine._runtime_versions = dict(_TEST_RUNTIME_VERSIONS)
+
+    with (
+        patch.object(engine, "shutdown", shutdown),
+        patch.object(engine, "initialize", initialize),
+    ):
+        await engine._resync_if_needed()
+
+    assert observer.events == [
+        "starting",
+        ("ready", _TEST_RUNTIME_VERSIONS),
+    ]
 
 
 # ── seq 协议与 resync 回归 ──────────────────────────────

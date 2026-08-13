@@ -131,7 +131,7 @@ def test_production_rebinds_historical_ocr_infrastructure(
     rebound = manager.rebind_ocr_for_runtime(historical)
 
     assert rebound is not None
-    assert rebound.model == "deepseek/ocr-2"
+    assert rebound.model == current.model
     assert rebound.exclude_images == ["drop.png"]
     assert rebound.crop_boxes == {"keep.png": (1, 2, 30, 40)}
     assert rebound.allowed_providers == ("paddle-ocr",)

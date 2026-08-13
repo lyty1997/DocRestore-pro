@@ -9,6 +9,133 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-13 · #46 Paddle-only 自包含 OCR / 模型供应链 Linux 闭环
+
+**结论**：#46 在本机 Linux Paddle-only 边界内已完成代码与真实 GPU/Office 验收。这不包含
+DeepSeek，也不代表 #47 C0 对外发行生效、#48 clean-rootfs/WSL artifact 完成或任何 Windows
+实现。本轮没有修改远端 issue 状态。
+
+**自包含与供应链**：
+
+- staging 从三套离线 wheel 闭包构建固定 `/usr/bin/python3.12` control、Paddle client 和
+  Paddle vLLM server；所有 wheel 在 pip 前进入私有不可变快照，安装后复核 distribution、
+  RECORD、hash/size、许可材料、native 边界与 `-B -I` import/probe。server 闭包锁定
+  PaddleX 3.7.2、torch 2.8.0+cu128、vLLM 0.10.2、xformers 0.0.32.post1 与本机从源码重建的
+  flash-attn 2.8.2 wheel（SHA-256 `af7512e38e41c2c4a05fe1ebf6121925fe18f2b34bc15b79bdb097ff8af55bd7`）。
+- aggregate profile 固定为 `docrestore-paddle-suite@paddleocr-3.7.0-v1`；六个模型的逻辑槽位、
+  model ID、40 位 revision、必需文件、YAML/JSON/PIR/safetensors 身份与整树摘要均 fail-closed，
+  并拒绝未水合 Git LFS pointer。host 只从已验 manifest/profile 派生固定解释器、worker、
+  server bootstrap、backend config 与 model dirs；worker 在构造 Paddle pipeline 前独立复核同一套身份。
+- production 只暴露 canonical Paddle provider/model。子进程使用最小环境，拒绝 token、代理、
+  compiler、Python/Conda 与 loader 注入。固定 `server-bootstrap` 在任何第三方 import 前清除
+  `LD_AUDIT` / `LD_LIBRARY_PATH` / `LD_PRELOAD`，并阻止 OpenCV 后续写回泄漏到 vLLM 孙进程。
+- readiness 按切换、受控 worker restart、非预期进程死亡与模型握手迁移，不再伪报旧
+  `ready`。production worker/server 由 watchdog + 持久 ownership registry 绑定，TERM/KILL 每阶段
+  复核 PID/starttime/PGID/SID/UID；未确认清理时 fail-loud。Uvicorn 0.52 的 graceful signal replay
+  在 host 清理边界内消费，SIGINT/SIGTERM 可正常 exit 0 并完成 registry/lease 收口；
+  `force_exit` 仍映射为 `RUNTIME_SHUTDOWN_FAILED`，SIGKILL 语义不变。
+
+**可重现构建证据**：
+
+- 最终 DocRestore wheel SHA-256 为
+  `8c30b5a254f86738d9071537526425a00d088abd74a1432d11a1d4d83f2feb53`；两个不同绝对 source root 和
+  target 顺序构建出 `/tmp/docrestore-paddle-prefix-closed-a.6OvlpI` 与
+  `/tmp/docrestore-paddle-prefix-closed-b.0VwHV0`，共同 source revision 为
+  `worktree-a03f15800bf697a700dc9469ceaf925d5145c757`。
+- 两份 prefix 各含 62,659 个普通文件，从空 cwd 执行 `runtime-host --verify-install --json`
+  均返回 `RUNTIME_INSTALL_VALID`，且验证前后未改写 prefix。manifest/profile/dependencies SHA-256
+  分别为 `a7856a0776833b2316fb42e4d5a0346d78b947b2a84785d0820b6a524708aa47`、
+  `218968b323a066822a35ca38ca7e2dc3cb82e9bff2874c777368fee08f8a83c5`、
+  `72b313e551ea26ef35247c95a398876f4e4bb2dc99a4bd65f4648b6b162815a0`；两树逐文件字节/元数据
+  fingerprint 均为
+  `fc0b815134878b7f70de68905d5fd22a1cbd30cfa03fa091243829d48c48a374:ade6f0a8c16b122abb29b173b1badea028a5daaf63748865a952704db10abac3`。
+- 提交前已清理失败构建、重复 B prefix、私有 source-root、probe、编译解包目录与失败 evidence；本机仅保留
+  可复核的最终 A prefix、最终 DocRestore/flash-attn wheel 和成功 evidence，历史双构建摘要仍由上述
+  manifest/profile/dependencies 与逐树 fingerprint 固定。
+
+**真实 Linux GPU/Office 验收**：
+
+- 在固定 Paddle 镜像 digest `sha256:7f5ddd587a2deffd7adf8fbba0627e30740c907afb85a3a1b8cfb30939acb5f0`
+  中使用 RTX 4070 SUPER，容器 `--network none`、prefix 只读、production UID 65534 运行。最终
+  evidence 为 `/tmp/docrestore-paddle46-final-evidence.I6J9Q7`，
+  `artifacts/final.json` 记录 `status=passed`，prefix 验收前后 tree SHA-256 同为
+  `ed961bdedbcd89adb82e1e368b578444edda0ef5721d6c0867469317f7e47089`，前后 install verify 一致。
+- 故意 malformed 图片任务失败后 runtime 仍回到 exact `ready`；真实 document-VL 完成 Markdown +
+  DOCX，code-basic 完成 `app.py`/files index/ZIP，ppt-VL 完成 Markdown + PPTX。basic↔VL 两次
+  切换都观察到 HTTP 503 `starting` 后回到 HTTP 200 `ready`；source image、result schema、ZIP/OOXML
+  成员与字节摘要均经证。
+- Phase A 的两个进程组、4 个直接进程及 6 个登记进程通过环境审计，未发现
+  token、代理、compiler、Python/Conda 或 LD 注入；query/log sentinel 无泄漏。优雅 SIGTERM
+  exit 0 后端口、进程、GPU、registry 全清，lease 为 0 bytes。Phase B 在 exact ready/GPU active
+  后 SIGKILL host，watchdog 清理两组且端口/GPU 回基线；同 roots 重启后再次 exact ready，
+  7 个旧 PID/starttime/PGID 身份全部消失，最终优雅关闭再次完整收口。caller cwd 保持空、
+  验收容器/GPU compute app/18080/18119 监听均无残留。
+
+**门禁与剩余边界**：供应链、host/OCR/readiness、supervisor/watchdog、API/UI 的聚焦回归，
+Ruff、strict mypy、TypeScript typecheck/lint、Vitest、文档链接、PlantUML、license boundary、secret scan 与
+`git diff --check` 均已通过；最后的 loader bootstrap 回归为 52 passed，host signal 回归为
+27 passed。提交前完整 Python 回归为 `2607 passed, 27 skipped`（19 条既有 OCR fixture 缺失零执行，
+基线未扩大），前端 Vitest 为 `347 passed`，`pre-commit run --all-files` 全部通过。C0 仍因正式 EULA、
+第三方/模型再分发结论、最终 SBOM/签名/真实发行包复核
+而关闭；本 prefix 只是 internal-only Linux 验收制品。#48 的完整 base provenance、递归 native
+closure 与 clean-rootfs/WSL 动态验收仍是独立后续，不用本次 GPU 容器证据替代。
+
+## 2026-08-13 · #46 Paddle aggregate profile 固定身份收口
+
+Paddle-only aggregate profile 的首版身份固定为
+`docrestore-paddle-suite@paddleocr-3.7.0-v1`。control schema、stager 与 builder CLI 共享同一组常量，
+CLI 为兼容既有自动化保留两个必填参数，但只接受唯一固定值；stager 在创建 target 前再次 fail-closed。
+host 独立核对顶层 runtime manifest 的 aggregate model，worker 不导入 control package，在脚本内复制固定
+常量并同时核对调用参数和 profile 内容，因而顶层 manifest、profile 与 worker 参数即使对任意 label
+保持彼此自洽，也不能伪装成 canonical 供应链身份。本轮没有触碰 Windows 支持或 supervisor/watchdog。
+
+回归覆盖 schema、stager、CLI、host 及 worker 两侧身份漂移：profile/worker/CLI 完整测试组
+`75 passed`，host/stager 相关回归 `25 passed`；相关 10 个 Python 文件 strict mypy 与 Ruff check 通过。
+
+## 2026-08-13 · #46 受管进程终止 fail-loud 与 PGID 复用防护
+
+`ProcessSupervisor` 新增稳定 `ProcessTerminationError`（`PROCESS_TERMINATION_UNCONFIRMED`）：
+SIGKILL 后确认超时或 `/proc`/信号异常时保留内存与持久登记并向调用方传播，不再正常返回。
+独占组终止全程固定 `ManagedProcessGroup` 身份快照，TERM 与 KILL 前分别复核；宽限窗口内保存身份已
+消失时不向可能复用的同数字 PGID 发 KILL。同步恢复在 KILL 后有界确认并返回 bool，未确认时拒绝新
+host 启动。
+
+production track 顺序收口为 registry 原子提交 → atexit 注册 → 内存发布；callback 注册失败不回滚
+registry，重复 track 的既有 callback 读取 ready 后刷新 snapshot。Paddle worker/server 在终止未确认时
+保留受管句柄并锁存 manager failure，后续 `ensure`/spawn 一律重抛稳定错误，只有完整 host 重启恢复后
+才能重建。本轮未重建 prefix，也未实现 Windows 支持。
+
+验证：supervisor 完整聚焦 `63 passed`，OCR manager + Paddle worker `124 passed`；本轮相关 strict
+mypy 13 个源文件、Ruff 与 `git diff --check` 通过。
+
+## 2026-08-13 · OCR canonical capability 与显式 model 拒绝
+
+OCR 请求语义收口为“仅省略时继承服务端默认”：任务与 warmup 显式传入历史或错误
+`paddle-ocr/*` 时原样进入 production profile 守卫并返回结构化 400，不再静默改写。
+warmup `model` 改为可省略，后端从 `EngineManager.default_config` 落地 canonical model。
+`GET /ocr/status` 新增稳定 `default_model` 与 `available_providers`，同源前端以此统一驱动
+选择、预热、状态匹配和任务提交；Paddle-only production 只展示 profile model，不展示
+DeepSeek 或历史 `ppocr-v4`。能力未加载时表单 fail closed，不用前端硬编码伪装服务端能力。
+
+定向验证：后端 OCR API/请求守卫 `45 passed`；前端 TaskForm/NER/API client `42 passed`；
+TypeScript typecheck 通过，ESLint 无错误（仅两条既有 Fast Refresh warning）。用 production
+Paddle-only mock capability 完成 1440×1800 真实 Chrome 截图复核，选择器只显示 PaddleOCR，没有
+DeepSeek 选项，布局无溢出。本轮没有触碰 Windows 路径。
+
+## 2026-08-13 · Paddle VL profile/version 固定映射收口
+
+production Paddle profile 新增必填 `server.pipeline_version`，并把 VL 身份冻结为三项固定映射：模型
+artifact ID `PaddleOCR-VL-1.6`、PaddleX server registry 名 `PaddleOCR-VL-1.6-0.9B`、client
+pipeline version `v1.6`。staging spec/CLI 在复制前拒绝三项漂移，host 只从已验证 profile 注入
+pipeline version；production init 显式传入 worker，worker 再独立校验 profile、调用参数和
+`vl-recognition` artifact，校验通过后才构造 Paddle pipeline。开发模式不带 production profile 的既有
+版本选择保持不变。本轮没有触碰或声称完成 Windows 路径。
+
+定向回归覆盖 server 名误用 artifact ID、artifact ID 误用 server 名、profile/调用参数 version 漂移，
+并断言 worker 的 `PaddleOCRVL(**kwargs)` 构造调用收到固定 server 名与 `v1.6`。相关五个测试文件
+合并运行结果为 `179 passed, 5 skipped`；worker profile 专项为 `24 passed`，Linux loopback server
+编排为 `49 passed`。相关六个源文件 strict mypy、Ruff、Markdown 文档检查与 `git diff --check` 均通过。
+
 ## 2026-08-12 · issues #46/#48：发行门禁复核缺陷收口
 
 对 Linux-only runtime 与内部 rootfs 制品做完整构建链复核后，确认并修复九类不能作为取舍接受的缺陷。

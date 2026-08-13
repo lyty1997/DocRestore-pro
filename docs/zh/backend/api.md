@@ -293,13 +293,15 @@ class UploadCompleteResponse(BaseModel):
 
 ```python
 class OCRWarmupRequest(BaseModel):
-    model: str = "paddle-ocr/ppocr-v4"
+    model: str | None = None    # 省略时使用服务端 canonical default
     gpu_id: str | None = None   # 为 None 时后端 pick_best_gpu 自动选
     paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
     paddle_use_doc_unwarping: bool | None = None
 
 class OCRStatusResponse(BaseModel):
     current_model: str
+    default_model: str          # 服务端 canonical default，不随上一笔任务漂移
+    available_providers: list[str]  # 当前制品实际可用的 canonical provider
     current_gpu: str
     current_gpu_name: str = "" # 可读型号，便于前端显示
     is_ready: bool       # _engine.is_ready
@@ -609,7 +611,8 @@ doc-2/images/...
 
 #### GET /api/v1/ocr/status — 查询当前 OCR 引擎状态
 
-- 返回值包含 `current_model/current_gpu/current_gpu_name/is_ready/is_switching/paddle_pipeline/default_paddle_pipeline/paddle_use_doc_unwarping`；`paddle_pipeline` 是当前 worker 实际值，`default_paddle_pipeline` 是下一笔文档任务的服务端默认值，不能把上一笔代码任务留下的 basic 当成文档能力
+- 返回值包含 `current_model/default_model/available_providers/current_gpu/current_gpu_name/is_ready/is_switching/paddle_pipeline/default_paddle_pipeline/paddle_use_doc_unwarping`；`default_model` 与 `available_providers` 来自服务端默认 OCR 配置，是前端选择器的能力事实源，不随上一笔任务切换漂移；`paddle_pipeline` 是当前 worker 实际值，`default_paddle_pipeline` 是下一笔文档任务的服务端默认值，不能把上一笔代码任务留下的 basic 当成文档能力
+- 开发入口未设置 provider allowlist 时，`available_providers` 返回项目内建的 canonical provider；production 则严格返回 manifest 映射出的非空 allowlist。#46 的 Paddle-only 制品因此只返回 `paddle-ocr`，前端不得继续展示 DeepSeek 或历史 Paddle alias
 - `app.state.engine_manager` 未挂载时返回 500（注入引擎或未启动 lifespan 的测试场景）
 
 #### GET /api/v1/gpus — 枚举可用 GPU + 推荐索引
@@ -620,7 +623,8 @@ doc-2/images/...
 
 #### POST /api/v1/ocr/warmup — 触发引擎预热
 
-- 请求可带 `model/gpu_id/paddle_pipeline/paddle_use_doc_unwarping`；`gpu_id` 省略或传 `null` 时路由调 `pick_best_gpu()` 落地为具体物理索引再传给 `ensure()`
+- 请求可带 `model/gpu_id/paddle_pipeline/paddle_use_doc_unwarping`；`model` 省略或传 `null` 时取服务端 `default_model`，`gpu_id` 省略或传 `null` 时路由调 `pick_best_gpu()` 落地为具体物理索引再传给 `ensure()`。显式 `gpu_id` 只接受 `0` 或无前导零的至多三位十进制物理索引；空白、换行、逗号、多卡列表和 UUID 均在 schema 边界返回 422
+- 显式 `model` 表示调用方要求该精确身份，必须原样经过 provider/profile 守卫。production 中其他 provider、历史 Paddle snapshot 或任意错误 `paddle-ocr/*` 均返回结构化 400，不得静默改写成当前 profile。`POST /tasks` 的请求级 OCR model 使用同一语义：仅省略时继承默认，显式错误时 fail-fast
 - 响应 `{ status, message }`：
   - `ready`：当前引擎已就绪且 model/gpu_id/pipeline/UVDoc 都匹配，立即返回
   - `switching`：`EngineManager._switch_lock` 被持有（其它请求触发的切换正在进行中）

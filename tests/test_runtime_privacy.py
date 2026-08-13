@@ -570,7 +570,14 @@ async def test_production_ocr_warmup_logger_redacts_background_failure(
     engine_manager.is_switching = False
     engine_manager.current_model = ""
     engine_manager.current_gpu = ""
-    engine_manager.current_config = OCRConfig(production_runtime=True)
+    runtime_ocr = OCRConfig(
+        model="paddle-ocr/docrestore-paddle-suite",
+        paddle_profile_id="docrestore-paddle-suite",
+        allowed_providers=("paddle-ocr",),
+        production_runtime=True,
+    )
+    engine_manager.current_config = runtime_ocr
+    engine_manager.default_config = runtime_ocr
     engine_manager.ensure = AsyncMock(side_effect=RuntimeError(_RAW_DETAIL))
 
     set_task_manager(manager)
@@ -585,7 +592,7 @@ async def test_production_ocr_warmup_logger_redacts_background_failure(
         ) as client:
             response = await client.post(
                 "/api/v1/ocr/warmup",
-                json={"model": "paddle-ocr/ppocr-v4", "gpu_id": "0"},
+                json={"gpu_id": "0"},
             )
         assert response.status_code == 200
         assert response.json()["status"] == "accepted"

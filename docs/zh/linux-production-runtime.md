@@ -80,8 +80,10 @@ host 启动前校验 schema、版本、路径、类型和 SHA-256。结构无效
   clean rootfs 已可运行。
 
 `runtime-host --verify-install` 与正式 serve 共用同一 dependencies 校验，避免“离线检查通过、
-真实启动才发现 base Python 不匹配”。该契约只闭合控制面 Python；Paddle / DeepSeek 解释器、
-模型、Office 与其他系统 ABI 仍需后续 rootfs 物料与真实 Linux 验收，不得由本字段推导为已完成。
+真实启动才发现 base Python 不匹配”。控制面 Python 契约之外，Paddle-only production runtime 还必须
+满足 [Paddle runtime 与模型供应链契约](paddle-runtime-supply-chain.md)：两套 prefix 内固定 Python 3.12
+环境、聚合 profile、逐模型树摘要和独立 worker 握手。Office 与其他系统 ABI 仍需 rootfs 物料与真实
+Linux 验收，不得由控制面字段推导为已完成。
 ELF v1 只显式枚举 Python executable 的直接依赖；这些共享库的递归 `DT_NEEDED` closure 仍依赖 #48 的
 base provenance/包文件清单和最终 clean-rootfs 动态加载验收，后续 schema 扩展前不得宣称递归 closure 已闭合。
 `readelf` / `ldd` 只属于 stager 的构建审计工具，不得成为 production rootfs 的隐藏运行依赖；host 以已绑定
@@ -150,19 +152,35 @@ Conda/Python 路径变量并设置内部 provenance 标记；直接调用 wheel 
 stager 自己创建 venv、离线安装 wheel 和执行 `pip check` 的全部本地构建子进程也必须移除 `PIP_*`、
 Conda/Python 虚拟环境标记以及 `LD_AUDIT`、`LD_LIBRARY_PATH`、`LD_PRELOAD`；调用方环境不能改变 wheel
 安装结果或在构建审计进程中注入未声明动态库。
-production 启动外部 Paddle server 时同样必须给固定解释器传 `-I`；否则 cache cwd 中名为 `paddle/` 的
+control 与 Paddle 两套环境的显式 wheel 在交给 `pip` 前还必须完成私有快照：stager 以
+`O_NOFOLLOW` descriptor 读取来源，前后核对单链接普通文件的 device/inode/mode/size/timestamp，并要求
+复制摘要等于预检 SHA-256；快照文件在 target 同级 0700 临时目录中以 `O_EXCL|O_NOFOLLOW` 创建，复核
+为单链接普通文件、只读字节和完全相同的 wheel metadata。`pip` 只能打开该快照，不能在预检后重新打开
+调用方路径；否则同 filename/name/version 的原子替换可令 `runtime-dependencies.json` 声明旧 SHA、实际
+安装新 payload。快照目录不得进入最终 prefix，所有退出路径都要清理。
+production 启动 prefix 内 Paddle server 时同样必须给固定解释器传 `-I`；否则 cache cwd 中名为 `paddle/` 的
 数据目录会先于 site-packages 被当成 namespace package，既可令真实 GPU 初始化失败，也允许调用者 cwd
-或用户 site 影响导入。开发入口保留原命令形态以便本地调试。
+或用户 site 影响导入。开发入口保留原命令形态以便本地调试。production 不再接收外部 Paddle interpreter
+或模型根；解释器、server `--model_dir` 和全部 pipeline `*_model_dir` 只能由已验证 profile 派生。
+Paddle worker 与 server 的 production 环境必须由同一个最小白名单构造，不能复制 host 的完整
+`os.environ`。白名单保留上述显式 roots、离线/遥测开关、CUDA、loopback `NO_PROXY` 与 locale，并把
+`PATH` 固定为 `/usr/bin:/bin:/usr/sbin`；API/provider secret、外部代理、`CC` / `CXX`、Python/Conda
+和 loader 注入全部剥离。
 
 应用工厂保留开发兼容默认值；production 调用必须显式提供 `PipelineConfig`、Storage、runtime context，
 并设置 `auto_configure=False`。缺少 production 必需项是启动错误，不自动退回 checkout、当前目录、默认
 Conda 环境或 fixture OCR。
 
-host 还必须把 manifest `protocols.workers` 映射为 OCR provider allowlist：`paddle` 对应
-`paddle-ocr`，`deepseek` 对应 `deepseek`。API 与引擎工厂都要拒绝未声明 provider；不得因
-请求选了未打包引擎，就回到源码树 worker、PATH/Conda 探测或其他隐式 fallback。
+host 还必须把 manifest `protocols.workers` 映射为 OCR provider allowlist。#46 的首个 production
+制品要求该映射精确为 `paddle -> paddle-ocr`，并只声明一个 required aggregate Paddle profile；
+API 与引擎工厂都要拒绝其他 provider 或历史模型快照，不得回到源码树 worker、PATH/Conda 探测或
+其他隐式 fallback。未来引入其他 provider 必须先升级专项供应链契约，不能只追加 worker 文件。
+`GET /api/v1/ocr/status` 必须把当前 canonical default model 与 provider allowlist 作为稳定能力字段返回给
+同源 SPA；任务与 warmup 只有在 `model` 省略时才继承该 default，显式历史/错误 model 必须原样拒绝，
+不得通过服务端改写或前端硬编码掩盖制品能力差异。
 
-production prefix 不携带 pip/setuptools，也不允许运行时修改安装环境。因此
+control runtime 不携带 pip/setuptools，Paddle OCR venv 仅按已锁定依赖闭包保留 setuptools；所有环境
+都不携带 pip，也不允许运行时修改安装环境。因此
 `POST /api/v1/ner/setup` 在 production 固定返回 `NER_SETUP_UNAVAILABLE`；spaCy 与模型
 必须作为锁定构建输入进入 wheel/rootfs 和 SBOM，不得在客户任务时联网安装。
 
@@ -292,10 +310,22 @@ JSON/YAML；host 必须按该精确路径解析，不得在 release tree 中按�
 - `RUNTIME_MANIFEST_INVALID`、`RUNTIME_VERSION_MISMATCH`；
 - `RUNTIME_STORAGE_INVALID`、`RUNTIME_FRONTEND_INVALID`；
 - `OCR_INIT_FAILED`、`MODEL_VERSION_MISMATCH`。
+- `OCR_RUNTIME_UNAVAILABLE`（ready 后受管 OCR worker/server 退出）。
 
 后台 OCR warmup 失败必须持久化 `failed` 与稳定码，不能只写 warning 后继续报告 ready。manifest 声明的
 精确 worker/model 版本应与初始化握手比对；required 组件不匹配即 503，optional 组件可以在结构中明确
 标为 unavailable，但不得伪装 ready 或静默换引擎。
+
+ready 后的 OCR pipeline 切换由 `EngineManager` 的显式同步 observer 驱动，而不是由健康轮询推断：取得
+GPU 锁并开始拆除旧引擎前必须先把 component/model/顶层状态置为 `starting`，因此同一事件循环中的下一次
+readiness 查询已经返回 503；新引擎完成精确握手后恢复 `ready`，失败则置
+`OCR_RUNTIME_UNAVAILABLE`。失败 observer 若自身异常，只记录 production 稳定码，绝不能替换导致切换
+失败的 initialize/cleanup 异常或 `CancelledError`；周期 monitor 同时作为非切换进程死亡和失败通知异常
+后的兜底。
+
+Paddle worker 的计划重启、请求超时重启、响应协议超限和 resync 兜底重启视为同一种 production lifecycle
+切换，必须复用上述 observer 与 `is_switching` 边界；teardown 前立即 503，重新握手后才恢复 200，失败
+通知同样不得覆盖原异常或取消。
 
 顶层 `status` 是握手结果的派生值，不是“任意一个组件已就绪”的可写布尔值。只要 manifest
 `models` 非空，就必须至少声明一个 required model；所有 required model 都完成
@@ -333,15 +363,59 @@ host 在前台接收 `SIGINT`/`SIGTERM`，顺序停止接单、标记 `RUNTIME_S
 验证监听端口已释放。lease 文件在任何 `chmod` / truncate / 诊断写入前必须是当前 euid 拥有、`st_nlink == 1`
 的普通文件；hardlink、外部 owner 或 symlink 都以 `RUNTIME_STORAGE_INVALID` 拒绝，且不得修改目标内容或 mode。
 
+Uvicorn 可能在 graceful shutdown 完成后恢复进入 `Server.run()` 前的 signal handler，再把捕获的
+`SIGINT` / `SIGTERM` 重新投递给当前进程。host 必须在 Uvicorn 的 signal context 退出前把已经完成
+graceful shutdown 的捕获项标记为已消费，不能让系统默认 handler 在 `Server.run()` 返回前直接终止进程。
+host 只在 lifespan、`RUNTIME_STOPPING`、ownership registry 删除、lease 诊断清空和 `flock` 释放全部
+完成后返回；正常 `SIGINT` / `SIGTERM` 返回 0。`SIGKILL` 不可捕获，仍只走 watchdog 与下一实例定向恢复契约。
+
 `uvicorn.Server.run()` 返回不等于启动成功。若 server 从未进入 `started`、lifespan startup 失败或运行函数以
 启动失败形式返回，host 必须转换为稳定 `RUNTIME_START_FAILED` 和非零退出码。production startup rollback 的日志也只记该
 稳定 code；开发入口可保留 traceback 用于调试。
 
 “受控强制终止”在 #46 中精确定义为：host 收到 `SIGTERM` 后宽限超时，对受管子进程组执行 KILL。
-Linux 无法让已经收到 `SIGKILL` 的 host 再运行清理代码，且当前 OCR 服务存在孙进程，因此不能宣称
-`kill -9 runtime-host` 后即时零孤儿。首版对 host 自身 `SIGKILL` 的保证是下一次启动先执行有边界的 stale
-lease 扫描，只清理 manifest/lease 能证明属于本 prefix 与本 runtime instance 的进程；不得按进程名全局
-杀进程。这一恢复闭环必须在声称完整满足“host SIGKILL”前另行故障注入验证。
+Linux 无法让已经收到 `SIGKILL` 的 host 再运行清理代码，因此 production 必须同时提供
+常驻 liveness-pipe watchdog 的当下收口与下一次启动的定向恢复闭环：
+
+- host 只有在成功取得 `tasks-root` 单实例 `flock` 后才能恢复。lease inode 只承担互斥锁和当前实例
+  的诊断 JSON；诊断内容不是恢复授权，允许在“registry 已原子提交、lease 诊断尚未覆盖”的强杀窗口
+  保留旧值或损坏值。`runtime-host.processes.json` 才是恢复唯一真相源，以同目录原子替换落盘并绑定
+  instance、release-scope、审计用 build id、boot id、lease device/inode 和 host
+  `pid + /proc starttime + uid`。
+- Paddle server 和 production Paddle client worker 都必须由固定控制面 Python 启动常驻 watchdog，
+  watchdog 作为 session/进程组组长，再原样启动目标 argv。server 真实 ready 后再刷新
+  一次组成员指纹，保留已 fork 的 vLLM 孙进程 `pid + starttime + pgid + sid + uid`。
+- host 用 `pipe2(O_CLOEXEC)` 为每次 spawn 独立建立 liveness pipe，只把 read fd 交给 watchdog；
+  write fd 必须绑定到该 `SupervisedProcess` 句柄，不按裸 PID 放入全局 map。watchdog 用
+  `close_fds=True` 启动目标，使目标及其孙进程不可继承 liveness fd。pipe EOF 或预期
+  父 PID 消失立即对该组 SIGKILL，不依赖 host 还能执行 Python 清理代码。
+- 禁止为该路径使用 `preexec_fn` / `PDEATHSIG`；Python 多线程进程 fork 后执行 Python/
+  `ctypes` 会带来 exec 前死锁与父死竞态。`die_with_parent=True` 只能与
+  `isolate_group=True` 同时使用；其他组合必须 fail-closed。
+- 新 host 先要求 registry 的 release-scope、lease device/inode 与当前启动精确一致；build id 只作
+  审计，不参与恢复授权，同一 release scope 的原地升级必须能先回收旧 build 的组。同一 boot 内还要求
+  旧 owner 指纹已死。每次向旧组发送 TERM 或 KILL 前，当前 `/proc` 中都必须仍有至少
+  一个成员精确命中 registry 保存的 `pid + starttime + pgid + sid + uid` 指纹。TERM 宽限期内若
+  保存成员全部消失，即使同一数字 PGID 已重新出现也不得再发 KILL。指纹不命中表示旧组已消失或
+  PID/PGID 已复用，只清登记，绝不杀新组。
+- production 不按 cmdline、进程名或全局 `/proc` 关键字扫描杀进程。开发入口的历史 stale scan
+  不是 production 所有权证据。
+- 当前 host 的 atexit 与 SIGHUP 兜底同样保存 `ManagedProcessGroup` 身份快照；重复 track 必须刷新
+  已 fork 成员，但不得只保存裸 PGID。SIGHUP 的 TERM 和 atexit 的 TERM/KILL 每一阶段均复用上述
+  精确成员守卫，避免受管组提前退出后 PGID 被同 uid 无关进程复用而误杀。
+- production 发布 atexit/SIGHUP 内存项前必须先把同一组快照原子提交到 registry；注册或内存发布失败
+  只能让启动失败，不能撤销持久登记。正常终止可回读该快照；同步恢复在 KILL 后须有界确认整组消失，
+  未确认时保留登记并拒绝继续启动。
+- 正常终止按“先杀后摘”从原子登记移除每个组；全部组已清理后先删登记，再清空 lease
+  并释放 `flock`。若关停失败仍有登记组，则保留 lease/登记交给下次定向恢复，不伪装成
+  干净退出。
+
+上述结论精确限于 #46 的 Paddle-only 已验证拓扑：client worker 和 server 各自独占组；
+server 在 ready 握手后刷新当时存在的全部 EngineCore；worker 计划重启、超时重建或 server
+重新 ready 都要重新登记。若未来 provider 可在最后一次 ready 登记后再创建持久孙进程，
+则必须重新设计并证明所有权传播，不能沿用 #46 结论。当旧登记所有成员指纹均不命中时，
+即使当前恰好存在同 PGID/SID/uid 的组，恢复也必须优先防止 PID/PGID 复用误杀而不发
+信号。cgroup v2 委派属后续 rootfs/systemd 部署边界，不在 #46 内强耦合。
 
 结构、Storage 或 frontend 校验失败发生在监听前并非零退出；OCR 初始化失败允许 HTTP 进程保留以提供
 鉴权后的 503 readiness 和稳定错误码。任务级失败不得把 runtime 误标为 failed，但必须释放该任务占用的
@@ -377,7 +451,8 @@ sentinel OCR 文本、文件名、token 和绝对路径扫描 stdout/stderr 与 
 - 从 staging prefix 完成 upload → 文档/代码/PPT OCR → preview → Markdown/对应 Office 导出；
 - readiness 中的实际 worker/model 版本与 manifest 一致；
 - 正常退出、OCR 初始化失败、任务失败、SIGTERM 超时升级 KILL 后，检查端口、worker、server、GPU 占用；
-- host `SIGKILL` 只在 stale-lease 恢复闭环有证据后列为通过，否则作为明确遗留项；
+- host `SIGKILL` 故障注入必须真实 fork 孙进程并持有监听端口；模拟重启恢复后要求旧
+  owner、直属 worker/server、孙进程、进程组与端口均无有效残留；
 - 记录输入/配置/产物 manifest 与 SHA-256，但不把客户内容提交仓库。
 
 确定性 fixture 只用于单元/集成测试，不是生产 fallback，也不能替代这一真实 Linux 验收。

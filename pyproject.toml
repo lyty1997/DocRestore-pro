@@ -36,6 +36,7 @@ dependencies = [
     "pypdfium2>=4.0",
     "python-pptx>=1.0",
     "python-multipart>=0.0.9",
+    "PyYAML>=6.0",
     "uvicorn>=0.30",
     "websockets>=12.0",
 ]

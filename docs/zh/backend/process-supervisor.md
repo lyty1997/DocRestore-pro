@@ -26,7 +26,7 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
 ## 2. 现状盘点
 
-### 2.1 四层兜底（`engine_manager.py` 第 46–255 行，约 210 行模块级代码）
+### 2.1 历史四层兜底（`engine_manager.py` 第 46–255 行，约 210 行模块级代码）
 
 | 层 | 覆盖场景 | 现状实现 |
 |---|---|---|
@@ -35,15 +35,18 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 | C. SIGHUP handler | 终端关闭 / SSH 断开 | `_sighup_handler`：遍历 `_tracked_pgids` 发 SIGTERM，再转发 SIGTERM 给自己 |
 | D. 启动扫描 | 上次 `kill -9` 遗留的 vLLM 孤儿 | `cleanup_stale_ppocr_servers` 遍历 `/proc` 匹配 cmdline |
 
-残存盲区（现状文档已记录，本期不改变）：后端被 SIGKILL 时 ppocr-server 被 PDEATHSIG 杀掉，但它 fork 的 vLLM EngineCore 未继承 PDEATHSIG → 靠 D 下次启动兜底。
+上表是 #11 收口时的开发入口历史。#46 Linux production 不再用 D 层 cmdline 扫描，
+也不再使用 fork 后执行 Python 的 `preexec_fn` / `PDEATHSIG`。它用本文 §5.2 的精确
+持久化身份恢复，并用 §5.3 的常驻 liveness-pipe watchdog 覆盖 host 从 spawn 开始到
+track / ready 之间的所有 `SIGKILL` 窗口。
 
 ### 2.2 三处 spawn / terminate 调用点
 
 | 调用点 | spawn 参数 | terminate 现状 |
 |---|---|---|
-| `EngineManager._start_ppocr_server` | stdout/stderr PIPE、`start_new_session=True`、`preexec_fn=PDEATHSIG` | `killpg(TERM)` → `wait_for(shutdown_timeout)` → `TimeoutError` 升 `killpg(KILL)`；`CancelledError` 也升 KILL 再重抛；`finally` 里 `_untrack_pgid`（#26） |
+| `EngineManager._start_ppocr_server` | stdout/stderr PIPE；production 由 watchdog 独占 session 并原样 exec server argv | `killpg(TERM)` → `wait_for(shutdown_timeout)` → `TimeoutError` 升 `killpg(KILL)`；`CancelledError` 也升 KILL 再重抛；`finally` 里 `_untrack_pgid`（#26） |
 | `DeepSeekOCR2Engine`（经 `base._start_worker_process`） | stdin/stdout/stderr PIPE、`limit=worker_stdio_buffer_bytes`、`start_new_session=True` | `killpg(TERM)` → `wait_for(worker_terminate_timeout)` → 捕获 `(TimeoutError, Exception)` 后 `killpg(KILL)` |
-| `PaddleOCREngine`（同上） | 同上，但 `start_new_session=False` | `proc.terminate()` → `wait_for(...)` → 捕获 `(TimeoutError, ProcessLookupError, OSError)` 后 `proc.kill()` |
+| `PaddleOCREngine`（同上） | 开发模式保留单进程；production 强制 watchdog 独占进程组 + liveness pipe + lease 登记 | 统一 `terminate_tree` |
 
 三者语义高度重合（TERM → grace → KILL），差别只在**信号发给进程组还是单进程**、以及 except 子句宽窄不一。这正是收口的价值点。
 
@@ -71,7 +74,7 @@ package "docrestore.supervisor" {
 
 package "OS 原语（仅实现类可见）" {
   [start_new_session + killpg] as PG
-  [prctl PDEATHSIG] as PD
+  [liveness pipe watchdog] as WD
   [atexit + SIGHUP] as SIG
   [/proc 扫描/] as PROC
   [Job Object] as JOB
@@ -85,7 +88,7 @@ POSIX -up-|> SUP
 WIN -up-|> SUP
 
 POSIX -down-> PG : 进程树整体终止
-POSIX -down-> PD : 父死子亡
+POSIX -down-> WD : 父死整组收口
 POSIX -down-> SIG : 紧急兜底
 POSIX -down-> PROC : 残留扫描
 WIN -down-> JOB
@@ -125,6 +128,7 @@ class SupervisedProcess:
     """受管子进程句柄。平台实现可继承并追加自己的令牌（如 Windows job handle）。"""
     raw: asyncio.subprocess.Process
     isolate_group: bool                  # spawn 时是否要求独占进程组/作业对象
+    cleanup_handle: ProcessCleanupHandle | None = None
 
     @property
     def pid(self) -> int: ...
@@ -152,6 +156,12 @@ class StaleProcess:
     pid: int
     group_token: int
     cmdline: str
+
+
+class ProcessTerminationError(RuntimeError):
+    """已发出强杀但无法证明受管进程树消失。"""
+
+    code = "PROCESS_TERMINATION_UNCONFIRMED"
 ```
 
 ### 4.2 Protocol
@@ -185,10 +195,10 @@ class ProcessSupervisor(Protocol):
 
 | 方法 | 语义 | 失败形态 |
 |---|---|---|
-| `spawn` | 按 `stdio` 开管道启动 `argv`；`isolate_group=True` 时子进程独占进程组/作业；`die_with_parent=True` 时父进程死亡触发内核强杀子进程。**不**自动登记兜底名单（由调用方显式 `track_*`，保持"谁 spawn 谁负责"可读） | 透传 `OSError` / `FileNotFoundError`，不吞 |
-| `terminate_tree` | TERM → 最长 `grace_seconds` → KILL；`isolate_group` 决定信号发给整组还是单进程。**内部 `finally` 调用 `untrack`**，保证"先杀后摘名单"不变式（#26） | 进程已退出 → 静默返回；被 cancel → 先 KILL 兜底再重抛 `CancelledError`；其余 `OSError` → `logger.debug` 后返回 |
+| `spawn` | 按 `stdio` 开管道启动 `argv`；`isolate_group=True` 时子进程独占进程组/作业；Linux `die_with_parent=True` 时强制同时开启 `isolate_group`，由常驻 watchdog 监视 host 持有的 liveness pipe，host 死亡便整组 KILL。**不**自动登记兜底名单（由调用方显式 `track_*`） | 透传 `OSError` / `FileNotFoundError`；`die_with_parent=True` 但未独占组、非 Linux 或 watchdog 契约无法建立时 fail-closed |
+| `terminate_tree` | TERM → 最长 `grace_seconds` → KILL；`isolate_group` 决定信号发给整组还是单进程。只有平台实现已经证明整个受管树消失时才 `untrack`，保证“先证实清理、后摘名单”不变式（#26） | 进程已退出 → 静默返回；被 cancel → 先 KILL 兜底再重抛 `CancelledError`；KILL 后确认超时、信号/确认 `OSError` 且无法证明已退出 → 抛稳定 `ProcessTerminationError(code=PROCESS_TERMINATION_UNCONFIRMED)` |
 | `track_for_emergency_cleanup` | 幂等登记到 atexit + SIGHUP 兜底名单；首次登记时安装 SIGHUP handler | 安装失败（Windows/非主线程）→ `logger.debug`，不阻断 |
-| `untrack` | 幂等移除；未登记过也不报错 | 无 |
+| `untrack` | 幂等移除；只有整组已确认消失的正常终止路径才关闭句柄中的 liveness writer | 持久登记移除失败则保留 writer 与内存兜底 |
 | `scan_stale` | 按规则扫描全系统残留进程，只查不杀 | 非 Linux 或 `/proc` 不可读 → 返回 `[]` |
 | `terminate_stale` | 同步（可在 atexit/signal 上下文调用）TERM → 轮询 grace → KILL | 全部 `OSError` 静默吞（退出路径上 logging 可能已失效） |
 
@@ -196,10 +206,10 @@ class ProcessSupervisor(Protocol):
 
 | 差异 | 理由 |
 |---|---|
-| `spawn` 增加 `die_with_parent` | ppocr-server 设 PDEATHSIG、两个 worker 不设。无此开关就得二选一改变现状行为 |
+| `spawn` 增加 `die_with_parent` | production ppocr-server / worker 需要 host 死亡时整组收口，开发形态不强制该语义；开关映射到 watchdog，不再映射到 `preexec_fn` |
 | `scan_stale` 参数从 `list[str]` 改为 `Sequence[StaleScanRule]` | vLLM 孤儿判定是"cmdline 命中 **且** ppid==1"，纯字符串列表表达不了 |
 | 新增 `terminate_stale` | 启动扫描要"扫完就杀"；没有这个原语，`killpg` 会重新漏回 `engine_manager` |
-| `terminate_tree` 内部 untrack | #26 的不变式（先杀后摘）放进抽象内部，调用方无从写错 |
+| `terminate_tree` 内部条件 untrack | #26 的不变式（先证实清理、后摘）放进抽象内部；失败时保留内存与持久化登记，调用方无从伪装成功 |
 
 ## 5. POSIX 实现语义对照
 
@@ -209,9 +219,9 @@ class ProcessSupervisor(Protocol):
 | ppocr-server 取消路径 KILL 后重抛 | 有（#26） | `terminate_tree` 统一实现 | 等价 |
 | ppocr-server 先杀后 untrack | `finally: _untrack_pgid` | `terminate_tree` 内 `finally: untrack` | 等价 |
 | DeepSeek worker `killpg` | `except (TimeoutError, Exception)` 兜底 KILL | `terminate_tree(isolate_group=True)` | **收敛**：不再吞非预期异常（原写法会把编程错误伪装成"已处理"，违反不埋雷红线） |
-| Paddle worker `terminate()/kill()` | 单进程信号 | `terminate_tree(isolate_group=False)` | 等价 |
+| Paddle worker `terminate()/kill()` | 单进程信号 | 开发模式保留；production 使用 `terminate_tree(isolate_group=True)` | **#46 收紧** |
 | worker 取消路径 | 无 KILL 兜底，`CancelledError` 直接穿出 | 统一获得 KILL 兜底后重抛 | **收敛**：与 ppocr-server 对齐，方向安全（原行为会留孤儿 worker） |
-| worker PDEATHSIG | 不设 | 仍不设（`die_with_parent=False`） | 等价（增强项登记为后续） |
+| worker 父死收口 | 不设 | production worker 经 liveness watchdog 启动，开发入口不改 | **#46 收紧** |
 | `/proc` 扫描双规则 | `is_ppocr or (is_vllm and ppid==1)` | 两条 `StaleScanRule` 取并集 | 等价（同时命中两规则时按第一条计入，与现状 `or` 一致） |
 
 并发/资源纪律沿用 `codex-rules`：`stdout`/`stderr` 开了 PIPE 就必须有 drain 协程（drain 仍归调用方，因为 ppocr-server 的 stderr 在 ready 前后有独占读者切换，抽象层不该知道这件事）。
@@ -223,6 +233,87 @@ atexit 与信号处理天然是进程级的，但 Protocol 是实例方法。取
 - 兜底名单（pgid → atexit 闭包）放**实例**属性 → 测试可隔离，不需要 test-only 的全局 reset。
 - SIGHUP handler 放**模块级**函数 + 模块级"已安装"标志，遍历 `WeakSet[PosixProcessSupervisor]` 里所有存活实例的名单 → 两个实例并存时不会互相覆盖 handler（现状是单例，不存在该问题；抽象后必须显式处理）。
 - `default_supervisor()` 返回进程级懒加载单例，`EngineManager` / worker 引擎构造参数 `supervisor: ProcessSupervisor | None = None` 默认取它 —— 与 `storage.default_roots()` 同一注入套路。
+
+### 5.2 #46 production 持久化所有权
+
+`runtime-host` 在获得 `tasks-root/runtime-host.lock` 的排他 `flock` 后，把同一进程级
+supervisor 绑定到 `runtime-host.processes.json`。登记用同目录临时文件 `fsync` 后
+`os.replace` 并再 `fsync` 目录；只接受当前 euid 所有、单链接的普通文件。
+`runtime-host.processes.json` 是恢复授权的唯一真相源；lease inode 只承担 `flock` 与当前实例诊断。
+恢复不得依赖 lease JSON 内容，因为 host 可能在 registry 原子提交后、诊断覆盖前被 SIGKILL，旧诊断
+与新 registry 不存在可原子提交的跨文件事务。新 host 必须校验 registry 自身 schema、owner、release、
+boot 与当前 lease device/inode；build id 是格式受校验的审计字段，不参与恢复授权，同一 release scope
+原地升级可回收旧 build。lease JSON 缺失、污染或仍指向前一实例不影响安全恢复。
+
+每个独占组记录组长及已观测成员的 `pid/starttime/pgid/sid/uid`。初始 track 至少固定组长；
+Paddle server 完成真实 ready 后再次 track，把已 fork 的 EngineCore 收入指纹。重启恢复只在
+同一 boot 的 registry owner 已死且至少一个已登记成员仍精确存在时定向 `killpg`；TERM 与 KILL
+两个阶段各自发送前都重新验证，TERM 后全部已登记成员消失便不得再向复用的同数字 PGID 发 KILL。
+无匹配成员时视为旧组已消失或组号复用，不发信号。production 路径不读 cmdline，也不使用
+`scan_stale()` 的全局关键字规则。
+
+进程内的 atexit/SIGHUP 名单保存并刷新同一 `ManagedProcessGroup` 身份快照，而不是裸 PGID。
+SIGHUP 发 TERM、atexit 发 TERM 和宽限后发 KILL 前都至少要求一个已保存成员精确命中当前 `/proc`；
+否则 fail-safe 跳过信号并把持久化登记留给下一次启动判断。
+
+production 的 `track_for_emergency_cleanup` 必须按“registry 原子提交并返回 snapshot →
+`atexit.register` → 发布进程内 snapshot/callback”的顺序执行。`atexit.register` 失败时启动原样失败，
+但不得回滚已经提交的 registry；下一 host 仍须能恢复这组进程。重复 track 先刷新 registry，再让既有
+callback 在执行时读取最新 snapshot，不能把 ready 前只含 leader 的旧 snapshot 固化进闭包。
+`terminate_tree` 获取 snapshot 的顺序固定为进程内 snapshot → registry 已提交 snapshot → 现场 `/proc`
+采集，覆盖“registry 已提交、callback 尚未发布”窗口内 leader 已退但已登记孙进程仍活的情形。
+
+同步恢复/atexit helper 在 SIGKILL 后还要有界轮询保存身份与当前 PGID，返回明确的 confirmed bool；
+atexit 可忽略该返回值，但 registry 恢复收到 `false` 必须保留旧登记并拒绝启动，不能在信号刚投递时
+立刻单次探测并制造调度相关的假失败或假成功。
+production track 的提交顺序固定为：先采集一次快照并原子提交 registry，再用同一快照注册 atexit、
+发布内存名单并安装 SIGHUP handler。`atexit.register` 或后续发布失败不得撤销已提交 registry；
+`terminate_tree` 必须能从 registry 取回该快照，下一 host 也必须能恢复，避免“进程已启动但还没有
+持久所有权”的强杀窗口。同步恢复终止器在 KILL 后有界轮询并返回确认结果；未确认时 registry 保留并
+拒绝新 host 启动，不能靠调用后立即抽样制造调度假失败或假成功。
+
+### 5.3 #46 Linux 常驻 liveness watchdog
+
+`die_with_parent=True` 仅允许与 `isolate_group=True` 同时使用，且 Linux 实现必须走固定
+watchdog；无法建立该拓扑时拒绝 spawn，不降级为普通子进程。host 先用
+`pipe2(O_CLOEXEC)` 建立专用 liveness pipe，只把 read fd 通过 `pass_fds` 交给以控制面
+`sys.executable -B -I -m docrestore.supervisor.watchdog` 启动的 watchdog；write fd 封装在
+`SupervisedProcess.cleanup_handle` 中，不放入按 PID 索引的旁路 map。
+
+watchdog 是 session / process-group leader，不使用 `preexec_fn`。它先把 read fd 设为非阻塞并
+确认 host writer 存在，再用 `Popen` 原样传递目标 argv；目标继承 watchdog 的 cwd、
+stdin/stdout/stderr 与调用方指定的 env，但 `close_fds=True` 确保目标及其孙进程都不持有
+liveness read fd。watchdog 自身捕获 SIGTERM 但不退出，exec 后的目标恢复系统默认
+信号处置。这保证 host 正常 TERM 整组时 watchdog 仍能收割目标。
+
+pipe EOF 或 watchdog 发现预期父 PID 已消失时，立即向自身进程组发 SIGKILL，
+覆盖 fork/exec、spawn 返回、registry track 与 ready 之间的所有 host `SIGKILL` 窗口。
+目标先行退出时，watchdog 先对同组其余成员 TERM，有界等待后 KILL，然后镜像
+目标的退出码或恢复默认 handler 后向自身转发目标的终止信号。它不写 stdout，
+stderr 也不携带 argv、env、路径或异常正文。
+
+host 只在 `terminate_tree` 已证明整组消失并完成持久化 untrack 后关闭 writer。spawn
+失败或被取消时 host 关闭管道两端；若 watchdog 已存在，writer 关闭会驱动它立即整组
+收口。registry 中的稳定 leader 因此是 watchdog，listener 与 ready 后孙进程仍按同一
+PGID/SID 归属。
+
+`terminate_tree` 对独占组不以组长 `wait()` 作为整树完成：组长先退但忽略 TERM 的孙进程
+仍存活时，宽限到期后必须向整组 KILL，并等 `/proc` 证明无非 zombie 组成员后才能
+untrack。若信号失败、关停被取消或无法确认整组消失，内存兜底与持久化登记都必须保留。
+取消仍优先传播 `CancelledError`；其余“不能证明已清理”的路径必须 fail-loud 抛
+`ProcessTerminationError`，不能只写 debug 后正常返回。异常正文固定为稳定 code，不携带 argv、路径或
+第三方输出。
+
+Paddle worker/server 调用链不得把该异常当作普通 shutdown warning：worker 与 server 的受管句柄必须
+保留，`EngineManager` 记录不可恢复的 termination failure latch，并在当前 manager 的后续 `ensure()`
+进入任何快速路径或 spawn 前再次抛 `ProcessTerminationError`。即使稍后的 best-effort shutdown 终于确认
+旧组消失，本 manager 也不能重建；只有完整重启 host、重新取得 lease 并执行启动恢复后才能创建下一组。
+这样不会在旧组状态未知时叠加第二套 worker/server 或第二份 GPU 占用。
+
+#46 的持久化恢复仅对 Paddle-only 实际拓扑成立：server ready 后刷新所有当时存在的
+EngineCore，每次 worker/server 重建后再刷新。任意未来 provider 若能在 ready 后生成持久孙进程，
+须重新证明所有权链。无任何旧成员指纹命中时不得凭 PGID/SID/uid 杀组，因为新 session
+可在 PID 复用后获得同一数值；这一边界选择 fail-safe，而非误杀另一实例。
 
 ## 6. 调用点改造清单
 
@@ -244,52 +335,49 @@ atexit 与信号处理天然是进程级的，但 Protocol 是实例方法。取
 | Windows Job Object 实现 | WSL 首版不需要；留给 Windows 原生兼容轨，本文只保证接口形状能容纳 |
 | `privacy/ner_install.py` 的 killpg | issue #11 未列入；它是 pip 安装子进程，生命周期语义不同（一次性任务 vs 常驻服务），单独评估 |
 | `output/exporters/base.py` `_kill_export_group` | 同步 `subprocess.Popen` + `communicate` 超时模型，与 async Protocol 形状不匹配，强收会把两套模型糅在一起 |
-| worker 补 PDEATHSIG | 是增强不是收口，会改变现状行为，另开 issue |
+| 开发模式 worker 补父死收口 | #46 仅收紧 production；源码开发入口不改变现有调试语义 |
 | `psutil` 替代 `/proc` 扫描 | 架构文档提到 Windows 侧可用 psutil 统一；本期不引新依赖，Linux 保持 `/proc` |
 
 ## 8. 测试与验收
 
 ### 8.1 单测（新增 `tests/supervisor/`）
 
-- `terminate_tree` 时序：TERM → grace → KILL；进程在 grace 内退出则**不**升级 KILL；`isolate_group` 决定 killpg vs terminate；`ProcessLookupError` 静默；`CancelledError` 先 KILL 再重抛；untrack 在 KILL 之后（#26 不变式）。
-- `track/untrack` 幂等：重复 track 只注册一次 atexit；untrack 未登记过不抛。
+- `terminate_tree` 时序：TERM → grace → KILL；进程在 grace 内退出则**不**升级 KILL；`isolate_group` 决定 killpg vs terminate；`ProcessLookupError` 仅在确认已消失时静默；`CancelledError` 先 KILL 再重抛；untrack 在确认之后（#26 不变式）。
+- KILL 后确认超时与信号/确认 `OSError` 都抛稳定 `ProcessTerminationError`，且兜底登记保持；Paddle worker/server 编排测试还须证明异常不被 warning 分支吞掉、失败 manager 不再调用 `create_engine` / `spawn`。
+- `track/untrack` 幂等：重复 track 只注册一次 atexit，但会刷新已保存成员；untrack 未登记过不抛。
+- ownership 故障注入：registry 当前空记录提交后、lease 诊断覆盖前 host 死亡可在下次启动自愈且不发
+  信号；lease 诊断污染不影响恢复；registry 的 release/lease inode 漂移或同 boot owner 仍活时必须
+  拒绝；同一 release scope 的跨 build 恢复必须成功并把审计字段替换为当前 build。
+- track 故障注入：registry 组快照提交后、atexit/内存发布前强杀或 `atexit.register` 抛错，登记仍保留；
+  leader 随后退出但已登记孙进程仍存时，当前 terminate 或下一 host 都能使用同一快照定向回收。
+- PGID 复用守卫：无保存身份命中时 atexit/SIGHUP/恢复都不发信号；至少一个成员命中时允许 TERM；
+  TERM 与 KILL 之间身份全部失配时禁止 KILL；重复 track 后使用刷新后的成员快照。
 - `scan_stale`：ppocr 本体命中、vLLM 孤儿（ppid==1）命中、vLLM 非孤儿（ppid≠1）不命中、非 Linux 返回空、`/proc` 读失败返回空。
-- `spawn`：`StdioSpec` 正确映射到 PIPE / `limit`，`isolate_group` / `die_with_parent` 正确映射到 `start_new_session` / `preexec_fn`。
+- `spawn`：`StdioSpec` 正确映射到 PIPE / `limit`；`die_with_parent` 使用固定
+  `sys.executable -B -I -m docrestore.supervisor.watchdog` argv、`pass_fds=(read_fd,)`、
+  `close_fds=True` 与独占 session，且 kwargs 中不存在 `preexec_fn`。
 - SIGHUP handler：多实例并存时两个实例的名单都被清理。
 
 ### 8.2 迁移的既有测试
 
 `tests/ocr/test_engine_manager.py`（`TestKillPgidSync` / track/untrack / `_extract_paddleocr_pgid` / `cleanup_stale_*`，约 300 行）与 `tests/ocr/test_stop_ppocr_cancel_26.py` 打桩在模块级函数上，随实现迁到 `tests/supervisor/`；`engine_manager` 侧保留**编排断言**（drain 挂起时机、句柄清空），改为对 spy supervisor 断言。
 
-### 8.3 实机等价验证（本期唯一必须真跑的一条）
+### 8.3 实机 watchdog 验证
 
-`scripts/verify_supervisor_orphan.py` 用**真实进程 + 真实信号**验证四层兜底，
-不需要 GPU / vLLM：三层替身复现 ppocr-server 的进程形态，且替身 cmdline 带的是真实
-匹配关键字（`paddleocr genai_server` / `VLLM::EngineCore`），所以 `/proc` 扫描命中的
-是真 cmdline 而非打桩。
-
-```bash
-python scripts/verify_supervisor_orphan.py                # 收口后
-python scripts/verify_supervisor_orphan.py --impl legacy   # 改造前（旧树对照）
-```
-
-判据（两种实现必须逐条一致）：
+真实进程测试在隔离 control tree 中以 `-I -m` 导入已安装 watchdog，不依赖
+editable checkout 或 `PYTHONPATH`。判据：
 
 | 判定 | 覆盖的层 |
 |---|---|
-| server 独占进程组（pgid == pid） | 进程组隔离 |
-| engine 与 server 同进程组 | killpg 能整树带走 |
-| `kill -9` 后端 → server 被内核带走 | B 层 PDEATHSIG |
-| engine 成孤儿（ppid==1）存活 | 已知盲区，与 §2.1 记录一致 |
-| 启动扫描命中孤儿所在进程组并清理干净 | D 层 |
-| 优雅关停 → server 与 engine 一起消失 | terminate_tree 整组终止 |
+| watchdog 独占进程组（pgid == sid == pid） | 进程组隔离 |
+| 目标与 fork 孙进程同组，且不持有 liveness fd | watchdog 可观测 EOF，killpg 可整树带走 |
+| target fork 之前真实 `SIGKILL` host | watchdog 恢复运行后不启动 target，整组消失 |
+| target 及孙进程已存在后真实 `SIGKILL` host | pipe EOF 当下收口 watchdog/target/孙进程 |
+| 目标正常退出或被信号终止 | watchdog 镜像退出码/信号 |
+| 目标先退但孙进程忽略 TERM | watchdog 有界 TERM 后 KILL，确认整组消失 |
 
-2026-07-26 实测：收口后与改造前（worktree 检出 `1143303`）各跑一轮，**7 条判定输出
-完全一致**（`diff` 无差异），两轮结束后 `ps` 无残留替身。
-
-替身构造上的坑（已修，见脚本注释）：engine 替身最初往继承来的 stdout 管道写日志，
-backend 被 `kill -9` 后读端关闭 → 下一次写吃 SIGPIPE 直接死掉，把"孤儿存活 → 靠启动
-扫描兜底"这条要验的性质掩盖成"看起来自己就清理干净了"。改为 `DEVNULL` 后结论稳定。
+production ownership 的次启恢复仍作为 watchdog 故障或内核/硬件级中断后的
+最后一层，但正常 host `SIGKILL` 不再以“故意留孤儿等下次启动”为期望行为。
 
 ### 8.4 门禁
 

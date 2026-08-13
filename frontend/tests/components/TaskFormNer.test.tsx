@@ -22,6 +22,7 @@ import {
 import type {
   NerSetupStatusResponse,
   NerStatusResponse,
+  OcrStatusResponse,
 } from "../../src/api/schemas";
 import { TaskForm } from "../../src/components/TaskForm";
 import { LanguageProvider } from "../../src/i18n";
@@ -67,6 +68,20 @@ const warmupOcrEngineMock = vi.mocked(warmupOcrEngine);
 const getNerStatusMock = vi.mocked(getNerStatus);
 const startNerSetupMock = vi.mocked(startNerSetup);
 const getNerSetupStatusMock = vi.mocked(getNerSetupStatus);
+
+const DEVELOPMENT_OCR_STATUS: OcrStatusResponse = {
+  current_model: "paddle-ocr/ppocr-v4",
+  default_model: "paddle-ocr/ppocr-v4",
+  available_providers: ["paddle-ocr", "deepseek"],
+  current_gpu: "0",
+  current_gpu_name: "",
+  is_ready: false,
+  is_switching: false,
+  degraded_reason: "",
+  paddle_pipeline: "vl",
+  default_paddle_pipeline: "vl",
+  paddle_use_doc_unwarping: false,
+};
 
 type User = ReturnType<typeof userEvent.setup>;
 
@@ -121,7 +136,7 @@ describe("TaskForm 本地 NER 一键配置", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     listGpusMock.mockResolvedValue({ gpus: [], recommended: undefined });
-    getOcrStatusMock.mockRejectedValue(new Error("offline"));
+    getOcrStatusMock.mockResolvedValue(DEVELOPMENT_OCR_STATUS);
     warmupOcrEngineMock.mockResolvedValue({ status: "ready", message: "" });
     localStorage.clear();
   });

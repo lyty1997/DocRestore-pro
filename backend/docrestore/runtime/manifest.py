@@ -44,6 +44,9 @@ WORKER_RELEASE_PATHS: Mapping[str, PurePosixPath] = MappingProxyType(
     },
 )
 CONFIG_RELEASE_ROOT = PurePosixPath("share/docrestore/config")
+PADDLE_SERVER_BOOTSTRAP_RELEASE_PATH = PurePosixPath(
+    "libexec/docrestore/paddle_server_bootstrap.py",
+)
 _CONFIG_SUFFIXES = frozenset({".json", ".yaml", ".yml"})
 DEFAULT_MANIFEST_RELATIVE_PATH = PurePosixPath(
     "share/docrestore/runtime-manifest.json",

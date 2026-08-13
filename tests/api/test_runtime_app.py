@@ -16,6 +16,9 @@ from httpx import ASGITransport, AsyncClient
 
 from docrestore.api import app as app_module
 from docrestore.api import auth as auth_module
+from docrestore.ocr import engine_manager as engine_manager_module
+from docrestore.ocr.engine_manager import EngineManager
+from docrestore.ocr.paddle_ocr import PaddleOCREngine
 from docrestore.persistence.database import TaskDatabase
 from docrestore.pipeline.config import PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
@@ -71,6 +74,12 @@ class _FakeRuntimeContext:
         self.runtime_versions = dict(runtime_versions)
         self.transitions.append("ready")
 
+    def mark_starting(self, component_name: str) -> None:
+        self.status = "starting"
+        self.code = "RUNTIME_STARTING"
+        self.component_name = component_name
+        self.transitions.append("starting")
+
     def mark_failed(self, code: str) -> None:
         self.status = "failed"
         self.code = code
@@ -95,6 +104,8 @@ class _FakeEngineManager:
         self.failure = failure
         self.ensure_called = 0
         self.shutdown_called = 0
+        self.is_ready = True
+        self.is_switching = False
         self.runtime_versions = {
             "paddleocr": "3.2.0",
             "paddlex": "3.2.1",
@@ -386,6 +397,231 @@ async def test_production_warmup_failure_persists_stable_failed_code(
 
     assert context.transitions == ["failed:OCR_INIT_FAILED", "stopping"]
     assert engine_manager.shutdown_called == 1
+
+
+@pytest.mark.asyncio
+async def test_production_ready_becomes_failed_when_ocr_process_dies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ready 后 worker/server 退出必须主动降为稳定 503 状态。"""
+    engine_manager = _FakeEngineManager()
+    monkeypatch.setattr(
+        app_module,
+        "EngineManager",
+        lambda *_args, **_kwargs: engine_manager,
+    )
+    monkeypatch.setattr(app_module, "_OCR_RUNTIME_HEALTH_POLL_SECONDS", 0.0)
+    context = _FakeRuntimeContext()
+    app = _make_production_app(tmp_path, context)
+
+    async with app.router.lifespan_context(app):
+        await _wait_for_status(context, "ready")
+        engine_manager.is_ready = False
+        await _wait_for_status(context, "failed")
+        assert context.code == "OCR_RUNTIME_UNAVAILABLE"
+
+    assert context.transitions == [
+        "ready",
+        "failed:OCR_RUNTIME_UNAVAILABLE",
+        "stopping",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_production_switch_observer_closes_query_window_and_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """旧 worker 拆除边界立即 503，不等待健康轮询再恢复 ready。"""
+    engine_manager = _FakeEngineManager()
+    observed: dict[str, object] = {}
+
+    def manager_factory(*_args: object, **kwargs: object) -> object:
+        observed["switch_observer"] = kwargs.get("switch_observer")
+        return engine_manager
+
+    monkeypatch.setattr(app_module, "EngineManager", manager_factory)
+    monkeypatch.setattr(app_module, "_OCR_RUNTIME_HEALTH_POLL_SECONDS", 60.0)
+    context = _FakeRuntimeContext()
+    app = _make_production_app(tmp_path, context)
+
+    async with app.router.lifespan_context(app):
+        await _wait_for_status(context, "ready")
+        observer = observed["switch_observer"]
+        assert isinstance(observer, app_module._ProductionOCRSwitchObserver)
+        observer.on_switch_starting()
+        assert context.code == "RUNTIME_STARTING"
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport,
+            base_url="http://test",
+        ) as client:
+            switching = await client.get(
+                "/api/v1/runtime/readiness",
+                headers=_AUTH_HEADERS,
+            )
+            assert switching.status_code == 503
+            assert switching.json()["status"] == "starting"
+
+            observer.on_switch_ready(engine_manager.runtime_versions)
+
+            recovered = await client.get(
+                "/api/v1/runtime/readiness",
+                headers=_AUTH_HEADERS,
+            )
+            assert recovered.status_code == 200
+            assert recovered.json()["status"] == "ready"
+
+    assert context.transitions == [
+        "ready",
+        "starting",
+        "ready",
+        "stopping",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_production_switch_observer_marks_failure_without_polling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """切换失败同步落 failed/503，不等待 monitor 发现锁已释放。"""
+    engine_manager = _FakeEngineManager()
+    observed: dict[str, object] = {}
+
+    def manager_factory(*_args: object, **kwargs: object) -> object:
+        observed["switch_observer"] = kwargs.get("switch_observer")
+        return engine_manager
+
+    monkeypatch.setattr(app_module, "EngineManager", manager_factory)
+    monkeypatch.setattr(app_module, "_OCR_RUNTIME_HEALTH_POLL_SECONDS", 60.0)
+    context = _FakeRuntimeContext()
+    app = _make_production_app(tmp_path, context)
+
+    async with app.router.lifespan_context(app):
+        await _wait_for_status(context, "ready")
+        observer = observed["switch_observer"]
+        assert isinstance(observer, app_module._ProductionOCRSwitchObserver)
+        observer.on_switch_starting()
+        observer.on_switch_failed()
+        assert context.code == "OCR_RUNTIME_UNAVAILABLE"
+
+    assert context.transitions == [
+        "ready",
+        "starting",
+        "failed:OCR_RUNTIME_UNAVAILABLE",
+        "stopping",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_manager_created_paddle_restart_stays_starting_across_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """真实 Manager→Paddle 重启超过轮询周期仍是 503 切换态。"""
+    context = _FakeRuntimeContext()
+    observer = app_module._ProductionOCRSwitchObserver(
+        context,
+        context,
+        "paddle",
+    )
+    config = PipelineConfig().ocr.model_copy(update={
+        "model": "paddle-ocr/docrestore-paddle-suite",
+        "paddle_profile_id": "docrestore-paddle-suite",
+        "paddle_pipeline": "basic",
+        "production_runtime": True,
+        "gpu_id": "0",
+    })
+    manager = EngineManager(
+        config,
+        asyncio.Lock(),
+        switch_observer=observer,
+    )
+    initialize_count = 0
+    restart_started = asyncio.Event()
+    release_restart = asyncio.Event()
+
+    async def fake_initialize(
+        engine: PaddleOCREngine,
+        on_progress: object = None,
+    ) -> None:
+        del on_progress
+        nonlocal initialize_count
+        initialize_count += 1
+        if initialize_count == 2:
+            restart_started.set()
+            await release_restart.wait()
+        engine._ready = True
+        engine._process = type("AliveProcess", (), {"returncode": None})()
+        engine._runtime_versions = dict(manager.runtime_versions or {
+            "paddleocr": "3.7.0",
+            "paddlex": "3.7.2",
+            "paddlepaddle": "3.3.0",
+        })
+
+    async def fake_shutdown(
+        engine: PaddleOCREngine,
+        *,
+        force: bool = False,
+    ) -> None:
+        del force
+        engine._ready = False
+        engine._process = None
+        engine._runtime_versions = {}
+
+    monkeypatch.setattr(PaddleOCREngine, "initialize", fake_initialize)
+    monkeypatch.setattr(PaddleOCREngine, "shutdown", fake_shutdown)
+    monkeypatch.setattr(engine_manager_module, "list_gpus", lambda: [])
+    monkeypatch.setattr(app_module, "_OCR_RUNTIME_HEALTH_POLL_SECONDS", 0.001)
+
+    engine = await manager.ensure()
+    assert isinstance(engine, PaddleOCREngine)
+    assert engine._lifecycle_observer is manager
+    assert context.transitions == []  # 初始 warmup 不是已就绪 worker 切换
+    versions = {
+        "paddleocr": "3.7.0",
+        "paddlex": "3.7.2",
+        "paddlepaddle": "3.3.0",
+    }
+    engine._runtime_versions = dict(versions)
+    context.mark_ready("paddle", versions)
+    monitor = asyncio.create_task(
+        app_module._monitor_production_ocr_runtime(manager, context),
+    )
+
+    restart = asyncio.create_task(engine._restart_worker())
+    await asyncio.wait_for(restart_started.wait(), timeout=1)
+    await asyncio.sleep(0.01)  # 跨越多个 monitor poll
+    assert manager.is_switching is True
+    assert context.status == "starting"
+    assert context.code == "RUNTIME_STARTING"
+
+    release_restart.set()
+    await restart
+    assert manager.is_switching is False
+    assert context.status == "ready"
+
+    async def fail_initialize(
+        on_progress: object = None,
+    ) -> None:
+        del on_progress
+        raise RuntimeError("restart failed")
+
+    monkeypatch.setattr(engine, "initialize", fail_initialize)
+    with pytest.raises(RuntimeError, match="restart failed"):
+        await engine._restart_worker()
+    assert manager.is_switching is False
+    assert context.status == "failed"
+    assert context.code == "OCR_RUNTIME_UNAVAILABLE"
+    await asyncio.wait_for(monitor, timeout=1)
+    assert context.transitions == [
+        "ready",
+        "starting",
+        "ready",
+        "starting",
+        "failed:OCR_RUNTIME_UNAVAILABLE",
+    ]
 
 
 @pytest.mark.asyncio

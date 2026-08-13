@@ -24,7 +24,7 @@ import subprocess
 import tempfile
 import zipfile
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from email.parser import Parser
 from pathlib import Path, PurePosixPath
 from typing import cast
@@ -41,6 +41,27 @@ from docrestore.runtime.dependencies import (
     build_python_dependencies,
     normalise_control_pyvenv,
 )
+from docrestore.runtime.manifest import PADDLE_SERVER_BOOTSTRAP_RELEASE_PATH
+from docrestore.runtime.paddle_profile import (
+    MODEL_TREE_DIGEST_ALGORITHM,
+    PADDLE_ARTIFACT_IDS,
+    PADDLE_ARTIFACT_KEYS,
+    PADDLE_ARTIFACT_REVISIONS,
+    PADDLE_MODELS_RELATIVE_ROOT,
+    PADDLE_PROFILE_ID,
+    PADDLE_PROFILE_RELATIVE_PATH,
+    PADDLE_PROFILE_REVISION,
+    PADDLE_SERVER_REQUIRED_DISTRIBUTIONS,
+    PADDLE_VL_ARTIFACT_ID,
+    PADDLE_VL_PIPELINE_VERSION,
+    PADDLE_VL_SERVER_MODEL_NAME,
+    PaddleModelArtifact,
+    PaddleProfileError,
+    PaddleWheelArtifact,
+    build_paddle_profile_payload,
+    compute_model_tree,
+    verify_paddle_model_content,
+)
 
 
 MANIFEST_RELATIVE_PATH = PurePosixPath(
@@ -50,8 +71,21 @@ DEPENDENCIES_RELATIVE_PATH = DEFAULT_DEPENDENCIES_RELATIVE_PATH
 FRONTEND_RELATIVE_PATH = PurePosixPath("share/docrestore/frontend")
 CONFIG_RELATIVE_PATH = PurePosixPath("share/docrestore/config")
 CONTROL_RELATIVE_PATH = PurePosixPath("runtime/control")
+PADDLE_CLIENT_RELATIVE_PATH = PurePosixPath("runtime/paddle-client")
+PADDLE_SERVER_RELATIVE_PATH = PurePosixPath("runtime/paddle-server")
 LIBEXEC_RELATIVE_PATH = PurePosixPath("libexec/docrestore")
+PADDLE_SERVER_BOOTSTRAP_RELATIVE_PATH = PADDLE_SERVER_BOOTSTRAP_RELEASE_PATH
 WRAPPER_RELATIVE_PATH = PurePosixPath("bin/runtime-host")
+
+_PADDLE_SERVER_BOOTSTRAP_PACKAGE_PATH = PurePosixPath(
+    "docrestore/runtime/paddle_server_bootstrap.py",
+)
+
+_PYTHON_ENVIRONMENT_RELATIVE_PATHS = (
+    CONTROL_RELATIVE_PATH,
+    PADDLE_CLIENT_RELATIVE_PATH,
+    PADDLE_SERVER_RELATIVE_PATH,
+)
 
 _FORBIDDEN_TREE_PARTS = frozenset(
     {
@@ -76,6 +110,9 @@ _CONTROL_PRUNABLE_TREE_PARTS = frozenset(
         "tests",
     },
 )
+_PADDLE_SERVER_PRESERVED_RUNTIME_SUBTREES = frozenset(
+    {PurePosixPath("numpy/_core/tests")},
+)
 _FIXED_VENV_BIN_FILES = frozenset(
     {
         "Activate.ps1",
@@ -99,6 +136,14 @@ _CONFIG_SUFFIXES = frozenset({".ini", ".json", ".toml", ".yaml", ".yml"})
 _SAFE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
 _SAFE_WHEEL_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*\.whl$")
 _WHEEL_NAME_NORMALIZE = re.compile(r"[-_.]+")
+_OPENCV_DISTRIBUTIONS = frozenset(
+    {
+        "opencv-contrib-python",
+        "opencv-contrib-python-headless",
+        "opencv-python",
+        "opencv-python-headless",
+    },
+)
 _INLINE_SOURCE_MAP_PATTERN = re.compile(
     br"sourceMappingURL\s*=\s*data:",
     re.IGNORECASE,
@@ -107,6 +152,18 @@ _RECORD_HASH_PATTERN = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9_.-]*=[A-Za-z0-9_-]+$",
 )
 _RECORD_SIZE_PATTERN = re.compile(r"^(?:0|[1-9][0-9]*)$")
+_NVIDIA_CUDA_DIST_INFO_PATTERN = re.compile(
+    r"^nvidia_[a-z0-9_]+_cu12-[A-Za-z0-9.+]+\.dist-info$",
+)
+_NUMPY_DIST_INFO_PATTERN = re.compile(
+    r"^numpy-[A-Za-z0-9.+]+\.dist-info$",
+)
+_FLASH_ATTN_DIST_INFO_PATTERN = re.compile(
+    r"^flash_attn-[A-Za-z0-9][A-Za-z0-9._+!]*\.dist-info$",
+)
+_DOCRESTORE_DIST_INFO_PATTERN = re.compile(
+    r"^docrestore-[A-Za-z0-9][A-Za-z0-9._+!]*\.dist-info$",
+)
 
 
 class StagingError(RuntimeError):
@@ -120,6 +177,14 @@ class StagingSpec:
     source_root: Path
     target: Path
     wheels: tuple[Path, ...]
+    paddle_client_wheels: tuple[Path, ...]
+    paddle_server_wheels: tuple[Path, ...]
+    paddle_models: tuple[PaddleModelSource, ...]
+    paddle_profile_id: str
+    paddle_profile_revision: str
+    paddle_server_model_name: str
+    paddle_server_pipeline_version: str
+    paddle_server_backend_config_name: str
     frontend_dist: Path
     frontend_lock: Path
     paddle_worker: Path
@@ -129,7 +194,6 @@ class StagingSpec:
     frontend_version: str
     source_revision: str
     build_id: str
-    deepseek_worker: Path | None = None
     python_executable: Path = Path(GUEST_PYTHON_EXECUTABLE)
 
 
@@ -145,6 +209,16 @@ class StagingResult:
 
 
 @dataclass(frozen=True, slots=True)
+class PaddleModelSource:
+    """一个显式模型 source directory 的不可变上游身份。"""
+
+    key: str
+    id: str
+    revision: str
+    path: Path
+
+
+@dataclass(frozen=True, slots=True)
 class WheelMetadata:
     """从 wheel 自身读取的精确身份。"""
 
@@ -154,8 +228,21 @@ class WheelMetadata:
     normalized_name: str
     version: str
     sha256: str
+    size: int
     requires_dist: tuple[str, ...]
     members: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _WheelSourceIdentity:
+    """复制 wheel 快照前后的 descriptor 身份。"""
+
+    device: int
+    inode: int
+    mode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,10 +251,12 @@ class _ResolvedStagingInputs:
 
     target: Path
     wheels: tuple[WheelMetadata, ...]
+    paddle_client_wheels: tuple[WheelMetadata, ...]
+    paddle_server_wheels: tuple[WheelMetadata, ...]
+    paddle_models: tuple[PaddleModelSource, ...]
     frontend: Path
     frontend_lock: Path
     paddle_worker: Path
-    deepseek_worker: Path | None
     configs: tuple[Path, ...]
     python_executable: Path
 
@@ -317,6 +406,20 @@ def _require_safe_label(value: str, label: str) -> str:
     return value
 
 
+def _require_fixed_paddle_profile_identity(
+    profile_id: str,
+    profile_revision: str,
+) -> None:
+    """要求 aggregate profile 使用首版固定供应链身份。"""
+    _require_safe_label(profile_id, "paddle_profile_id")
+    _require_safe_label(profile_revision, "paddle_profile_revision")
+    if (
+        profile_id != PADDLE_PROFILE_ID
+        or profile_revision != PADDLE_PROFILE_REVISION
+    ):
+        raise StagingError("Paddle aggregate profile 必须使用固定供应链身份")
+
+
 def _reject_symlink_chain(path: Path, *, label: str) -> None:
     """拒绝绝对路径任一已存在组件是 symlink。"""
     if not path.is_absolute():
@@ -462,7 +565,7 @@ def _safe_wheel_members(archive: zipfile.ZipFile) -> frozenset[str]:
 
 
 def _read_wheel_metadata(path: Path) -> WheelMetadata:
-    """从 wheel 的唯一 METADATA 读取名称、版本和依赖。"""
+    """从 wheel 顶层唯一 dist-info/METADATA 读取名称、版本和依赖。"""
     if path.suffix != ".whl" or not _SAFE_WHEEL_FILENAME.fullmatch(path.name):
         raise StagingError("控制面安装输入必须是 .whl")
     try:
@@ -471,10 +574,16 @@ def _read_wheel_metadata(path: Path) -> WheelMetadata:
             metadata_names = sorted(
                 name
                 for name in members
-                if name.endswith(".dist-info/METADATA")
+                if (
+                    len(PurePosixPath(name).parts) == 2
+                    and PurePosixPath(name).parts[0].endswith(".dist-info")
+                    and PurePosixPath(name).parts[1] == "METADATA"
+                )
             )
             if len(metadata_names) != 1:
-                raise StagingError("wheel 必须且只能包含一个 dist-info/METADATA")
+                raise StagingError(
+                    "wheel 顶层必须且只能包含一个 dist-info/METADATA",
+                )
             raw_metadata = archive.read(metadata_names[0]).decode("utf-8")
     except (OSError, UnicodeDecodeError, zipfile.BadZipFile) as exc:
         raise StagingError("无法读取 wheel 元数据") from exc
@@ -494,8 +603,90 @@ def _read_wheel_metadata(path: Path) -> WheelMetadata:
         normalized_name=_normalise_distribution_name(name),
         version=version,
         sha256=_sha256_file(path),
+        size=path.stat(follow_symlinks=False).st_size,
         requires_dist=requires_dist,
         members=members,
+    )
+
+
+def _wheel_source_identity(source_stat: os.stat_result) -> _WheelSourceIdentity:
+    """要求 wheel 来源是不可硬链接别名的普通文件。"""
+    if not stat.S_ISREG(source_stat.st_mode) or source_stat.st_nlink != 1:
+        raise StagingError("wheel 快照来源必须是单链接普通文件")
+    return _WheelSourceIdentity(
+        device=source_stat.st_dev,
+        inode=source_stat.st_ino,
+        mode=stat.S_IMODE(source_stat.st_mode),
+        size=source_stat.st_size,
+        mtime_ns=source_stat.st_mtime_ns,
+        ctime_ns=source_stat.st_ctime_ns,
+    )
+
+
+def _snapshot_wheel(wheel: WheelMetadata, target: Path) -> WheelMetadata:
+    """通过 no-follow descriptor 复制并复核一个不可变 wheel 快照。"""
+    source_flags = os.O_RDONLY | os.O_NOFOLLOW
+    target_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        source_descriptor = os.open(wheel.source_path, source_flags)
+    except OSError as exc:
+        raise StagingError("无法安全打开 wheel 快照来源") from exc
+    target_descriptor: int | None = None
+    try:
+        before = _wheel_source_identity(os.fstat(source_descriptor))
+        digest = hashlib.sha256()
+        copied = 0
+        try:
+            target_descriptor = os.open(target, target_flags, 0o600)
+        except OSError as exc:
+            raise StagingError("无法独占创建 wheel 私有快照") from exc
+        while chunk := os.read(source_descriptor, 1 << 20):
+            digest.update(chunk)
+            copied += len(chunk)
+            view = memoryview(chunk)
+            while view:
+                written = os.write(target_descriptor, view)
+                if written <= 0:
+                    raise StagingError("无法完整写入 wheel 私有快照")
+                view = view[written:]
+        os.fsync(target_descriptor)
+        after = _wheel_source_identity(os.fstat(source_descriptor))
+        target_stat = os.fstat(target_descriptor)
+        if (
+            after != before
+            or copied != before.size
+            or copied != wheel.size
+            or copied != target_stat.st_size
+            or not stat.S_ISREG(target_stat.st_mode)
+            or target_stat.st_nlink != 1
+            or digest.hexdigest() != wheel.sha256
+        ):
+            raise StagingError("wheel 来源在私有快照期间发生变化")
+        os.fchmod(target_descriptor, 0o400)
+    except OSError as exc:
+        raise StagingError("无法复制 wheel 私有快照") from exc
+    finally:
+        if target_descriptor is not None:
+            os.close(target_descriptor)
+        os.close(source_descriptor)
+
+    snapshot = _read_wheel_metadata(target)
+    if replace(snapshot, source_path=wheel.source_path) != wheel:
+        raise StagingError("wheel 私有快照身份与预检不一致")
+    return replace(wheel, source_path=target)
+
+
+def _snapshot_wheel_set(
+    wheels: Sequence[WheelMetadata],
+    snapshot_root: Path,
+    label: str,
+) -> tuple[WheelMetadata, ...]:
+    """把一套已验证 wheel 复制进独立私有目录。"""
+    role_root = snapshot_root / label
+    role_root.mkdir(mode=0o700)
+    return tuple(
+        _snapshot_wheel(wheel, role_root / wheel.filename)
+        for wheel in wheels
     )
 
 
@@ -527,29 +718,45 @@ def _is_distribution_license_material(
     *,
     control_prefix: PurePosixPath | None,
 ) -> bool:
-    """判断路径是否属于 control 直接 dist-info 的许可证树。"""
+    """判断路径是否属于固定 Python 环境直接 dist-info 的许可证树。"""
     if control_prefix is None:
         return False
-    prefix_parts = control_prefix.parts
-    if relative.parts[: len(prefix_parts)] != prefix_parts:
-        return False
-    parts = relative.parts[len(prefix_parts) :]
-    if (
-        len(parts) < 5
-        or parts[0] != "lib"
-        or not parts[1].startswith("python")
-        or parts[2] != "site-packages"
-        or not parts[3].endswith(".dist-info")
-        or parts[3] == ".dist-info"
-    ):
-        return False
-    material_parts = parts[4:]
-    first = material_parts[0].casefold()
-    if first in _DISTRIBUTION_LICENSE_TREE_NAMES:
-        return True
-    return len(material_parts) == 1 and first.startswith(
-        _DISTRIBUTION_LICENSE_FILE_PREFIXES,
+    prefixes = (
+        _PYTHON_ENVIRONMENT_RELATIVE_PATHS
+        if control_prefix == CONTROL_RELATIVE_PATH
+        else (control_prefix,)
     )
+    for prefix in prefixes:
+        prefix_parts = prefix.parts
+        if relative.parts[: len(prefix_parts)] != prefix_parts:
+            continue
+        parts = relative.parts[len(prefix_parts) :]
+        if (
+            len(parts) < 5
+            or parts[0] != "lib"
+            or not parts[1].startswith("python")
+            or parts[2] != "site-packages"
+        ):
+            continue
+        dist_info_index = next(
+            (
+                index
+                for index, part in enumerate(parts[3:], start=3)
+                if part.endswith(".dist-info") and part != ".dist-info"
+            ),
+            None,
+        )
+        if dist_info_index is None or dist_info_index + 1 >= len(parts):
+            continue
+        material_parts = parts[dist_info_index + 1 :]
+        first = material_parts[0].casefold()
+        if first in _DISTRIBUTION_LICENSE_TREE_NAMES:
+            return True
+        if len(material_parts) == 1 and first.startswith(
+            _DISTRIBUTION_LICENSE_FILE_PREFIXES,
+        ):
+            return True
+    return False
 
 
 def _iter_tree_files(
@@ -557,12 +764,15 @@ def _iter_tree_files(
     *,
     control_prefix: PurePosixPath | None = None,
     inside_distribution_license_tree: bool = False,
+    preserved_runtime_subtrees: frozenset[Path] = frozenset(),
 ) -> Iterator[tuple[Path, PurePosixPath]]:
     """按路径排序遍历普通文件；遇到 symlink/特殊文件立即失败。"""
 
     def walk(
         directory: Path,
         relative_dir: PurePosixPath,
+        *,
+        inside_preserved_runtime_subtree: bool,
     ) -> Iterator[tuple[Path, PurePosixPath]]:
         try:
             entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
@@ -582,23 +792,39 @@ def _iter_tree_files(
                 relative,
                 control_prefix=control_prefix,
             )
+            entry_path = Path(entry.path)
+            preserved_runtime = (
+                inside_preserved_runtime_subtree
+                or entry_path in preserved_runtime_subtrees
+            )
             if (
                 entry.name in _FORBIDDEN_TREE_PARTS
                 and not (
-                    (preserved_license or inside_distribution_license_tree)
+                    (
+                        preserved_license
+                        or inside_distribution_license_tree
+                        or preserved_runtime
+                    )
                     and entry.name in _CONTROL_PRUNABLE_TREE_PARTS
                 )
             ):
                 raise StagingError("构建输入树包含禁止目录或文件")
-            entry_path = Path(entry.path)
             if stat.S_ISDIR(entry_stat.st_mode):
-                yield from walk(entry_path, relative)
+                yield from walk(
+                    entry_path,
+                    relative,
+                    inside_preserved_runtime_subtree=preserved_runtime,
+                )
             elif stat.S_ISREG(entry_stat.st_mode):
                 yield entry_path, relative
             else:
                 raise StagingError("构建输入树不得包含特殊文件")
 
-    yield from walk(root, PurePosixPath())
+    yield from walk(
+        root,
+        PurePosixPath(),
+        inside_preserved_runtime_subtree=False,
+    )
 
 
 def _copy_frontend(source: Path, target: Path) -> tuple[str, ...]:
@@ -666,6 +892,8 @@ def _walk_control_tree_for_pruning(
     *,
     relative_dir: PurePosixPath,
     inside_candidate: bool,
+    inside_preserved_runtime_subtree: bool,
+    preserved_runtime_subtrees: frozenset[Path],
     candidates: list[Path],
 ) -> None:
     """递归验证 control tree，并收集互不重叠的裁剪根。"""
@@ -686,6 +914,10 @@ def _walk_control_tree_for_pruning(
             raise StagingError("control venv 不得包含符号链接")
 
         entry_path = Path(entry.path)
+        preserved_runtime = (
+            inside_preserved_runtime_subtree
+            or entry_path in preserved_runtime_subtrees
+        )
         is_license_material = _is_distribution_license_material(
             relative,
             control_prefix=PurePosixPath(),
@@ -694,6 +926,7 @@ def _walk_control_tree_for_pruning(
             is_candidate = (
                 entry.name in _CONTROL_PRUNABLE_TREE_PARTS
                 and not is_license_material
+                and not preserved_runtime
             )
             if is_candidate and not inside_candidate:
                 candidates.append(entry_path)
@@ -701,6 +934,8 @@ def _walk_control_tree_for_pruning(
                 entry_path,
                 relative_dir=relative,
                 inside_candidate=inside_candidate or is_candidate,
+                inside_preserved_runtime_subtree=preserved_runtime,
+                preserved_runtime_subtrees=preserved_runtime_subtrees,
                 candidates=candidates,
             )
         elif not stat.S_ISREG(entry_stat.st_mode):
@@ -708,13 +943,22 @@ def _walk_control_tree_for_pruning(
         elif (
             entry.name in _CONTROL_PRUNABLE_TREE_PARTS
             and not is_license_material
+            and not inside_preserved_runtime_subtree
         ):
             raise StagingError("control venv 禁止项必须是可归属目录")
 
 
-def _scan_control_tree_before_pruning(control: Path) -> tuple[Path, ...]:
+def _scan_control_tree_before_pruning(
+    control: Path,
+    *,
+    preserved_runtime_subtrees: frozenset[Path] = frozenset(),
+) -> tuple[Path, ...]:
     """先验证完整 control tree 类型，再返回最外层可裁剪目录。"""
     candidates: list[Path] = []
+    _validate_preserved_runtime_subtrees(
+        control,
+        preserved_runtime_subtrees,
+    )
 
     try:
         control_stat = control.stat(follow_symlinks=False)
@@ -726,6 +970,8 @@ def _scan_control_tree_before_pruning(control: Path) -> tuple[Path, ...]:
         control,
         relative_dir=PurePosixPath(),
         inside_candidate=False,
+        inside_preserved_runtime_subtree=False,
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
         candidates=candidates,
     )
     return tuple(sorted(candidates))
@@ -744,6 +990,26 @@ def _control_site_package_roots(control: Path) -> tuple[Path, ...]:
         if not stat.S_ISDIR(root_stat.st_mode):
             raise StagingError("control site-packages 不是目录")
     return roots
+
+
+def _paddle_server_runtime_subtrees(control: Path) -> frozenset[Path]:
+    """返回 server 唯一允许保留的 NumPy 运行时 tests 子树。"""
+    return frozenset(
+        site_root / relative.as_posix()
+        for site_root in _control_site_package_roots(control)
+        for relative in _PADDLE_SERVER_PRESERVED_RUNTIME_SUBTREES
+    )
+
+
+def _validate_preserved_runtime_subtrees(
+    control: Path,
+    preserved_runtime_subtrees: frozenset[Path],
+) -> None:
+    """禁止调用方把精确 NumPy 例外扩展到任意 tests 目录。"""
+    if not preserved_runtime_subtrees.issubset(
+        _paddle_server_runtime_subtrees(control),
+    ):
+        raise StagingError("runtime tests 保留路径不在精确 allowlist")
 
 
 def _record_target_path(
@@ -833,13 +1099,12 @@ def _installed_distribution_records(
 ) -> tuple[_InstalledDistributionRecord, ...]:
     """发现且验证所有位置正常的已安装 distribution RECORD。"""
     site_roots = _control_site_package_roots(control)
-    all_dist_infos = set(control.rglob("*.dist-info"))
     direct_dist_infos = {
         candidate
         for site_root in site_roots
         for candidate in site_root.glob("*.dist-info")
     }
-    if all_dist_infos != direct_dist_infos or not direct_dist_infos:
+    if not direct_dist_infos:
         raise StagingError("control venv dist-info 位置异常")
 
     records: list[_InstalledDistributionRecord] = []
@@ -986,10 +1251,9 @@ def _reject_distribution_owned_fixed_venv_bin(
 
 
 def _distribution_license_material_files(
-    document: _InstalledDistributionRecord,
+    dist_info: Path,
 ) -> tuple[Path, ...]:
-    """枚举 direct dist-info 下全部受保护许可证材料。"""
-    dist_info = document.path.parent
+    """枚举 direct 或 vendored dist-info 下全部受保护许可证材料。"""
     materials: list[Path] = []
     try:
         with os.scandir(dist_info) as iterator:
@@ -1029,26 +1293,34 @@ def _distribution_license_material_files(
 def _verify_distribution_license_materials(
     records: Sequence[_InstalledDistributionRecord],
 ) -> None:
-    """独立复核全部许可证材料的 owner、类型与完整 RECORD 身份。"""
+    """独立复核 direct/vendored 许可证的 owner、类型与 RECORD 身份。"""
     owners = _record_owner_index(records)
-    for document in records:
-        for path in _distribution_license_material_files(document):
-            path_owners = owners.get(path, [])
-            if len(path_owners) != 1 or path_owners[0][0].path != document.path:
-                raise StagingError("distribution 许可证文件缺少唯一 owner")
-            _owner, entry = path_owners[0]
-            _verify_record_owned_file(
-                path,
-                entry,
-                require_hash_and_size=True,
-            )
-            if path.suffix.casefold() in _BYTECODE_SUFFIXES:
-                raise StagingError("distribution 许可证材料不得包含 bytecode")
+    direct_owners = {document.path.parent: document for document in records}
+    site_roots = {document.path.parent.parent for document in records}
+    for site_root in sorted(site_roots):
+        for dist_info in sorted(site_root.rglob("*.dist-info")):
+            direct_owner = direct_owners.get(dist_info)
+            for path in _distribution_license_material_files(dist_info):
+                path_owners = owners.get(path, [])
+                if len(path_owners) != 1:
+                    raise StagingError("distribution 许可证文件缺少唯一 owner")
+                owner, entry = path_owners[0]
+                if direct_owner is not None and owner.path != direct_owner.path:
+                    raise StagingError("distribution 许可证文件缺少唯一 owner")
+                _verify_record_owned_file(
+                    path,
+                    entry,
+                    require_hash_and_size=True,
+                )
+                if path.suffix.casefold() in _BYTECODE_SUFFIXES:
+                    raise StagingError("distribution 许可证材料不得包含 bytecode")
 
 
 def _verify_site_packages_file_ownership(
     control: Path,
     records: Sequence[_InstalledDistributionRecord],
+    *,
+    preserved_runtime_subtrees: frozenset[Path] = frozenset(),
 ) -> None:
     """最终要求 site-packages 每个物理普通文件恰好一个 RECORD owner。"""
     owners = _record_owner_index(records)
@@ -1056,21 +1328,49 @@ def _verify_site_packages_file_ownership(
     for path, _relative in _iter_tree_files(
         control,
         control_prefix=PurePosixPath(),
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
     ):
         if not any(path.is_relative_to(site_root) for site_root in site_roots):
             continue
-        if len(owners.get(path, [])) != 1:
+        path_owners = owners.get(path, [])
+        if len(path_owners) != 1:
             raise StagingError("site-packages 文件缺少唯一 distribution owner")
+        if _path_is_in_any_subtree(
+            path,
+            tuple(preserved_runtime_subtrees),
+        ) and _NUMPY_DIST_INFO_PATTERN.fullmatch(
+            path_owners[0][0].path.parent.name,
+        ) is None:
+            raise StagingError("NumPy 运行时 tests 子树 owner 异常")
 
 
-def _verify_control_distribution_files(control: Path) -> None:
+def _verify_control_distribution_files(
+    control: Path,
+    *,
+    preserved_runtime_subtrees: frozenset[Path] = frozenset(),
+) -> None:
     """最终复核所有 RECORD 目标存在且仍为声明的普通文件。"""
+    _validate_preserved_runtime_subtrees(
+        control,
+        preserved_runtime_subtrees,
+    )
     records = _installed_distribution_records(control)
     for document in records:
         for entry in document.entries:
-            _verify_record_owned_file(entry.target, entry)
+            _verify_record_owned_file(
+                entry.target,
+                entry,
+                require_hash_and_size=_path_is_in_any_subtree(
+                    entry.target,
+                    tuple(preserved_runtime_subtrees),
+                ),
+            )
     _verify_distribution_license_materials(records)
-    _verify_site_packages_file_ownership(control, records)
+    _verify_site_packages_file_ownership(
+        control,
+        records,
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
+    )
 
 
 def _forbidden_subtree_files(candidates: Sequence[Path]) -> set[Path]:
@@ -1136,9 +1436,17 @@ def _apply_control_pruning(
         raise StagingError("无法删除已验证的 control 禁止子树") from exc
 
 
-def _verify_control_pruning(control: Path, candidates: Sequence[Path]) -> None:
+def _verify_control_pruning(
+    control: Path,
+    candidates: Sequence[Path],
+    *,
+    preserved_runtime_subtrees: frozenset[Path] = frozenset(),
+) -> None:
     """复核物理树和全部 RECORD 都不再引用禁止 subtree。"""
-    if _scan_control_tree_before_pruning(control):
+    if _scan_control_tree_before_pruning(
+        control,
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
+    ):
         raise StagingError("control 禁止子树裁剪不完整")
     for document in _installed_distribution_records(control):
         if any(
@@ -1148,9 +1456,16 @@ def _verify_control_pruning(control: Path, candidates: Sequence[Path]) -> None:
             raise StagingError("distribution RECORD 仍引用已裁剪子树")
 
 
-def _prune_control_forbidden_subtrees(control: Path) -> None:
+def _prune_control_forbidden_subtrees(
+    control: Path,
+    *,
+    preserved_runtime_subtrees: frozenset[Path] = frozenset(),
+) -> None:
     """按唯一 RECORD owner 裁剪第三方 wheel 的开发用途目录。"""
-    candidates = _scan_control_tree_before_pruning(control)
+    candidates = _scan_control_tree_before_pruning(
+        control,
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
+    )
     records = _installed_distribution_records(control)
     if not candidates:
         return
@@ -1166,7 +1481,76 @@ def _prune_control_forbidden_subtrees(control: Path) -> None:
         records=records,
         removals=removals,
     )
-    _verify_control_pruning(control, candidates)
+    _verify_control_pruning(
+        control,
+        candidates,
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
+    )
+
+
+def _prune_flash_attn_hopper(
+    control: Path,
+    *,
+    preserved_runtime_subtrees: frozenset[Path] = frozenset(),
+) -> None:
+    """只裁剪 ``flash-attn 2.8.2`` 安装的顶层 ``hopper`` 开发树。"""
+    _scan_control_tree_before_pruning(
+        control,
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
+    )
+    candidates = tuple(
+        site_root / "hopper"
+        for site_root in _control_site_package_roots(control)
+        if (site_root / "hopper").exists()
+    )
+    if not candidates:
+        return
+    if len(candidates) != 1:
+        raise StagingError("flash-attn hopper 必须只有一个精确安装路径")
+
+    records = _installed_distribution_records(control)
+    flash_records = tuple(
+        document
+        for document in records
+        if _FLASH_ATTN_DIST_INFO_PATTERN.fullmatch(document.path.parent.name)
+        is not None
+    )
+    if len(flash_records) != 1:
+        raise StagingError("flash-attn hopper 缺少唯一 direct RECORD")
+    flash_record = flash_records[0]
+    owners = _record_owner_index(records)
+    physical_files = _forbidden_subtree_files(candidates)
+
+    for path in sorted(physical_files):
+        path_owners = owners.get(path, [])
+        if len(path_owners) != 1:
+            raise StagingError("flash-attn hopper 文件缺少唯一 RECORD owner")
+        document, entry = path_owners[0]
+        if document.path != flash_record.path:
+            raise StagingError("flash-attn hopper 文件 owner 不属于 flash-attn")
+        if not all(entry.row[1:]):
+            raise StagingError("flash-attn hopper RECORD 缺少 hash 或 size")
+        _verify_record_owned_file(path, entry, require_hash_and_size=True)
+
+    candidate = candidates[0]
+    for target, target_owners in owners.items():
+        if target.is_relative_to(candidate) and (
+            target not in physical_files
+            or len(target_owners) != 1
+            or target_owners[0][0].path != flash_record.path
+        ):
+            raise StagingError("flash-attn hopper RECORD 与物理树不一致")
+
+    _apply_control_pruning(
+        candidates=candidates,
+        records=records,
+        removals={flash_record.path: physical_files},
+    )
+    _verify_control_pruning(
+        control,
+        candidates,
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
+    )
 
 
 def _control_bin_owner_record(
@@ -1275,15 +1659,16 @@ def _remove_control_bytecode_and_reject_links(
                 shutil.rmtree(child)
 
 
-def _remove_control_packaging_tools(control: Path) -> None:
-    """安装完成后移除 pip/setuptools，避免可写安装面和目标相关 RECORD。"""
+def _remove_control_packaging_tools(
+    control: Path,
+    *,
+    preserve_setuptools: bool = False,
+) -> None:
+    """安装后移除 pip；仅 control 同时移除非运行依赖 setuptools。"""
     site_roots = sorted(control.glob("lib/python*/site-packages"))
-    packaging_patterns = (
-        "pip",
-        "pip-*.dist-info",
-        "setuptools",
-        "setuptools-*.dist-info",
-    )
+    packaging_patterns = ["pip", "pip-*.dist-info"]
+    if not preserve_setuptools:
+        packaging_patterns.extend(("setuptools", "setuptools-*.dist-info"))
     for site_root in site_roots:
         for pattern in packaging_patterns:
             for candidate in sorted(site_root.glob(pattern)):
@@ -1332,6 +1717,42 @@ def _remove_direct_url_records(control: Path) -> None:
         raise StagingError("无法删除 distribution direct_url.json") from exc
 
 
+def _normalise_nvidia_namespace_ownership(control: Path) -> None:
+    """把 CUDA wheels 共同声明的空 NVIDIA namespace marker 收口到一个 owner。"""
+    records = _installed_distribution_records(control)
+    owners = _record_owner_index(records)
+    for site_root in _control_site_package_roots(control):
+        namespace_init = site_root / "nvidia/__init__.py"
+        path_owners = owners.get(namespace_init, [])
+        if len(path_owners) <= 1:
+            continue
+        if any(
+            _NVIDIA_CUDA_DIST_INFO_PATTERN.fullmatch(owner.path.parent.name) is None
+            for owner, _entry in path_owners
+        ):
+            raise StagingError("site-packages 文件存在未批准的多 owner")
+        identities = {(entry.row[1], entry.row[2]) for _owner, entry in path_owners}
+        if len(identities) != 1 or not all(next(iter(identities))):
+            raise StagingError("NVIDIA namespace owner 身份不一致")
+        for _owner, entry in path_owners:
+            _verify_record_owned_file(
+                namespace_init,
+                entry,
+                require_hash_and_size=True,
+            )
+
+        canonical_owner = min(
+            (owner for owner, _entry in path_owners),
+            key=lambda document: document.path.as_posix(),
+        )
+        for owner, _entry in sorted(
+            path_owners,
+            key=lambda item: item[0].path.as_posix(),
+        ):
+            if owner.path != canonical_owner.path:
+                _rewrite_record_without_targets(owner, frozenset({namespace_init}))
+
+
 def _normalise_pyvenv(control: Path) -> None:
     """严格验证固定 base Python，并移除 pyvenv 创建命令路径。"""
     try:
@@ -1340,12 +1761,18 @@ def _normalise_pyvenv(control: Path) -> None:
         raise StagingError("control venv 不满足固定 rootfs Python 契约") from exc
 
 
-def _reject_embedded_staging_path(control: Path, staging_root: Path) -> None:
+def _reject_embedded_staging_path(
+    control: Path,
+    staging_root: Path,
+    *,
+    preserved_runtime_subtrees: frozenset[Path] = frozenset(),
+) -> None:
     """扫描控制面文件，拒绝构建临时绝对路径泄漏。"""
     staging_marker = os.fsencode(staging_root)
     for file_path, _ in _iter_tree_files(
         control,
         control_prefix=PurePosixPath(),
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
     ):
         try:
             if staging_marker in file_path.read_bytes():
@@ -1354,28 +1781,140 @@ def _reject_embedded_staging_path(control: Path, staging_root: Path) -> None:
             raise StagingError("无法检查 control venv 可重现性") from exc
 
 
-def _normalise_control_environment(control: Path, staging_root: Path) -> Path:
+def _normalise_control_environment(
+    control: Path,
+    staging_root: Path,
+    *,
+    preserve_setuptools: bool = False,
+    preserved_runtime_subtrees: frozenset[Path] = frozenset(),
+    prune_flash_attn_hopper: bool = False,
+) -> Path:
     """移除目标路径相关激活脚本/bytecode，并拒绝残留 symlink。"""
     control_python = _trim_control_bin(control)
-    _prune_control_forbidden_subtrees(control)
+    _prune_control_forbidden_subtrees(
+        control,
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
+    )
+    if prune_flash_attn_hopper:
+        _prune_flash_attn_hopper(
+            control,
+            preserved_runtime_subtrees=preserved_runtime_subtrees,
+        )
     records = _installed_distribution_records(control)
     _remove_control_bytecode_and_reject_links(control, records)
-    _remove_control_packaging_tools(control)
+    _remove_control_packaging_tools(
+        control,
+        preserve_setuptools=preserve_setuptools,
+    )
     _remove_direct_url_records(control)
+    _normalise_nvidia_namespace_ownership(control)
     _normalise_pyvenv(control)
-    _verify_control_distribution_files(control)
-    _reject_embedded_staging_path(control, staging_root)
+    _verify_control_distribution_files(
+        control,
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
+    )
+    _reject_embedded_staging_path(
+        control,
+        staging_root,
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
+    )
     return control_python
 
 
-def _create_control_environment(
+def _verify_paddle_environment_runtime(
+    python: Path,
+    *,
+    wheels: Sequence[WheelMetadata],
+    environment: str,
+) -> None:
+    """在裁剪后隔离导入角色模块，并精确比对全部 installed metadata。"""
+    modules_by_environment = {
+        "client": ("lxml", "paddle", "paddleocr", "paddlex"),
+        "server": (
+            "flash_attn",
+            "numpy.testing",
+            "paddlex",
+            "torch",
+            "vllm",
+            "vllm.entrypoints.openai.api_server",
+            "xformers",
+        ),
+    }
+    role_probe_by_environment = {
+        "client": (
+            "from paddleocr import PaddleOCR,PPStructureV3,PaddleOCRVL;"
+            "from paddlex.inference import load_pipeline_config;"
+            "from paddlex.utils.deps import is_extra_available;"
+            "pipeline_classes=(PaddleOCR,PPStructureV3,PaddleOCRVL);"
+            "assert all(isinstance(item,type) for item in pipeline_classes);"
+            "assert all(is_extra_available(name) for name in "
+            "('ocr','ocr-core','genai-client'));"
+            "config_names=('OCR','PP-StructureV3','PaddleOCR-VL-1.6');"
+            "configs=[load_pipeline_config(name) for name in config_names];"
+            "assert [item['pipeline_name'] for item in configs] == "
+            "list(config_names);"
+        ),
+        "server": (
+            "from flash_attn import flash_attn_func,flash_attn_varlen_func;"
+            "from paddlex.utils.deps import is_dep_available,"
+            "is_genai_engine_plugin_available;"
+            "genai_server=importlib.import_module("
+            "'paddlex.inference.genai.server');"
+            "assert callable(flash_attn_func);"
+            "assert callable(flash_attn_varlen_func);"
+            "assert callable(genai_server.get_arg_parser);"
+            "assert is_dep_available('xformers');"
+            "assert is_dep_available('flash-attn');"
+            "assert is_genai_engine_plugin_available('vllm-server');"
+        ),
+    }
+    try:
+        modules = modules_by_environment[environment]
+        role_probe = role_probe_by_environment[environment]
+    except KeyError as exc:
+        raise StagingError("未知 Paddle runtime 环境") from exc
+    expected = {
+        wheel.normalized_name: wheel.version
+        for wheel in sorted(wheels, key=lambda item: item.normalized_name)
+    }
+    probe = (
+        "import importlib,json,re,sys,sysconfig;"
+        "from importlib import metadata;"
+        "expected=json.loads(sys.argv[1]);"
+        "modules=json.loads(sys.argv[2]);"
+        "[importlib.import_module(name) for name in modules];"
+        f"{role_probe}"
+        "roots=sorted({sysconfig.get_path('purelib'),"
+        "sysconfig.get_path('platlib')});"
+        "installed={re.sub(r'[-_.]+','-',dist.metadata['Name']).lower():"
+        "dist.version for dist in metadata.distributions(path=roots)};"
+        "assert installed == expected"
+    )
+    _run_checked(
+        (
+            str(python),
+            "-B",
+            "-I",
+            "-c",
+            probe,
+            json.dumps(expected, ensure_ascii=True, sort_keys=True),
+            json.dumps(modules, ensure_ascii=True),
+        ),
+        cwd=python.parent.parent,
+    )
+
+
+def _create_python_environment(
     *,
     prefix: Path,
+    relative_path: PurePosixPath,
     python_executable: Path,
     wheels: Sequence[WheelMetadata],
 ) -> Path:
-    """以离线 wheel 在 prefix 内创建隔离控制面环境。"""
-    control = prefix / CONTROL_RELATIVE_PATH.as_posix()
+    """以离线 wheel 在 prefix 固定路径创建并审计隔离 Python 环境。"""
+    if relative_path not in _PYTHON_ENVIRONMENT_RELATIVE_PATHS:
+        raise StagingError("Python 环境 release path 不在 allowlist")
+    control = prefix / relative_path.as_posix()
     _run_checked(
         (
             str(python_executable),
@@ -1409,7 +1948,44 @@ def _create_control_environment(
         (str(control_python), "-I", "-m", "pip", "--isolated", "check"),
         cwd=prefix,
     )
-    return _normalise_control_environment(control, prefix)
+    preserved_runtime_subtrees = (
+        _paddle_server_runtime_subtrees(control)
+        if relative_path == PADDLE_SERVER_RELATIVE_PATH
+        else frozenset()
+    )
+    control_python = _normalise_control_environment(
+        control,
+        prefix,
+        preserve_setuptools=relative_path != CONTROL_RELATIVE_PATH,
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
+        prune_flash_attn_hopper=relative_path == PADDLE_SERVER_RELATIVE_PATH,
+    )
+    if relative_path != CONTROL_RELATIVE_PATH:
+        _verify_paddle_environment_runtime(
+            control_python,
+            wheels=wheels,
+            environment=(
+                "client"
+                if relative_path == PADDLE_CLIENT_RELATIVE_PATH
+                else "server"
+            ),
+        )
+    return control_python
+
+
+def _create_control_environment(
+    *,
+    prefix: Path,
+    python_executable: Path,
+    wheels: Sequence[WheelMetadata],
+) -> Path:
+    """兼容既有调用，在固定 control release path 创建控制面环境。"""
+    return _create_python_environment(
+        prefix=prefix,
+        relative_path=CONTROL_RELATIVE_PATH,
+        python_executable=python_executable,
+        wheels=wheels,
+    )
 
 
 def _frontend_lock_details(
@@ -1456,19 +2032,131 @@ def _write_json(path: Path, payload: dict[str, object]) -> None:
         raise StagingError("无法写入 staging JSON") from exc
 
 
+def _copy_paddle_model_tree(source: Path, target: Path) -> None:
+    """把已验证模型树复制为固定 0644/0755 release tree。"""
+    try:
+        target.mkdir(parents=True, mode=0o755)
+    except OSError as exc:
+        raise StagingError("无法创建 Paddle 模型目标目录") from exc
+
+    pending = [(source, target)]
+    while pending:
+        source_dir, target_dir = pending.pop()
+        try:
+            children = sorted(os.scandir(source_dir), key=lambda item: item.name)
+        except OSError as exc:
+            raise StagingError("无法遍历 Paddle 模型 source tree") from exc
+        for child in reversed(children):
+            source_path = Path(child.path)
+            target_path = target_dir / child.name
+            try:
+                child_stat = child.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise StagingError("Paddle 模型 source 文件不可访问") from exc
+            if stat.S_ISDIR(child_stat.st_mode):
+                try:
+                    target_path.mkdir(mode=0o755)
+                except OSError as exc:
+                    raise StagingError("无法创建 Paddle 模型子目录") from exc
+                pending.append((source_path, target_path))
+                continue
+            if not stat.S_ISREG(child_stat.st_mode):
+                raise StagingError("Paddle 模型 source 只能包含普通文件和目录")
+            _copy_regular_file(source_path, target_path)
+
+
+def _copy_paddle_models(
+    prefix: Path,
+    models: Sequence[PaddleModelSource],
+) -> tuple[PaddleModelArtifact, ...]:
+    """复制六个模型并闭合 source 稳定性与 release tree 摘要。"""
+    artifacts: list[PaddleModelArtifact] = []
+    for model in models:
+        try:
+            before = compute_model_tree(model.path)
+            relative = PADDLE_MODELS_RELATIVE_ROOT / model.key
+            target = prefix / relative.as_posix()
+            _copy_paddle_model_tree(model.path, target)
+            after = compute_model_tree(model.path)
+            packaged = compute_model_tree(target)
+        except PaddleProfileError as exc:
+            raise StagingError("Paddle 模型 tree 校验失败") from exc
+        if before != after or packaged != before:
+            raise StagingError(
+                "Paddle 模型 source 在构建期间变化或权限未规范化",
+            )
+        artifacts.append(
+            PaddleModelArtifact(
+                key=model.key,
+                id=model.id,
+                revision=model.revision,
+                path=relative.as_posix(),
+                digest_algorithm=MODEL_TREE_DIGEST_ALGORITHM,
+                digest=packaged.digest,
+                file_count=packaged.file_count,
+                total_bytes=packaged.total_bytes,
+            ),
+        )
+    return tuple(artifacts)
+
+
+def _paddle_wheel_artifacts(
+    wheels: Sequence[WheelMetadata],
+) -> tuple[PaddleWheelArtifact, ...]:
+    """在安装后重新绑定输入 wheel 的字节身份。"""
+    artifacts: list[PaddleWheelArtifact] = []
+    for wheel in wheels:
+        try:
+            wheel_stat = wheel.source_path.stat(follow_symlinks=False)
+        except OSError as exc:
+            raise StagingError("Paddle wheel 在构建期间不可访问") from exc
+        if (
+            not stat.S_ISREG(wheel_stat.st_mode)
+            or _sha256_file(wheel.source_path) != wheel.sha256
+        ):
+            raise StagingError("Paddle wheel 在构建期间发生变化")
+        artifacts.append(
+            PaddleWheelArtifact(
+                filename=wheel.filename,
+                name=wheel.name,
+                version=wheel.version,
+                sha256=wheel.sha256,
+                size=wheel_stat.st_size,
+            ),
+        )
+    return tuple(
+        sorted(
+            artifacts,
+            key=lambda item: (
+                _normalise_distribution_name(item.name),
+                item.version,
+                item.filename,
+            ),
+        ),
+    )
+
+
 def _role_for_path(relative: PurePosixPath) -> str:
     """按固定目录给 allowlist 文件分配角色。"""
     relative_text = relative.as_posix()
     if relative == WRAPPER_RELATIVE_PATH:
         return "entrypoint"
-    if relative_text.startswith(f"{CONTROL_RELATIVE_PATH.as_posix()}/"):
-        return "control-runtime"
-    if relative_text.startswith(f"{LIBEXEC_RELATIVE_PATH.as_posix()}/"):
-        return "worker"
-    if relative_text.startswith(f"{FRONTEND_RELATIVE_PATH.as_posix()}/"):
-        return "frontend"
-    if relative_text.startswith(f"{CONFIG_RELATIVE_PATH.as_posix()}/"):
-        return "config"
+    if relative == PADDLE_SERVER_BOOTSTRAP_RELATIVE_PATH:
+        return "server-bootstrap"
+    directory_roles = (
+        (CONTROL_RELATIVE_PATH, "control-runtime"),
+        (PADDLE_CLIENT_RELATIVE_PATH, "paddle-client-runtime"),
+        (PADDLE_SERVER_RELATIVE_PATH, "paddle-server-runtime"),
+        (LIBEXEC_RELATIVE_PATH, "worker"),
+        (FRONTEND_RELATIVE_PATH, "frontend"),
+        (CONFIG_RELATIVE_PATH, "config"),
+        (PADDLE_MODELS_RELATIVE_ROOT, "paddle-model"),
+    )
+    for directory, role in directory_roles:
+        if relative_text.startswith(f"{directory.as_posix()}/"):
+            return role
+    if relative == PADDLE_PROFILE_RELATIVE_PATH:
+        return "paddle-profile"
     if relative == DEPENDENCIES_RELATIVE_PATH:
         return "metadata"
     raise StagingError("staging 产物出现未分类文件")
@@ -1477,9 +2165,13 @@ def _role_for_path(relative: PurePosixPath) -> str:
 def _manifest_file_records(prefix: Path) -> tuple[FileRecord, ...]:
     """枚举 manifest 自身之外的完整普通文件 allowlist。"""
     records: list[FileRecord] = []
+    preserved_runtime_subtrees = _paddle_server_runtime_subtrees(
+        prefix / PADDLE_SERVER_RELATIVE_PATH.as_posix(),
+    )
     for path, relative in _iter_tree_files(
         prefix,
         control_prefix=CONTROL_RELATIVE_PATH,
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
     ):
         if relative == MANIFEST_RELATIVE_PATH:
             continue
@@ -1520,6 +2212,7 @@ runtime_bin_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
 runtime_prefix="$(CDPATH= cd -- "${runtime_bin_dir}/.." && pwd -P)"
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONNOUSERSITE=1
+export LITELLM_LOCAL_MODEL_COST_MAP=True
 export DOCRESTORE_RUNTIME_WRAPPER=1
 unset CONDA_DEFAULT_ENV CONDA_PREFIX PYTHONHOME PYTHONPATH VIRTUAL_ENV
 unset LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD
@@ -1537,14 +2230,11 @@ def _copy_workers_and_configs(
     *,
     prefix: Path,
     paddle_worker: Path,
-    deepseek_worker: Path | None,
     configs: Sequence[Path],
 ) -> None:
     """只复制调用方显式列出的 worker 与配置。"""
     libexec = prefix / LIBEXEC_RELATIVE_PATH.as_posix()
     _copy_regular_file(paddle_worker, libexec / "paddle_ocr_worker.py")
-    if deepseek_worker is not None:
-        _copy_regular_file(deepseek_worker, libexec / "deepseek_ocr_worker.py")
 
     config_root = prefix / CONFIG_RELATIVE_PATH.as_posix()
     seen_names: set[str] = set()
@@ -1559,16 +2249,46 @@ def _copy_workers_and_configs(
         _copy_regular_file(config, config_root / config.name)
 
 
-def _validated_wheels(
+def _copy_paddle_server_bootstrap(prefix: Path) -> None:
+    """从已校验 control wheel 安装树复制独立 server bootstrap。"""
+    control = prefix / CONTROL_RELATIVE_PATH.as_posix()
+    candidates = tuple(
+        site_root / _PADDLE_SERVER_BOOTSTRAP_PACKAGE_PATH.as_posix()
+        for site_root in _control_site_package_roots(control)
+        if (site_root / _PADDLE_SERVER_BOOTSTRAP_PACKAGE_PATH.as_posix()).exists()
+    )
+    if len(candidates) != 1:
+        raise StagingError("control runtime 缺少唯一 Paddle server bootstrap")
+    source = candidates[0]
+    owners = _record_owner_index(_installed_distribution_records(control))
+    source_owners = owners.get(source, [])
+    if len(source_owners) != 1:
+        raise StagingError("Paddle server bootstrap 缺少唯一 RECORD owner")
+    document, entry = source_owners[0]
+    if (
+        _DOCRESTORE_DIST_INFO_PATTERN.fullmatch(document.path.parent.name)
+        is None
+    ):
+        raise StagingError("Paddle server bootstrap owner 不是 docrestore")
+    _verify_record_owned_file(source, entry, require_hash_and_size=True)
+    _copy_regular_file(
+        source,
+        prefix / PADDLE_SERVER_BOOTSTRAP_RELATIVE_PATH.as_posix(),
+    )
+
+
+def _read_unique_wheel_set(
     source_root: Path,
-    spec: StagingSpec,
+    wheels: Sequence[Path],
+    *,
+    label: str,
 ) -> tuple[WheelMetadata, ...]:
-    """校验离线 wheel 集合和唯一 DocRestore runtime wheel。"""
-    if not spec.wheels:
-        raise StagingError("至少需要一个离线 wheel")
+    """读取非空离线 wheel 集合，并拒绝重复 distribution。"""
+    if not wheels:
+        raise StagingError(f"{label}至少需要一个离线 wheel")
     wheel_paths = tuple(
-        _require_source_file(source_root, wheel, f"wheel:{wheel.name}")
-        for wheel in spec.wheels
+        _require_source_file(source_root, wheel, f"{label} wheel:{wheel.name}")
+        for wheel in wheels
     )
     wheel_metadata = tuple(
         sorted(
@@ -1578,7 +2298,21 @@ def _validated_wheels(
     )
     names = [wheel.normalized_name for wheel in wheel_metadata]
     if len(names) != len(set(names)):
-        raise StagingError("离线 wheel 中存在重复 distribution")
+        raise StagingError(f"{label}离线 wheel 中存在重复 distribution")
+    return wheel_metadata
+
+
+def _validated_wheels(
+    source_root: Path,
+    spec: StagingSpec,
+) -> tuple[WheelMetadata, ...]:
+    """校验 control 离线 wheel 集合和唯一 DocRestore runtime wheel。"""
+    wheel_metadata = _read_unique_wheel_set(
+        source_root,
+        spec.wheels,
+        label="control runtime ",
+    )
+    names = [wheel.normalized_name for wheel in wheel_metadata]
     if {"pip", "setuptools"}.intersection(names):
         raise StagingError("control runtime 不得交付 pip/setuptools wheel")
     project_wheels = [
@@ -1595,6 +2329,113 @@ def _validated_wheels(
     return wheel_metadata
 
 
+def _require_exactly_one_distribution_family(
+    names: frozenset[str],
+    family: frozenset[str],
+    *,
+    label: str,
+) -> None:
+    """要求互斥 distribution family 恰好命中一个成员。"""
+    if len(names.intersection(family)) != 1:
+        raise StagingError(f"{label}必须且只能包含一个 distribution")
+
+
+def _validate_paddle_runtime_wheels(
+    source_root: Path,
+    wheels: Sequence[Path],
+    *,
+    environment: str,
+) -> tuple[WheelMetadata, ...]:
+    """验证 Paddle client/server 各自固定的依赖角色与冲突边界。"""
+    metadata = _read_unique_wheel_set(
+        source_root,
+        wheels,
+        label=f"Paddle {environment} runtime ",
+    )
+    names = frozenset(wheel.normalized_name for wheel in metadata)
+    if "pip" in names:
+        raise StagingError(f"Paddle {environment} runtime 不得交付 pip wheel")
+    opencv = names.intersection(_OPENCV_DISTRIBUTIONS)
+    if len(opencv) > 1:
+        raise StagingError(
+            f"Paddle {environment} runtime 不得包含多个 OpenCV distribution",
+        )
+
+    if environment == "client":
+        _require_exactly_one_distribution_family(
+            names,
+            frozenset({"paddlepaddle", "paddlepaddle-gpu"}),
+            label="Paddle client runtime 的 PaddlePaddle family",
+        )
+        missing = {"paddleocr", "paddlex", "lxml"}.difference(names)
+        if missing:
+            raise StagingError("Paddle client runtime 缺少必须 distribution")
+        if "opencv-python-headless" in names:
+            raise StagingError(
+                "Paddle client runtime 禁止 opencv-python-headless",
+            )
+        return metadata
+
+    if environment != "server":
+        raise StagingError("未知 Paddle runtime 环境")
+    missing = set(PADDLE_SERVER_REQUIRED_DISTRIBUTIONS.difference(names))
+    if missing:
+        raise StagingError("Paddle server runtime 缺少必须 distribution")
+    forbidden = {
+        "opencv-contrib-python",
+        "paddleocr",
+        "paddlepaddle",
+        "paddlepaddle-gpu",
+    }.intersection(names)
+    if forbidden:
+        raise StagingError("Paddle server runtime 包含禁止 distribution")
+    return metadata
+
+
+def _validated_paddle_models(
+    source_root: Path,
+    spec: StagingSpec,
+) -> tuple[PaddleModelSource, ...]:
+    """校验完整、稳定且全部位于 source root 的六个模型输入。"""
+    models = tuple(sorted(spec.paddle_models, key=lambda item: item.key))
+    keys = tuple(model.key for model in models)
+    if keys != PADDLE_ARTIFACT_KEYS:
+        raise StagingError("Paddle 模型输入必须完整且按固定 key 唯一声明")
+    identities: set[tuple[str, str]] = set()
+    resolved: list[PaddleModelSource] = []
+    for model in models:
+        _require_safe_label(model.key, "Paddle model key")
+        _require_safe_label(model.id, "Paddle model id")
+        _require_safe_label(model.revision, "Paddle model revision")
+        if model.id != PADDLE_ARTIFACT_IDS[model.key]:
+            raise StagingError("Paddle model key 与固定模型 ID 不一致")
+        if model.revision != PADDLE_ARTIFACT_REVISIONS[model.key]:
+            raise StagingError("Paddle model key 与固定 revision 不一致")
+        identity = (model.id, model.revision)
+        if identity in identities:
+            raise StagingError("Paddle 模型上游身份重复")
+        identities.add(identity)
+        source = _require_source_directory(
+            source_root,
+            model.path,
+            f"Paddle model:{model.key}",
+        )
+        try:
+            compute_model_tree(source)
+            verify_paddle_model_content(model.key, source)
+        except PaddleProfileError as exc:
+            raise StagingError("Paddle 模型 source tree 无效") from exc
+        resolved.append(
+            PaddleModelSource(
+                key=model.key,
+                id=model.id,
+                revision=model.revision,
+                path=source,
+            ),
+        )
+    return tuple(resolved)
+
+
 def _validated_inputs(spec: StagingSpec) -> _ResolvedStagingInputs:
     """解析全部来源和目标，任何复制前完成边界校验。"""
     if platform.system() != "Linux":
@@ -1603,7 +2444,43 @@ def _validated_inputs(spec: StagingSpec) -> _ResolvedStagingInputs:
     target = _validate_target(spec.target)
     if not spec.configs:
         raise StagingError("至少需要一个显式 runtime config")
+    _require_fixed_paddle_profile_identity(
+        spec.paddle_profile_id,
+        spec.paddle_profile_revision,
+    )
+    _require_safe_label(spec.paddle_server_model_name, "paddle_server_model_name")
+    _require_safe_label(
+        spec.paddle_server_pipeline_version,
+        "paddle_server_pipeline_version",
+    )
+    if (
+        spec.paddle_server_model_name != PADDLE_VL_SERVER_MODEL_NAME
+        or spec.paddle_server_pipeline_version != PADDLE_VL_PIPELINE_VERSION
+    ):
+        raise StagingError("Paddle VL 模型与 pipeline version 不一致")
+    backend_config_name = spec.paddle_server_backend_config_name
+    if (
+        Path(backend_config_name).name != backend_config_name
+        or Path(backend_config_name).suffix.lower() not in {".json", ".yaml", ".yml"}
+    ):
+        raise StagingError("Paddle backend config 必须是安全 JSON/YAML basename")
     wheel_metadata = _validated_wheels(source_root, spec)
+    paddle_client_wheels = _validate_paddle_runtime_wheels(
+        source_root,
+        spec.paddle_client_wheels,
+        environment="client",
+    )
+    paddle_server_wheels = _validate_paddle_runtime_wheels(
+        source_root,
+        spec.paddle_server_wheels,
+        environment="server",
+    )
+    paddle_models = _validated_paddle_models(source_root, spec)
+    vl_recognition = next(
+        model for model in paddle_models if model.key == "vl-recognition"
+    )
+    if vl_recognition.id != PADDLE_VL_ARTIFACT_ID:
+        raise StagingError("Paddle VL artifact 与 server 模型不一致")
 
     frontend = _require_source_directory(
         source_root,
@@ -1616,15 +2493,12 @@ def _validated_inputs(spec: StagingSpec) -> _ResolvedStagingInputs:
         "frontend package-lock",
     )
     paddle = _require_source_file(source_root, spec.paddle_worker, "Paddle worker")
-    deepseek = (
-        _require_source_file(source_root, spec.deepseek_worker, "DeepSeek worker")
-        if spec.deepseek_worker is not None
-        else None
-    )
     configs = tuple(
         _require_source_file(source_root, config, f"runtime config:{config.name}")
         for config in spec.configs
     )
+    if backend_config_name not in {config.name for config in configs}:
+        raise StagingError("Paddle backend config 未包含在显式 config 输入")
 
     expected_python = Path(GUEST_PYTHON_EXECUTABLE)
     if spec.python_executable != expected_python:
@@ -1643,21 +2517,24 @@ def _validated_inputs(spec: StagingSpec) -> _ResolvedStagingInputs:
 
     sources = [
         *(wheel.source_path for wheel in wheel_metadata),
+        *(wheel.source_path for wheel in paddle_client_wheels),
+        *(wheel.source_path for wheel in paddle_server_wheels),
+        *(model.path for model in paddle_models),
         frontend,
         frontend_lock,
         paddle,
         *configs,
     ]
-    if deepseek is not None:
-        sources.append(deepseek)
     _validate_disjoint_target(target, sources)
     return _ResolvedStagingInputs(
         target=target,
         wheels=wheel_metadata,
+        paddle_client_wheels=paddle_client_wheels,
+        paddle_server_wheels=paddle_server_wheels,
+        paddle_models=paddle_models,
         frontend=frontend,
         frontend_lock=frontend_lock,
         paddle_worker=paddle,
-        deepseek_worker=deepseek,
         configs=configs,
         python_executable=python_executable,
     )
@@ -1724,18 +2601,40 @@ def build_runtime_prefix(spec: StagingSpec) -> StagingResult:
     target = inputs.target
 
     _frontend_lock_details(inputs.frontend_lock, spec.frontend_version)
-    staging = Path(
+    snapshot_root = Path(
         tempfile.mkdtemp(
-            prefix=f".{target.name}.staging-",
+            prefix=f".{target.name}.wheel-snapshots-",
             dir=target.parent,
         ),
     )
+    snapshot_root.chmod(0o700)
+    staging: Path | None = None
     try:
+        control_wheels = _snapshot_wheel_set(
+            inputs.wheels,
+            snapshot_root,
+            "control",
+        )
+        paddle_client_wheels = _snapshot_wheel_set(
+            inputs.paddle_client_wheels,
+            snapshot_root,
+            "paddle-client",
+        )
+        paddle_server_wheels = _snapshot_wheel_set(
+            inputs.paddle_server_wheels,
+            snapshot_root,
+            "paddle-server",
+        )
+        staging = Path(
+            tempfile.mkdtemp(
+                prefix=f".{target.name}.staging-",
+                dir=target.parent,
+            ),
+        )
         _write_wrapper(staging)
         _copy_workers_and_configs(
             prefix=staging,
             paddle_worker=inputs.paddle_worker,
-            deepseek_worker=inputs.deepseek_worker,
             configs=inputs.configs,
         )
         excluded_sourcemaps = _copy_frontend(
@@ -1745,8 +2644,45 @@ def build_runtime_prefix(spec: StagingSpec) -> StagingResult:
         control_python = _create_control_environment(
             prefix=staging,
             python_executable=inputs.python_executable,
-            wheels=inputs.wheels,
+            wheels=control_wheels,
         )
+        _copy_paddle_server_bootstrap(staging)
+        _create_python_environment(
+            prefix=staging,
+            relative_path=PADDLE_CLIENT_RELATIVE_PATH,
+            python_executable=inputs.python_executable,
+            wheels=paddle_client_wheels,
+        )
+        _create_python_environment(
+            prefix=staging,
+            relative_path=PADDLE_SERVER_RELATIVE_PATH,
+            python_executable=inputs.python_executable,
+            wheels=paddle_server_wheels,
+        )
+        paddle_artifacts = _copy_paddle_models(staging, inputs.paddle_models)
+        client_wheels = _paddle_wheel_artifacts(paddle_client_wheels)
+        server_wheels = _paddle_wheel_artifacts(paddle_server_wheels)
+        try:
+            paddle_profile_payload = build_paddle_profile_payload(
+                profile_id=spec.paddle_profile_id,
+                profile_revision=spec.paddle_profile_revision,
+                client_wheels=client_wheels,
+                server_wheels=server_wheels,
+                artifacts=paddle_artifacts,
+                server_backend_config=(
+                    CONFIG_RELATIVE_PATH
+                    / spec.paddle_server_backend_config_name
+                ).as_posix(),
+                server_model_name=spec.paddle_server_model_name,
+                server_pipeline_version=(
+                    spec.paddle_server_pipeline_version
+                ),
+            )
+        except PaddleProfileError as exc:
+            raise StagingError("无法构造 Paddle runtime profile") from exc
+        paddle_profile_path = staging / PADDLE_PROFILE_RELATIVE_PATH.as_posix()
+        _write_json(paddle_profile_path, paddle_profile_payload)
+        paddle_profile_digest = _sha256_file(paddle_profile_path)
         frontend_details = _frontend_lock_details(
             inputs.frontend_lock,
             spec.frontend_version,
@@ -1794,9 +2730,6 @@ def build_runtime_prefix(spec: StagingSpec) -> StagingResult:
         frontend_target = staging / FRONTEND_RELATIVE_PATH.as_posix()
         frontend_digest = _tree_digest(frontend_target)
         records = _manifest_file_records(staging)
-        worker_protocols: dict[str, object] = {"paddle": "jsonl-v1"}
-        if inputs.deepseek_worker is not None:
-            worker_protocols["deepseek"] = "jsonl-v1"
         manifest: dict[str, object] = {
             "schema_version": 1,
             "build": {
@@ -1807,7 +2740,7 @@ def build_runtime_prefix(spec: StagingSpec) -> StagingResult:
             },
             "protocols": {
                 "api": "v1",
-                "workers": worker_protocols,
+                "workers": {"paddle": "jsonl-v1"},
             },
             "frontend": {
                 "path": FRONTEND_RELATIVE_PATH.as_posix(),
@@ -1816,16 +2749,28 @@ def build_runtime_prefix(spec: StagingSpec) -> StagingResult:
                 "digest_algorithm": "sha256-tree-v1",
             },
             "files": [record.as_json() for record in records],
-            "models": [],
+            "models": [
+                {
+                    "engine": "paddle",
+                    "id": spec.paddle_profile_id,
+                    "revision": spec.paddle_profile_revision,
+                    "manifest_digest": paddle_profile_digest,
+                    "required": True,
+                },
+            ],
         }
         manifest_path = staging / MANIFEST_RELATIVE_PATH.as_posix()
         _write_json(manifest_path, manifest)
 
         _verify_staged_runtime(staging)
+        preserved_runtime_subtrees = _paddle_server_runtime_subtrees(
+            staging / PADDLE_SERVER_RELATIVE_PATH.as_posix(),
+        )
         final_files = tuple(
             _iter_tree_files(
                 staging,
                 control_prefix=CONTROL_RELATIVE_PATH,
+                preserved_runtime_subtrees=preserved_runtime_subtrees,
             ),
         )
         expected_count = len(records) + 1
@@ -1833,9 +2778,11 @@ def build_runtime_prefix(spec: StagingSpec) -> StagingResult:
             raise StagingError("manifest allowlist 与 staging 文件集不一致")
         _finalise_target(staging, target)
     except BaseException:
-        if staging.exists():
+        if staging is not None and staging.exists():
             shutil.rmtree(staging)
         raise
+    finally:
+        shutil.rmtree(snapshot_root)
 
     return StagingResult(
         prefix=target,
@@ -1850,6 +2797,9 @@ __all__ = [
     "DEPENDENCIES_RELATIVE_PATH",
     "FRONTEND_RELATIVE_PATH",
     "MANIFEST_RELATIVE_PATH",
+    "PADDLE_CLIENT_RELATIVE_PATH",
+    "PADDLE_SERVER_RELATIVE_PATH",
+    "PaddleModelSource",
     "StagingError",
     "StagingResult",
     "StagingSpec",

@@ -55,6 +55,7 @@ docs/zh/
 ├── architecture.md              # 系统架构总览
 ├── deployment.md                # 部署与环境配置
 ├── linux-production-runtime.md  # Linux 生产 runtime 与独立 staging 契约（#46）
+├── paddle-runtime-supply-chain.md # Paddle-only OCR runtime 与模型供应链（#46）
 ├── reproducible-wsl-staging.md # 可复现 rootfs 与内部-only artifact 契约（#48）
 ├── issue-10-storage-acceptance.md # Storage 调用点收口验收记录（#10）
 ├── known-issues.md              # 已知问题与可复用处理策略
@@ -114,6 +115,7 @@ docs/zh/
 ### 生产运行时
 
 - [Linux 生产运行时与独立 staging 契约](linux-production-runtime.md) - 固定根、readiness、同源 SPA、生命周期和内部 prefix
+- [Paddle-only runtime 与模型供应链](paddle-runtime-supply-chain.md) - 双离线 OCR 环境、聚合 profile、精确模型与握手契约
 - [可复现 WSL rootfs 与内部 artifact 契约](reproducible-wsl-staging.md) - Linux 侧确定性构建、inventory/SBOM 骨架与 internal-only 门禁；不包含 Windows 实机执行
 - [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md) - 后续 Windows/WSL 产品层；当前不代表实机实现完成
 

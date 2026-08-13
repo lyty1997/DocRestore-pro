@@ -49,6 +49,7 @@ from docrestore.pipeline.config import OCRConfig
 _DANGEROUS_FIELDS = (
     "paddle_python",  # 解释器路径 → 任意二进制 exec（RCE）
     "paddle_server_python",
+    "paddle_server_bootstrap_script",
     "paddle_worker_script",  # worker 脚本 → 任意脚本执行
     "deepseek_python",
     "deepseek_worker_script",

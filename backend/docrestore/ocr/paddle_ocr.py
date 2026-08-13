@@ -50,6 +50,7 @@ from pydantic import (
 
 from docrestore.models import LayoutRegion, PageOCR, Region, TextLine
 from docrestore.ocr.base import (
+    OCRLifecycleObserver,
     OCR_DEBUG_COORDS_FILENAME,
     OCR_RESULT_FILENAME,
     ProgressFn,
@@ -61,6 +62,9 @@ from docrestore.ocr.region_color import (
     sample_region_color,
 )
 from docrestore.pipeline.config import OCRConfig
+from docrestore.runtime.subprocess_environment import (
+    build_production_ocr_subprocess_environment,
+)
 from docrestore.supervisor.base import ProcessSupervisor
 
 logger = logging.getLogger(__name__)
@@ -330,8 +334,14 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         self,
         config: OCRConfig,
         supervisor: ProcessSupervisor | None = None,
+        *,
+        lifecycle_observer: OCRLifecycleObserver | None = None,
     ) -> None:
-        super().__init__(config, supervisor)
+        super().__init__(
+            config,
+            supervisor,
+            lifecycle_observer=lifecycle_observer,
+        )
         self._ocr_count = 0  # 已处理图片计数（重启阈值依据）
         # 配置指纹由主进程生成；最终指纹还要由 worker 混入真实运行时版本。
         # 两者分开保存，worker 重启时始终发送配置指纹，避免重复哈希。
@@ -357,28 +367,31 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         )
 
     def _build_subprocess_env(self) -> dict[str, str]:
+        # 与 ppocr-server 使用同一块 GPU；CPU profile（含 cpu_structure）隐藏 CUDA。
+        if self._config.resolved_ocr_acceleration_profile in {
+            "cpu", "cpu_structure",
+        }:
+            cuda_visible_devices = ""
+        else:
+            # gpu_id=None 兜底：pipeline 直接调 create_engine 时没走 engine_manager
+            from docrestore.ocr.gpu_detect import pick_best_gpu
+            cuda_visible_devices = (
+                self._config.gpu_id or pick_best_gpu() or "0"
+            )
+        if self._production_runtime:
+            return build_production_ocr_subprocess_environment(
+                cuda_visible_devices=cuda_visible_devices,
+            )
         env = {**os.environ}
-
-        # 确保 worker 子进程的 localhost 请求不经过代理
+        # 确保开发 worker 的 localhost 请求不经过代理。
         no_proxy = env.get("no_proxy", "")
         for host in ("localhost", "127.0.0.1"):
             if host not in no_proxy:
                 no_proxy = f"{host},{no_proxy}" if no_proxy else host
         env["no_proxy"] = no_proxy
         env["NO_PROXY"] = no_proxy
-
-        # 与 ppocr-server 使用同一块 GPU；CPU profile（含 cpu_structure）隐藏 CUDA。
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        if self._config.resolved_ocr_acceleration_profile in {
-            "cpu", "cpu_structure",
-        }:
-            env["CUDA_VISIBLE_DEVICES"] = ""
-        else:
-            # gpu_id=None 兜底：pipeline 直接调 create_engine 时没走 engine_manager
-            from docrestore.ocr.gpu_detect import pick_best_gpu
-            env["CUDA_VISIBLE_DEVICES"] = (
-                self._config.gpu_id or pick_best_gpu() or "0"
-            )
+        env["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices
         return env
 
     def _build_init_cmd(self) -> dict[str, object]:
@@ -389,6 +402,59 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 self._config.paddle_use_doc_unwarping
             ),
         }
+        if self._config.production_runtime:
+            init_cmd.update(
+                {
+                    "profile_path": self._config.paddle_profile_path,
+                    "profile_id": self._config.paddle_profile_id,
+                    "profile_revision": (
+                        self._config.paddle_profile_revision
+                    ),
+                    "profile_manifest_digest": (
+                        self._config.paddle_profile_manifest_digest
+                    ),
+                    "server_model_name": (
+                        self._config.paddle_server_model_name
+                    ),
+                    "server_model_dir": (
+                        self._config.paddle_server_model_dir
+                    ),
+                    "pipeline_version": (
+                        self._config.paddle_pipeline_version
+                    ),
+                    "basic_text_det_model": (
+                        self._config.paddle_basic_text_det_model
+                    ),
+                    "basic_text_det_model_dir": (
+                        self._config.paddle_basic_text_det_model_dir
+                    ),
+                    "basic_text_rec_model": (
+                        self._config.paddle_basic_text_rec_model
+                    ),
+                    "basic_text_rec_model_dir": (
+                        self._config.paddle_basic_text_rec_model_dir
+                    ),
+                    "structure_layout_model_dir": (
+                        self._config.paddle_structure_layout_model_dir
+                    ),
+                    "structure_text_det_model_dir": (
+                        self._config.paddle_structure_text_det_model_dir
+                    ),
+                    "structure_text_rec_model_dir": (
+                        self._config.paddle_structure_text_rec_model_dir
+                    ),
+                    "vl_layout_model": self._config.paddle_vl_layout_model,
+                    "vl_layout_model_dir": (
+                        self._config.paddle_vl_layout_model_dir
+                    ),
+                    "doc_unwarping_model": (
+                        self._config.paddle_doc_unwarping_model
+                    ),
+                    "doc_unwarping_model_dir": (
+                        self._config.paddle_doc_unwarping_model_dir
+                    ),
+                },
+            )
         # vl 模式透传 pipeline_version（v1.6 等）；server_url 仅 server 模式需要
         if self._config.resolved_ocr_acceleration_profile in {
             "cpu", "cpu_structure",
@@ -528,6 +594,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             "pipeline": self._config.paddle_pipeline,
             "pipeline_version": self._config.paddle_pipeline_version,
             "server_model": self._config.paddle_server_model_name,
+            "server_model_dir": self._config.paddle_server_model_dir,
             "structure_layout_model": (
                 self._config.paddle_structure_layout_model
             ),
@@ -537,6 +604,45 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             "structure_text_rec_model": (
                 self._config.paddle_structure_text_rec_model
             ),
+            "model_profile": {
+                "path": self._config.paddle_profile_path,
+                "id": self._config.paddle_profile_id,
+                "revision": self._config.paddle_profile_revision,
+                "manifest_digest": (
+                    self._config.paddle_profile_manifest_digest
+                ),
+                "basic_text_det_model": (
+                    self._config.paddle_basic_text_det_model
+                ),
+                "basic_text_det_model_dir": (
+                    self._config.paddle_basic_text_det_model_dir
+                ),
+                "basic_text_rec_model": (
+                    self._config.paddle_basic_text_rec_model
+                ),
+                "basic_text_rec_model_dir": (
+                    self._config.paddle_basic_text_rec_model_dir
+                ),
+                "structure_layout_model_dir": (
+                    self._config.paddle_structure_layout_model_dir
+                ),
+                "structure_text_det_model_dir": (
+                    self._config.paddle_structure_text_det_model_dir
+                ),
+                "structure_text_rec_model_dir": (
+                    self._config.paddle_structure_text_rec_model_dir
+                ),
+                "vl_layout_model": self._config.paddle_vl_layout_model,
+                "vl_layout_model_dir": (
+                    self._config.paddle_vl_layout_model_dir
+                ),
+                "doc_unwarping_model": (
+                    self._config.paddle_doc_unwarping_model
+                ),
+                "doc_unwarping_model_dir": (
+                    self._config.paddle_doc_unwarping_model_dir
+                ),
+            },
             "structure_detector_profile": _STRUCTURE_DETECTOR_PROFILE,
             "min_image_size": self._config.paddle_min_image_size,
             "doc_preprocessing": {

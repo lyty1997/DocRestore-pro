@@ -29,7 +29,7 @@ import json
 import logging
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import NoReturn, Protocol
 
@@ -40,6 +40,7 @@ from docrestore.privacy.sanitization import (
     stable_failure_summary,
 )
 from docrestore.supervisor.base import (
+    ProcessTerminationError,
     ProcessSupervisor,
     StdioSpec,
     SupervisedProcess,
@@ -141,6 +142,18 @@ class OCREngine(Protocol):
         """引擎是否就绪"""
         ...
 
+class OCRLifecycleObserver(Protocol):
+    """同步观察已就绪 OCR worker 的 teardown/reinitialize 边界。"""
+
+    def on_switch_starting(self) -> None:
+        """worker teardown 前撤销 readiness。"""
+
+    def on_switch_ready(self, runtime_versions: Mapping[str, str]) -> None:
+        """新 worker 完成真实握手后恢复 readiness。"""
+
+    def on_switch_failed(self) -> None:
+        """worker 重建失败。"""
+
 
 class WorkerBackedOCREngine(ABC):
     """通过 subprocess 调用独立 conda 环境的 OCR 引擎基类。
@@ -174,6 +187,8 @@ class WorkerBackedOCREngine(ABC):
         self,
         config: OCRConfig,
         supervisor: ProcessSupervisor | None = None,
+        *,
+        lifecycle_observer: OCRLifecycleObserver | None = None,
     ) -> None:
         self._config = config
         # 默认取进程级单例 supervisor；测试可注入隔离实例。
@@ -199,16 +214,29 @@ class WorkerBackedOCREngine(ABC):
         # initialize 握手返回的真实运行时版本。readiness 只能暴露这份由 worker
         # 实际进程报告的值，不能用控制面依赖版本或配置值冒充。
         self._runtime_versions: dict[str, str] = {}
+        self._lifecycle_observer = lifecycle_observer
+        # 一旦无法证明旧 worker 树已经消失，本 engine 实例永久禁止再 spawn。
+        # 只有完整重建上层 host/manager 才能重新取得所有权并恢复。
+        self._termination_failure_process_id: int | None = None
 
     @property
     def is_ready(self) -> bool:
-        """引擎是否就绪。"""
-        return self._ready
+        """引擎握手完成且受管 worker 进程仍存活。"""
+        return (
+            self._ready
+            and self._process is not None
+            and self._process.returncode is None
+        )
 
     @property
     def runtime_versions(self) -> dict[str, str]:
         """worker initialize 握手报告的真实运行时版本副本。"""
         return dict(self._runtime_versions)
+
+    @property
+    def termination_failure_process_id(self) -> int | None:
+        """返回已锁存的终止失败 ID；当前 engine 实例不可再 spawn。"""
+        return self._termination_failure_process_id
 
     @property
     def _production_runtime(self) -> bool:
@@ -373,6 +401,10 @@ class WorkerBackedOCREngine(ABC):
 
     async def _start_worker_process(self) -> None:
         """启动 worker subprocess（通用逻辑）。"""
+        if self._termination_failure_process_id is not None:
+            raise ProcessTerminationError(
+                self._termination_failure_process_id,
+            )
         python_path = self._get_python_path()
         if not python_path:
             msg = f"未配置 {self.engine_name} python 路径"
@@ -394,8 +426,13 @@ class WorkerBackedOCREngine(ABC):
 
         # buffer_limit: worker 单行 JSON 可能很大（含坐标/图片数据），
         # 默认 64KB 不够，提升到 OCRConfig.worker_stdio_buffer_bytes
+        argv = [python_path]
+        if self._production_runtime:
+            argv.extend(("-B", "-I"))
+        argv.append(str(worker_script))
+        isolate_group = self._isolate_process_group() or self._production_runtime
         self._process = await self._supervisor.spawn(
-            [python_path, str(worker_script)],
+            argv,
             env=env,
             stdio=StdioSpec(
                 stdin=True,
@@ -403,8 +440,29 @@ class WorkerBackedOCREngine(ABC):
                 stderr=True,
                 buffer_limit=self._config.worker_stdio_buffer_bytes,
             ),
-            isolate_group=self._isolate_process_group(),
+            isolate_group=isolate_group,
+            # production host 被 SIGKILL 时直属 worker 由内核立即带走；
+            # 它的独占组指纹仍会持久化，供下次 host 回收孙进程。
+            die_with_parent=self._production_runtime,
         )
+        if self._production_runtime:
+            try:
+                self._supervisor.track_for_emergency_cleanup(self._process)
+            except BaseException:
+                termination_confirmed = False
+                try:
+                    await self._supervisor.terminate_tree(
+                        self._process,
+                        grace_seconds=self._config.worker_terminate_timeout,
+                    )
+                    termination_confirmed = True
+                except ProcessTerminationError as exc:
+                    self._termination_failure_process_id = exc.process_id
+                    raise
+                finally:
+                    if termination_confirmed:
+                        self._process = None
+                raise
         # 启动 stderr drain task：worker 日志都写 stderr（stdout 是 JSON Lines
         # 协议通道，绝对不能被 drain）。不做这一步的话，worker 跑久了 stderr
         # pipe buffer（默认 64KB）写满，worker 内任何 print/logging 都会阻塞
@@ -446,6 +504,8 @@ class WorkerBackedOCREngine(ABC):
             await self._initialize_worker(on_progress)
         except asyncio.CancelledError:
             raise
+        except ProcessTerminationError:
+            raise
         except Exception as exc:
             if not self._production_runtime:
                 raise
@@ -483,12 +543,63 @@ class WorkerBackedOCREngine(ABC):
         else:
             self._runtime_versions = {}
 
+        if self._production_runtime and self._process is not None:
+            # initialize 期间 worker 可能创建子进程；握手后刷新成员
+            # 指纹，使 host SIGKILL 后的定向恢复能覆盖完整组。
+            self._supervisor.track_for_emergency_cleanup(self._process)
         self._ready = True
         logger.info("%s 引擎初始化完成", self.engine_name)
 
     # 优雅 shutdown 命令等 worker 响应的最长时间（秒）。
     # 远短于 _get_timeout() 的 OCR 超时（300s+），避免 worker 假死时 shutdown 雪崩。
     SHUTDOWN_COMMAND_TIMEOUT_SECONDS = 3.0
+
+    async def _send_graceful_shutdown_command(self) -> None:
+        """发送有界 graceful 命令；失败只影响诊断，不跳过强制收口。"""
+        try:
+            await asyncio.wait_for(
+                self._send_command({"cmd": "shutdown"}),
+                timeout=self.SHUTDOWN_COMMAND_TIMEOUT_SECONDS,
+            )
+        except (Exception, TimeoutError) as exc:
+            if self._production_runtime:
+                logger.debug(
+                    "发送 shutdown 命令失败/超时（worker 可能假死）: %s",
+                    stable_failure_summary(
+                        "OCR_WORKER_SHUTDOWN_FAILED",
+                        exc,
+                    ),
+                )
+            else:
+                logger.debug(
+                    "发送 shutdown 命令失败/超时（worker 可能假死）",
+                    exc_info=True,
+                )
+
+    async def _close_worker_streams(
+        self,
+        *,
+        termination_unconfirmed: bool,
+    ) -> None:
+        """收口 worker 管道；终止未确认时保留受管句柄以便诊断/重试。"""
+        if self._stderr_drain_task is not None:
+            self._stderr_drain_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._stderr_drain_task
+            self._stderr_drain_task = None
+        if self._process is not None and self._process.stdin:
+            try:
+                self._process.stdin.close()
+                await self._process.stdin.wait_closed()
+            except Exception:
+                if not termination_unconfirmed:
+                    raise
+                logger.error(
+                    "worker 终止失败后的 stdin 收口异常: code=%s",
+                    ProcessTerminationError.code,
+                )
+        if not termination_unconfirmed:
+            self._process = None
 
     async def shutdown(self, *, force: bool = False) -> None:
         """通用 shutdown：可选 graceful 命令 → 终止进程 → 关闭 stdin。
@@ -498,26 +609,12 @@ class WorkerBackedOCREngine(ABC):
         - force=True：跳过 graceful 命令，直接 terminate。
           供 _restart_worker 等"worker 假死"场景使用。
         """
+        self._ready = False
+        self._runtime_versions = {}
         if self._process is not None:
             if not force:
-                try:
-                    await asyncio.wait_for(
-                        self._send_command({"cmd": "shutdown"}),
-                        timeout=self.SHUTDOWN_COMMAND_TIMEOUT_SECONDS,
-                    )
-                except (Exception, TimeoutError) as exc:
-                    if self._production_runtime:
-                        logger.debug(
-                            "发送 shutdown 命令失败/超时（worker 可能假死）: %s",
-                            stable_failure_summary(
-                                "OCR_WORKER_SHUTDOWN_FAILED", exc,
-                            ),
-                        )
-                    else:
-                        logger.debug(
-                            "发送 shutdown 命令失败/超时（worker 可能假死）",
-                            exc_info=True,
-                        )
+                await self._send_graceful_shutdown_command()
+            termination_unconfirmed = False
             try:
                 # 终止收口到 supervisor：独占进程组的 worker（DeepSeek）整树
                 # 带走，普通 worker 单进程终止；两者都是 TERM → grace → KILL，
@@ -526,24 +623,15 @@ class WorkerBackedOCREngine(ABC):
                     self._process,
                     grace_seconds=self._config.worker_terminate_timeout,
                 )
+            except ProcessTerminationError as exc:
+                termination_unconfirmed = True
+                self._termination_failure_process_id = exc.process_id
+                raise
             finally:
-                # 进程已退出 → stderr 被关闭，drain task 会自然读到 EOF 退出；
-                # 这里主动 cancel 是兜底（若 _terminate 异常或 EOF 延迟）
-                if self._stderr_drain_task is not None:
-                    self._stderr_drain_task.cancel()
-                    with contextlib.suppress(
-                        asyncio.CancelledError, Exception,
-                    ):
-                        await self._stderr_drain_task
-                    self._stderr_drain_task = None
-                # 显式关闭 stdin，避免 __del__ 时事件循环已关闭
-                if self._process is not None and self._process.stdin:
-                    self._process.stdin.close()
-                    await self._process.stdin.wait_closed()
-                self._process = None
+                await self._close_worker_streams(
+                    termination_unconfirmed=termination_unconfirmed,
+                )
 
-        self._ready = False
-        self._runtime_versions = {}
         logger.info("%s 引擎已关闭", self.engine_name)
 
     async def _restart_worker(self) -> None:
@@ -554,12 +642,48 @@ class WorkerBackedOCREngine(ABC):
         seq 归零、pending_resync 清空——worker 是新进程。
         """
         logger.info("重启 %s worker...", self.engine_name)
-        await self.shutdown(force=True)
-        self._seq = 0
-        self._pending_resync = False
-        self._pending_seq = None
-        await self.initialize()
+        observer = self._lifecycle_observer
+        if observer is not None:
+            observer.on_switch_starting()
+        try:
+            await self.shutdown(force=True)
+            self._seq = 0
+            self._pending_resync = False
+            self._pending_seq = None
+            await self.initialize()
+            if observer is not None:
+                observer.on_switch_ready(self.runtime_versions)
+        except BaseException:
+            # on_switch_ready 失败也要 fail-close 清掉已重建 worker。清理与失败
+            # observer 都是 best-effort，绝不能替换原异常或 CancelledError。
+            try:
+                await self.shutdown(force=True)
+            except BaseException as cleanup_exc:
+                self._log_restart_lifecycle_failure(
+                    "OCR_WORKER_RESTART_CLEANUP_FAILED",
+                    cleanup_exc,
+                )
+            if observer is not None:
+                try:
+                    observer.on_switch_failed()
+                except BaseException as observer_exc:
+                    self._log_restart_lifecycle_failure(
+                        "OCR_WORKER_RESTART_NOTIFICATION_FAILED",
+                        observer_exc,
+                    )
+            raise
         logger.info("%s worker 重启完成", self.engine_name)
+
+    def _log_restart_lifecycle_failure(
+        self,
+        code: str,
+        exc: BaseException,
+    ) -> None:
+        """记录重启收口异常；production 只写稳定码且不附 traceback。"""
+        if self._production_runtime:
+            logger.error("production OCR worker lifecycle 异常: code=%s", code)
+            return
+        logger.warning("OCR worker lifecycle 异常: %s", code, exc_info=exc)
 
     async def _resync_if_needed(self) -> None:
         """若上次命令被 cancel 导致响应残留，drain 残留直到 seq 对齐。

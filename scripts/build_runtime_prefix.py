@@ -18,14 +18,36 @@ BACKEND_ROOT = PROJECT_ROOT / "backend"
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
+from docrestore.runtime.dependencies import (  # noqa: E402
+    GUEST_PYTHON_EXECUTABLE,
+)
+from docrestore.runtime.paddle_profile import (  # noqa: E402
+    PADDLE_PROFILE_ID,
+    PADDLE_PROFILE_REVISION,
+    PADDLE_VL_PIPELINE_VERSION,
+)
 from docrestore.runtime.staging import (  # noqa: E402
+    PaddleModelSource,
     StagingError,
     StagingSpec,
     build_runtime_prefix,
 )
-from docrestore.runtime.dependencies import (  # noqa: E402
-    GUEST_PYTHON_EXECUTABLE,
-)
+
+
+def _paddle_model(value: str) -> PaddleModelSource:
+    """解析 ``KEY=ID=REVISION=PATH`` 的单个显式模型输入。"""
+    parts = value.split("=", 3)
+    if len(parts) != 4 or any(not part for part in parts):
+        raise argparse.ArgumentTypeError(
+            "Paddle 模型必须使用 KEY=ID=REVISION=PATH",
+        )
+    key, model_id, revision, path = parts
+    return PaddleModelSource(
+        key=key,
+        id=model_id,
+        revision=revision,
+        path=Path(path),
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -50,10 +72,54 @@ def _parser() -> argparse.ArgumentParser:
         dest="wheels",
         help="来源根内的离线 wheel；可重复，必须包含 docrestore wheel",
     )
+    parser.add_argument(
+        "--paddle-client-wheel",
+        type=Path,
+        action="append",
+        required=True,
+        dest="paddle_client_wheels",
+        help="来源根内 Paddle client 的完整离线 wheel；可重复",
+    )
+    parser.add_argument(
+        "--paddle-server-wheel",
+        type=Path,
+        action="append",
+        required=True,
+        dest="paddle_server_wheels",
+        help=(
+            "来源根内 Paddle server 的完整离线 wheel；可重复，"
+            "必须显式包含 xformers 和 flash-attn"
+        ),
+    )
+    parser.add_argument(
+        "--paddle-model",
+        type=_paddle_model,
+        action="append",
+        required=True,
+        dest="paddle_models",
+        metavar="KEY=ID=REVISION=PATH",
+        help="来源根内固定 Paddle 模型目录；必须完整声明六个固定 key",
+    )
+    parser.add_argument(
+        "--paddle-profile-id",
+        choices=(PADDLE_PROFILE_ID,),
+        required=True,
+    )
+    parser.add_argument(
+        "--paddle-profile-revision",
+        choices=(PADDLE_PROFILE_REVISION,),
+        required=True,
+    )
+    parser.add_argument("--paddle-server-model-name", required=True)
+    parser.add_argument(
+        "--paddle-server-pipeline-version",
+        choices=(PADDLE_VL_PIPELINE_VERSION,),
+        required=True,
+    )
+    parser.add_argument("--paddle-server-backend-config-name", required=True)
     parser.add_argument("--frontend-dist", type=Path, required=True)
     parser.add_argument("--frontend-lock", type=Path, required=True)
     parser.add_argument("--paddle-worker", type=Path, required=True)
-    parser.add_argument("--deepseek-worker", type=Path)
     parser.add_argument(
         "--config",
         type=Path,
@@ -89,10 +155,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 source_root=args.source_root,
                 target=args.target,
                 wheels=tuple(args.wheels),
+                paddle_client_wheels=tuple(args.paddle_client_wheels),
+                paddle_server_wheels=tuple(args.paddle_server_wheels),
+                paddle_models=tuple(args.paddle_models),
+                paddle_profile_id=args.paddle_profile_id,
+                paddle_profile_revision=args.paddle_profile_revision,
+                paddle_server_model_name=args.paddle_server_model_name,
+                paddle_server_pipeline_version=(
+                    args.paddle_server_pipeline_version
+                ),
+                paddle_server_backend_config_name=(
+                    args.paddle_server_backend_config_name
+                ),
                 frontend_dist=args.frontend_dist,
                 frontend_lock=args.frontend_lock,
                 paddle_worker=args.paddle_worker,
-                deepseek_worker=args.deepseek_worker,
                 configs=tuple(args.configs),
                 runtime_version=args.runtime_version,
                 core_version=args.core_version,

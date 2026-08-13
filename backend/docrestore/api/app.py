@@ -91,6 +91,8 @@ _CONDA_DETECT_TIMEOUT_SECONDS = 10
 PRODUCTION_SHUTDOWN_STEP_TIMEOUT_SECONDS = 15.0
 _RUNTIME_START_FAILED = "RUNTIME_START_FAILED"
 _RUNTIME_SHUTDOWN_FAILED = "RUNTIME_SHUTDOWN_FAILED"
+_OCR_RUNTIME_UNAVAILABLE = "OCR_RUNTIME_UNAVAILABLE"
+_OCR_RUNTIME_HEALTH_POLL_SECONDS = 1.0
 
 
 def _runtime_method(
@@ -122,6 +124,76 @@ def _runtime_component_name(model: str) -> str:
     """把 Pipeline model provider 映射到 manifest 的稳定组件名。"""
     provider = model.split("/", 1)[0]
     return "paddle" if provider == "paddle-ocr" else provider
+
+
+class _ProductionOCRSwitchObserver:
+    """把 EngineManager 的同步切换边界映射到 production readiness。"""
+
+    def __init__(
+        self,
+        runtime_context: object,
+        runtime_provider: RuntimeSnapshotProvider,
+        component_name: str,
+    ) -> None:
+        self._runtime_context = runtime_context
+        self._runtime_provider = runtime_provider
+        self._component_name = component_name
+
+    def _status(self) -> object:
+        return snapshot_mapping(self._runtime_provider).get("status")
+
+    def on_switch_starting(self) -> None:
+        """旧 worker 拆除前同步撤销 readiness。"""
+        status = self._status()
+        if status == "ready":
+            _runtime_method(self._runtime_context, "mark_starting")(
+                self._component_name,
+            )
+            return
+        if status in {"starting", "failed", "stopping"}:
+            return
+        raise RuntimeError("runtime readiness 状态无效")
+
+    def on_switch_ready(self, runtime_versions: Mapping[str, str]) -> None:
+        """新 worker 完成握手后同步恢复 readiness。"""
+        _runtime_method(self._runtime_context, "mark_ready")(
+            self._component_name,
+            runtime_versions,
+        )
+
+    def on_switch_failed(self) -> None:
+        """切换失败时同步公开稳定 unavailable；不覆盖既有终态。"""
+        if self._status() in {"failed", "stopping"}:
+            return
+        _runtime_method(self._runtime_context, "mark_failed")(
+            _OCR_RUNTIME_UNAVAILABLE,
+        )
+
+
+async def _monitor_production_ocr_runtime(
+    engine_manager: EngineManager,
+    runtime_context: object,
+) -> None:
+    """只兜底捕获正常切换之外的受管 OCR 进程死亡。"""
+    while True:
+        await asyncio.sleep(_OCR_RUNTIME_HEALTH_POLL_SECONDS)
+        if engine_manager.is_switching:
+            continue
+        if engine_manager.is_ready:
+            continue
+        provider = snapshot_provider(runtime_context)
+        if snapshot_mapping(provider).get("status") not in {
+            "failed",
+            "stopping",
+        }:
+            _runtime_method(runtime_context, "mark_failed")(
+                _OCR_RUNTIME_UNAVAILABLE,
+            )
+        logger.error(
+            "production OCR runtime 已不可用: "
+            "code=OCR_RUNTIME_UNAVAILABLE",
+        )
+        return
 
 
 def _detect_conda_python(env_name: str) -> str:
@@ -386,7 +458,12 @@ def create_app(  # noqa: C901
     runtime_provider: RuntimeSnapshotProvider | None = None
     if runtime_context is not None:
         runtime_provider = snapshot_provider(runtime_context)
-        for method_name in ("mark_ready", "mark_failed", "mark_stopping"):
+        for method_name in (
+            "mark_ready",
+            "mark_starting",
+            "mark_failed",
+            "mark_stopping",
+        ):
             _runtime_method(runtime_context, method_name)
 
     spa_app = ProductionSPA(frontend_dir) if frontend_dir is not None else None
@@ -447,7 +524,21 @@ def create_app(  # noqa: C901
         if engine is not None:
             pipeline.set_ocr_engine(engine)
         else:
-            engine_manager = EngineManager(config.ocr, scheduler.gpu_lock)
+            switch_observer = (
+                _ProductionOCRSwitchObserver(
+                    runtime_context,
+                    runtime_provider,
+                    _runtime_component_name(config.ocr.model),
+                )
+                if runtime_context is not None
+                and runtime_provider is not None
+                else None
+            )
+            engine_manager = EngineManager(
+                config.ocr,
+                scheduler.gpu_lock,
+                switch_observer=switch_observer,
+            )
             pipeline.set_engine_manager(engine_manager)
 
         try:
@@ -532,6 +623,11 @@ def create_app(  # noqa: C901
                             )
                             return
                     logger.info("默认 OCR 引擎预热完成")
+                    if runtime_context is not None:
+                        await _monitor_production_ocr_runtime(
+                            engine_manager,
+                            runtime_context,
+                        )
 
                 warmup_task = asyncio.create_task(_warmup_default_engine())
 

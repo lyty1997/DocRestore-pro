@@ -1820,6 +1820,13 @@ verification、dirty snapshot 必须来自 HEAD、固定临时名 symlink、三�
   AccessFormatter 五元组和 DefaultFormatter 彩色模板的安全结构。明确的客户文件名参数传 `PathLike`，
   不能靠有限扩展名列表猜测代码文件名。Uvicorn shutdown 失败可能只落在 `shutdown_failed` 或
   `error_occurred` 而正常返回；host 强制 `lifespan=on` 并检查两者，以 `RUNTIME_SHUTDOWN_FAILED` 非零退出。
+- host lease 诊断 JSON 与原子 ownership registry 不能组成跨文件原子事务；若恢复还交叉依赖诊断内容，
+  host 在 registry 提交后、诊断覆盖前被 SIGKILL 会令后续启动永久拒绝。恢复现只以 registry 为真相源，
+  lease inode 负责 `flock` 与 device/inode 绑定，JSON 仅诊断；同 release scope 的 build id 漂移允许回收。
+  atexit、SIGHUP、正常 TERM→KILL 与启动恢复也不能向裸 PGID 发信号：每次 TERM/KILL 前都重新要求至少
+  一个保存的 `pid + starttime + pgid + sid + uid` 精确命中，避免两阶段间 PGID 复用误杀。
+  新组必须先原子提交 registry 再发布 atexit/SIGHUP 内存项；后者失败也保留登记。同步恢复 KILL 后有界
+  确认，未确认则拒绝新 host，避免写入与发布窗口留下无归属孙进程。
 
 这些回归只闭合 Linux 构建/日志/生命周期的工程边界，不改变下节登记的模型、外部 OCR runtime、真实
 GPU/Office、Windows 实机与 C0 阻塞状态。

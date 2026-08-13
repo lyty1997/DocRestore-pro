@@ -36,6 +36,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from pydantic import ValidationError
 
 from docrestore.api.errors import (
     APIErrorCode,
@@ -43,6 +44,7 @@ from docrestore.api.errors import (
     api_business_error_handler,
 )
 from docrestore.api.routes import router, set_task_manager
+from docrestore.api.schemas import OCRConfigRequest, OCRWarmupRequest
 from docrestore.api.upload import UploadRuntime
 from docrestore.ocr.gpu_detect import GPUInfo
 from docrestore.pipeline.config import OCRConfig, PipelineConfig
@@ -52,6 +54,35 @@ from docrestore.pipeline.task_manager import TaskManager
 from ..support.ocr_engine import FixtureOCREngine
 
 API_PREFIX = "/api/v1"
+
+
+@pytest.mark.parametrize(
+    "gpu_id",
+    [
+        "00",
+        "01",
+        "-1",
+        "1,2",
+        " 1",
+        "1 ",
+        "GPU-abc",
+        "0\nforged=ready",
+        "1000",
+    ],
+)
+def test_gpu_id_rejects_noncanonical_or_injectable_values(gpu_id: str) -> None:
+    """API 与持久化配置共用同一规范物理索引边界。"""
+    for model in (OCRConfigRequest, OCRWarmupRequest, OCRConfig):
+        with pytest.raises(ValidationError):
+            model(gpu_id=gpu_id)
+
+
+@pytest.mark.parametrize("gpu_id", [None, "0", "1", "42", "999"])
+def test_gpu_id_accepts_canonical_physical_index(gpu_id: str | None) -> None:
+    """None 保留自动探测；显式值只允许单个规范十进制索引。"""
+    assert OCRConfigRequest(gpu_id=gpu_id).gpu_id == gpu_id
+    assert OCRWarmupRequest(gpu_id=gpu_id).gpu_id == gpu_id
+    assert OCRConfig(gpu_id=gpu_id).gpu_id == gpu_id
 
 
 def _make_engine_manager_mock(
@@ -93,15 +124,15 @@ async def _make_app(
     engine_manager: MagicMock | None,
     *,
     allowed_providers: tuple[str, ...] | None = None,
+    default_ocr: OCRConfig | None = None,
 ) -> tuple[FastAPI, Pipeline]:
     """构造仅挂载 OCR/Task 路由的最小 FastAPI 应用。
 
     与 conftest.api_client 不同：这里允许选择性挂载 engine_manager，
     以便测试 500 兜底路径。
     """
-    config = PipelineConfig(
-        ocr=OCRConfig(allowed_providers=allowed_providers),
-    )
+    ocr = default_ocr or OCRConfig(allowed_providers=allowed_providers)
+    config = PipelineConfig(ocr=ocr)
     pipeline = Pipeline(config)
     pipeline.set_ocr_engine(FixtureOCREngine())
     await pipeline.initialize()
@@ -117,6 +148,7 @@ async def _make_app(
     app.include_router(router, prefix=API_PREFIX)
     app.state.upload_runtime = UploadRuntime(manager.storage)
     if engine_manager is not None:
+        engine_manager.default_config = ocr
         app.state.engine_manager = engine_manager
     return app, pipeline
 
@@ -184,6 +216,8 @@ class TestOcrStatus:
         assert resp.status_code == 200
         body: dict[str, Any] = resp.json()
         assert body["current_model"] == "deepseek-ocr-2"
+        assert body["default_model"] == "paddle-ocr/ppocr-v4"
+        assert body["available_providers"] == ["paddle-ocr", "deepseek"]
         assert body["current_gpu"] == "0"
         assert body["current_gpu_name"] == "NVIDIA GeForce RTX 4070 SUPER"
         assert body["is_ready"] is False
@@ -217,6 +251,34 @@ class TestOcrStatus:
 
         assert resp.status_code == 200
         assert resp.json()["degraded_reason"] == "vl_no_server_python"
+
+    @pytest.mark.asyncio
+    async def test_exposes_production_canonical_capabilities(self) -> None:
+        """production 能力恒取默认配置，不受当前历史引擎影响。"""
+        production_ocr = OCRConfig(
+            model="paddle-ocr/docrestore-paddle-suite",
+            paddle_profile_id="docrestore-paddle-suite",
+            allowed_providers=("paddle-ocr",),
+            production_runtime=True,
+        )
+        em = _make_engine_manager_mock(model="paddle-ocr/ppocr-v4")
+        app, pipeline = await _make_app(em, default_ocr=production_ocr)
+        transport = ASGITransport(app=app)
+        try:
+            async with AsyncClient(
+                transport=transport,
+                base_url="http://test",
+            ) as client:
+                response = await client.get(f"{API_PREFIX}/ocr/status")
+        finally:
+            await pipeline.shutdown()
+            set_task_manager(None)
+
+        assert response.status_code == 200
+        assert response.json()["default_model"] == (
+            "paddle-ocr/docrestore-paddle-suite"
+        )
+        assert response.json()["available_providers"] == ["paddle-ocr"]
 
     @pytest.mark.asyncio
     async def test_returns_500_when_engine_manager_missing(
@@ -282,6 +344,77 @@ class TestOcrWarmup:
             "option": "model",
             "context": "runtime_provider",
         }
+        em.ensure.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_production_rejects_explicit_noncanonical_paddle_model(
+        self,
+    ) -> None:
+        """显式历史 Paddle model 必须 400，不得静默改写为 profile。"""
+        production_ocr = OCRConfig(
+            model="paddle-ocr/docrestore-paddle-suite",
+            paddle_profile_id="docrestore-paddle-suite",
+            allowed_providers=("paddle-ocr",),
+            production_runtime=True,
+        )
+        em = _make_engine_manager_mock(
+            model=production_ocr.model,
+            ocr_config=production_ocr,
+        )
+        app, pipeline = await _make_app(em, default_ocr=production_ocr)
+        transport = ASGITransport(app=app)
+        try:
+            async with AsyncClient(
+                transport=transport,
+                base_url="http://test",
+            ) as client:
+                response = await client.post(
+                    f"{API_PREFIX}/ocr/warmup",
+                    json={"model": "paddle-ocr/ppocr-v4", "gpu_id": "0"},
+                )
+        finally:
+            await pipeline.shutdown()
+            set_task_manager(None)
+
+        assert response.status_code == 400
+        assert response.json()["params"] == {
+            "option": "model",
+            "context": "runtime_model",
+        }
+        em.ensure.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_omitted_model_uses_production_canonical_default(self) -> None:
+        """warmup 省略 model 时由服务端落地 canonical 默认。"""
+        production_ocr = OCRConfig(
+            model="paddle-ocr/docrestore-paddle-suite",
+            paddle_profile_id="docrestore-paddle-suite",
+            allowed_providers=("paddle-ocr",),
+            production_runtime=True,
+            gpu_id="0",
+        )
+        em = _make_engine_manager_mock(
+            model=production_ocr.model,
+            gpu="0",
+            ocr_config=production_ocr,
+        )
+        app, pipeline = await _make_app(em, default_ocr=production_ocr)
+        transport = ASGITransport(app=app)
+        try:
+            async with AsyncClient(
+                transport=transport,
+                base_url="http://test",
+            ) as client:
+                response = await client.post(
+                    f"{API_PREFIX}/ocr/warmup",
+                    json={"gpu_id": "0"},
+                )
+        finally:
+            await pipeline.shutdown()
+            set_task_manager(None)
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "ready"
         em.ensure.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -475,6 +608,50 @@ class TestOcrWarmup:
         em.ensure.assert_awaited_once()
         called_config = em.ensure.await_args.args[0]
         assert called_config.gpu_id == "3"
+
+
+class TestCreateTaskProductionModel:
+    """POST /tasks 的 production canonical model 边界。"""
+
+    @pytest.mark.asyncio
+    async def test_explicit_noncanonical_paddle_model_returns_400(
+        self,
+        inline_asyncio_to_thread: None,
+    ) -> None:
+        """任务请求显式传历史 Paddle alias 时拒绝，不静默改写。"""
+        production_ocr = OCRConfig(
+            model="paddle-ocr/docrestore-paddle-suite",
+            paddle_profile_id="docrestore-paddle-suite",
+            allowed_providers=("paddle-ocr",),
+            production_runtime=True,
+        )
+        em = _make_engine_manager_mock(
+            model=production_ocr.model,
+            ocr_config=production_ocr,
+        )
+        app, pipeline = await _make_app(em, default_ocr=production_ocr)
+        transport = ASGITransport(app=app)
+        try:
+            async with AsyncClient(
+                transport=transport,
+                base_url="http://test",
+            ) as client:
+                response = await client.post(
+                    f"{API_PREFIX}/tasks",
+                    json={
+                        "image_dir": "missing-input",
+                        "ocr": {"model": "paddle-ocr/ppocr-v4"},
+                    },
+                )
+        finally:
+            await pipeline.shutdown()
+            set_task_manager(None)
+
+        assert response.status_code == 400
+        assert response.json()["params"] == {
+            "option": "model",
+            "context": "runtime_model",
+        }
 
 
 class TestCreateTaskDocUnwarping:

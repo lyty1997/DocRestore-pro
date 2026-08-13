@@ -1160,14 +1160,34 @@ def _guard_ocr_provider_available(ocr: OCRConfig) -> None:
     if allowed_providers is None:
         return
     provider, _ = _parse_model(ocr.model)
-    if provider in allowed_providers:
-        return
-    raise ApiBusinessError(
-        APIErrorCode.OCR_OPTION_UNSUPPORTED,
-        400,
-        f"OCR provider {provider} 未包含在当前 runtime 制品中",
-        params={"option": "model", "context": "runtime_provider"},
-    )
+    if provider not in allowed_providers:
+        raise ApiBusinessError(
+            APIErrorCode.OCR_OPTION_UNSUPPORTED,
+            400,
+            f"OCR provider {provider} 未包含在当前 runtime 制品中",
+            params={"option": "model", "context": "runtime_provider"},
+        )
+    if (
+        ocr.production_runtime
+        and provider == "paddle-ocr"
+        and ocr.model != f"paddle-ocr/{ocr.paddle_profile_id}"
+    ):
+        raise ApiBusinessError(
+            APIErrorCode.OCR_OPTION_UNSUPPORTED,
+            400,
+            "OCR 模型未绑定当前 runtime Paddle profile",
+            params={"option": "model", "context": "runtime_model"},
+        )
+
+
+_DEVELOPMENT_OCR_PROVIDERS = ("paddle-ocr", "deepseek")
+
+
+def _available_ocr_providers(ocr: OCRConfig) -> list[str]:
+    """返回当前制品可用的 canonical provider，作为 UI 能力事实源。"""
+    if ocr.allowed_providers is None:
+        return list(_DEVELOPMENT_OCR_PROVIDERS)
+    return list(ocr.allowed_providers)
 
 
 def _resolve_output_dir(
@@ -3399,8 +3419,11 @@ async def get_ocr_status(request: Request) -> OCRStatusResponse:
     """查询当前 OCR 引擎状态。"""
     em = _get_engine_manager(request)
     ocr_config = em.current_config
+    default_ocr = em.default_config
     return OCRStatusResponse(
         current_model=em.current_model,
+        default_model=default_ocr.model,
+        available_providers=_available_ocr_providers(default_ocr),
         current_gpu=em.current_gpu,
         current_gpu_name=em.current_gpu_name,
         is_ready=em.is_ready,
@@ -3412,7 +3435,7 @@ async def get_ocr_status(request: Request) -> OCRStatusResponse:
         ),
         ocr_acceleration_reason=ocr_config.ocr_acceleration_reason,
         paddle_pipeline=ocr_config.paddle_pipeline,
-        default_paddle_pipeline=em.default_config.paddle_pipeline,
+        default_paddle_pipeline=default_ocr.paddle_pipeline,
         paddle_use_doc_unwarping=ocr_config.paddle_use_doc_unwarping,
         ocr_batch_size=ocr_config.ocr_batch_size,
         ocr_cpu_threads=ocr_config.ocr_cpu_threads,
@@ -3524,15 +3547,17 @@ async def warmup_ocr_engine(
 ) -> dict[str, str]:
     """预加载指定 OCR 引擎（后台异步，立即返回）。"""
     em = _get_engine_manager(request)
+    manager = _get_manager()
 
     # gpu_id=None 先落地成推荐值，便于 is_ready 匹配和日志可读
     target_gpu = req.gpu_id or pick_best_gpu() or "0"
 
     # 用服务端默认值补齐未传字段，再校验最终生效配置。无效组合必须在
     # ready/switching 快速返回前 fail-fast，不能因当前状态掩盖错误请求。
-    manager = _get_manager()
+    default_ocr = em.default_config
+    effective_model = default_ocr.model if req.model is None else req.model
     update: dict[str, object] = {
-        "model": req.model,
+        "model": effective_model,
         "gpu_id": target_gpu,
     }
     if req.paddle_pipeline is not None:
@@ -3541,14 +3566,14 @@ async def warmup_ocr_engine(
         update["paddle_use_doc_unwarping"] = (
             req.paddle_use_doc_unwarping
         )
-    warmup_config = manager.pipeline.config.ocr.model_copy(update=update)
+    warmup_config = default_ocr.model_copy(update=update)
     _guard_paddle_doc_unwarping(warmup_config)
     _guard_ocr_provider_available(warmup_config)
 
     # 已匹配且就绪 → 直接返回
     if (
         em.is_ready
-        and em.current_model == req.model
+        and em.current_model == effective_model
         and em.current_gpu == target_gpu
         and em.current_config.paddle_pipeline
         == warmup_config.paddle_pipeline
@@ -3567,7 +3592,7 @@ async def warmup_ocr_engine(
             await em.ensure(warmup_config)
             logger.info(
                 "OCR 引擎预热完成: %s (GPU %s, pipeline=%s, UVDoc=%s)",
-                req.model, target_gpu, warmup_config.paddle_pipeline,
+                effective_model, target_gpu, warmup_config.paddle_pipeline,
                 warmup_config.paddle_use_doc_unwarping,
             )
         except asyncio.CancelledError:
@@ -3584,5 +3609,5 @@ async def warmup_ocr_engine(
                 logger.warning("OCR 引擎预热失败", exc_info=True)
 
     # 通过 TaskManager 统一追踪，shutdown 时 cancel + gather
-    manager.spawn_background(_do_warmup(), name=f"ocr-warmup-{req.model}")
+    manager.spawn_background(_do_warmup(), name=f"ocr-warmup-{effective_model}")
     return {"status": "accepted", "message": "引擎预热已开始"}

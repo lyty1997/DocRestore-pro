@@ -29,9 +29,20 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+_GPU_DEVICE_INDEX_PATTERN = re.compile(r"^(?:0|[1-9][0-9]{0,2})$")
+
+
+def validate_gpu_device_index(value: str | None) -> str | None:
+    """只接受规范、单值的 CUDA 物理设备十进制索引。"""
+    if value is not None and _GPU_DEVICE_INDEX_PATTERN.fullmatch(value) is None:
+        raise ValueError("gpu_id 必须是规范的非负十进制物理索引")
+    return value
 
 # PaddleOCR-VL genai_server 默认 backend_config（含 enforce_eager）。12G 显存卡
 # 启动 VL-1.6 若不关 CUDA graph，vLLM 会报 "No available memory for the cache
@@ -144,6 +155,11 @@ class OCRConfig(BaseModel):
     # 显式传入如 "0"/"1" 时以配置为准。
     gpu_id: str | None = None
 
+    @field_validator("gpu_id")
+    @classmethod
+    def _validate_gpu_id(cls, value: str | None) -> str | None:
+        return validate_gpu_device_index(value)
+
     # === 硬件感知 OCR 加速 profile ===
     # auto: 启动时按 GPU/CPU 能力自动调参；manual: 完全保留显式配置。
     # gpu_server/gpu_balanced/gpu_low/cpu/cpu_structure 可由服务端环境变量强制指定。
@@ -199,6 +215,25 @@ class OCRConfig(BaseModel):
     paddle_structure_layout_model: str = "PP-DocLayout_plus-L"
     paddle_structure_text_det_model: str = "PP-OCRv6_medium_det"
     paddle_structure_text_rec_model: str = "PP-OCRv6_medium_rec"
+    # production Paddle profile 绑定的模型目录。开发入口可留空并沿用
+    # PaddleOCR 默认下载行为；production_runtime=True 时必须全部显式提供。
+    paddle_basic_text_det_model: str = "PP-OCRv6_medium_det"
+    paddle_basic_text_det_model_dir: str = ""
+    paddle_basic_text_rec_model: str = "PP-OCRv6_medium_rec"
+    paddle_basic_text_rec_model_dir: str = ""
+    paddle_structure_layout_model_dir: str = ""
+    paddle_structure_text_det_model_dir: str = ""
+    paddle_structure_text_rec_model_dir: str = ""
+    paddle_vl_layout_model: str = "PP-DocLayoutV3"
+    paddle_vl_layout_model_dir: str = ""
+    paddle_doc_unwarping_model: str = "UVDoc"
+    paddle_doc_unwarping_model_dir: str = ""
+    # 聚合 profile 由 production prefix 生成并经 worker 独立复核；三元组
+    # 必须与 runtime-manifest.models 中唯一 required Paddle 项完全一致。
+    paddle_profile_path: str = ""
+    paddle_profile_id: str = ""
+    paddle_profile_revision: str = ""
+    paddle_profile_manifest_digest: str = ""
     paddle_python: str = ""  # PaddleOCR conda 环境的 python 路径
     paddle_ocr_timeout: int = 300  # 单张 OCR 超时（秒）
     paddle_restart_interval: int = 20  # 每 N 张图片重启 worker（0 禁用）
@@ -211,6 +246,7 @@ class OCRConfig(BaseModel):
     # PaddleOCR server 模式（paddle_server_url 非空时启用）
     paddle_server_url: str = ""  # 如 "http://localhost:8119/v1"
     paddle_server_model_name: str = "PaddleOCR-VL-1.6-0.9B"
+    paddle_server_model_dir: str = ""
     #: PaddleOCR-VL 管线版本（``v1`` / ``v1.5`` / ``v1.6``）。决定版面模型
     #: （PP-DocLayout）与 VL prompt 版本，需与 ``paddle_server_model_name`` 的
     #: 模型版本匹配（如 1.6 模型 + ``v1.6``）。VL-1.5 已废弃，默认 ``v1.6``。
@@ -219,6 +255,8 @@ class OCRConfig(BaseModel):
 
     # ppocr-server 自动管理（EngineManager 控制）
     paddle_server_python: str = ""  # ppocr_vlm conda 环境的 python（启动 server 用）
+    # production 只允许 prefix manifest 绑定的独立 bootstrap；开发入口为空。
+    paddle_server_bootstrap_script: str = ""
     paddle_server_host: str = "localhost"  # 自动构造 URL 时使用的主机
     paddle_server_port: int = 8119  # ppocr-server 端口
     paddle_server_api_version: str = "v1"  # server 兼容的 OpenAI API 版本段
@@ -256,7 +294,6 @@ class OCRConfig(BaseModel):
 #: 从当前 runtime 默认值重绑，禁止旧 DB 快照跨制品恢复可执行路径。
 OCR_REUSABLE_TASK_FIELDS = frozenset(
     {
-        "model",
         "gpu_id",
         "exclude_images",
         "crop_boxes",

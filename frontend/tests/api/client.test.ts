@@ -290,7 +290,7 @@ describe("getAuthInfo", () => {
 });
 
 describe("OCR engine APIs", () => {
-  it("旧版 status 缺曲面矫正字段时按关闭且未知 pipeline 解析", async () => {
+  it("status 缺稳定 OCR 能力字段时拒绝解析", async () => {
     const payload = {
       current_model: "paddle-ocr/ppocr-v4",
       current_gpu: "0",
@@ -300,10 +300,26 @@ describe("OCR engine APIs", () => {
     const fetchMock = vi.fn(() => Response.json(payload, { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
 
+    await expect(getOcrStatus()).rejects.toThrow();
+  });
+
+  it("解析 production canonical 默认模型与 provider 能力", async () => {
+    const payload = {
+      current_model: "paddle-ocr/docrestore-paddle-suite",
+      default_model: "paddle-ocr/docrestore-paddle-suite",
+      available_providers: ["paddle-ocr"],
+      current_gpu: "0",
+      is_ready: true,
+      is_switching: false,
+    };
+    const fetchMock = vi.fn(() => Response.json(payload, { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
     const result = await getOcrStatus();
-    expect(result.paddle_pipeline).toBe("");
-    expect(result.default_paddle_pipeline).toBe("");
-    expect(result.paddle_use_doc_unwarping).toBe(false);
+    expect(result.default_model).toBe(
+      "paddle-ocr/docrestore-paddle-suite",
+    );
+    expect(result.available_providers).toEqual(["paddle-ocr"]);
   });
 
   it("预热请求显式携带曲面矫正开关", async () => {

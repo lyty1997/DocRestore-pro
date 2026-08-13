@@ -8,13 +8,18 @@ from __future__ import annotations
 from collections.abc import Mapping
 import os
 from pathlib import Path
-import re
 import secrets
 import stat
 import tempfile
 from typing import ClassVar, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from docrestore.runtime.paddle_profile import (
+    PADDLE_CLIENT_INTERPRETER,
+    PADDLE_PROFILE_RELATIVE_PATH,
+    PADDLE_SERVER_INTERPRETER,
+)
 
 
 class RuntimeConfigError(RuntimeError):
@@ -226,13 +231,7 @@ class RuntimeSettings(BaseModel):
     cache_root: Path
     logs_root: Path
     config_root: Path
-    paddle_python: Path
-    paddle_server_python: Path
-    paddle_server_backend_config_name: str
     paddle_server_port: int = Field(default=8119, ge=1, le=65535)
-    deepseek_python: Path | None = None
-    deepseek_vendor_path: Path | None = None
-    deepseek_control_package_path: Path | None = None
     manifest_path: Path | None = None
     bind_host: str = "127.0.0.1"
     port: int = Field(default=8000, ge=0, le=65535)
@@ -248,11 +247,6 @@ class RuntimeSettings(BaseModel):
         "cache_root",
         "logs_root",
         "config_root",
-        "paddle_python",
-        "paddle_server_python",
-        "deepseek_python",
-        "deepseek_vendor_path",
-        "deepseek_control_package_path",
         "manifest_path",
     )
     _ROOT_FIELDS: ClassVar[tuple[str, ...]] = (
@@ -287,20 +281,6 @@ class RuntimeSettings(BaseModel):
             raise ValueError("production runtime 只允许绑定 loopback")
         return normalized
 
-    @field_validator("paddle_server_backend_config_name")
-    @classmethod
-    def _validate_backend_config_name(cls, value: str) -> str:
-        """backend config 只能按 manifest 内的安全 basename 选择。"""
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value):
-            raise ValueError("Paddle backend config name 格式无效")
-        if Path(value).name != value or Path(value).suffix.lower() not in {
-            ".json",
-            ".yaml",
-            ".yml",
-        }:
-            raise ValueError("Paddle backend config name 必须是 JSON/YAML basename")
-        return value
-
     @model_validator(mode="after")
     def _validate_boundaries(self) -> Self:
         """验证 prefix、manifest 与八个可写根的互斥关系。"""
@@ -325,41 +305,16 @@ class RuntimeSettings(BaseModel):
         return self
 
     def _validate_runtime_resources(self, roots: Mapping[str, Path]) -> None:
-        """校验显式 OCR interpreter/vendor，禁止退回 PATH/Conda/源码搜索。"""
+        """校验 prefix 内固定 OCR interpreter，禁止退回宿主环境。"""
         for label, executable in (
             ("paddle_python", self.paddle_python),
             ("paddle_server_python", self.paddle_server_python),
-            ("deepseek_python", self.deepseek_python),
         ):
-            if executable is None:
-                continue
             _require_executable(
                 executable,
                 label=label,
                 writable_roots=roots,
             )
-
-        deepseek_values = (
-            self.deepseek_python,
-            self.deepseek_vendor_path,
-            self.deepseek_control_package_path,
-        )
-        if any(value is not None for value in deepseek_values) and not all(
-            value is not None for value in deepseek_values
-        ):
-            raise ValueError("DeepSeek production 路径必须全部声明或全部省略")
-        for label, directory in (
-            ("deepseek_vendor_path", self.deepseek_vendor_path),
-            (
-                "deepseek_control_package_path",
-                self.deepseek_control_package_path,
-            ),
-        ):
-            if directory is None:
-                continue
-            _require_directory(directory, label=label)
-            if any(_paths_overlap(directory, root) for root in roots.values()):
-                raise ValueError(f"{label} 不得与可写 root 重叠")
 
     @property
     def root_mapping(self) -> dict[str, Path]:
@@ -380,6 +335,21 @@ class RuntimeSettings(BaseModel):
     def temp_root(self) -> Path:
         """Python/第三方临时文件的固定根。"""
         return self.cache_root / "tmp"
+
+    @property
+    def paddle_python(self) -> Path:
+        """Paddle client 的唯一 production interpreter。"""
+        return self.prefix / PADDLE_CLIENT_INTERPRETER.as_posix()
+
+    @property
+    def paddle_server_python(self) -> Path:
+        """Paddle VL server 的唯一 production interpreter。"""
+        return self.prefix / PADDLE_SERVER_INTERPRETER.as_posix()
+
+    @property
+    def paddle_profile_path(self) -> Path:
+        """Paddle 聚合 profile 的唯一 release 路径。"""
+        return self.prefix / PADDLE_PROFILE_RELATIVE_PATH.as_posix()
 
     def prepare_directories(self) -> None:
         """创建根、验证实体互斥与持久化能力，再创建 cache 子目录。"""
@@ -508,6 +478,11 @@ class RuntimeSettings(BaseModel):
             "PADDLE_PDX_CACHE_HOME": str(self.cache_root / "paddlex"),
             "VLLM_CACHE_ROOT": str(self.cache_root / "vllm"),
             "VLLM_CONFIG_ROOT": str(self.config_root / "vllm"),
+            "VLLM_NO_USAGE_STATS": "1",
+            "VLLM_DO_NOT_TRACK": "1",
+            "DO_NOT_TRACK": "1",
+            "HF_HUB_DISABLE_TELEMETRY": "1",
+            "LITELLM_LOCAL_MODEL_COST_MAP": "True",
             "TRITON_CACHE_DIR": str(self.cache_root / "triton"),
             "CUDA_CACHE_PATH": str(self.cache_root / "cuda"),
             "MPLCONFIGDIR": str(self.cache_root / "matplotlib"),

@@ -16,11 +16,14 @@ from docrestore.runtime.config import RuntimeConfigError, RuntimeSettings
 
 
 def _settings(prefix: Path, roots_parent: Path, **updates: object) -> RuntimeSettings:
-    runtime_tools = roots_parent.parent / "runtime-tools"
-    paddle_python = runtime_tools / "paddle-client-python"
-    paddle_server_python = runtime_tools / "paddle-server-python"
-    runtime_tools.mkdir(parents=True, exist_ok=True)
-    for executable in (paddle_python, paddle_server_python):
+    interpreters = (
+        prefix / "runtime/paddle-client/bin/python",
+        prefix / "runtime/paddle-server/bin/python",
+    )
+    for executable in interpreters:
+        if executable.exists():
+            continue
+        executable.parent.mkdir(parents=True, exist_ok=True)
         executable.write_text("#!/bin/sh\n", encoding="utf-8")
         executable.chmod(0o755)
     values: dict[str, object] = {
@@ -33,9 +36,6 @@ def _settings(prefix: Path, roots_parent: Path, **updates: object) -> RuntimeSet
         "cache_root": roots_parent / "cache",
         "logs_root": roots_parent / "logs",
         "config_root": roots_parent / "config",
-        "paddle_python": paddle_python,
-        "paddle_server_python": paddle_server_python,
-        "paddle_server_backend_config_name": "paddle-backend.yaml",
     }
     values.update(updates)
     return RuntimeSettings.model_validate(values)
@@ -136,6 +136,11 @@ def test_configure_environment_prepares_only_declared_roots(
         assert os.environ["VLLM_CONFIG_ROOT"] == str(
             settings.config_root / "vllm",
         )
+        assert os.environ["VLLM_NO_USAGE_STATS"] == "1"
+        assert os.environ["VLLM_DO_NOT_TRACK"] == "1"
+        assert os.environ["DO_NOT_TRACK"] == "1"
+        assert os.environ["HF_HUB_DISABLE_TELEMETRY"] == "1"
+        assert os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] == "True"
         assert os.environ["TRITON_CACHE_DIR"] == str(
             settings.cache_root / "triton",
         )
@@ -268,28 +273,36 @@ def test_rejects_unbounded_graceful_shutdown_timeout(
 def test_requires_executable_paddle_interpreters(tmp_path: Path) -> None:
     prefix = tmp_path / "release"
     prefix.mkdir()
-    not_executable = tmp_path / "not-executable-python"
+    not_executable = prefix / "runtime/paddle-client/bin/python"
+    not_executable.parent.mkdir(parents=True)
     not_executable.write_text("#!/bin/sh\n", encoding="utf-8")
     not_executable.chmod(0o644)
 
     with pytest.raises(ValueError, match="可执行普通文件"):
-        _settings(
-            prefix,
-            tmp_path / "data",
-            paddle_python=not_executable,
-        )
+        _settings(prefix, tmp_path / "data")
 
 
-def test_deepseek_runtime_paths_are_all_or_none(tmp_path: Path) -> None:
+def test_paddle_paths_are_fixed_inside_prefix(tmp_path: Path) -> None:
     prefix = tmp_path / "release"
     prefix.mkdir()
-    deepseek_python = tmp_path / "deepseek-python"
-    deepseek_python.write_text("#!/bin/sh\n", encoding="utf-8")
-    deepseek_python.chmod(0o755)
+    settings = _settings(prefix, tmp_path / "data")
 
-    with pytest.raises(ValueError, match="全部声明或全部省略"):
+    assert settings.paddle_python == prefix / "runtime/paddle-client/bin/python"
+    assert settings.paddle_server_python == (
+        prefix / "runtime/paddle-server/bin/python"
+    )
+    assert settings.paddle_profile_path == (
+        prefix / "share/docrestore/paddle-runtime.json"
+    )
+
+
+def test_rejects_external_paddle_runtime_fields(tmp_path: Path) -> None:
+    prefix = tmp_path / "release"
+    prefix.mkdir()
+
+    with pytest.raises(ValueError, match="Extra inputs"):
         _settings(
             prefix,
             tmp_path / "data",
-            deepseek_python=deepseek_python,
+            paddle_python=tmp_path / "external-python",
         )

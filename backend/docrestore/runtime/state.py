@@ -45,6 +45,7 @@ class RuntimeCode(StrEnum):
     STORAGE_INVALID = "RUNTIME_STORAGE_INVALID"
     FRONTEND_INVALID = "RUNTIME_FRONTEND_INVALID"
     OCR_INIT_FAILED = "OCR_INIT_FAILED"
+    OCR_RUNTIME_UNAVAILABLE = "OCR_RUNTIME_UNAVAILABLE"
     MODEL_VERSION_MISMATCH = "MODEL_VERSION_MISMATCH"
     ALREADY_RUNNING = "RUNTIME_ALREADY_RUNNING"
     START_FAILED = "RUNTIME_START_FAILED"
@@ -58,6 +59,7 @@ _FAILURE_CODES = frozenset(
         RuntimeCode.STORAGE_INVALID,
         RuntimeCode.FRONTEND_INVALID,
         RuntimeCode.OCR_INIT_FAILED,
+        RuntimeCode.OCR_RUNTIME_UNAVAILABLE,
         RuntimeCode.MODEL_VERSION_MISMATCH,
         RuntimeCode.ALREADY_RUNNING,
         RuntimeCode.START_FAILED,
@@ -85,6 +87,7 @@ class RuntimeState:
         self._status = RuntimeStatus.STARTING
         self._code = RuntimeCode.STARTING
         self._components: dict[str, dict[str, str]] = {}
+        self._starting_components: set[str] = set()
         self._lock = RLock()
 
     @property
@@ -105,7 +108,16 @@ class RuntimeState:
             components = [
                 {
                     "name": name,
-                    "status": "ready",
+                    "status": (
+                        "starting"
+                        if name in self._starting_components
+                        else (
+                            "unavailable"
+                            if self._code
+                            is RuntimeCode.OCR_RUNTIME_UNAVAILABLE
+                            else "ready"
+                        )
+                    ),
                     "runtime_versions": dict(sorted(versions.items())),
                 }
                 for name, versions in sorted(self._components.items())
@@ -150,6 +162,10 @@ class RuntimeState:
 
     def _model_status_locked(self, model: RuntimeModelManifest) -> str:
         """在已持有状态锁时派生单个 model 的真实握手状态。"""
+        if model.engine in self._starting_components:
+            return "starting"
+        if self._code is RuntimeCode.OCR_RUNTIME_UNAVAILABLE:
+            return "unavailable"
         versions = self._components.get(model.engine)
         if versions is None:
             if self._status is RuntimeStatus.FAILED:
@@ -162,11 +178,14 @@ class RuntimeState:
     def _required_models_ready_locked(self) -> bool:
         """在已持有状态锁时检查所有 required model 的精确握手。"""
         if not self._manifest.models:
-            return _LEGACY_REQUIRED_ENGINE in self._components
+            return (
+                _LEGACY_REQUIRED_ENGINE in self._components
+                and _LEGACY_REQUIRED_ENGINE not in self._starting_components
+            )
         return all(
-            self._model_identity_matches(
-                model,
-                self._components.get(model.engine, {}),
+            model.engine not in self._starting_components
+            and self._model_identity_matches(
+                model, self._components.get(model.engine, {}),
             )
             for model in self._manifest.models
             if model.required
@@ -189,6 +208,7 @@ class RuntimeState:
         runtime_versions: Mapping[str, str],
     ) -> None:
         """记录成功握手的组件，再从全部 required 结果派生顶层状态。"""
+        safe_name: str | None = None
         try:
             safe_name = _safe_public_value(
                 component_name,
@@ -225,6 +245,12 @@ class RuntimeState:
                 if self._status is not RuntimeStatus.STOPPING:
                     self._status = RuntimeStatus.FAILED
                     self._code = RuntimeCode.MODEL_VERSION_MISMATCH
+                    # ready 后重建的同一组件握手失败时，旧版本/模型
+                    # 证据已不再代表当前进程，必须 fail-close 撤销。
+                    # 其他组件的已验证事实保留，不被本组件带失效。
+                    if safe_name is not None:
+                        self._components.pop(safe_name, None)
+                        self._starting_components.discard(safe_name)
             raise
         with self._lock:
             if self._status in {RuntimeStatus.FAILED, RuntimeStatus.STOPPING}:
@@ -232,7 +258,27 @@ class RuntimeState:
                     "failed/stopping runtime 不能重新标记 ready",
                 )
             self._components[safe_name] = safe_versions
+            self._starting_components.discard(safe_name)
             self._refresh_readiness_locked()
+
+    def mark_starting(self, component_name: str) -> None:
+        """组件切换期间暂时撤销 readiness，并保留既有握手供诊断。"""
+        safe_name = _safe_public_value(
+            component_name,
+            label="component_name",
+        )
+        with self._lock:
+            if self._status in {RuntimeStatus.FAILED, RuntimeStatus.STOPPING}:
+                raise RuntimeStateTransitionError(
+                    "failed/stopping runtime 不能重新标记 starting",
+                )
+            if safe_name not in self._manifest.protocols.workers:
+                raise RuntimeStateTransitionError("组件未在 manifest 声明")
+            if safe_name not in self._components:
+                raise RuntimeStateTransitionError("未就绪组件不能进入切换态")
+            self._starting_components.add(safe_name)
+            self._status = RuntimeStatus.STARTING
+            self._code = RuntimeCode.STARTING
 
     def mark_failed(self, code: RuntimeCode | str) -> None:
         """记录稳定失败码；调用方不得传入 exception 或错误消息。"""
@@ -249,12 +295,14 @@ class RuntimeState:
                 )
             self._status = RuntimeStatus.FAILED
             self._code = stable_code
+            self._starting_components.clear()
 
     def mark_stopping(self) -> None:
         """幂等进入 stopping；该状态不允许再恢复 ready。"""
         with self._lock:
             self._status = RuntimeStatus.STOPPING
             self._code = RuntimeCode.STOPPING
+            self._starting_components.clear()
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,6 +325,10 @@ class RuntimeContext:
     ) -> None:
         """代理组件 ready 迁移。"""
         self.state.mark_ready(component_name, runtime_versions)
+
+    def mark_starting(self, component_name: str) -> None:
+        """代理组件切换态迁移。"""
+        self.state.mark_starting(component_name)
 
     def mark_failed(self, code: RuntimeCode | str) -> None:
         """代理稳定失败迁移。"""

@@ -13,6 +13,7 @@ import json
 from importlib import metadata
 import os
 import stat
+import struct
 import subprocess
 import sys
 import zipfile
@@ -24,8 +25,21 @@ import pytest
 
 from docrestore.runtime import staging as staging_module
 from docrestore.runtime.dependencies import GUEST_PYTHON_EXECUTABLE
+from docrestore.runtime.paddle_profile import (
+    PADDLE_ARTIFACT_IDS,
+    PADDLE_ARTIFACT_KEYS,
+    PADDLE_ARTIFACT_REVISIONS,
+    PADDLE_PROFILE_ID,
+    PADDLE_PROFILE_RELATIVE_PATH,
+    PADDLE_PROFILE_REVISION,
+    PADDLE_SERVER_REQUIRED_DISTRIBUTIONS,
+    PADDLE_VL_ARTIFACT_ID,
+    PADDLE_VL_PIPELINE_VERSION,
+    PADDLE_VL_SERVER_MODEL_NAME,
+)
 from docrestore.runtime.staging import (
     MANIFEST_RELATIVE_PATH,
+    PaddleModelSource,
     StagingError,
     StagingSpec,
     build_runtime_prefix,
@@ -40,7 +54,16 @@ _RUNTIME_MODULES = (
     "dependencies.py",
     "host.py",
     "manifest.py",
+    "paddle_server_bootstrap.py",
+    "paddle_profile.py",
     "state.py",
+)
+_SUPERVISOR_MODULES = (
+    "__init__.py",
+    "base.py",
+    "ownership.py",
+    "posix.py",
+    "watchdog.py",
 )
 _PRUNABLE_CONTROL_PARTS = frozenset(
     {"benchmark", "benchmarks", "examples", "test", "tests"},
@@ -61,6 +84,121 @@ class _ControlPruningFixture:
     test_file: Path
     example_file: Path
     license_file: Path
+
+
+@dataclass(frozen=True, slots=True)
+class _FlashAttnHopperFixture:
+    """精确测试 flash-attn 顶层 hopper 裁剪的已安装文件图。"""
+
+    control: Path
+    site_root: Path
+    record: Path
+    hopper: Path
+    hopper_files: tuple[Path, ...]
+    runtime_file: Path
+
+
+def _write_fake_safetensors(path: Path) -> None:
+    data = b"data"
+    header = json.dumps(
+        {
+            "weight": {
+                "dtype": "F32",
+                "shape": [1],
+                "data_offsets": [0, len(data)],
+            },
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    path.write_bytes(struct.pack("<Q", len(header)) + header + data)
+
+
+def _materialize_paddle_model(model_root: Path, key: str) -> None:
+    """写入满足 production 内容身份门禁的最小模型 fixture。"""
+    if key != "vl-recognition":
+        yaml_lines = ["Global:", f"  model_name: {PADDLE_ARTIFACT_IDS[key]}"]
+        if key in {"structure-layout", "vl-layout"}:
+            yaml_lines.append("arch: DETR")
+        if key == "text-detection":
+            yaml_lines.extend(("PostProcess:", "  name: DBPostProcess"))
+        if key == "text-recognition":
+            yaml_lines.extend(
+                (
+                    "PostProcess:",
+                    "  name: CTCLabelDecode",
+                    "  character_dict:",
+                    "  - a",
+                ),
+            )
+        (model_root / "inference.yml").write_text(
+            "\n".join(yaml_lines) + "\n",
+            encoding="utf-8",
+        )
+        (model_root / "inference.json").write_text(
+            json.dumps(
+                {"base_code": {"magic": "pir"}, "program": {"regions": [{}]}},
+            ),
+            encoding="utf-8",
+        )
+        (model_root / "inference.pdiparams").write_bytes(b"parameters")
+        return
+
+    (model_root / "inference.yml").write_text(
+        "Global:\n  model_name: PaddleOCR-VL-1.6-0.9B\n",
+        encoding="utf-8",
+    )
+    for filename in (
+        "configuration_paddleocr_vl.py",
+        "image_processing_paddleocr_vl.py",
+        "modeling_paddleocr_vl.py",
+        "processing_paddleocr_vl.py",
+    ):
+        (model_root / filename).write_text("# model code\n", encoding="utf-8")
+    processor_auto_map = {
+        "AutoProcessor": "processing_paddleocr_vl.PaddleOCRVLProcessor",
+    }
+    json_payloads: dict[str, object] = {
+        "config.json": {
+            "architectures": ["PaddleOCRVLForConditionalGeneration"],
+            "model_type": "paddleocr_vl",
+            "auto_map": {
+                "AutoConfig": "configuration_paddleocr_vl.PaddleOCRVLConfig",
+                "AutoModel": (
+                    "modeling_paddleocr_vl.PaddleOCRVLForConditionalGeneration"
+                ),
+                "AutoModelForCausalLM": (
+                    "modeling_paddleocr_vl.PaddleOCRVLForConditionalGeneration"
+                ),
+            },
+        },
+        "tokenizer_config.json": {
+            "auto_map": processor_auto_map,
+            "processor_class": "PaddleOCRVLProcessor",
+            "tokenizer_class": "LlamaTokenizer",
+        },
+        "processor_config.json": {
+            "auto_map": processor_auto_map,
+            "processor_class": "PaddleOCRVLProcessor",
+        },
+        "preprocessor_config.json": {
+            "auto_map": {
+                "AutoImageProcessor": (
+                    "image_processing_paddleocr_vl.PaddleOCRVLImageProcessor"
+                ),
+                **processor_auto_map,
+            },
+            "processor_class": "PaddleOCRVLProcessor",
+            "image_processor_type": "PaddleOCRVLImageProcessor",
+        },
+        "tokenizer.json": {"model": {"type": "BPE", "vocab": {"token": 0}}},
+    }
+    for filename, payload in json_payloads.items():
+        (model_root / filename).write_text(
+            json.dumps(payload),
+            encoding="utf-8",
+        )
+    (model_root / "tokenizer.model").write_bytes(b"sentencepiece")
+    _write_fake_safetensors(model_root / "model.safetensors")
 
 
 def _record_identity(payload: bytes) -> tuple[str, str]:
@@ -131,6 +269,22 @@ def _write_installed_distribution_wheel(root: Path, name: str) -> Path:
     return wheel
 
 
+def _runtime_host_payloads() -> dict[str, str]:
+    """收集最小 wheel 中 host import 闭包所需源码。"""
+    payloads: dict[str, str] = {}
+    runtime_root = _PROJECT_ROOT / "backend/docrestore/runtime"
+    for filename in _RUNTIME_MODULES:
+        payloads[f"docrestore/runtime/{filename}"] = (
+            runtime_root / filename
+        ).read_text(encoding="utf-8")
+    supervisor_root = _PROJECT_ROOT / "backend/docrestore/supervisor"
+    for filename in _SUPERVISOR_MODULES:
+        payloads[f"docrestore/supervisor/{filename}"] = (
+            supervisor_root / filename
+        ).read_text(encoding="utf-8")
+    return payloads
+
+
 def _write_minimal_wheel(
     root: Path,
     *,
@@ -181,12 +335,12 @@ def _write_minimal_wheel(
         )
     if include_host and empty_host:
         payloads["docrestore/runtime/host.py"] = "def main() -> int:\n    return 0\n"
+        payloads["docrestore/runtime/paddle_server_bootstrap.py"] = (
+            _PROJECT_ROOT
+            / "backend/docrestore/runtime/paddle_server_bootstrap.py"
+        ).read_text(encoding="utf-8")
     elif include_host:
-        runtime_root = _PROJECT_ROOT / "backend/docrestore/runtime"
-        for filename in _RUNTIME_MODULES:
-            payloads[f"docrestore/runtime/{filename}"] = (
-                runtime_root / filename
-            ).read_text(encoding="utf-8")
+        payloads.update(_runtime_host_payloads())
     if traversal_member:
         payloads["../outside.py"] = "escaped = True\n"
     record_name = f"{dist_info}/RECORD"
@@ -205,6 +359,242 @@ def _write_minimal_wheel(
     return wheel
 
 
+def _write_named_minimal_wheel(
+    root: Path,
+    name: str,
+    *,
+    version: str = "1.0.0",
+    requires_dist: tuple[str, ...] = (),
+    paddlex_extras: tuple[str, ...] = ("genai-client", "ocr", "ocr-core"),
+    import_marker: Path | None = None,
+) -> Path:
+    """生成仅用于 staging 依赖角色测试的无外部依赖 wheel。"""
+    normalized = name.replace("-", "_").replace(".", "_")
+    import_name = (
+        "paddle"
+        if name in {"paddlepaddle", "paddlepaddle-gpu"}
+        else normalized
+    )
+    dist_info = f"{normalized}-{version}.dist-info"
+    wheel = root / "paddle-dist" / f"{normalized}-{version}-py3-none-any.whl"
+    wheel.parent.mkdir(parents=True, exist_ok=True)
+    payloads = {
+        f"{import_name}/__init__.py": f'__version__ = "{version}"\n',
+        f"{dist_info}/METADATA": (
+            "Metadata-Version: 2.1\n"
+            f"Name: {name}\n"
+            f"Version: {version}\n"
+            + "".join(
+                f"Requires-Dist: {requirement}\n"
+                for requirement in requires_dist
+            )
+        ),
+        f"{dist_info}/WHEEL": (
+            "Wheel-Version: 1.0\n"
+            "Generator: DocRestore Paddle staging test\n"
+            "Root-Is-Purelib: true\n"
+            "Tag: py3-none-any\n"
+        ),
+        f"{dist_info}/licenses/LICENSE.txt": "fixture license\n",
+    }
+    if name == "flash-attn":
+        payloads[f"{import_name}/__init__.py"] = (
+            f'__version__ = "{version}"\n'
+            "def flash_attn_func(*args, **kwargs):\n"
+            "    return None\n"
+            "def flash_attn_varlen_func(*args, **kwargs):\n"
+            "    return None\n"
+        )
+        payloads.update(
+            {
+                "flash_attn/utils/testing.py": "RUNTIME_HELPER = True\n",
+                "hopper/__init__.py": "\n",
+                "hopper/test_flash_attn.py": "TEST_ONLY = True\n",
+            },
+        )
+    if name == "paddlex":
+        if import_marker is not None:
+            payloads[f"{import_name}/__init__.py"] += (
+                "from pathlib import Path\n"
+                f"Path({str(import_marker)!r}).write_text('executed')\n"
+            )
+        payloads.update(
+            {
+                "paddlex/utils/__init__.py": "\n",
+                "paddlex/utils/deps.py": (
+                    "from importlib import metadata\n"
+                    "def is_dep_available(name):\n"
+                    "    try:\n"
+                    "        metadata.version(name)\n"
+                    "    except metadata.PackageNotFoundError:\n"
+                    "        return False\n"
+                    "    return True\n"
+                    "def is_genai_engine_plugin_available(backend):\n"
+                    "    return (backend == 'vllm-server' and "
+                    "is_dep_available('vllm') and "
+                    "is_dep_available('xformers') and "
+                    "is_dep_available('flash-attn'))\n"
+                    "def is_extra_available(name):\n"
+                    f"    return name in {tuple(sorted(paddlex_extras))!r}\n"
+                ),
+                "paddlex/inference/__init__.py": (
+                    "def load_pipeline_config(name):\n"
+                    "    return {'pipeline_name': name}\n"
+                ),
+                "paddlex/inference/genai/__init__.py": "\n",
+                "paddlex/inference/genai/server.py": (
+                    "def get_arg_parser():\n"
+                    "    return None\n"
+                ),
+            },
+        )
+    if name == "paddleocr":
+        payloads[f"{import_name}/__init__.py"] = (
+            f'__version__ = "{version}"\n'
+            "class PaddleOCR:\n"
+            "    pass\n"
+            "class PPStructureV3:\n"
+            "    pass\n"
+            "class PaddleOCRVL:\n"
+            "    pass\n"
+        )
+    if name == "numpy":
+        payloads.update(
+            {
+                "numpy/_core/__init__.py": "\n",
+                "numpy/_core/tests/__init__.py": "\n",
+                "numpy/_core/tests/_natype.py": "pd_NA = object()\n",
+                "numpy/testing/__init__.py": (
+                    "from numpy._core.tests._natype import pd_NA\n"
+                ),
+                "numpy/tests/test_development.py": "TEST_ONLY = True\n",
+            },
+        )
+    if name == "vllm":
+        payloads.update(
+            {
+                "vllm/entrypoints/__init__.py": "\n",
+                "vllm/entrypoints/openai/__init__.py": "\n",
+                "vllm/entrypoints/openai/api_server.py": (
+                    "import numpy.testing\n"
+                    "SERVER_REGISTERED = True\n"
+                ),
+                "vllm/tests/test_development.py": "TEST_ONLY = True\n",
+            },
+        )
+    record_name = f"{dist_info}/RECORD"
+    payloads[record_name] = "".join(
+        f"{path},{hash_value},{size_value}\n"
+        for path, payload in sorted(payloads.items())
+        for hash_value, size_value in [_record_identity(payload.encode("utf-8"))]
+    )
+    payloads[record_name] += f"{record_name},,\n"
+    with zipfile.ZipFile(wheel, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for path, payload in sorted(payloads.items()):
+            member = zipfile.ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
+            member.compress_type = zipfile.ZIP_DEFLATED
+            member.external_attr = 0o100644 << 16
+            archive.writestr(member, payload)
+    return wheel
+
+
+def test_reads_only_top_level_wheel_metadata(tmp_path: Path) -> None:
+    """合法 wheel 内的 vendored dist-info 不能冒充第二个 distribution。"""
+    source = tmp_path / "source"
+    wheel = _write_named_minimal_wheel(source, "setuptools", version="84.0.0")
+    with zipfile.ZipFile(wheel, "a", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "setuptools/_vendor/packaging-26.0.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: packaging\nVersion: 26.0\n",
+        )
+
+    wheel_metadata = staging_module._read_wheel_metadata(wheel)
+
+    assert wheel_metadata.name == "setuptools"
+    assert wheel_metadata.version == "84.0.0"
+
+
+def test_accepts_owned_vendored_dist_info_and_preserves_license(
+    tmp_path: Path,
+) -> None:
+    """vendored metadata 不是安装 owner，其许可证仍需由外层 RECORD 绑定。"""
+    control = tmp_path / "control"
+    site_root = control / "lib/python3.12/site-packages"
+    package_root = site_root / "demo"
+    vendored = package_root / "_vendor/packaging-26.0.dist-info"
+    direct = site_root / "demo-1.0.0.dist-info"
+    payloads = {
+        package_root / "__init__.py": b"",
+        vendored / "METADATA": (
+            b"Metadata-Version: 2.1\nName: packaging\nVersion: 26.0\n"
+        ),
+        vendored / "licenses/examples/NOTICE": b"vendored notice\n",
+        direct / "METADATA": (
+            b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\n"
+        ),
+    }
+    for path, payload in payloads.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+    record = direct / "RECORD"
+    record_rows = [
+        (*_installed_record_row(path, site_root),)
+        for path in sorted(payloads)
+    ]
+    record_rows.append((record.relative_to(site_root).as_posix(), "", ""))
+    with record.open("w", newline="", encoding="utf-8") as handle:
+        csv.writer(handle, lineterminator="\n").writerows(record_rows)
+
+    staging_module._verify_control_distribution_files(control)
+
+    notice = vendored / "licenses/examples/NOTICE"
+    relative = PurePosixPath(notice.relative_to(control).as_posix())
+    assert staging_module._is_distribution_license_material(
+        relative,
+        control_prefix=PurePosixPath(),
+    )
+    assert notice.read_bytes() == b"vendored notice\n"
+
+
+def test_normalises_identical_nvidia_namespace_record_owners(
+    tmp_path: Path,
+) -> None:
+    """CUDA wheels 的同字节 namespace marker 归入稳定的单一 RECORD。"""
+    control = tmp_path / "control"
+    site_root = control / "lib/python3.12/site-packages"
+    namespace_init = site_root / "nvidia/__init__.py"
+    namespace_init.parent.mkdir(parents=True)
+    namespace_init.write_bytes(b"")
+    dist_infos = (
+        site_root / "nvidia_cublas_cu12-12.8.4.1.dist-info",
+        site_root / "nvidia_cuda_runtime_cu12-12.8.90.dist-info",
+    )
+    for dist_info in dist_infos:
+        metadata_path = dist_info / "METADATA"
+        metadata_path.parent.mkdir(parents=True)
+        metadata_path.write_text(
+            "Metadata-Version: 2.1\nName: fixture\nVersion: 1\n",
+            encoding="utf-8",
+        )
+        record = dist_info / "RECORD"
+        record_rows = [
+            _installed_record_row(namespace_init, site_root),
+            _installed_record_row(metadata_path, site_root),
+            (record.relative_to(site_root).as_posix(), "", ""),
+        ]
+        with record.open("w", newline="", encoding="utf-8") as handle:
+            csv.writer(handle, lineterminator="\n").writerows(record_rows)
+
+    staging_module._normalise_nvidia_namespace_ownership(control)
+    records = staging_module._installed_distribution_records(control)
+    owners = staging_module._record_owner_index(records)
+
+    assert [owner.path.parent.name for owner, _entry in owners[namespace_init]] == [
+        dist_infos[0].name,
+    ]
+    staging_module._verify_control_distribution_files(control)
+
+
 def _make_sources(tmp_path: Path) -> tuple[Path, StagingSpec]:
     """创建一套完全本地的 staging 输入。"""
     source = tmp_path / "source"
@@ -215,10 +605,34 @@ def _make_sources(tmp_path: Path) -> tuple[Path, StagingSpec]:
         for distribution in (
             "annotated-types",
             "pydantic-core",
+            "PyYAML",
             "typing-extensions",
             "typing-inspection",
             "pydantic",
         )
+    )
+    paddle_wheels = {
+        name: _write_named_minimal_wheel(source, name)
+        for name in (
+            "flash-attn",
+            "lxml",
+            "numpy",
+            "paddleocr",
+            "paddlepaddle-gpu",
+            "paddlex",
+            "torch",
+            "vllm",
+            "xformers",
+        )
+    }
+    paddle_wheels["paddlepaddle-gpu"] = _write_named_minimal_wheel(
+        source,
+        "paddlepaddle-gpu",
+        requires_dist=("setuptools",),
+    )
+    paddle_wheels["setuptools"] = _write_named_minimal_wheel(
+        source,
+        "setuptools",
     )
 
     frontend = source / "frontend-dist"
@@ -256,11 +670,23 @@ def _make_sources(tmp_path: Path) -> tuple[Path, StagingSpec]:
     workers.mkdir()
     paddle = workers / "paddle_source.py"
     paddle.write_text("PROTOCOL = 'jsonl-v1'\n", encoding="utf-8")
-    deepseek = workers / "deepseek_source.py"
-    deepseek.write_text("PROTOCOL = 'jsonl-v1'\n", encoding="utf-8")
     config = source / "configs" / "ppocr.yaml"
     config.parent.mkdir()
     config.write_text("backend: fixture\n", encoding="utf-8")
+
+    model_sources: list[PaddleModelSource] = []
+    for key in PADDLE_ARTIFACT_KEYS:
+        model_root = source / "models" / key
+        model_root.mkdir(parents=True)
+        _materialize_paddle_model(model_root, key)
+        model_sources.append(
+            PaddleModelSource(
+                key=key,
+                id=PADDLE_ARTIFACT_IDS[key],
+                revision=PADDLE_ARTIFACT_REVISIONS[key],
+                path=model_root.relative_to(source),
+            ),
+        )
 
     target = tmp_path / "output" / "runtime-prefix"
     target.parent.mkdir()
@@ -271,10 +697,37 @@ def _make_sources(tmp_path: Path) -> tuple[Path, StagingSpec]:
             wheel.relative_to(source),
             *(item.relative_to(source) for item in runtime_wheels),
         ),
+        paddle_client_wheels=tuple(
+            paddle_wheels[name].relative_to(source)
+            for name in (
+                "lxml",
+                "paddleocr",
+                "paddlepaddle-gpu",
+                "paddlex",
+                "setuptools",
+            )
+        ),
+        paddle_server_wheels=tuple(
+            paddle_wheels[name].relative_to(source)
+            for name in (
+                "flash-attn",
+                "numpy",
+                "paddlex",
+                "setuptools",
+                "torch",
+                "vllm",
+                "xformers",
+            )
+        ),
+        paddle_models=tuple(model_sources),
+        paddle_profile_id=PADDLE_PROFILE_ID,
+        paddle_profile_revision=PADDLE_PROFILE_REVISION,
+        paddle_server_model_name=PADDLE_VL_SERVER_MODEL_NAME,
+        paddle_server_pipeline_version=PADDLE_VL_PIPELINE_VERSION,
+        paddle_server_backend_config_name=config.name,
         frontend_dist=frontend.relative_to(source),
         frontend_lock=lock.relative_to(source),
         paddle_worker=paddle.relative_to(source),
-        deepseek_worker=deepseek.relative_to(source),
         configs=(config.relative_to(source),),
         runtime_version=_CORE_VERSION,
         core_version=_CORE_VERSION,
@@ -291,6 +744,78 @@ def _json_object(path: Path) -> dict[str, object]:
     parsed = cast(object, json.loads(path.read_text(encoding="utf-8")))
     assert isinstance(parsed, dict)
     return cast(dict[str, object], parsed)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["server_model", "pipeline_version", "vl_artifact"],
+)
+def test_rejects_vl_model_pipeline_identity_drift_before_staging(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    _source, spec = _make_sources(tmp_path)
+    if mutation == "server_model":
+        drifted = replace(
+            spec,
+            paddle_server_model_name=PADDLE_VL_ARTIFACT_ID,
+        )
+    elif mutation == "pipeline_version":
+        drifted = replace(
+            spec,
+            paddle_server_pipeline_version="v1",
+        )
+    else:
+        models = tuple(
+            replace(model, id=PADDLE_VL_SERVER_MODEL_NAME)
+            if model.key == "vl-recognition"
+            else model
+            for model in spec.paddle_models
+        )
+        drifted = replace(spec, paddle_models=models)
+
+    expected_error = "固定模型 ID" if mutation == "vl_artifact" else "Paddle VL"
+    with pytest.raises(StagingError, match=expected_error):
+        staging_module._validated_inputs(drifted)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("paddle_profile_id", "alternate-paddle-suite"),
+        ("paddle_profile_revision", "alternate-profile-v1"),
+    ],
+)
+def test_rejects_aggregate_profile_identity_drift_before_staging(
+    tmp_path: Path,
+    field: str,
+    value: str,
+) -> None:
+    _source, spec = _make_sources(tmp_path)
+    if field == "paddle_profile_id":
+        drifted = replace(spec, paddle_profile_id=value)
+    else:
+        drifted = replace(spec, paddle_profile_revision=value)
+
+    with pytest.raises(StagingError, match="固定供应链身份"):
+        staging_module._validated_inputs(drifted)
+
+    assert not spec.target.exists()
+
+
+def test_rejects_non_vl_model_identity_drift_before_staging(
+    tmp_path: Path,
+) -> None:
+    _source, spec = _make_sources(tmp_path)
+    models = tuple(
+        replace(model, id="different-detector")
+        if model.key == "text-detection"
+        else model
+        for model in spec.paddle_models
+    )
+
+    with pytest.raises(StagingError, match="固定模型 ID"):
+        staging_module._validated_inputs(replace(spec, paddle_models=models))
 
 
 def _manifest_paths(manifest: dict[str, object]) -> set[str]:
@@ -376,6 +901,43 @@ def _make_control_pruning_fixture(
     )
 
 
+def _make_flash_attn_hopper_fixture(tmp_path: Path) -> _FlashAttnHopperFixture:
+    """创建 flash-attn 2.8.2 的最小顶层 hopper 安装图。"""
+    control = tmp_path / "control"
+    site_root = control / "lib/python3.12/site-packages"
+    hopper = site_root / "hopper"
+    hopper_files = (
+        hopper / "flash_attn_interface.py",
+        hopper / "test_flash_attn.py",
+    )
+    runtime_file = site_root / "flash_attn/utils/testing.py"
+    for path, payload in (
+        (hopper_files[0], "HOPPER_INTERFACE = True\n"),
+        (hopper_files[1], "TEST_ONLY = True\n"),
+        (runtime_file, "RUNTIME_HELPER = True\n"),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(payload, encoding="utf-8")
+
+    record = site_root / "flash_attn-2.8.2.dist-info/RECORD"
+    rows = [
+        *(
+            _installed_record_row(path, site_root)
+            for path in (*hopper_files, runtime_file)
+        ),
+        (record.relative_to(site_root).as_posix(), "", ""),
+    ]
+    _write_record(record, rows)
+    return _FlashAttnHopperFixture(
+        control=control,
+        site_root=site_root,
+        record=record,
+        hopper=hopper,
+        hopper_files=hopper_files,
+        runtime_file=runtime_file,
+    )
+
+
 def test_local_build_commands_clear_loader_and_tool_injection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -428,6 +990,228 @@ def test_local_build_commands_clear_loader_and_tool_injection(
     assert observed["PIP_NO_INPUT"] == "1"
 
 
+def _paddle_wheel_paths(
+    source: Path,
+    names: Sequence[str],
+) -> tuple[Path, ...]:
+    """生成并返回相对 source root 的 Paddle role fixture wheel。"""
+    return tuple(
+        _write_named_minimal_wheel(source, name).relative_to(source)
+        for name in names
+    )
+
+
+@pytest.mark.parametrize("environment", ["client", "server"])
+def test_requires_nonempty_paddle_runtime_wheel_sets(
+    tmp_path: Path,
+    environment: str,
+) -> None:
+    """client/server 都不得以空 wheel 集合生成宿主依赖的假自包含环境。"""
+    source = tmp_path / "source"
+    source.mkdir()
+
+    with pytest.raises(StagingError, match="至少需要一个离线 wheel"):
+        staging_module._validate_paddle_runtime_wheels(
+            source,
+            (),
+            environment=environment,
+        )
+
+
+def test_requires_exactly_one_paddlepaddle_client_distribution(
+    tmp_path: Path,
+) -> None:
+    """client 必须在 CPU/GPU PaddlePaddle family 中恰好选择一个。"""
+    source = tmp_path / "source"
+    source.mkdir()
+    without_runtime = _paddle_wheel_paths(
+        source,
+        ("lxml", "paddleocr", "paddlex"),
+    )
+    with_both = (
+        *without_runtime,
+        *_paddle_wheel_paths(source, ("paddlepaddle", "paddlepaddle-gpu")),
+    )
+
+    for wheels in (without_runtime, with_both):
+        with pytest.raises(StagingError, match="PaddlePaddle family"):
+            staging_module._validate_paddle_runtime_wheels(
+                source,
+                wheels,
+                environment="client",
+            )
+
+
+def test_rejects_missing_required_paddle_client_distribution(
+    tmp_path: Path,
+) -> None:
+    """lxml 等实际 import 闭包不能继续从 user-site 泄漏取得。"""
+    source = tmp_path / "source"
+    source.mkdir()
+    wheels = _paddle_wheel_paths(
+        source,
+        ("paddleocr", "paddlepaddle-gpu", "paddlex"),
+    )
+
+    with pytest.raises(StagingError, match="缺少必须 distribution"):
+        staging_module._validate_paddle_runtime_wheels(
+            source,
+            wheels,
+            environment="client",
+        )
+
+
+def test_rejects_paddle_client_headless_opencv_python(
+    tmp_path: Path,
+) -> None:
+    """client 固定拒绝已知与 PaddleX/OpenCV owner 冲突的 headless 变体。"""
+    source = tmp_path / "source"
+    source.mkdir()
+    wheels = _paddle_wheel_paths(
+        source,
+        (
+            "lxml",
+            "opencv-python-headless",
+            "paddleocr",
+            "paddlepaddle-gpu",
+            "paddlex",
+        ),
+    )
+
+    with pytest.raises(StagingError, match="禁止 opencv-python-headless"):
+        staging_module._validate_paddle_runtime_wheels(
+            source,
+            wheels,
+            environment="client",
+        )
+
+
+@pytest.mark.parametrize("environment", ["client", "server"])
+def test_rejects_pip_wheel_in_paddle_runtime(
+    tmp_path: Path,
+    environment: str,
+) -> None:
+    """Paddle venv 可保留运行依赖 setuptools，但不交付可变更环境的 pip。"""
+    source = tmp_path / "source"
+    source.mkdir()
+    required = (
+        ("lxml", "paddleocr", "paddlepaddle", "paddlex")
+        if environment == "client"
+        else ("paddlex", "torch", "vllm")
+    )
+    wheels = _paddle_wheel_paths(source, (*required, "pip"))
+
+    with pytest.raises(StagingError, match="不得交付 pip wheel"):
+        staging_module._validate_paddle_runtime_wheels(
+            source,
+            wheels,
+            environment=environment,
+        )
+
+
+@pytest.mark.parametrize(
+    "forbidden",
+    ["opencv-contrib-python", "paddleocr", "paddlepaddle", "paddlepaddle-gpu"],
+)
+def test_rejects_forbidden_paddle_server_distributions(
+    tmp_path: Path,
+    forbidden: str,
+) -> None:
+    """VL server 不得重新耦合 client OCR/PaddlePaddle 或冲突 OpenCV owner。"""
+    source = tmp_path / "source"
+    source.mkdir()
+    wheels = _paddle_wheel_paths(
+        source,
+        (forbidden, *sorted(PADDLE_SERVER_REQUIRED_DISTRIBUTIONS)),
+    )
+
+    with pytest.raises(StagingError, match="包含禁止 distribution"):
+        staging_module._validate_paddle_runtime_wheels(
+            source,
+            wheels,
+            environment="server",
+        )
+
+
+@pytest.mark.parametrize("missing", ["flash-attn", "xformers"])
+def test_rejects_missing_required_paddle_server_distribution(
+    tmp_path: Path,
+    missing: str,
+) -> None:
+    """server 必须显式包含 CUDA 条件分支的 plugin 闭包。"""
+    source = tmp_path / "source"
+    source.mkdir()
+    wheels = _paddle_wheel_paths(
+        source,
+        tuple(sorted(PADDLE_SERVER_REQUIRED_DISTRIBUTIONS - {missing})),
+    )
+
+    with pytest.raises(StagingError, match="缺少必须 distribution"):
+        staging_module._validate_paddle_runtime_wheels(
+            source,
+            wheels,
+            environment="server",
+        )
+
+
+@pytest.mark.parametrize(
+    ("environment", "required", "opencv_names"),
+    [
+        (
+            "client",
+            ("lxml", "paddleocr", "paddlepaddle-gpu", "paddlex"),
+            ("opencv-python", "opencv-contrib-python"),
+        ),
+        (
+            "server",
+            ("paddlex", "torch", "vllm"),
+            ("opencv-python", "opencv-contrib-python-headless"),
+        ),
+    ],
+)
+def test_rejects_multiple_opencv_distributions_in_one_environment(
+    tmp_path: Path,
+    environment: str,
+    required: tuple[str, ...],
+    opencv_names: tuple[str, ...],
+) -> None:
+    """同一 venv 只允许一个 OpenCV distribution owner。"""
+    source = tmp_path / "source"
+    source.mkdir()
+    wheels = _paddle_wheel_paths(source, (*required, *opencv_names))
+
+    with pytest.raises(StagingError, match="多个 OpenCV distribution"):
+        staging_module._validate_paddle_runtime_wheels(
+            source,
+            wheels,
+            environment=environment,
+        )
+
+
+def test_rejects_duplicate_distribution_in_paddle_wheel_set(
+    tmp_path: Path,
+) -> None:
+    """同名不同版本也不得让 pip 的安装顺序决定最终 runtime。"""
+    source = tmp_path / "source"
+    source.mkdir()
+    wheels = (
+        *_paddle_wheel_paths(source, ("lxml", "paddleocr", "paddlepaddle")),
+        _write_named_minimal_wheel(source, "paddlex", version="1.0.0").relative_to(
+            source,
+        ),
+        _write_named_minimal_wheel(source, "paddlex", version="2.0.0").relative_to(
+            source,
+        ),
+    )
+
+    with pytest.raises(StagingError, match="重复 distribution"):
+        staging_module._validate_paddle_runtime_wheels(
+            source,
+            wheels,
+            environment="client",
+        )
+
+
 @_CP312_WHEEL_FIXTURE_ONLY
 def test_builds_offline_prefix_with_complete_allowlist(
     tmp_path: Path,
@@ -446,13 +1230,55 @@ def test_builds_offline_prefix_with_complete_allowlist(
     assert not (prefix / "share/docrestore/frontend/assets/app.js.map").exists()
     assert (prefix / "share/docrestore/frontend/assets/app.js").is_file()
     assert (prefix / "libexec/docrestore/paddle_ocr_worker.py").is_file()
-    assert (prefix / "libexec/docrestore/deepseek_ocr_worker.py").is_file()
+    assert (
+        prefix / "libexec/docrestore/paddle_server_bootstrap.py"
+    ).is_file()
+    assert not (prefix / "libexec/docrestore/deepseek_ocr_worker.py").exists()
+    profile_path = prefix / PADDLE_PROFILE_RELATIVE_PATH.as_posix()
+    assert profile_path.is_file()
     assert (prefix / "share/docrestore/config/ppocr.yaml").is_file()
+    paddle_client = prefix / "runtime/paddle-client"
+    paddle_server = prefix / "runtime/paddle-server"
+    assert [path.name for path in (paddle_client / "bin").iterdir()] == ["python"]
+    assert [path.name for path in (paddle_server / "bin").iterdir()] == ["python"]
+    for paddle_environment in (paddle_client, paddle_server):
+        preserved_runtime_subtrees = (
+            staging_module._paddle_server_runtime_subtrees(
+                paddle_environment,
+            )
+            if paddle_environment == paddle_server
+            else frozenset()
+        )
+        staging_module._verify_control_distribution_files(
+            paddle_environment,
+            preserved_runtime_subtrees=preserved_runtime_subtrees,
+        )
+        site_roots = tuple(
+            paddle_environment.glob("lib/python*/site-packages"),
+        )
+        assert len(site_roots) == 1
+        assert tuple(site_roots[0].glob("setuptools-*.dist-info"))
+        assert not (site_roots[0] / "pip").exists()
+        assert not tuple(site_roots[0].glob("pip-*.dist-info"))
+        assert not tuple(
+            paddle_environment.glob(
+                "lib/python*/site-packages/*.dist-info/direct_url.json",
+            ),
+        )
+    server_site_root = next(
+        iter(paddle_server.glob("lib/python*/site-packages")),
+    )
+    assert (server_site_root / "numpy/_core/tests/_natype.py").is_file()
+    assert not (server_site_root / "numpy/tests").exists()
+    assert not (server_site_root / "vllm/tests").exists()
+    assert not (server_site_root / "hopper").exists()
+    assert (server_site_root / "flash_attn/utils/testing.py").is_file()
 
     wrapper = prefix / "bin/runtime-host"
     assert stat.S_IMODE(wrapper.stat().st_mode) == 0o755
     wrapper_text = wrapper.read_text(encoding="utf-8")
     assert "PYTHONDONTWRITEBYTECODE=1" in wrapper_text
+    assert "LITELLM_LOCAL_MODEL_COST_MAP=True" in wrapper_text
     assert "DOCRESTORE_RUNTIME_WRAPPER=1" in wrapper_text
     assert "unset LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD" in wrapper_text
     assert "python\" -B -I" in wrapper_text
@@ -505,14 +1331,70 @@ def test_builds_offline_prefix_with_complete_allowlist(
     build = cast(dict[str, object], manifest["build"])
     assert build["core_version"] == _CORE_VERSION
     protocols = cast(dict[str, object], manifest["protocols"])
-    assert protocols["workers"] == {
-        "deepseek": "jsonl-v1",
-        "paddle": "jsonl-v1",
+    assert protocols["workers"] == {"paddle": "jsonl-v1"}
+    models = cast(list[object], manifest["models"])
+    assert models == [
+        {
+            "engine": "paddle",
+            "id": spec.paddle_profile_id,
+            "manifest_digest": hashlib.sha256(profile_path.read_bytes()).hexdigest(),
+            "required": True,
+            "revision": spec.paddle_profile_revision,
+        },
+    ]
+    profile = _json_object(profile_path)
+    assert cast(dict[str, object], profile["profile"])["id"] == (
+        spec.paddle_profile_id
+    )
+    assert cast(dict[str, object], profile["server"]) == {
+        "backend_config": "share/docrestore/config/ppocr.yaml",
+        "model_name": PADDLE_VL_SERVER_MODEL_NAME,
+        "pipeline_version": PADDLE_VL_PIPELINE_VERSION,
     }
+    artifacts = cast(list[object], profile["artifacts"])
+    assert [cast(dict[str, object], item)["key"] for item in artifacts] == list(
+        PADDLE_ARTIFACT_KEYS,
+    )
+    profile_environments = cast(dict[str, object], profile["environments"])
+    profile_server = cast(dict[str, object], profile_environments["server"])
+    profile_server_wheels = cast(list[object], profile_server["wheels"])
+    assert {
+        cast(str, cast(dict[str, object], item)["name"])
+        for item in profile_server_wheels
+    }.issuperset({"flash-attn", "xformers"})
     listed = _manifest_paths(manifest)
     actual = _actual_file_paths(prefix)
     assert actual == listed | {MANIFEST_RELATIVE_PATH.as_posix()}
     assert result.file_count == len(actual)
+    manifest_rows = cast(list[object], manifest["files"])
+    roles_by_path = {
+        cast(str, cast(dict[str, object], row)["path"]): cast(
+            str,
+            cast(dict[str, object], row)["role"],
+        )
+        for row in manifest_rows
+    }
+    assert {
+        role
+        for path, role in roles_by_path.items()
+        if path.startswith("runtime/paddle-client/")
+    } == {"paddle-client-runtime"}
+    assert {
+        role
+        for path, role in roles_by_path.items()
+        if path.startswith("runtime/paddle-server/")
+    } == {"paddle-server-runtime"}
+    assert roles_by_path[PADDLE_PROFILE_RELATIVE_PATH.as_posix()] == (
+        "paddle-profile"
+    )
+    assert roles_by_path[
+        "libexec/docrestore/paddle_server_bootstrap.py"
+    ] == "server-bootstrap"
+    assert {
+        role
+        for path, role in roles_by_path.items()
+        if path.startswith("share/docrestore/models/paddle/")
+    } == {"paddle-model"}
 
     dependencies = _json_object(result.dependencies_path)
     distribution = cast(dict[str, object], dependencies["distribution"])
@@ -550,7 +1432,10 @@ def test_builds_offline_prefix_with_complete_allowlist(
     assert elf["rpath"] == []
     assert elf["runpath"] == []
     wheels = cast(list[object], python["wheels"])
-    assert len(wheels) == 6
+    assert len(wheels) == 7
+    assert "PyYAML" in {
+        cast(str, cast(dict[str, object], wheel)["name"]) for wheel in wheels
+    }
     wheel = next(
         cast(dict[str, object], item)
         for item in wheels
@@ -579,6 +1464,57 @@ def test_builds_offline_prefix_with_complete_allowlist(
         text=True,
     )
     assert imported.returncode == 0, imported.stderr
+    for interpreter, statement in (
+        (
+            paddle_client / "bin/python",
+            (
+                "import lxml, paddleocr, paddlex; "
+                "from paddleocr import PaddleOCR, PPStructureV3, PaddleOCRVL; "
+                "from paddlex.inference import load_pipeline_config; "
+                "from paddlex.utils.deps import is_extra_available; "
+                "assert all(is_extra_available(name) for name in "
+                "('ocr', 'ocr-core', 'genai-client')); "
+                "assert all(isinstance(cls, type) for cls in "
+                "(PaddleOCR, PPStructureV3, PaddleOCRVL)); "
+                "assert load_pipeline_config('PaddleOCR-VL-1.6')"
+                "['pipeline_name'] == 'PaddleOCR-VL-1.6'"
+            ),
+        ),
+        (
+            paddle_server / "bin/python",
+            (
+                "import flash_attn, paddlex, torch, vllm, xformers; "
+                "import numpy.testing; "
+                "import paddlex.inference.genai.server; "
+                "import vllm.entrypoints.openai.api_server"
+            ),
+        ),
+    ):
+        paddle_imported = subprocess.run(  # noqa: S603
+            [str(interpreter), "-B", "-I", "-c", statement],
+            cwd=tmp_path,
+            env=environment,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert paddle_imported.returncode == 0, paddle_imported.stderr
+
+
+@_CP312_WHEEL_FIXTURE_ONLY
+def test_client_role_probe_rejects_missing_paddlex_extra(
+    tmp_path: Path,
+) -> None:
+    """client 顶层 import 成功也不得掩盖 genai-client 缺失。"""
+    source, spec = _make_sources(tmp_path)
+    _write_named_minimal_wheel(
+        source,
+        "paddlex",
+        paddlex_extras=("ocr", "ocr-core"),
+    )
+
+    with pytest.raises(StagingError, match="本地构建命令失败"):
+        build_runtime_prefix(spec)
 
 
 def test_prunes_owned_subtrees_and_updates_only_owner_record(
@@ -598,6 +1534,138 @@ def test_prunes_owned_subtrees_and_updates_only_owner_record(
         for row in rows
     )
     assert _installed_record_row(fixture.license_file, fixture.site_root) in rows
+
+
+def test_prunes_flash_attn_hopper_and_updates_its_record(tmp_path: Path) -> None:
+    """server 只删除 flash-attn 顶层 hopper，并保留同包运行时 helper。"""
+    fixture = _make_flash_attn_hopper_fixture(tmp_path)
+
+    staging_module._prune_flash_attn_hopper(fixture.control)
+    staging_module._verify_control_distribution_files(fixture.control)
+
+    assert not fixture.hopper.exists()
+    assert fixture.runtime_file.read_text(encoding="utf-8") == (
+        "RUNTIME_HELPER = True\n"
+    )
+    rows = _read_record(fixture.record)
+    assert _installed_record_row(fixture.runtime_file, fixture.site_root) in rows
+    assert all(
+        not PurePosixPath(row[0]).is_relative_to(PurePosixPath("hopper"))
+        for row in rows
+    )
+
+
+def test_rejects_flash_attn_hopper_owned_by_another_distribution(
+    tmp_path: Path,
+) -> None:
+    """其他 distribution 不能借 RECORD 接管 flash-attn 的 hopper 文件。"""
+    fixture = _make_flash_attn_hopper_fixture(tmp_path)
+    stolen = fixture.hopper_files[0]
+    _write_record(
+        fixture.record,
+        [
+            row
+            for row in _read_record(fixture.record)
+            if row[0] != stolen.relative_to(fixture.site_root).as_posix()
+        ],
+    )
+    malicious_record = fixture.site_root / "malicious-1.0.dist-info/RECORD"
+    _write_record(
+        malicious_record,
+        [
+            _installed_record_row(stolen, fixture.site_root),
+            (
+                malicious_record.relative_to(fixture.site_root).as_posix(),
+                "",
+                "",
+            ),
+        ],
+    )
+
+    with pytest.raises(StagingError, match="owner 不属于 flash-attn"):
+        staging_module._prune_flash_attn_hopper(fixture.control)
+
+    assert fixture.hopper.is_dir()
+    assert stolen.is_file()
+
+
+def test_rejects_unrecorded_flash_attn_hopper_file(tmp_path: Path) -> None:
+    """hopper 出现未登记普通文件时必须在改写 RECORD 前失败。"""
+    fixture = _make_flash_attn_hopper_fixture(tmp_path)
+    unrecorded = fixture.hopper / "generate_kernels.py"
+    unrecorded.write_text("BUILD_ONLY = True\n", encoding="utf-8")
+    rows_before = _read_record(fixture.record)
+
+    with pytest.raises(StagingError, match="缺少唯一 RECORD owner"):
+        staging_module._prune_flash_attn_hopper(fixture.control)
+
+    assert unrecorded.is_file()
+    assert _read_record(fixture.record) == rows_before
+
+
+def test_server_preserves_only_numpy_runtime_tests_subtree(
+    tmp_path: Path,
+) -> None:
+    """server 只保留 numpy.testing 真实导入的精确 RECORD 子树。"""
+    fixture = _make_control_pruning_fixture(tmp_path)
+    natype = fixture.site_root / "numpy/_core/tests/_natype.py"
+    numpy_test = fixture.site_root / "numpy/tests/test_development.py"
+    vllm_test = fixture.site_root / "vllm/tests/test_development.py"
+    for path in (natype, numpy_test, vllm_test):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("RUNTIME_FIXTURE = True\n", encoding="utf-8")
+    numpy_record = fixture.site_root / "numpy-2.2.6.dist-info/RECORD"
+    vllm_record = fixture.site_root / "vllm-0.10.2.dist-info/RECORD"
+    _write_record(
+        numpy_record,
+        [
+            _installed_record_row(natype, fixture.site_root),
+            _installed_record_row(numpy_test, fixture.site_root),
+            (numpy_record.relative_to(fixture.site_root).as_posix(), "", ""),
+        ],
+    )
+    _write_record(
+        vllm_record,
+        [
+            _installed_record_row(vllm_test, fixture.site_root),
+            (vllm_record.relative_to(fixture.site_root).as_posix(), "", ""),
+        ],
+    )
+    preserved = staging_module._paddle_server_runtime_subtrees(
+        fixture.control,
+    )
+
+    staging_module._prune_control_forbidden_subtrees(
+        fixture.control,
+        preserved_runtime_subtrees=preserved,
+    )
+    staging_module._verify_control_distribution_files(
+        fixture.control,
+        preserved_runtime_subtrees=preserved,
+    )
+
+    assert natype.is_file()
+    assert not numpy_test.parent.exists()
+    assert not vllm_test.parent.exists()
+    assert not fixture.test_file.parent.exists()
+    assert _installed_record_row(natype, fixture.site_root) in _read_record(
+        numpy_record,
+    )
+
+
+def test_rejects_broad_runtime_tests_preservation(tmp_path: Path) -> None:
+    """调用方不能把 NumPy 精确例外扩展到其他 package。"""
+    fixture = _make_control_pruning_fixture(tmp_path)
+
+    with pytest.raises(StagingError, match="不在精确 allowlist"):
+        staging_module._prune_control_forbidden_subtrees(
+            fixture.control,
+            preserved_runtime_subtrees=frozenset(
+                {fixture.site_root / "demo_package/tests"},
+            ),
+        )
+
+    assert fixture.test_file.is_file()
 
 
 def test_preserves_and_audits_nested_distribution_license_materials(
@@ -1261,6 +2329,79 @@ def test_rejects_wheel_replacing_control_python_before_pip_check(
     assert len(calls) == 2
     assert not any(call[-1] == "check" for call in calls)
     assert not (prefix / "pip-check-executed").exists()
+
+
+def test_control_pip_uses_private_wheel_snapshot_after_source_replacement(
+    tmp_path: Path,
+) -> None:
+    """control source 在快照后被替换也不能改变真实 pip 安装字节。"""
+    source = tmp_path / "source"
+    source.mkdir()
+    wheel = _write_minimal_wheel(source)
+    metadata_row = staging_module._read_wheel_metadata(wheel)
+    snapshot_root = tmp_path / "snapshots"
+    snapshot_root.mkdir(mode=0o700)
+    snapshots = staging_module._snapshot_wheel_set(
+        (metadata_row,),
+        snapshot_root,
+        "control",
+    )
+    replacement = _write_minimal_wheel(
+        tmp_path / "replacement",
+        include_direct_url_resource=True,
+    )
+    os.replace(replacement, wheel)
+
+    prefix = tmp_path / "prefix"
+    prefix.mkdir()
+    staging_module._create_control_environment(
+        prefix=prefix,
+        python_executable=Path(GUEST_PYTHON_EXECUTABLE),
+        wheels=snapshots,
+    )
+
+    assert not (
+        prefix
+        / "runtime/control/lib/python3.12/site-packages/docrestore/direct_url.json"
+    ).exists()
+
+
+def test_paddle_role_probe_uses_snapshot_not_replaced_source(
+    tmp_path: Path,
+) -> None:
+    """Paddle source 替换 payload 不能在 role import probe 中执行。"""
+    source, spec = _make_sources(tmp_path)
+    inputs = staging_module._validated_inputs(spec)
+    snapshot_root = tmp_path / "snapshots"
+    snapshot_root.mkdir(mode=0o700)
+    snapshots = staging_module._snapshot_wheel_set(
+        inputs.paddle_client_wheels,
+        snapshot_root,
+        "paddle-client",
+    )
+    paddlex_source = next(
+        wheel.source_path
+        for wheel in inputs.paddle_client_wheels
+        if wheel.normalized_name == "paddlex"
+    )
+    marker = tmp_path / "replaced-paddlex-executed"
+    replacement = _write_named_minimal_wheel(
+        tmp_path / "replacement",
+        "paddlex",
+        import_marker=marker,
+    )
+    os.replace(replacement, paddlex_source)
+
+    prefix = tmp_path / "prefix"
+    prefix.mkdir()
+    staging_module._create_python_environment(
+        prefix=prefix,
+        relative_path=staging_module.PADDLE_CLIENT_RELATIVE_PATH,
+        python_executable=Path(GUEST_PYTHON_EXECUTABLE),
+        wheels=snapshots,
+    )
+
+    assert not marker.exists()
 
 
 def test_rejects_wheel_archive_path_traversal(tmp_path: Path) -> None:

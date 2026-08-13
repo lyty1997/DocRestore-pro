@@ -356,3 +356,121 @@ def test_mark_failed_never_accepts_exception_text_as_code() -> None:
     assert "/customer" not in str(state.snapshot())
     state.mark_failed(RuntimeCode.OCR_INIT_FAILED)
     assert state.snapshot()["code"] == "OCR_INIT_FAILED"
+
+    runtime_lost = RuntimeState(_manifest())
+    runtime_lost.mark_ready("paddle", _paddle_versions())
+    runtime_lost.mark_failed(RuntimeCode.OCR_RUNTIME_UNAVAILABLE)
+    runtime_lost_snapshot = runtime_lost.snapshot()
+    assert runtime_lost_snapshot["code"] == "OCR_RUNTIME_UNAVAILABLE"
+    components = cast(
+        list[dict[str, object]],
+        runtime_lost_snapshot["components"],
+    )
+    assert components[0]["status"] == "unavailable"
+
+
+def test_runtime_loss_demotes_required_model_and_component() -> None:
+    required_model = _model(
+        "paddle",
+        "docrestore-paddle-suite",
+        "paddleocr-3.7.0-v1",
+        "d",
+        required=True,
+    )
+    state = RuntimeState(_manifest(models=[required_model]))
+    state.mark_ready(
+        "paddle",
+        _with_model_identity(_paddle_versions(), required_model),
+    )
+
+    state.mark_failed(RuntimeCode.OCR_RUNTIME_UNAVAILABLE)
+
+    snapshot = state.snapshot()
+    components = cast(list[dict[str, object]], snapshot["components"])
+    assert snapshot["status"] == "failed"
+    assert snapshot["code"] == "OCR_RUNTIME_UNAVAILABLE"
+    assert components[0]["status"] == "unavailable"
+    assert _model_statuses(snapshot) == ["unavailable"]
+
+
+def test_component_switch_is_starting_until_new_handshake() -> None:
+    """切换中的 component/model/readiness 一起撤销，成功握手后恢复。"""
+    required_model = _model(
+        "paddle",
+        "docrestore-paddle-suite",
+        "paddleocr-3.7.0-v1",
+        "d",
+        required=True,
+    )
+    versions = _with_model_identity(_paddle_versions(), required_model)
+    state = RuntimeState(_manifest(models=[required_model]))
+    state.mark_ready("paddle", versions)
+
+    state.mark_starting("paddle")
+
+    switching = state.snapshot()
+    components = cast(list[dict[str, object]], switching["components"])
+    assert switching["status"] == "starting"
+    assert switching["code"] == "RUNTIME_STARTING"
+    assert components[0]["status"] == "starting"
+    assert _model_statuses(switching) == ["starting"]
+
+    state.mark_ready("paddle", versions)
+
+    restored = state.snapshot()
+    components = cast(list[dict[str, object]], restored["components"])
+    assert restored["status"] == "ready"
+    assert components[0]["status"] == "ready"
+    assert _model_statuses(restored) == ["ready"]
+
+
+def test_component_switch_failure_becomes_unavailable() -> None:
+    """切换失败清除临时 starting，并公开稳定 unavailable。"""
+    required_model = _model(
+        "paddle",
+        "docrestore-paddle-suite",
+        "paddleocr-3.7.0-v1",
+        "d",
+        required=True,
+    )
+    state = RuntimeState(_manifest(models=[required_model]))
+    state.mark_ready(
+        "paddle",
+        _with_model_identity(_paddle_versions(), required_model),
+    )
+    state.mark_starting("paddle")
+
+    state.mark_failed(RuntimeCode.OCR_RUNTIME_UNAVAILABLE)
+
+    failed = state.snapshot()
+    components = cast(list[dict[str, object]], failed["components"])
+    assert failed["status"] == "failed"
+    assert components[0]["status"] == "unavailable"
+    assert _model_statuses(failed) == ["unavailable"]
+
+
+def test_switch_identity_mismatch_revokes_stale_component_evidence() -> None:
+    """重建握手身份错误后不得继续公开旧 component/model ready。"""
+    required_model = _model(
+        "paddle",
+        "docrestore-paddle-suite",
+        "paddleocr-3.7.0-v1",
+        "d",
+        required=True,
+    )
+    original = _with_model_identity(_paddle_versions(), required_model)
+    state = RuntimeState(_manifest(models=[required_model]))
+    state.mark_ready("paddle", original)
+    state.mark_starting("paddle")
+    mismatched = dict(original)
+    mismatched["model_manifest_digest"] = "e" * 64
+
+    with pytest.raises(RuntimeStateTransitionError):
+        state.mark_ready("paddle", mismatched)
+
+    snapshot = state.snapshot()
+    assert snapshot["status"] == "failed"
+    assert snapshot["code"] == "MODEL_VERSION_MISMATCH"
+    assert snapshot["components"] == []
+    assert _model_statuses(snapshot) == ["unavailable"]
+    assert "e" * 64 not in str(snapshot)
