@@ -40,6 +40,56 @@ OOBE、快捷方式或 Windows Terminal profile。
 5. `artifact_version`、`architecture` 与 `source_date_epoch`；
 6. 不存在或为空的绝对 `target` 目录。
 
+### 2.1 受控 base 的形成
+
+`base_rootfs` 不得由 `docker export`、宿主 `/`、运行中容器或在线 `apt install` 的隐式结果直接充当。
+首版 x86_64 base 固定从 Ubuntu 24.04 OCI manifest digest 出发，并把以下内容作为独立、可哈希的构建输入：
+
+- OCI index/manifest、config 和全部 layer blob；平台必须精确为 `linux/amd64`；
+- 完整本地 `.deb` 闭包及每个包的文件名、版本、architecture、SHA-256；
+- 生成该闭包时使用的 Release/InRelease、Packages 索引或等价 snapshot 身份；
+- 每个二进制包随附的 copyright/notice；
+- 固定 `source_date_epoch` 和 base recipe 版本。
+
+联网解析和下载只能发生在“准备锁定输入”阶段。形成 `.deb` bundle 后，两个 base 构建都必须在
+`--network none` 下只消费同一 bundle；不得在第二次构建重新解析仓库。base 至少携带与 runtime 同源的
+CPython 3.12、venv/headers、所需 native runtime、`gcc`/binutils（Triton 首次编译需要）、LibreOffice、
+受控 fonts 和 pandoc。GPU display/compute driver 不进入 rootfs，由 WSL/容器运行平台注入。
+
+OCI layer 必须按 whiteout 语义安全物化，随后先完成输入审计，再按固定规则移除容器运行时伪文件与
+`/etc/resolv.conf`、`/etc/hosts`、`/etc/hostname`、`.dockerenv`、apt cache/list/log。最终 base tar 使用
+排序路径、numeric owner、固定 mode/mtime；不得把容器创建时间带入 tar。base lock 必须把 package→file
+集合、包树摘要与 notice 绑定，不能只在 provenance 中自报 source/version/license。
+
+固定 Ubuntu 24.04 base 还预置了 `ubuntu` 用户/同名组（UID/GID 1000）、多个附加组成员、shadow/gshadow
+身份以及 subuid/subgid 范围；而 fixed overlay 必须把 1000 留给 `docrestore`。materializer 必须在完整校验
+上游 dpkg payload 后、生成最终 owner/provenance 前，按以下固定账户清理规则改写 base，rootfs builder 的
+UID/GID 冲突门不得因此放宽：
+
+- `/etc/passwd`、`/etc/group`、`/etc/shadow` 必须是直接 regular UTF-8/LF 文本；已有
+  `/etc/gshadow`、`/etc/subuid`、`/etc/subgid` 采用同一要求。所有行严格校验字段数、身份名、十进制
+  UID/GID/range 与成员列表，目标身份、目标范围或同一成员重复、交叉文件缺失/不一致均 fail-closed；
+- 只允许清理名称精确为 `ubuntu` 且 passwd/group 身份精确为 UID/GID 1000 的预置身份；任一其他用户或组
+  占用 1000 必须失败，不能顺带删除；
+- 删除 ubuntu 的 passwd/group/shadow/gshadow/subuid/subgid 身份行，并从 group 的成员字段及 gshadow 的
+  admin/member 字段精确移除 `ubuntu`；非目标行保持原字节，目标成员行除对应列表字段外保持不变；
+- 改写后再次解析全部账户文件，确认名称 `ubuntu`、UID/GID 1000、附加组成员和 subordinate ID 身份均无
+  残留。最终改写字节必须进入逐文件 provenance SHA-256、base tar SHA-256 和 build lock；若路径属于
+  dpkg `.list`，还必须进入对应 `installed_tree_sha256`，否则保留 `oci-base` owner 并由 OCI layer 身份与
+  最终逐文件 hash 共同绑定。不得把上游 md5 校验前的字节冒充最终内容。
+
+同一固定 Ubuntu 输入中的 `libllvm20:amd64=1:20.1.2-0ubuntu1~24.04.3` 在
+`/usr/lib/x86_64-linux-gnu/libLLVM.so.20.1` 携带陈旧的 `DT_RUNPATH=$ORIGIN/../lib`；按 guest 词法语义
+它解析为不存在的 `/usr/lib/lib`。不得创建该伪目录，也不得放宽最终 ELF 结构/RPATH 门。materializer
+只允许在
+上游 deb SHA-256、dpkg status/`.list`/md5sums、最终 owner 和原始文件 SHA-256 全部完成校验后，对这个
+唯一固定 package/version/architecture/path/owner/deb/file 身份执行一次纯字节原位收缩：先确认
+`DT_RPATH` 为空且 `DT_RUNPATH` 恰好只有 `$ORIGIN/../lib`，再删除对应 dynamic tag 并把旧 dynstr 完整
+覆写为 NUL，随后重新解析并确认两类 search path 均为空。package 缺失时不合成该输入；只要 package 或
+目标路径出现而任一身份、动态表结构、search item 或编辑前后字节约束漂移，就必须 fail-closed。改写后的
+文件 SHA-256 必须参与最终 owner 文件记录、`libllvm20` 的 `installed_tree_sha256`、base tar、provenance
+与后续技术 SBOM 重算；原始 deb SHA-256 继续作为不可变上游来源身份保留。
+
 成功输出是一个原子完成的内部 artifact 目录：
 
 ```text
@@ -114,6 +164,77 @@ OOBE、快捷方式或 Windows Terminal profile。
 该 schema 是 #47 逐文件审计的输入，不代表许可证已获批准。无法给某个文件回答 source、version、license
 时，构建必须失败，不能填 `unknown` 后继续。
 
+真实构建只接受 schema v2；v1 已从所有 build 入口移除，只用于解释历史设计，不存在 fixture bypass。
+`base_build` 扩展绑定规范 base、OCI 和包闭包：
+
+```json
+{
+  "schema_version": 2,
+  "base_build": {
+    "recipe_version": "ubuntu-oci-deb-v1",
+    "base_rootfs_sha256": "64-lowercase-hex",
+    "oci_manifest_digest": "sha256:...",
+    "oci_config_digest": "sha256:...",
+    "oci_layer_digests": ["sha256:..."],
+    "oci_layer_diff_ids": ["sha256:..."],
+    "removed_paths": ["etc/resolv.conf"],
+    "cleanup_policy": "ubuntu-oci-deb-cleanup-v1",
+    "package_lock_sha256": "64-lowercase-hex",
+    "capabilities": [
+      "binutils",
+      "fonts",
+      "gcc",
+      "libreoffice-impress",
+      "libreoffice-writer",
+      "pandoc",
+      "python3.12",
+      "python3.12-headers",
+      "python3.12-venv"
+    ],
+    "packages": [
+      {
+        "name": "python3.12-minimal",
+        "version": "3.12.3-...",
+        "architecture": "amd64",
+        "source_kind": "deb",
+        "deb_sha256": "64-lowercase-hex",
+        "installed_tree_sha256": "64-lowercase-hex",
+        "notice_target": "python3.12-minimal.copyright"
+      }
+    ]
+  }
+}
+```
+
+`packages` 必须按 `(name, architecture)` 排序且唯一，architecture 允许目标架构或 `all`。来自显式
+`.deb` 的包使用 `source_kind=deb` 并必须携带 `deb_sha256`；从固定上游 OCI layer 继承的包使用
+`source_kind=oci-layer` 且 `deb_sha256=null`，其来源由 layer digest/diffID 绑定。每个已安装 dpkg 普通
+文件/链接必须由恰好一个包或显式 generated-base 规则拥有；`installed_tree_sha256` 对最终安装投影按
+`path + NUL + kind + NUL + sha256 + LF` 排序累加计算。`files` 中的 base 条目还必须携带同一 `kind` 与
+`owner`（例如 `dpkg:python3.12-minimal:amd64`）。notice target 必须存在于同一 provenance 的 `notices`，
+SHA 与 package copyright 字节一致。`base_rootfs_sha256`、全部 layer/diffID、package lock、实际清理路径
+和九项 capability 证据共同进入受信 hash 集。技术 SBOM 可以继续标记
+`technical-skeleton` 和 `c0-approved=false`，但不能伪造已经完成法律许可判定。
+
+### 3.1 Base 与 runtime prefix provenance 合并
+
+受控 base materializer 输出的 schema v2 fragment 是合并器的只读输入；合并器必须先用最终
+`RootfsProvenance` schema 复核它，并逐字段原样保留 `base_build`、base 文件、组件、notice 和泄漏哨兵。
+fragment 同目录的固定 base tar 与每份 notice 还要重新核对普通文件类型和 SHA-256，不能只信 JSON 自报。
+
+runtime prefix 必须先通过 rootfs builder 使用的完整 #46 Paddle release verifier，再进行逐文件归属：三个
+venv 的 `site-packages` 文件只能由唯一顶层 `.dist-info/RECORD` 拥有，除 RECORD 自身外每条记录必须同时
+提供且匹配 hash/size；distribution 名称、版本和许可证只取同一 owner 的 `METADATA`，缺失、占位或无法
+唯一解释时失败。六个模型按已验证 profile 的固定 id/revision 归属，许可证只接受已纳入模型 tree digest
+与 manifest allowlist 的 `README.md` front matter 声明。其余 entrypoint、worker、frontend、config 和
+生成元数据按 manifest role 与 build/version 映射；venv 解释器骨架单独映射到已验证的 CPython base
+身份。manifest 自身也必须作为普通文件加入，最终 `runtime-prefix` 记录必须与 prefix 全部非目录 member
+精确相等。
+
+合并结果仍只是 `internal-only`、`c0-approved=false` 的技术 provenance/SBOM 输入，不替代 #47 的正式
+许可证兼容性、notice 义务或再分发审查。合并器不得用 `unknown`、`NOASSERTION` 或按角色生成的宽泛
+第三方许可证占位值越过缺口。
+
 ## 4. Base tar 安全读取
 
 构建器只流式读取 member 内容到私有临时平面文件，不把 base tar 按其路径解包到宿主文件系统。读取规则：
@@ -150,6 +271,19 @@ overlay 是代码内固定 allowlist，不接受任意 `source:target` 参数：
 /usr/share/docrestore/notices/**
 /usr/share/docrestore/INTERNAL-ONLY.txt
 ```
+
+最终 member 复核必须与 prefix 输入门使用同一条精确例外：仅当 regular file 位于当前
+`artifact_version` 对应的
+`/opt/docrestore/releases/<artifact_version>/runtime/paddle-server/lib/python3.12/site-packages/numpy/_core/tests/_natype.py`
+时，允许该 NumPy import 必需源码穿过通用 `tests` 排除规则。例外不得按后缀、父目录或任意 release
+版本匹配；release 根之外、其他版本、`paddle-client`、同目录邻近测试文件，以及把该叶子伪装成
+directory 的输入仍必须失败。构建器可保留通往这个唯一 regular file 的合成目录祖先，但这些祖先不构成
+可导入任意 `tests` 内容的目录级豁免。
+
+同理，LiteLLM 静态 UI 的精确 control 路径
+`/opt/docrestore/releases/<artifact_version>/runtime/control/lib/python3.12/site-packages/litellm/proxy/_experimental/out/chat/credentials`
+只允许作为当前 release 中非空、且全部由直接、非禁止 regular children 使用的 directory；其他 release、
+`paddle-client`、同名 regular file、空目录、嵌套子目录或邻近 credential 路径仍受通用发行排除规则拒绝。
 
 固定用户为 `docrestore`，UID/GID 均为 `1000`，home 为 `/home/docrestore`，shell 为 `/bin/sh`，不加入
 `sudo` 或其他附加组。base 必须包含名称为 `root` 且 UID 为 `0` 的用户；UID/GID 1000 已被其他身份占用
@@ -190,6 +324,25 @@ enabled=true
 微软建议 shortcut 启用时同时提供 icon；本 artifact 明确禁用 shortcut，因而不夹带未审 `.ico`。首版不
 启用 systemd，也不生成 OOBE command。
 
+### 5.1 #46 release 的完整复核
+
+rootfs builder 不能把“通用 manifest hash 正确”解释为完整 #46 通过。overlay 前必须复用生产 verifier，
+同时证明：
+
+- manifest 只声明唯一 required Paddle aggregate profile；
+- client/server 两套 venv 的 `pyvenv.cfg`、复制解释器和 base identity 与 control 使用同一系统 Python；
+- profile digest、固定 profile id/revision、六模型固定 revision/content/tree digest、八个 slot、server config、
+  worker/bootstrap 路径全部通过共享校验；
+- runtime prefix 的路径排除规则与 #46 staging allowlist 一致。运行时确需的 NumPy `_natype.py` 只能使用
+  精确路径例外；Ray dashboard/source map、模型 `.gitattributes`、包内 `pyproject.toml`、AGENTS/CLAUDE/
+  `.gitignore` 必须在 staging 中按唯一 RECORD owner/hash/size 裁剪，不能在 rootfs 复制时静默删除，也不能
+  放宽整个 `tests`/`build` 目录。
+- PyCryptodome 的 `Crypto/SelfTest/**` 是发行开发测试物，只允许在 Paddle client/server staging 按精确树
+  裁剪；整树每个普通文件都必须由直接 `pycryptodome-*.dist-info/RECORD` 唯一归属且 hash/size
+  完全匹配，任一 symlink、特殊文件、未登记文件、多 owner 或非 PyCryptodome owner 都必须在改写
+  RECORD 前失败。删除顺序固定为“闭合物理树与 owner 声明 → 原子同步 RECORD → 删除整树 →
+  重新读取 RECORD 并复核路径已完全消失”；control 和其他角色不得借此规则扩大裁剪面。
+
 ## 6. 确定性元数据
 
 `.wsl` 使用 PAX tar + gzip level 9。归档条目按规范路径排序，gzip filename 为空，gzip/tar mtime 均为
@@ -205,6 +358,27 @@ symlink `0777`；`/root`、shadow 文件与 docrestore 可写目录使用更严�
 构建输出记录 base tar hash、runtime manifest hash、直接参与解析/验证的 builder 模块源码组合 hash、
 Python/zlib 版本和规范化参数；技术 SBOM 的 builder component 绑定同一 hash。工具链发生变化时应视为
 新构建输入，不把跨工具链压缩差异解释成 payload 等价。
+
+### 6.1 全量 native 结构门与最终上限
+
+builder 必须扫描 prefix 和 base 中的全部 ELF：
+
+- 校验 ELF class、endianness、machine、`PT_INTERP`、`DT_NEEDED` 字符串结构和 RPATH/RUNPATH；
+- `PT_INTERP` 必须解析到 guest 内同架构 ELF；每条 RPATH/RUNPATH 必须按 guest root 与 `$ORIGIN` 词法
+  解析到真实 guest directory，不得借用构建 cwd、宿主 `LD_LIBRARY_PATH` 或宿主文件；
+- 仅允许显式 external-driver allowlist 中的 WSL 注入对象（例如 `libcuda.so.1`），不得把宿主 NVIDIA driver
+  复制进 artifact；
+- malformed ELF、越界或不存在的 RPATH/RUNPATH、错误 machine、非法 interpreter 或打包 external driver
+  均失败。
+
+该全量结构门不对每个第三方 ELF 的每条 `DT_NEEDED` 做通用静态闭合。Paddle/torch/vLLM wheel 会携带
+Python 预加载对象和仅由可选 backend 使用的 native 对象，未使用对象不要求逐个可独立 `dlopen`；它们由
+final clean-rootfs 的 production import、GPU 和 Office 动态验收覆盖。control Python 仍由
+`_verify_python_base_contract` 按冻结契约精确闭合 interpreter 和 direct `DT_NEEDED` 的 terminal
+path/hash/size/mode，不得用这条边界放宽控制面。
+
+member/展开字节上限按最终 rootfs 统一计费，包含 base、完整 prefix、notice 与 generated overlay；不得只对
+base 计费或把被 overlay 覆盖的输入排除在前置检查之外。
 
 ## 7. Inventory、SBOM 与 notices
 
@@ -223,14 +397,31 @@ SHA-256、size、uid、gid、mode、mtime、source、version、license；generat
 ## 8. 泄漏门禁与发行状态
 
 路径门禁至少拒绝源码控制目录、内部设计、tests/benchmark、`test_images`、source map、bytecode、debug
-符号、package manager/build cache、离线安装包、凭据和私钥路径。内容门禁扫描 private-key header、内联
-source map、构建绝对路径和 provenance 提供的精确 sentinel；内联 source map 按指令名与 `data:`
-大小写无关、`=` 两侧 ASCII 空白等价的语义识别，普通外部 `.map` 引用不应误报。命中时只报告稳定原因，
-不回显 secret。路径判断须检查全部复合 suffix：任一独立 `.map` 段都属于 source map，即
+符号、package manager/build cache、离线安装包、凭据和私钥路径。内容门禁按完整 PEM private-key block
+语义扫描：只在受支持且相同的 `BEGIN`/`END` label 之间存在非空、合法 Base64 body 时命中，必须跨流式
+读取边界保持状态；支持 `PRIVATE KEY`、`RSA PRIVATE KEY`、`EC PRIVATE KEY`、
+`OPENSSH PRIVATE KEY` 及兼容的 encrypted/DSA private-key label，二进制中的孤立 header 不得误报。
+provenance 提供的 leak marker 和构建绝对路径仍按原始字节精确匹配。内联 source map 按指令名与
+`data:` 大小写无关、`=` 两侧 ASCII 空白等价的语义识别，普通外部 `.map` 引用不应误报。命中时只报告
+稳定原因，不回显 secret。路径判断须检查全部复合 suffix：任一独立 `.map` 段都属于 source map，即
 `.js.map.gz`、`.css.map.br` 和大小写变体即使外层还有压缩扩展名也必须拒绝。
 rootfs builder 自身随 DocRestore wheel 安装进入 runtime prefix，同样属于被扫描内容；默认签名不得以连续
 字节出现在任何会被 wheel 打包的源码中，也不得为规避自命中而跳过 builder 或其他单个文件。无 GPU 门禁
 必须覆盖实际安装后的 DocRestore package tree，证明完整 prefix 扫描不会被扫描器自己的规则阻断。
+
+受控 Ubuntu base 只允许一个整文件身份绑定的语义 PEM 扫描例外：
+`usr/lib/x86_64-linux-gnu/libgnutls.so.30.37.1` 内置的 GnuTLS FIPS/KAT 公开私钥向量。该例外必须同时固定
+文件 SHA-256 `ddbae2995750875c07bc218d12a062d73f8250678f54dedda7e9be5068781c98`、provenance
+`owner=dpkg:libgnutls30t64:amd64`、`source=ubuntu:libgnutls30t64`、版本
+`3.8.3-1.1ubuntu3.6`，以及同名 amd64 `.deb` package 的版本、`source_kind=deb`、输入 SHA-256
+`b8944756260c5ea6b7fac019745f931f905aa7a4df0763676b1b25c911b692e2`、installed-tree SHA-256
+`618a8e7d9d9a1eb36be4b2360983437f4134dbf456c1601212ad6a20a864291b`、同一输入 SHA 的 SBOM
+component 和 package-lock SHA-256
+`9c7704d334a4cf3536cf63bdd47ccf470648ae02b10323e7f2822fb371c17384`。只有全部身份在读取前精确一致，且
+读取后重新计算的整文件 SHA 仍精确一致时，才可对这一文件关闭语义 PEM block 检查；显式 leak marker 与
+内联 source-map 扫描仍必须执行。任一字节、路径、kind、owner、source、版本、package、`.deb` 输入、
+installed tree、component 或 package lock 漂移均 fail-closed。不得按 ELF 类型、包名或目录泛化跳过，也
+不得修改、裁剪或重写 base 文件来消除上游 KAT 向量。
 
 构建结束后重新读取 `.wsl` 并验证：member 集与 inventory 一致、配置/marker 字节正确、没有
 `/etc/resolv.conf`、kernel/initramfs、危险类型或链接逃逸。只有这一复核通过才原子完成 target。
@@ -246,6 +437,7 @@ SBOM、签名和真实安装包复核仍未完成，`C0` 保持关闭。CLI 不�
 - 恶意 tar 的 traversal、device/FIFO、hardlink/symlink escape 和 archive bomb 失败用例；
 - hardlink 物化后的逐路径逻辑展开量超过上限时失败，即使 tar 中唯一 regular payload 本身没有超限；
 - 缺 root、密码 hash、`resolv.conf`、kernel/initramfs、provenance 缺口和泄漏 sentinel 失败用例；
+- 真实二进制 shape 中的孤立 private-key header 通过，完整 PEM private-key block 即使跨读取边界也失败；
 - 内联 source map 的大小写、空白及跨流式读取边界变体失败，普通外部 source map 引用通过；
 - `/usr/bin/python3.12`、`/usr/bin/python3` symlink、stdlib 投影、ELF identity 或 architecture/machine
   任一不匹配的失败用例；
@@ -254,9 +446,27 @@ SBOM、签名和真实安装包复核仍未完成，`C0` 保持关闭。CLI 不�
 - 两个不同绝对 `source_root`、prefix 与 target 的独立构建逐文件 hash 完全一致；
 - `.wsl` 重开验证固定配置、用户、权限、marker、inventory、SBOM 和 notices。
 
-从该 rootfs 在干净 Linux 环境运行 #46 host/OCR/Office 的 smoke 仍需真实完整 base rootfs、锁定依赖和 GPU/
-Office 物料；本模块的确定性 fixture 不替代该验收。Windows `.wsl` 安装、导入、localhost/GPU、启动、
-保留数据/完整删除卸载和 Windows 生命周期证据明确留给 W3/W5，在 Windows 设备就绪前不得标记通过。
+Linux 完成门必须直接导入生成的 `.wsl`，在无源码 checkout、无宿主 prefix/Python/stdlib/headers/system
+library/pandoc bind 的环境运行。容器须断网、rootfs 只读、产品进程 UID/GID 1000，只给契约中的数据、
+cache、log、run、tmp 和 home 可写；GPU driver 只由运行平台注入。验收依次覆盖：
+
+1. `runtime-host --verify-install --json`；
+2. readiness 的 profile id/revision/digest 精确一致；
+3. malformed 任务隔离后仍 ready；
+4. document-VL → Markdown + DOCX、code-basic → files/ZIP、PPT-VL → Markdown + PPTX，并观察合法切换期
+   `503 starting → 200 ready`；
+5. 子进程环境、日志/content sentinel、GPU active；
+6. SIGTERM exit 0，端口、进程、GPU、registry 与 lease 全部收口；
+7. `docker inspect/diff` 或等价证据证明没有宿主系统依赖挂载，且只写声明目录；artifact/prefix 运行前后
+   摘要不变。
+
+两套 base、prefix、source root 和 target 必须来自不同绝对路径但共享同一锁定输入；`.wsl`、inventory、
+SBOM、notices-input、notices tree 和 internal-only marker 逐字节一致。本模块的 fixture 与历史 #46 prefix
+容器 smoke 都不能替代该证据。
+
+Windows `.wsl` 安装/导入、localhost/GPU、启动、保留数据/完整删除卸载和 Windows 生命周期证据属于
+W3/W5；在 Windows 设备就绪前保持明确未验，不用 Linux 容器结果冒充。正式 EULA、完整许可批准、签名和
+`C0` tag 继续属于 #47；#48 的 Linux technical artifact 仍必须标记 internal-only。
 
 #46 的 `runtime/control` 仍由 `venv --copies` 生成，但已通过 `rootfs-system-v1` 把外部 base 依赖变成冻结
 契约。rootfs builder 在 overlay 前严格加载 `runtime-dependencies.json`，核对 prefix 内 control executable
@@ -265,8 +475,9 @@ Office 物料；本模块的确定性 fixture 不替代该验收。Windows `.wsl
 interpreter/`DT_NEEDED` 的 terminal path/hash/size/mode。仅通过 prefix manifest 或只存在同名系统文件均
 不能放行。
 
-该契约只闭合控制面 Python；Paddle/DeepSeek 解释器、模型、Office、GPU driver 与完整系统 ABI 仍需真实
-物料和 Linux smoke。确定性 fixture 只证明交叉验证与产物性质，不能据此宣称形成可运行发行版。
+旧版 v1 契约只闭合控制面 Python。真实 #48 构建必须按本文补充契约同时冻结 Paddle-only 两套解释器、
+模型和 Office/pandoc，并通过 clean-rootfs 动态验收 production import、GPU 与 Office 链路；DeepSeek 不进入
+首版 artifact，GPU driver 仍由部署层管理。
 
 #46 的收口 prefix 明确删除 `pip`/`setuptools`；production API 已把 `POST /api/v1/ner/setup` 固定为
 `NER_SETUP_UNAVAILABLE`，不会在不可变 runtime 内恢复在线安装面。spaCy 与模型必须作为后续受审离线

@@ -1828,36 +1828,51 @@ verification、dirty snapshot 必须来自 HEAD、固定临时名 symlink、三�
   新组必须先原子提交 registry 再发布 atexit/SIGHUP 内存项；后者失败也保留登记。同步恢复 KILL 后有界
   确认，未确认则拒绝新 host，避免写入与发布窗口留下无归属孙进程。
 
-这些回归只闭合 Linux 构建/日志/生命周期的工程边界，不改变下节登记的模型、外部 OCR runtime、真实
-GPU/Office、Windows 实机与 C0 阻塞状态。
+这些回归在 2026-08-12 当时只闭合 Linux 构建/日志/生命周期的阶段边界；下节记录其后对模型、自包含
+OCR runtime 和内部 rootfs 技术缺口的最终处置，不用历史结论覆盖新证据。
 
-## Linux staging 可验证，但生产模型与外部 OCR runtime 尚未闭合（#46/#48，2026-08-12，Open）
+## Linux Paddle/runtime 历史缺口已解决（#46 Resolved；#48 Linux technical Resolved，2026-08-14）
 
-**已闭合的阶段边界**：Linux host、prefix stager 和内部 rootfs builder 已能在不依赖源码树、caller cwd、
-Conda 激活或 Python/loader 注入变量的前提下构建并自校验。真实 prefix 在空工作目录返回
-`RUNTIME_INSTALL_VALID`；真实 loopback host 的 liveness、鉴权、503 readiness、SPA 与干净 shutdown
-均已验证。OCR 初始化失败只记录稳定码/HMAC ref，不能把这组证据解释成 OCR 或发行验收成功。
+**结论**：本条原来登记的 `models=[]`、隔离 Paddle server 缺少 PaddlePaddle、模型/Office 未受
+manifest 约束、只校验 control Python 直接 ELF 依赖、强杀后孙进程缺少证据等问题，已经由 #46 的
+Paddle-only 自包含供应链和真实 Linux GPU/Office 验收解决，#46 已闭合。canonical aggregate profile
+固定六个模型的 id/revision/content/tree digest 与八个 slot；control、Paddle client/server、worker、
+backend config 和模型均由不可变 prefix 契约约束，不再读取 user site 或靠开发环境泄漏启动；Office/
+pandoc 则由 #48 的受控 base 契约锁定。正常关闭和 SIGKILL 恢复都已有 registry/lease、端口、进程组与
+GPU 回基线证据。
 
-**当前阻塞**：
+**#48 Linux technical 状态**：代码、静态门、最终 artifact 与动态验收均已完成。固定 Ubuntu 24.04 OCI
+输入和 361-package 离线闭包
+经安全 layer/whiteout 物化、精确 dpkg ownership/notice 与账户清理生成确定性 base；严格 schema v2
+provenance 合并器先执行完整 #46 release verifier，再覆盖 prefix 的每个非目录成员。rootfs verifier 已对
+base/prefix 全部 ELF 执行格式、machine、`PT_INTERP`、`DT_NEEDED` 字符串结构与 guest RPATH/RUNPATH
+门，并对 control Python 的 interpreter/direct-needed terminal 精确闭合；Paddle/torch/vLLM 的可选 native
+对象由最终 clean-rootfs production import、GPU 与 Office 动态验收覆盖。staging 已用唯一 RECORD
+owner/hash/size 闭合开发物裁剪与 ELF search-path 规范化。独立 A/B base tar 与 62,310-file prefix 均已
+逐字节一致；
+GnuTLS FIPS/KAT PEM 只存在一个由路径、整文件 hash、package/owner/source/version、`.deb`、
+installed-tree、SBOM component 和 package lock 共同绑定的精确例外，不存在按 ELF、包或目录跳过扫描。
 
-- stager 仍生成 `models=[]`。RuntimeState 已改为只有全部 required model 的 engine、model id、revision 与
-  manifest digest 精确握手后才置顶层 ready，optional 未匹配时为 unavailable；但 production worker 与
-  artifact 尚未提供 required/optional engine profile 和精确模型身份的完整供应链。`models=[]` 只保留
-  兼容启动语义，不满足 #46 的模型版本验收。
-- 真实 Paddle server interpreter 在隔离模式 `-I` 下有 PaddleOCR、PaddleX 与 vLLM，却没有
-  PaddlePaddle；非隔离开发入口之所以可工作，是因为意外读取 user site。production 已强制 `-I` 并
-  fail-closed，禁止用环境泄漏掩盖依赖缺失。需要重建自包含 OCR env，并把解释器、依赖、backend config、
-  模型和 Office 运行时纳入 manifest/provenance 后再跑真实 GPU E2E。
-- Python contract 当前绑定 control executable 的直接 ELF `NEEDED`；递归 native closure 仍需由完整 base
-  provenance 与 clean-rootfs 动态 smoke 闭合。内部 rootfs builder 的确定性/安全测试不能替代真实 base、
-  GPU、Office 或模型执行。
-- host 显式设置 XDG、HF、Transformers、Torch、Paddle 与临时目录根，但按项目约束不覆盖 `HOME`；无视
-  这些变量的第三方库仍可能写 passwd HOME。完全隔离需后续 mount namespace/sandbox，而不是重定义
-  `HOME`。启动时 inode 快照同样不能防御有挂载权限的运行中替换。
-- 正常 SIGTERM/SIGINT 会有界关闭并释放端口/worker；host 自身被 `SIGKILL` 时，内核 lease 会释放，但
-  第三方孙进程的 parent-death/stale cleanup 仍未形成完整证明，不能声称“任意强杀无孤儿”。
+clean-rootfs 首轮还发现 namespace PID 1 的 host 被 watchdog 参数门误拒：旧实现把合法的
+`expected_parent_pid=1` 判为无效并在 target 启动前固定返回 125。参数门现只拒绝小于 1 的值，PPID 精确
+匹配与 liveness writer/EOF 双条件未放宽，真实 watchdog/target/session/pipe 回归覆盖 PID 1 与 PID 0
+边界。
 
-**关闭条件**：#46 至少需要自包含且 manifest-bound 的 OCR/Office/model runtime、精确模型握手、真实 Linux
-GPU 三模式与导出、日志 sentinel、正常/失败/强杀生命周期证据；#48 还需要基于完整受控 base 的两次净
-构建同摘要、clean-rootfs 动态 smoke，以及后续 Windows 导入/升级/卸载真机验收。Windows 代码与实机
-运行按当前任务边界暂不实现，C0 继续受 EULA、完整 SBOM/许可、签名和真实安装包复核阻塞。
+**最终证据**：最终 A/B `.wsl` 均为 11,701,539,554 bytes、88,914 个 rootfs member，SHA-256
+同为 `0926e767e2ba7f73765cf922b4f0d5e90be3ea337ab2ae6d2a621f110b231be7`；归档、三份 sidecar、
+notices tree、双重 `INTERNAL-ONLY.txt` 与完整 artifact tree 均逐字节/元数据一致，且两套 regular file
+不共享 inode。直接导入该 `.wsl` 后的 clean-rootfs GPU/Office、只读/断网/最小挂载、三模式导出、切换
+readiness、sentinel、优雅退出与零残留均通过；证据目录为
+`/tmp/docrestore48-clean-rootfs-final.pid1-v6.AL9YkW`，`final.json` SHA-256 为
+`7122873cc5c2036cd353ad445eb6af6d01b159c4660c1bbff6282838ec96b2ee`，状态为 `passed`。
+NVIDIA runtime 注入只按精确 A/C path policy 接受；image layer 与 ports-clear 是从本次已有 import/inspect
+证据离线推导并显式标记，不冒充重新采样或重跑业务链。本结论不重新打开已经解决的 `models=[]` 或外部
+OCR runtime 历史缺口。
+
+**剩余产品边界（不阻塞 Linux 技术闭环）**：
+
+- Windows `.wsl` 安装/导入、localhost/GPU、launcher、注册表、WebView2、升级/卸载与真机生命周期仍属于
+  W3/W5；当前明确不实现、不验收，也不用 Linux 容器证据冒充 Windows 结果。
+- 正式 EULA、第三方/模型许可批准、完整发行 SBOM、签名、真实安装包复核与 `C0` tag 仍属于 #47。
+  #48 产物只允许标记 `internal-only`、`c0-approved=false`，不得发布或对外交付；#47 的关闭状态不影响
+  #48 Linux technical 证据本身是否成立。

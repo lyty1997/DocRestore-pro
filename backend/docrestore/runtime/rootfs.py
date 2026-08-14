@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import gzip
 import hashlib
 import json
@@ -14,16 +16,20 @@ import posixpath
 import re
 import shutil
 import stat
+import struct
 import tarfile
 import tempfile
 import uuid
 import zlib
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from email.parser import Parser
+from email.policy import compat32
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from pydantic import model_validator
 
 from docrestore.runtime.dependencies import (
     DEFAULT_DEPENDENCIES_RELATIVE_PATH,
@@ -34,9 +40,24 @@ from docrestore.runtime.dependencies import (
 )
 from docrestore.runtime.manifest import (
     DEFAULT_MANIFEST_RELATIVE_PATH,
+    PADDLE_SERVER_BOOTSTRAP_RELEASE_PATH,
+    RuntimeManifest,
     RuntimeManifestError,
+    WORKER_RELEASE_PATHS,
     load_runtime_manifest,
     verify_runtime_manifest,
+)
+from docrestore.runtime.paddle_profile import (
+    PADDLE_ARTIFACT_KEYS,
+    PADDLE_CLIENT_INTERPRETER,
+    PADDLE_PROFILE_ID,
+    PADDLE_PROFILE_RELATIVE_PATH,
+    PADDLE_PROFILE_REVISION,
+    PADDLE_SERVER_INTERPRETER,
+    PaddleProfileError,
+    PaddleRuntimeProfile,
+    compute_model_tree,
+    verify_paddle_model_content,
 )
 
 
@@ -46,7 +67,7 @@ SBOM_FILENAME = "sbom.cdx.json"
 NOTICES_INPUT_FILENAME = "notices-input.json"
 INTERNAL_MARKER_FILENAME = "INTERNAL-ONLY.txt"
 
-_PROVENANCE_SCHEMA_VERSION = 1
+_PROVENANCE_SCHEMA_VERSION = 2
 _INVENTORY_SCHEMA_VERSION = 1
 _MAX_ARCHIVE_MEMBERS = 1_000_000
 _MAX_BASE_ARCHIVE_BYTES = 64 * 1024 * 1024 * 1024
@@ -58,10 +79,14 @@ _SAFE_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]{0,127}$")
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _BUILDER_SOURCE = "docrestore-rootfs-builder"
 _BUILDER_LICENSE = "LicenseRef-DocRestore-Commercial"
-# 默认签名也会扫描安装后的 builder 源码，因此必须分段构造，不能让完整签名
-# 以连续字节落入 wheel；扫描范围仍覆盖全部 prefix 文件，不设置源码例外。
-_DEFAULT_CONTENT_MARKERS = tuple(
-    b"-----" + b"BEGIN " + label + b"-----"
+# 默认签名也会扫描安装后的 builder 源码，因此 marker 继续分段构造；
+# 只有带合法 Base64 body 和对应 END 的完整 block 才属于私钥泄漏。
+_PRIVATE_KEY_BLOCKS = tuple(
+    (
+        label,
+        b"-----" + b"BEGIN " + label + b"-----",
+        b"-----" + b"END " + label + b"-----",
+    )
     for label in (
         b"PRIVATE KEY",
         b"ENCRYPTED PRIVATE KEY",
@@ -71,6 +96,11 @@ _DEFAULT_CONTENT_MARKERS = tuple(
         b"OPENSSH PRIVATE KEY",
         b"PGP PRIVATE KEY BLOCK",
     )
+)
+_PRIVATE_KEY_HEADER_OVERLAP = max(len(begin) for _, begin, _ in _PRIVATE_KEY_BLOCKS)
+_MAX_PRIVATE_KEY_BLOCK_BYTES = 16 * 1024 * 1024
+_BASE64_ALPHABET = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=",
 )
 # 内联 source map 需要大小写/ASCII 空白等价识别。名称与 scheme 同样分段
 # 构造，避免规则源码随 wheel 安装后成为自己的命中 payload。
@@ -148,6 +178,44 @@ _COMPONENT_TYPES = frozenset(
 )
 _ENTRY_KINDS = ("directory", "file", "hardlink", "symlink")
 _ALLOWED_PAX_HEADERS = frozenset({"linkpath", "mtime", "path", "size"})
+_ALLOWED_PREFIX_TEST_FILES = frozenset(
+    {
+        PurePosixPath(
+            "runtime/paddle-server/lib/python3.12/site-packages/"
+            "numpy/_core/tests/_natype.py",
+        ),
+    },
+)
+_ALLOWED_PREFIX_CREDENTIAL_DIRECTORY = PurePosixPath(
+    "runtime/control/lib/python3.12/site-packages/"
+    "litellm/proxy/_experimental/out/chat/credentials",
+)
+_ELF_MACHINE = {"x86_64": 62, "aarch64": 183}
+_EXTERNAL_GPU_SONAMES = frozenset(
+    {
+        "libcuda.so.1",
+        "libdxcore.so",
+        "libnvidia-ml.so.1",
+    },
+)
+_MAX_ELF_STRING_TABLE_BYTES = 64 * 1024 * 1024
+_BASE_REMOVED_PATHS = (
+    ".dockerenv",
+    "etc/hostname",
+    "etc/hosts",
+    "etc/resolv.conf",
+)
+_BASE_CAPABILITIES = (
+    "binutils",
+    "fonts",
+    "gcc",
+    "libreoffice-impress",
+    "libreoffice-writer",
+    "pandoc",
+    "python3.12",
+    "python3.12-headers",
+    "python3.12-venv",
+)
 
 
 class RootfsArtifactError(RuntimeError):
@@ -155,10 +223,16 @@ class RootfsArtifactError(RuntimeError):
 
 
 class _ContentScanner:
-    """跨 chunk 执行精确 marker 与内联 source-map 语义扫描。"""
+    """跨 chunk 执行精确 marker、PEM 私钥与内联 source-map 扫描。"""
 
-    def __init__(self, markers: Sequence[bytes]) -> None:
+    def __init__(
+        self,
+        markers: Sequence[bytes],
+        *,
+        scan_private_keys: bool = True,
+    ) -> None:
         self._markers = tuple(marker for marker in markers if marker)
+        self._scan_private_keys = scan_private_keys
         self._overlap = (
             max(
                 (len(marker) for marker in self._markers),
@@ -167,8 +241,72 @@ class _ContentScanner:
             - 1
         )
         self._tail = b""
+        self._private_key_tail = b""
         self._inline_stage = 0
         self._inline_index = 0
+
+    @staticmethod
+    def _find_private_key_header(
+        payload: bytes,
+        start: int,
+    ) -> tuple[int, bytes, bytes] | None:
+        match: tuple[int, bytes, bytes] | None = None
+        for _, begin, end in _PRIVATE_KEY_BLOCKS:
+            index = payload.find(begin, start)
+            if index >= 0 and (match is None or index < match[0]):
+                match = (index, begin, end)
+        return match
+
+    @staticmethod
+    def _valid_private_key_body(payload: bytes) -> bool:
+        encoded = bytearray()
+        for line in payload.split(b"\n"):
+            if line.endswith(b"\r"):
+                line = line[:-1]
+            if not line or any(byte not in _BASE64_ALPHABET for byte in line):
+                return False
+            encoded.extend(line)
+        try:
+            decoded = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            return False
+        return bool(decoded)
+
+    def _scan_private_key_blocks(self, payload: bytes) -> None:
+        combined = self._private_key_tail + payload
+        search_from = 0
+        while match := self._find_private_key_header(combined, search_from):
+            begin_index, begin_marker, end_marker = match
+            header_end = begin_index + len(begin_marker)
+            if header_end == len(combined):
+                self._private_key_tail = combined[begin_index:]
+                return
+            if combined[header_end] == ord("\n"):
+                body_start = header_end + 1
+            elif combined[header_end] == ord("\r"):
+                if header_end + 1 == len(combined):
+                    self._private_key_tail = combined[begin_index:]
+                    return
+                if combined[header_end + 1] != ord("\n"):
+                    search_from = begin_index + 1
+                    continue
+                body_start = header_end + 2
+            else:
+                search_from = begin_index + 1
+                continue
+
+            end_index = combined.find(b"\n" + end_marker, body_start)
+            if end_index < 0:
+                if len(combined) - begin_index <= _MAX_PRIVATE_KEY_BLOCK_BYTES:
+                    self._private_key_tail = combined[begin_index:]
+                    return
+                search_from = begin_index + 1
+                continue
+            if self._valid_private_key_body(combined[body_start:end_index]):
+                raise RootfsArtifactError("泄漏扫描命中禁止内容")
+            search_from = begin_index + 1
+
+        self._private_key_tail = combined[-_PRIVATE_KEY_HEADER_OVERLAP:]
 
     @staticmethod
     def _ascii_lower(byte: int) -> int:
@@ -219,6 +357,8 @@ class _ContentScanner:
         if any(marker in combined for marker in self._markers):
             raise RootfsArtifactError("泄漏扫描命中禁止内容")
         self._tail = combined[-self._overlap :] if self._overlap > 0 else b""
+        if self._scan_private_keys:
+            self._scan_private_key_blocks(payload)
         self._scan_inline_source_map(payload)
 
 
@@ -280,6 +420,8 @@ class ProvenanceFile(BaseModel):
     source: str
     version: str
     license: str
+    kind: Literal["file", "symlink", "hardlink"] | None = None
+    owner: str | None = None
 
     @field_validator("path")
     @classmethod
@@ -300,6 +442,13 @@ class ProvenanceFile(BaseModel):
             value,
             label=str(getattr(info, "field_name", "provenance field")),
         )
+
+    @field_validator("owner")
+    @classmethod
+    def _validate_owner(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _audit_text(value, label="provenance owner")
 
 
 class ProvenanceComponent(BaseModel):
@@ -388,16 +537,168 @@ class ProvenanceNotice(BaseModel):
         )
 
 
+class BasePackageProvenance(BaseModel):
+    """一个固定 ``.deb`` 及其最终安装树身份。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    name: str
+    version: str
+    architecture: Literal["amd64", "arm64", "all"]
+    source_kind: Literal["oci-layer", "deb"]
+    deb_sha256: str | None = None
+    installed_tree_sha256: str
+    notice_target: str
+
+    @field_validator("name", "version")
+    @classmethod
+    def _validate_text(cls, value: str, info: object) -> str:
+        return _audit_text(value, label=str(getattr(info, "field_name", "package")))
+
+    @field_validator("deb_sha256", "installed_tree_sha256")
+    @classmethod
+    def _validate_hash(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not _SHA256_PATTERN.fullmatch(value):
+            raise ValueError("base package SHA-256 无效")
+        return value
+
+    @field_validator("notice_target")
+    @classmethod
+    def _validate_notice_target(cls, value: str) -> str:
+        return _relative_path(value, label="base package notice target")
+
+    @model_validator(mode="after")
+    def _validate_source_identity(self) -> BasePackageProvenance:
+        if (self.source_kind == "deb") != (self.deb_sha256 is not None):
+            raise ValueError("deb package 必须且只能绑定 deb_sha256")
+        return self
+
+
+class BaseBuildProvenance(BaseModel):
+    """受控 OCI + ``.deb`` base materializer 的完整输入绑定。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    recipe_version: Literal["ubuntu-oci-deb-v1"]
+    base_rootfs_sha256: str
+    oci_manifest_digest: str
+    oci_config_digest: str
+    oci_layer_digests: tuple[str, ...]
+    oci_layer_diff_ids: tuple[str, ...]
+    removed_paths: tuple[str, ...]
+    cleanup_policy: Literal["ubuntu-oci-deb-cleanup-v1"]
+    package_lock_sha256: str
+    capabilities: tuple[str, ...]
+    packages: tuple[BasePackageProvenance, ...]
+
+    @field_validator(
+        "oci_layer_digests",
+        "oci_layer_diff_ids",
+        "removed_paths",
+        "capabilities",
+        "packages",
+        mode="before",
+    )
+    @classmethod
+    def _arrays_to_tuple(cls, value: object) -> object:
+        if not isinstance(value, list):
+            raise ValueError("base_build array 字段必须是 JSON array")
+        return tuple(value)
+
+    @field_validator("oci_manifest_digest", "oci_config_digest")
+    @classmethod
+    def _validate_oci_digest(cls, value: str) -> str:
+        if not value.startswith("sha256:") or not _SHA256_PATTERN.fullmatch(value[7:]):
+            raise ValueError("OCI descriptor digest 无效")
+        return value
+
+    @field_validator("oci_layer_digests", "oci_layer_diff_ids")
+    @classmethod
+    def _validate_oci_digests(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value:
+            raise ValueError("OCI layer/diffID 不能为空")
+        for digest in value:
+            if not digest.startswith("sha256:") or not _SHA256_PATTERN.fullmatch(
+                digest[7:],
+            ):
+                raise ValueError("OCI layer/diffID 无效")
+        return value
+
+    @field_validator("base_rootfs_sha256", "package_lock_sha256")
+    @classmethod
+    def _validate_package_lock_hash(cls, value: str) -> str:
+        if not _SHA256_PATTERN.fullmatch(value):
+            raise ValueError("package lock SHA-256 无效")
+        return value
+
+    @field_validator("removed_paths")
+    @classmethod
+    def _validate_removed_paths(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        try:
+            validated = tuple(
+                _relative_path(path, label="base removed path") for path in value
+            )
+        except ValueError as exc:
+            raise ValueError("base removed_paths 包含无效路径") from exc
+        if validated != tuple(sorted(set(validated))) or not set(
+            _BASE_REMOVED_PATHS
+        ).issubset(validated):
+            raise ValueError("base removed_paths 与 materializer 契约不一致")
+        return validated
+
+    @field_validator("capabilities")
+    @classmethod
+    def _validate_capabilities(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if value != _BASE_CAPABILITIES:
+            raise ValueError("base capabilities 不完整或未固定排序")
+        return value
+
+    @field_validator("packages")
+    @classmethod
+    def _validate_packages(
+        cls,
+        value: tuple[BasePackageProvenance, ...],
+    ) -> tuple[BasePackageProvenance, ...]:
+        identities = tuple((item.name, item.architecture) for item in value)
+        if not value or identities != tuple(sorted(identities)):
+            raise ValueError("base packages 必须非空并按 name/architecture 排序")
+        if len(identities) != len(set(identities)):
+            raise ValueError("base package 身份重复")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_oci_layers(self) -> BaseBuildProvenance:
+        if len(self.oci_layer_digests) != len(self.oci_layer_diff_ids):
+            raise ValueError("OCI layers 与 diffIDs 数量不一致")
+        return self
+
+
 class RootfsProvenance(BaseModel):
     """rootfs builder 的完整、严格审计输入。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    schema_version: Literal[1]
+    schema_version: Literal[1, 2]
+    base_build: BaseBuildProvenance | None = None
     files: tuple[ProvenanceFile, ...]
     components: tuple[ProvenanceComponent, ...]
     notices: tuple[ProvenanceNotice, ...]
     leak_markers: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_schema_extension(self) -> RootfsProvenance:
+        if (self.schema_version == 2) != (self.base_build is not None):
+            raise ValueError("schema v2 必须且只能携带 base_build")
+        if self.base_build is not None:
+            notice_targets = {notice.target for notice in self.notices}
+            package_targets = {
+                package.notice_target for package in self.base_build.packages
+            }
+            if not package_targets.issubset(notice_targets):
+                raise ValueError("base package notice_target 未绑定 provenance notice")
+        return self
 
     @field_validator("files", "components", "notices", "leak_markers", mode="before")
     @classmethod
@@ -521,6 +822,158 @@ class _ValidatedInputs:
     runtime_manifest_sha256: str
 
 
+@dataclass(frozen=True, slots=True)
+class _PrivateKeyScanException:
+    """一个只能由固定供应链身份启用的整文件 PEM 扫描例外。"""
+
+    path: PurePosixPath
+    file_sha256: str
+    file_owner: str
+    file_source: str
+    file_version: str
+    file_license: str
+    package_name: str
+    package_architecture: str
+    package_source_kind: str
+    package_deb_sha256: str
+    package_installed_tree_sha256: str
+    package_notice_target: str
+    package_lock_sha256: str
+    component_bom_ref: str
+    component_type: str
+    component_source: str
+    component_licenses: tuple[str, ...]
+
+
+_GNUTLS_KAT_PEM_SCAN_EXCEPTION = _PrivateKeyScanException(
+    path=PurePosixPath("usr/lib/x86_64-linux-gnu/libgnutls.so.30.37.1"),
+    file_sha256="ddbae2995750875c07bc218d12a062d73f8250678f54dedda7e9be5068781c98",
+    file_owner="dpkg:libgnutls30t64:amd64",
+    file_source="ubuntu:libgnutls30t64",
+    file_version="3.8.3-1.1ubuntu3.6",
+    file_license="LicenseRef-Ubuntu-Package-Copyright",
+    package_name="libgnutls30t64",
+    package_architecture="amd64",
+    package_source_kind="deb",
+    package_deb_sha256=(
+        "b8944756260c5ea6b7fac019745f931f905aa7a4df0763676b1b25c911b692e2"
+    ),
+    package_installed_tree_sha256=(
+        "618a8e7d9d9a1eb36be4b2360983437f4134dbf456c1601212ad6a20a864291b"
+    ),
+    package_notice_target="libgnutls30t64-amd64.copyright",
+    package_lock_sha256=(
+        "9c7704d334a4cf3536cf63bdd47ccf470648ae02b10323e7f2822fb371c17384"
+    ),
+    component_bom_ref=("pkg:deb/ubuntu/libgnutls30t64@3.8.3-1.1ubuntu3.6?arch=amd64"),
+    component_type="library",
+    component_source="ubuntu",
+    component_licenses=("LicenseRef-Ubuntu-Package-Copyright",),
+)
+
+
+def _private_key_scan_exception(
+    path: PurePosixPath,
+    inputs: _ValidatedInputs,
+) -> _PrivateKeyScanException | None:
+    """只为完整匹配的 GnuTLS KAT 供应链身份返回 PEM 扫描例外。"""
+    exception = _GNUTLS_KAT_PEM_SCAN_EXCEPTION
+    if path != exception.path:
+        return None
+
+    base_build = inputs.provenance.base_build
+    file_record = next(
+        (
+            item
+            for item in inputs.provenance.files
+            if item.scope == "base-rootfs" and item.path == path.as_posix()
+        ),
+        None,
+    )
+    package = (
+        next(
+            (
+                item
+                for item in base_build.packages
+                if (item.name, item.architecture)
+                == (exception.package_name, exception.package_architecture)
+            ),
+            None,
+        )
+        if base_build is not None
+        else None
+    )
+    component = next(
+        (
+            item
+            for item in inputs.provenance.components
+            if item.bom_ref == exception.component_bom_ref
+        ),
+        None,
+    )
+    if (
+        base_build is None
+        or file_record is None
+        or package is None
+        or component is None
+        or base_build.package_lock_sha256 != exception.package_lock_sha256
+        or (
+            file_record.kind,
+            file_record.sha256,
+            file_record.owner,
+            file_record.source,
+            file_record.version,
+            file_record.license,
+        )
+        != (
+            "file",
+            exception.file_sha256,
+            exception.file_owner,
+            exception.file_source,
+            exception.file_version,
+            exception.file_license,
+        )
+        or (
+            package.name,
+            package.version,
+            package.architecture,
+            package.source_kind,
+            package.deb_sha256,
+            package.installed_tree_sha256,
+            package.notice_target,
+        )
+        != (
+            exception.package_name,
+            exception.file_version,
+            exception.package_architecture,
+            exception.package_source_kind,
+            exception.package_deb_sha256,
+            exception.package_installed_tree_sha256,
+            exception.package_notice_target,
+        )
+        or (
+            component.bom_ref,
+            component.type,
+            component.name,
+            component.version,
+            component.source,
+            component.licenses,
+            component.sha256,
+        )
+        != (
+            exception.component_bom_ref,
+            exception.component_type,
+            exception.package_name,
+            exception.file_version,
+            exception.component_source,
+            exception.component_licenses,
+            exception.package_deb_sha256,
+        )
+    ):
+        raise RootfsArtifactError("GnuTLS KAT PEM 扫描例外身份不匹配")
+    return exception
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     try:
@@ -536,7 +989,12 @@ def _builder_revision_sha256() -> str:
     """绑定直接决定 rootfs 解析与 manifest 验证语义的模块源码。"""
     digest = hashlib.sha256()
     module_root = Path(__file__).parent
-    for name in ("dependencies.py", "manifest.py", "rootfs.py"):
+    for name in (
+        "dependencies.py",
+        "manifest.py",
+        "paddle_profile.py",
+        "rootfs.py",
+    ):
         digest.update(name.encode("ascii"))
         digest.update(b"\0")
         digest.update(_sha256_file(module_root / name).encode("ascii"))
@@ -575,6 +1033,44 @@ def _load_provenance(path: Path) -> RootfsProvenance:
         raise
     except (OSError, UnicodeError, json.JSONDecodeError, ValidationError) as exc:
         raise RootfsArtifactError("provenance 无法读取或不符合 schema") from exc
+
+
+def _verify_component_hash_bindings(
+    provenance: RootfsProvenance,
+    *,
+    base_rootfs_sha256: str,
+) -> None:
+    """拒绝 SBOM component 自报未被任何构建输入绑定的摘要。"""
+    trusted = {
+        base_rootfs_sha256,
+        *(item.sha256 for item in provenance.files),
+        *(item.sha256 for item in provenance.notices),
+    }
+    base_build = provenance.base_build
+    if base_build is not None:
+        trusted.update(
+            {
+                base_build.base_rootfs_sha256,
+                base_build.oci_manifest_digest.removeprefix("sha256:"),
+                base_build.oci_config_digest.removeprefix("sha256:"),
+                base_build.package_lock_sha256,
+                *(
+                    digest.removeprefix("sha256:")
+                    for digest in (
+                        *base_build.oci_layer_digests,
+                        *base_build.oci_layer_diff_ids,
+                    )
+                ),
+                *(package.installed_tree_sha256 for package in base_build.packages),
+                *(
+                    package.deb_sha256
+                    for package in base_build.packages
+                    if package.deb_sha256 is not None
+                ),
+            },
+        )
+    if any(component.sha256 not in trusted for component in provenance.components):
+        raise RootfsArtifactError("provenance component SHA-256 未绑定构建输入")
 
 
 def _reject_symlink_chain(path: Path, *, label: str) -> None:
@@ -668,6 +1164,202 @@ def _paths_overlap(first: Path, second: Path) -> bool:
     )
 
 
+def _metadata_identity(path: Path) -> tuple[str, str]:
+    """从 distribution METADATA 读取唯一 Name/Version。"""
+    try:
+        path_stat = path.lstat()
+        if (
+            not stat.S_ISREG(path_stat.st_mode)
+            or stat.S_ISLNK(path_stat.st_mode)
+            or path_stat.st_size > 8 * 1024 * 1024
+        ):
+            raise RootfsArtifactError("runtime distribution METADATA 类型无效")
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise RootfsArtifactError("无法读取 runtime distribution METADATA") from exc
+    message = Parser(policy=compat32).parsestr(text, headersonly=True)
+    names = message.get_all("Name", [])
+    versions = message.get_all("Version", [])
+    if (
+        len(names) != 1
+        or len(versions) != 1
+        or not names[0].strip()
+        or not versions[0].strip()
+    ):
+        raise RootfsArtifactError("runtime distribution METADATA 身份不唯一")
+    return names[0].strip(), versions[0].strip()
+
+
+def _normalise_distribution_name(value: str) -> str:
+    return re.sub(r"[-_.]+", "-", value).casefold()
+
+
+def _static_environment_versions(prefix: Path, environment: str) -> dict[str, str]:
+    """不执行待交付代码，按 dist-info 静态闭合一个 venv distribution 集。"""
+    site_packages = prefix / f"runtime/{environment}/lib/python3.12/site-packages"
+    try:
+        root_stat = site_packages.lstat()
+        children = sorted(site_packages.glob("*.dist-info/METADATA"))
+    except OSError as exc:
+        raise RootfsArtifactError("无法枚举 Paddle runtime distribution") from exc
+    if not stat.S_ISDIR(root_stat.st_mode) or stat.S_ISLNK(root_stat.st_mode):
+        raise RootfsArtifactError("Paddle runtime site-packages 不是普通目录")
+    versions: dict[str, str] = {}
+    for metadata_path in children:
+        name, version = _metadata_identity(metadata_path)
+        normalized = _normalise_distribution_name(name)
+        if normalized in versions:
+            raise RootfsArtifactError("Paddle runtime distribution 身份重复")
+        versions[normalized] = version
+    if not versions:
+        raise RootfsArtifactError("Paddle runtime distribution 集为空")
+    return versions
+
+
+def _verify_venv_interpreter(
+    prefix: Path,
+    *,
+    environment: str,
+    interpreter: PurePosixPath,
+    dependencies: RuntimeDependencies,
+) -> None:
+    expected = PurePosixPath(f"runtime/{environment}/bin/python")
+    if interpreter != expected:
+        raise RootfsArtifactError("Paddle runtime interpreter 路径不固定")
+    verify_control_pyvenv(
+        prefix / f"runtime/{environment}/pyvenv.cfg",
+        expected_version=dependencies.python.runtime.version,
+    )
+    executable_path = prefix / interpreter.as_posix()
+    try:
+        executable_stat = executable_path.lstat()
+    except OSError as exc:
+        raise RootfsArtifactError("Paddle runtime interpreter 不可读") from exc
+    executable = dependencies.python.executable
+    mode = _canonical_mode(interpreter, "file", executable_stat.st_mode)
+    if (
+        not stat.S_ISREG(executable_stat.st_mode)
+        or stat.S_ISLNK(executable_stat.st_mode)
+        or executable_stat.st_size != executable.size
+        or f"{mode:04o}" != executable.mode
+        or _sha256_file(executable_path) != executable.sha256
+    ):
+        raise RootfsArtifactError("Paddle runtime interpreter 与 base contract 不一致")
+
+
+def _verify_paddle_release(  # noqa: C901 — profile 全契约需集中闭合
+    prefix: Path,
+    *,
+    manifest: RuntimeManifest,
+    dependencies: RuntimeDependencies,
+) -> None:
+    """静态复核 #46 的完整 Paddle-only 交付契约。"""
+    if manifest.protocols.workers != {"paddle": "jsonl-v1"}:
+        raise RootfsArtifactError("runtime_prefix 必须是 Paddle-only profile")
+    required_models = tuple(model for model in manifest.models if model.required)
+    if (
+        len(manifest.models) != 1
+        or len(required_models) != 1
+        or required_models[0].engine != "paddle"
+        or required_models[0].id != PADDLE_PROFILE_ID
+        or required_models[0].revision != PADDLE_PROFILE_REVISION
+    ):
+        raise RootfsArtifactError("runtime_prefix 缺少唯一 required Paddle profile")
+
+    file_roles = {item.path: item.role for item in manifest.files}
+    expected_roles = {
+        PADDLE_PROFILE_RELATIVE_PATH.as_posix(): "paddle-profile",
+        WORKER_RELEASE_PATHS["paddle"].as_posix(): "worker",
+        PADDLE_SERVER_BOOTSTRAP_RELEASE_PATH.as_posix(): "server-bootstrap",
+    }
+    if any(file_roles.get(path) != role for path, role in expected_roles.items()):
+        raise RootfsArtifactError("runtime_prefix 缺少 Paddle worker/bootstrap/profile")
+
+    profile_path = prefix / PADDLE_PROFILE_RELATIVE_PATH.as_posix()
+    try:
+        profile_stat = profile_path.lstat()
+        if (
+            not stat.S_ISREG(profile_stat.st_mode)
+            or stat.S_ISLNK(profile_stat.st_mode)
+            or profile_stat.st_size > 64 * 1024 * 1024
+        ):
+            raise RootfsArtifactError("Paddle profile 文件类型或大小无效")
+        profile_payload = profile_path.read_bytes()
+        profile = PaddleRuntimeProfile.model_validate(
+            json.loads(
+                profile_payload,
+                object_pairs_hook=_reject_duplicate_keys,
+                parse_constant=_reject_non_json_constant,
+            ),
+        )
+    except RootfsArtifactError:
+        raise
+    except (OSError, json.JSONDecodeError, ValidationError, ValueError) as exc:
+        raise RootfsArtifactError("Paddle profile 格式无效") from exc
+    if (
+        hashlib.sha256(profile_payload).hexdigest()
+        != required_models[0].manifest_digest
+    ):
+        raise RootfsArtifactError("Paddle profile 摘要与 runtime manifest 不一致")
+
+    environments = (
+        ("paddle-client", PADDLE_CLIENT_INTERPRETER, profile.environments.client),
+        ("paddle-server", PADDLE_SERVER_INTERPRETER, profile.environments.server),
+    )
+    for environment, interpreter, declaration in environments:
+        try:
+            _verify_venv_interpreter(
+                prefix,
+                environment=environment,
+                interpreter=interpreter,
+                dependencies=dependencies,
+            )
+        except RuntimeDependenciesError as exc:
+            raise RootfsArtifactError("Paddle runtime pyvenv 未通过验证") from exc
+        expected_versions = {
+            _normalise_distribution_name(wheel.name): wheel.version
+            for wheel in declaration.wheels
+        }
+        if _static_environment_versions(prefix, environment) != expected_versions:
+            raise RootfsArtifactError("Paddle runtime distribution 与 profile 不一致")
+
+    backend_config = prefix / profile.server.backend_config
+    try:
+        config_stat = backend_config.lstat()
+    except OSError as exc:
+        raise RootfsArtifactError("Paddle server config 不可读") from exc
+    if (
+        not stat.S_ISREG(config_stat.st_mode)
+        or stat.S_ISLNK(config_stat.st_mode)
+        or file_roles.get(profile.server.backend_config) != "config"
+    ):
+        raise RootfsArtifactError("Paddle server config 未绑定到 config role")
+
+    model_keys: list[str] = []
+    for artifact in profile.artifacts:
+        model_root = prefix / artifact.path
+        try:
+            verify_paddle_model_content(artifact.key, model_root)
+            identity = compute_model_tree(model_root)
+        except PaddleProfileError as exc:
+            raise RootfsArtifactError("Paddle 模型内容未通过验证") from exc
+        if (
+            identity.digest != artifact.digest
+            or identity.file_count != artifact.file_count
+            or identity.total_bytes != artifact.total_bytes
+        ):
+            raise RootfsArtifactError("Paddle 模型 tree 与 profile 不一致")
+        prefix_text = f"{artifact.path}/"
+        if not any(
+            path.startswith(prefix_text) and role == "paddle-model"
+            for path, role in file_roles.items()
+        ):
+            raise RootfsArtifactError("Paddle 模型未绑定到 paddle-model role")
+        model_keys.append(artifact.key)
+    if tuple(model_keys) != PADDLE_ARTIFACT_KEYS:
+        raise RootfsArtifactError("Paddle profile 未完整绑定六个固定模型")
+
+
 def _verify_prefix(  # noqa: C901 — manifest、core 与内部发行门需共同验证
     prefix: Path,
 ) -> tuple[str, str, RuntimeDependencies, str]:
@@ -725,6 +1417,12 @@ def _verify_prefix(  # noqa: C901 — manifest、core 与内部发行门需共�
         or dependencies.system.soabi != dependencies.python.runtime.soabi
     ):
         raise RootfsArtifactError("runtime_prefix system/Python ABI 不一致")
+
+    _verify_paddle_release(
+        prefix,
+        manifest=verified.manifest,
+        dependencies=dependencies,
+    )
 
     control_python = prefix / "runtime/control/bin/python"
     try:
@@ -801,9 +1499,15 @@ def _validated_inputs(  # noqa: C901 — 全部显式输入须在写临时目录
     )
     provenance_sha256 = _sha256_file(provenance_path)
     provenance = _load_provenance(provenance_path)
+    if provenance.schema_version != _PROVENANCE_SCHEMA_VERSION:
+        raise RootfsArtifactError("真实 rootfs artifact 必须使用 provenance schema v2")
     if _sha256_file(provenance_path) != provenance_sha256:
         raise RootfsArtifactError("provenance 在读取期间发生变化")
     base_rootfs_sha256 = _sha256_file(base_rootfs)
+    _verify_component_hash_bindings(
+        provenance,
+        base_rootfs_sha256=base_rootfs_sha256,
+    )
     runtime_prefix = _canonical_prefix(spec.runtime_prefix)
     target = _validate_target(spec.target)
     if any(
@@ -967,6 +1671,88 @@ def _forbidden_path(path: PurePosixPath, *, is_directory: bool) -> bool:
     )
 
 
+def is_forbidden_rootfs_path(
+    path: PurePosixPath,
+    *,
+    is_directory: bool,
+) -> bool:
+    """返回路径是否违反 base/runtime rootfs 的统一交付门禁。"""
+    return _forbidden_path(path, is_directory=is_directory)
+
+
+def _forbidden_prefix_path(path: PurePosixPath) -> bool:
+    """prefix 仅豁免 NumPy 在 import 时读取的单一源码文件。"""
+    if path in _ALLOWED_PREFIX_TEST_FILES:
+        return False
+    return _forbidden_path(path, is_directory=False)
+
+
+def _is_allowed_final_prefix_test_file(
+    path: PurePosixPath,
+    *,
+    entry_kind: str,
+    spec: RootfsArtifactSpec,
+) -> bool:
+    """仅识别当前 release 根下的精确 prefix regular file 例外。"""
+    if entry_kind != "file":
+        return False
+    release_root = PurePosixPath("opt/docrestore/releases") / spec.artifact_version
+    try:
+        relative = path.relative_to(release_root)
+    except ValueError:
+        return False
+    return relative in _ALLOWED_PREFIX_TEST_FILES
+
+
+def _is_required_allowed_prefix_parent(
+    path: PurePosixPath,
+    *,
+    entries: Mapping[PurePosixPath, _Entry],
+    spec: RootfsArtifactSpec,
+) -> bool:
+    """允许已存在精确例外文件所必需的合成目录祖先。"""
+    release_root = PurePosixPath("opt/docrestore/releases") / spec.artifact_version
+    for relative in _ALLOWED_PREFIX_TEST_FILES:
+        target = release_root / relative
+        target_entry = entries.get(target)
+        if (
+            target_entry is not None
+            and target_entry.kind == "file"
+            and path in target.parents
+        ):
+            return True
+    return False
+
+
+def _is_allowed_final_litellm_credentials_directory(
+    path: PurePosixPath,
+    *,
+    entry_kind: str,
+    entries: Mapping[PurePosixPath, _Entry],
+    spec: RootfsArtifactSpec,
+) -> bool:
+    """精确识别由非禁止静态 regular children 使用的 LiteLLM UI 目录。"""
+    if entry_kind != "directory":
+        return False
+    release_root = PurePosixPath("opt/docrestore/releases") / spec.artifact_version
+    target = release_root / _ALLOWED_PREFIX_CREDENTIAL_DIRECTORY
+    if path != target:
+        return False
+    target_entry = entries.get(target)
+    if target_entry is None or target_entry.kind != "directory":
+        return False
+    children = tuple(
+        (child_path, child_entry)
+        for child_path, child_entry in entries.items()
+        if child_path.parent == target
+    )
+    return bool(children) and all(
+        child_entry.kind == "file"
+        and not _forbidden_path(child_path, is_directory=False)
+        for child_path, child_entry in children
+    )
+
+
 def _scan_markers(handle: IO[bytes], markers: Sequence[bytes]) -> None:
     """跨 chunk 扫描敏感哨兵，不在异常中回显命中值。"""
     scanner = _ContentScanner(markers)
@@ -980,10 +1766,11 @@ def _copy_payload(
     *,
     markers: Sequence[bytes],
     size_limit: int,
+    scan_private_keys: bool = True,
 ) -> tuple[str, int]:
     digest = hashlib.sha256()
     total = 0
-    scanner = _ContentScanner(markers)
+    scanner = _ContentScanner(markers, scan_private_keys=scan_private_keys)
     try:
         with destination.open("xb") as target:
             while chunk := source.read(1 << 20):
@@ -1021,7 +1808,7 @@ def _base_markers(inputs: _ValidatedInputs) -> tuple[bytes, ...]:
         os.fsencode(inputs.runtime_prefix),
         os.fsencode(inputs.target),
     )
-    return tuple(sorted({*_DEFAULT_CONTENT_MARKERS, *explicit, *paths}))
+    return tuple(sorted({*explicit, *paths}))
 
 
 def _read_base_archive(  # noqa: C901 — tar 类型与链接图均需逐分支拒绝
@@ -1084,15 +1871,24 @@ def _read_base_archive(  # noqa: C901 — tar 类型与链接图均需逐分支�
                     extracted = archive.extractfile(member)
                     if extracted is None:
                         raise RootfsArtifactError("base tar regular member 无法读取")
+                    scan_exception = _private_key_scan_exception(path, inputs)
                     payload = payload_root / f"base-{index:08d}"
                     content_hash, size = _copy_payload(
                         extracted,
                         payload,
                         markers=markers,
                         size_limit=member.size,
+                        scan_private_keys=scan_exception is None,
                     )
                     if size != member.size:
                         raise RootfsArtifactError("base tar member size 不一致")
+                    if (
+                        scan_exception is not None
+                        and content_hash != scan_exception.file_sha256
+                    ):
+                        raise RootfsArtifactError(
+                            "GnuTLS KAT PEM 扫描例外整文件 SHA-256 不匹配",
+                        )
                     total_bytes += size
                     kind = "file"
                 elif member.issym():
@@ -1202,9 +1998,79 @@ def _attach_base_provenance(
         record = declared[path]
         if entry.sha256 != record.sha256:
             raise RootfsArtifactError("base-rootfs provenance SHA-256 不匹配")
+        actual_kind = entry.kind
+        if record.kind is not None and record.kind != actual_kind:
+            raise RootfsArtifactError("base-rootfs provenance kind 不匹配")
         entry.source = record.source
         entry.version = record.version
         entry.license = record.license
+
+
+def _verify_base_build_provenance(  # noqa: C901 — owner/package闭包集中复核
+    entries: Mapping[PurePosixPath, _Entry],
+    inputs: _ValidatedInputs,
+) -> None:
+    """将 schema v2 的 base tar、owner 和 dpkg installed tree 重新闭合。"""
+    base_build = inputs.provenance.base_build
+    if base_build is None:
+        return
+    if base_build.base_rootfs_sha256 != inputs.base_rootfs_sha256:
+        raise RootfsArtifactError("base_build 未绑定实际 base_rootfs")
+    expected_package_architecture = (
+        "amd64" if inputs.dependencies.system.machine == "x86_64" else "arm64"
+    )
+    if any(
+        package.architecture not in {expected_package_architecture, "all"}
+        for package in base_build.packages
+    ):
+        raise RootfsArtifactError("base package architecture 与 artifact 不一致")
+    declared = {
+        item.path: item
+        for item in inputs.provenance.files
+        if item.scope == "base-rootfs"
+    }
+    package_rows: dict[tuple[str, str], list[tuple[bytes, bytes]]] = {
+        (package.name, package.architecture): [] for package in base_build.packages
+    }
+    for path, entry in entries.items():
+        if entry.kind == "directory":
+            continue
+        record = declared[path.as_posix()]
+        if record.kind is None or record.owner is None:
+            raise RootfsArtifactError("schema v2 base file 缺少 kind/owner")
+        if record.kind != entry.kind:
+            raise RootfsArtifactError("schema v2 base file kind 不匹配")
+        owner = record.owner
+        if owner in {"oci-base"} or owner.startswith("generated-base:"):
+            continue
+        if not owner.startswith("dpkg:"):
+            raise RootfsArtifactError("schema v2 base file owner 无效")
+        owner_parts = owner.split(":")
+        if len(owner_parts) != 3:
+            raise RootfsArtifactError("schema v2 dpkg owner 格式无效")
+        _, package_name, architecture = owner_parts
+        package_key = (package_name, architecture)
+        if package_key not in package_rows:
+            raise RootfsArtifactError("schema v2 dpkg owner 未解析到 package")
+        path_bytes = path.as_posix().encode("utf-8")
+        row = (
+            path_bytes
+            + b"\0"
+            + entry.kind.encode("ascii")
+            + b"\0"
+            + entry.sha256.encode("ascii")
+            + b"\n"
+        )
+        package_rows[package_key].append((path_bytes, row))
+    for package in base_build.packages:
+        rows = package_rows[(package.name, package.architecture)]
+        if not rows:
+            raise RootfsArtifactError("base package 没有已安装 owner 文件")
+        digest = hashlib.sha256()
+        for _path, row in sorted(rows):
+            digest.update(row)
+        if digest.hexdigest() != package.installed_tree_sha256:
+            raise RootfsArtifactError("base package installed tree 摘要不匹配")
 
 
 def _validate_symlink_graph(entries: Mapping[PurePosixPath, _Entry]) -> None:
@@ -1245,14 +2111,21 @@ def _materialise_hardlinks(entries: Mapping[PurePosixPath, _Entry]) -> None:
 def _validate_materialised_expanded_bytes(
     entries: Mapping[PurePosixPath, _Entry],
 ) -> None:
-    """按最终 regular 路径计费，拒绝 hardlink 物化造成的逻辑放大。"""
+    """按 materialized regular 路径统一计费并限制最终 member 数。"""
+    if len(entries) > _MAX_ARCHIVE_MEMBERS:
+        raise RootfsArtifactError("rootfs member 数量超过上限")
     total_bytes = 0
     for entry in entries.values():
         if entry.kind != "file":
             continue
         if entry.size < 0 or total_bytes + entry.size > _MAX_EXPANDED_BYTES:
-            raise RootfsArtifactError("base tar 展开大小超过上限")
+            raise RootfsArtifactError("rootfs 展开大小超过上限")
         total_bytes += entry.size
+
+
+def _regular_bytes(entries: Mapping[PurePosixPath, _Entry]) -> int:
+    """返回当前 materialized regular files 的逻辑展开字节。"""
+    return sum(entry.size for entry in entries.values() if entry.kind == "file")
 
 
 def _read_entry_text(
@@ -1288,7 +2161,7 @@ def _validate_password_fields(rows: Sequence[Sequence[str]], *, path: str) -> No
         raise RootfsArtifactError(f"base rootfs /{path} 含密码 hash")
 
 
-def _resolve_guest_regular_entry(
+def _resolve_guest_entry(
     entries: Mapping[PurePosixPath, _Entry],
     path: PurePosixPath,
 ) -> tuple[PurePosixPath, _Entry] | None:
@@ -1322,9 +2195,282 @@ def _resolve_guest_regular_entry(
         resolved.append(part)
     terminal = PurePosixPath(*resolved)
     entry = entries.get(terminal)
-    if entry is None or entry.kind != "file":
+    if entry is None:
         return None
     return terminal, entry
+
+
+def _resolve_guest_regular_entry(
+    entries: Mapping[PurePosixPath, _Entry],
+    path: PurePosixPath,
+) -> tuple[PurePosixPath, _Entry] | None:
+    resolved = _resolve_guest_entry(entries, path)
+    if resolved is None or resolved[1].kind != "file":
+        return None
+    return resolved
+
+
+@dataclass(frozen=True, slots=True)
+class _ElfIdentity:
+    """一个已按 guest 字节解析的动态 ELF 身份。"""
+
+    machine: int
+    interpreter: str | None
+    needed: tuple[str, ...]
+    rpath: tuple[str, ...]
+    runpath: tuple[str, ...]
+
+
+def _read_payload_at(payload: Path, offset: int, size: int) -> bytes:
+    if offset < 0 or size < 0:
+        raise RootfsArtifactError("ELF offset/size 无效")
+    try:
+        with payload.open("rb") as handle:
+            handle.seek(offset)
+            data = handle.read(size)
+    except OSError as exc:
+        raise RootfsArtifactError("ELF payload 不可读取") from exc
+    if len(data) != size:
+        raise RootfsArtifactError("ELF payload 被截断")
+    return data
+
+
+def _elf_c_string(table: bytes, offset: int, *, label: str) -> str:
+    if offset < 0 or offset >= len(table):
+        raise RootfsArtifactError(f"ELF {label} string offset 越界")
+    end = table.find(b"\0", offset)
+    if end < 0:
+        raise RootfsArtifactError(f"ELF {label} string 未终止")
+    try:
+        value = table[offset:end].decode("utf-8")
+    except UnicodeError as exc:
+        raise RootfsArtifactError(f"ELF {label} string 不是 UTF-8") from exc
+    if not value or any(ord(character) < 32 for character in value):
+        raise RootfsArtifactError(f"ELF {label} string 无效")
+    return value
+
+
+def _parse_elf(entry: _Entry) -> _ElfIdentity | None:  # noqa: C901
+    """直接解析 ELF headers/dynamic table；不借用宿主 loader 或 ldd。"""
+    if entry.kind != "file" or entry.payload is None or entry.size < 4:
+        return None
+    magic = _read_payload_at(entry.payload, 0, 4)
+    if magic != b"\x7fELF":
+        return None
+    if entry.size < 16:
+        raise RootfsArtifactError("ELF header 被截断")
+    ident = _read_payload_at(entry.payload, 0, 16)
+    elf_class = ident[4]
+    if ident[5] != 1 or ident[6] != 1 or elf_class not in {1, 2}:
+        raise RootfsArtifactError("ELF class/endianness/version 不受支持")
+    if elf_class == 2:
+        header_format = "<HHIQQQIHHHHHH"
+        program_format = "<IIQQQQQQ"
+        dynamic_format = "<qQ"
+    else:
+        header_format = "<HHIIIIIHHHHHH"
+        program_format = "<IIIIIIII"
+        dynamic_format = "<iI"
+    header_size = struct.calcsize(header_format)
+    fields = struct.unpack(
+        header_format,
+        _read_payload_at(entry.payload, 16, header_size),
+    )
+    machine = fields[1]
+    program_offset = fields[4]
+    declared_header_size = fields[7]
+    program_entry_size = fields[8]
+    program_count = fields[9]
+    standard_header_size = 16 + header_size
+    standard_program_size = struct.calcsize(program_format)
+    if (
+        declared_header_size != standard_header_size
+        or (program_count and program_entry_size != standard_program_size)
+        or program_count > 65_535
+        or program_offset + program_count * program_entry_size > entry.size
+    ):
+        raise RootfsArtifactError("ELF program header table 无效")
+
+    loads: list[tuple[int, int, int, int]] = []
+    dynamic_segments: list[tuple[int, int]] = []
+    interpreter_segments: list[tuple[int, int]] = []
+    for index in range(program_count):
+        raw = _read_payload_at(
+            entry.payload,
+            program_offset + index * program_entry_size,
+            program_entry_size,
+        )
+        values = struct.unpack(program_format, raw)
+        if elf_class == 2:
+            segment_type = values[0]
+            file_offset, virtual_address = values[2], values[3]
+            file_size, memory_size = values[5], values[6]
+        else:
+            segment_type = values[0]
+            file_offset, virtual_address = values[1], values[2]
+            file_size, memory_size = values[4], values[5]
+        if file_offset + file_size > entry.size or file_size > memory_size:
+            raise RootfsArtifactError("ELF program segment 越界")
+        if segment_type == 1:  # PT_LOAD
+            loads.append((virtual_address, file_offset, file_size, memory_size))
+        elif segment_type == 2:  # PT_DYNAMIC
+            dynamic_segments.append((file_offset, file_size))
+        elif segment_type == 3:  # PT_INTERP
+            interpreter_segments.append((file_offset, file_size))
+    if len(dynamic_segments) > 1 or len(interpreter_segments) > 1:
+        raise RootfsArtifactError("ELF dynamic/interpreter segment 不唯一")
+
+    interpreter: str | None = None
+    if interpreter_segments:
+        offset, size = interpreter_segments[0]
+        if size <= 1 or size > 4096:
+            raise RootfsArtifactError("ELF PT_INTERP 大小无效")
+        raw_interpreter = _read_payload_at(entry.payload, offset, size)
+        if raw_interpreter[-1:] != b"\0" or b"\0" in raw_interpreter[:-1]:
+            raise RootfsArtifactError("ELF PT_INTERP 格式无效")
+        try:
+            interpreter = raw_interpreter[:-1].decode("utf-8")
+        except UnicodeError as exc:
+            raise RootfsArtifactError("ELF PT_INTERP 不是 UTF-8") from exc
+        if not interpreter.startswith("/") or "\\" in interpreter:
+            raise RootfsArtifactError("ELF PT_INTERP 不是绝对 guest 路径")
+
+    if not dynamic_segments:
+        return _ElfIdentity(machine, interpreter, (), (), ())
+    dynamic_offset, dynamic_size = dynamic_segments[0]
+    dynamic_entry_size = struct.calcsize(dynamic_format)
+    if dynamic_size % dynamic_entry_size != 0:
+        raise RootfsArtifactError("ELF dynamic table 大小无效")
+    string_offsets: dict[int, list[int]] = {1: [], 15: [], 29: []}
+    string_table_address: int | None = None
+    string_table_size: int | None = None
+    terminated = False
+    for offset in range(0, dynamic_size, dynamic_entry_size):
+        tag, value = struct.unpack(
+            dynamic_format,
+            _read_payload_at(
+                entry.payload,
+                dynamic_offset + offset,
+                dynamic_entry_size,
+            ),
+        )
+        if tag == 0:  # DT_NULL
+            terminated = True
+            break
+        if tag in string_offsets:
+            string_offsets[tag].append(value)
+        elif tag == 5:  # DT_STRTAB
+            if string_table_address is not None:
+                raise RootfsArtifactError("ELF DT_STRTAB 重复")
+            string_table_address = value
+        elif tag == 10:  # DT_STRSZ
+            if string_table_size is not None:
+                raise RootfsArtifactError("ELF DT_STRSZ 重复")
+            string_table_size = value
+    if not terminated:
+        raise RootfsArtifactError("ELF dynamic table 未终止")
+    if string_table_address is None or string_table_size is None:
+        raise RootfsArtifactError("ELF dynamic string table 声明不完整")
+    if string_table_size <= 0 or string_table_size > _MAX_ELF_STRING_TABLE_BYTES:
+        raise RootfsArtifactError("ELF dynamic string table 大小无效")
+    table_offset: int | None = None
+    for virtual_address, file_offset, file_size, _memory_size in loads:
+        relative = string_table_address - virtual_address
+        if 0 <= relative and relative + string_table_size <= file_size:
+            candidate = file_offset + relative
+            if table_offset is not None and table_offset != candidate:
+                raise RootfsArtifactError("ELF DT_STRTAB 映射不唯一")
+            table_offset = candidate
+    if table_offset is None:
+        raise RootfsArtifactError("ELF DT_STRTAB 不在 PT_LOAD 内")
+    string_table = _read_payload_at(entry.payload, table_offset, string_table_size)
+
+    needed = tuple(
+        _elf_c_string(string_table, offset, label="DT_NEEDED")
+        for offset in string_offsets[1]
+    )
+    rpath_values = tuple(
+        _elf_c_string(string_table, offset, label="DT_RPATH")
+        for offset in string_offsets[15]
+    )
+    runpath_values = tuple(
+        _elf_c_string(string_table, offset, label="DT_RUNPATH")
+        for offset in string_offsets[29]
+    )
+    if len(rpath_values) > 1 or len(runpath_values) > 1:
+        raise RootfsArtifactError("ELF RPATH/RUNPATH 声明重复")
+    return _ElfIdentity(
+        machine=machine,
+        interpreter=interpreter,
+        needed=needed,
+        rpath=tuple(rpath_values[0].split(":")) if rpath_values else (),
+        runpath=tuple(runpath_values[0].split(":")) if runpath_values else (),
+    )
+
+
+def _canonical_elf_search_path(object_path: PurePosixPath, value: str) -> PurePosixPath:
+    if not value:
+        raise RootfsArtifactError("ELF RPATH/RUNPATH 不得包含空路径")
+    origin = f"/{object_path.parent.as_posix()}"
+    expanded = value
+    for token in ("${ORIGIN}", "$ORIGIN"):
+        if value == token or value.startswith(f"{token}/"):
+            expanded = origin + value[len(token) :]
+            break
+    if "$" in expanded or not expanded.startswith("/") or "\\" in expanded:
+        raise RootfsArtifactError("ELF RPATH/RUNPATH 包含不受支持的 token")
+    return _resolve_parts(PurePosixPath(expanded.lstrip("/")).parts)
+
+
+def _verify_native_elf_structure(  # noqa: C901 — 全 rootfs ELF 结构需集中校验
+    entries: Mapping[PurePosixPath, _Entry],
+    *,
+    architecture: str,
+) -> None:
+    """验证 final base+prefix 的全部 ELF 结构和 guest 路径边界。"""
+    if any(
+        path.name in _EXTERNAL_GPU_SONAMES and entry.kind != "directory"
+        for path, entry in entries.items()
+    ):
+        raise RootfsArtifactError("external GPU driver 不得打包进 rootfs")
+    expected_machine = _ELF_MACHINE[architecture]
+    identities: dict[PurePosixPath, _ElfIdentity] = {}
+    for path, entry in entries.items():
+        identity = _parse_elf(entry)
+        if identity is None:
+            continue
+        if identity.machine != expected_machine:
+            raise RootfsArtifactError("ELF machine 与 artifact architecture 不一致")
+        if any("/" in soname or "\\" in soname for soname in identity.needed):
+            raise RootfsArtifactError("ELF DT_NEEDED SONAME 携带路径")
+        identities[path] = identity
+    for path, identity in identities.items():
+        for search_path in (*identity.rpath, *identity.runpath):
+            canonical = _canonical_elf_search_path(path, search_path)
+            resolved_directory = _resolve_guest_entry(entries, canonical)
+            if resolved_directory is None or resolved_directory[1].kind != "directory":
+                raise RootfsArtifactError(
+                    "ELF RPATH/RUNPATH 未解析到 guest directory",
+                )
+        if identity.interpreter is not None:
+            try:
+                interpreter_path = PurePosixPath(
+                    _relative_path(
+                        identity.interpreter.lstrip("/"),
+                        label="ELF PT_INTERP",
+                    ),
+                )
+            except ValueError as exc:
+                raise RootfsArtifactError("ELF PT_INTERP 路径无效") from exc
+            resolved_interpreter = _resolve_guest_regular_entry(
+                entries,
+                interpreter_path,
+            )
+            if (
+                resolved_interpreter is None
+                or resolved_interpreter[0] not in identities
+            ):
+                raise RootfsArtifactError("ELF PT_INTERP 未解析到同架构 ELF")
 
 
 def _verify_guest_file_identity(
@@ -1660,13 +2806,19 @@ def _copy_prefix(
         if existing == release_root or release_root in existing.parents:
             raise RootfsArtifactError("base rootfs 已占用 runtime release 目标")
     _ensure_directory(entries, release_root, spec)
+    expanded_bytes = _regular_bytes(entries)
     for index, (source, relative) in enumerate(prefix_files):
-        if _forbidden_path(relative, is_directory=False):
+        if _forbidden_prefix_path(relative):
             raise RootfsArtifactError("runtime_prefix 路径命中发行排除规则")
         record = declared[relative.as_posix()]
         payload = payload_root / f"prefix-{index:08d}"
         try:
             source_stat = source.stat(follow_symlinks=False)
+            if (
+                source_stat.st_size < 0
+                or expanded_bytes + source_stat.st_size > _MAX_EXPANDED_BYTES
+            ):
+                raise RootfsArtifactError("rootfs 展开大小超过上限")
             with source.open("rb") as handle:
                 content_hash, size = _copy_payload(
                     handle,
@@ -1680,6 +2832,8 @@ def _copy_prefix(
             raise RootfsArtifactError("runtime-prefix provenance SHA-256 不匹配")
         target = release_root / relative
         _ensure_parents(entries, target, spec)
+        if len(entries) >= _MAX_ARCHIVE_MEMBERS:
+            raise RootfsArtifactError("rootfs member 数量超过上限")
         entries[target] = _Entry(
             path=target,
             kind="file",
@@ -1695,6 +2849,7 @@ def _copy_prefix(
             version=record.version,
             license=record.license,
         )
+        expanded_bytes += size
 
 
 def _ensure_directory(
@@ -1710,6 +2865,8 @@ def _ensure_directory(
     if current is not None and current.kind != "directory":
         raise RootfsArtifactError("fixed overlay 的目录祖先不是目录")
     if current is None:
+        if len(entries) >= _MAX_ARCHIVE_MEMBERS:
+            raise RootfsArtifactError("rootfs member 数量超过上限")
         entries[path] = _Entry(
             path=path,
             kind="directory",
@@ -1795,7 +2952,12 @@ def _put_generated_file(
     if existing is not None:
         if not allow_replace or existing.kind != "file":
             raise RootfsArtifactError("fixed overlay 目标发生类型或路径冲突")
+    previous_size = existing.size if existing is not None else 0
+    if _regular_bytes(entries) - previous_size + len(payload) > _MAX_EXPANDED_BYTES:
+        raise RootfsArtifactError("rootfs 展开大小超过上限")
     _ensure_parents(entries, path, spec)
+    if existing is None and len(entries) >= _MAX_ARCHIVE_MEMBERS:
+        raise RootfsArtifactError("rootfs member 数量超过上限")
     payload_path, content_hash = _payload_from_bytes(payload_root, payload, markers)
     entries[path] = _Entry(
         path=path,
@@ -1907,6 +3069,7 @@ def _copy_notices(
     output_notices = output_root / "notices"
     output_notices.mkdir(mode=0o755)
     records: list[dict[str, object]] = []
+    expanded_bytes = _regular_bytes(entries)
     for index, notice in enumerate(inputs.provenance.notices):
         source = _source_file(
             inputs.source_root,
@@ -1917,6 +3080,8 @@ def _copy_notices(
             source_stat = source.stat(follow_symlinks=False)
             if source_stat.st_size > _MAX_NOTICE_BYTES:
                 raise RootfsArtifactError("notice 超过大小上限")
+            if expanded_bytes + source_stat.st_size > _MAX_EXPANDED_BYTES:
+                raise RootfsArtifactError("rootfs 展开大小超过上限")
             payload = payload_root / f"notice-{index:08d}"
             with source.open("rb") as handle:
                 content_hash, size = _copy_payload(
@@ -1931,6 +3096,8 @@ def _copy_notices(
             raise RootfsArtifactError("notice provenance SHA-256 不匹配")
         rootfs_target = notice_root / notice.target
         _ensure_parents(entries, rootfs_target, spec)
+        if len(entries) >= _MAX_ARCHIVE_MEMBERS:
+            raise RootfsArtifactError("rootfs member 数量超过上限")
         entries[rootfs_target] = _Entry(
             path=rootfs_target,
             kind="file",
@@ -1946,6 +3113,7 @@ def _copy_notices(
             version=notice.version,
             license=notice.license,
         )
+        expanded_bytes += size
         outer_target = output_notices / PurePosixPath(notice.target).as_posix()
         outer_target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
         shutil.copyfile(payload, outer_target)
@@ -2016,6 +3184,8 @@ def _apply_fixed_overlay(
     if current in entries:
         raise RootfsArtifactError("base rootfs 已占用 /opt/docrestore/current")
     _ensure_parents(entries, current, spec)
+    if len(entries) >= _MAX_ARCHIVE_MEMBERS:
+        raise RootfsArtifactError("rootfs member 数量超过上限")
     linkname = f"releases/{spec.artifact_version}"
     entries[current] = _Entry(
         path=current,
@@ -2064,7 +3234,33 @@ def _normalise_final_entries(  # noqa: C901 — 最终 member 不变量集中复
     spec: RootfsArtifactSpec,
 ) -> None:
     for path, entry in entries.items():
-        if _forbidden_path(path, is_directory=entry.kind == "directory"):
+        is_directory = entry.kind == "directory"
+        forbidden = _forbidden_path(path, is_directory=is_directory)
+        allowed_file = _is_allowed_final_prefix_test_file(
+            path,
+            entry_kind=entry.kind,
+            spec=spec,
+        )
+        required_parent = is_directory and _is_required_allowed_prefix_parent(
+            path,
+            entries=entries,
+            spec=spec,
+        )
+        allowed_litellm_directory = (
+            is_directory
+            and _is_allowed_final_litellm_credentials_directory(
+                path,
+                entry_kind=entry.kind,
+                entries=entries,
+                spec=spec,
+            )
+        )
+        if (
+            forbidden
+            and not allowed_file
+            and not required_parent
+            and not allowed_litellm_directory
+        ):
             raise RootfsArtifactError("最终 rootfs 路径命中发行排除规则")
         for parent in path.parents:
             if parent == PurePosixPath("."):
@@ -2509,6 +3705,7 @@ def build_rootfs_artifact(spec: RootfsArtifactSpec) -> RootfsArtifactResult:
         markers = _base_markers(inputs)
         entries = _read_base_archive(inputs, spec, payload_root)
         _attach_base_provenance(entries, inputs.provenance)
+        _verify_base_build_provenance(entries, inputs)
         _validate_symlink_graph(entries)
         _materialise_hardlinks(entries)
         # fixed overlay 会替换部分 base 路径；逻辑展开上限必须先覆盖全部
@@ -2533,6 +3730,12 @@ def build_rootfs_artifact(spec: RootfsArtifactSpec) -> RootfsArtifactResult:
             markers,
         )
         _normalise_final_entries(entries, spec)
+        # base 与 prefix/固定 overlay 必须共同受一个最终展开预算约束。
+        _validate_materialised_expanded_bytes(entries)
+        _verify_native_elf_structure(
+            entries,
+            architecture=spec.architecture,
+        )
         artifact_path = output_root / ARTIFACT_FILENAME
         _write_artifact(entries, artifact_path, spec)
         _verify_artifact(artifact_path, entries, spec, markers)
@@ -2576,4 +3779,5 @@ __all__ = [
     "RootfsArtifactSpec",
     "SBOM_FILENAME",
     "build_rootfs_artifact",
+    "is_forbidden_rootfs_path",
 ]

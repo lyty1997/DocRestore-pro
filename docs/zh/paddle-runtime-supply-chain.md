@@ -46,8 +46,9 @@ OCR venv 只按锁定 wheel 集保留其库和 metadata，不保留安装入口�
 依赖和 OpenCV owner 冲突污染轻量 worker。每套环境都由显式、无重复 distribution 的离线 wheel
 集合构建，安装时使用 `--no-index --no-deps --no-compile`，随后执行隔离 `pip check`、RECORD owner
 审计、固定 Python identity 复核和 staging 绝对路径泄漏扫描。wheel 字节由 profile 与顶层 allowlist
-双重绑定；其递归 ELF closure、系统动态库投影和实际 loader 解析结果由 #48 的受控 base/rootfs
-交叉验证负责，不在 #46 中把宿主扫描结果伪装成发行闭包。
+双重绑定；#48 的受控 base/rootfs 负责全量 ELF 结构、interpreter、RPATH/RUNPATH 与 control Python
+direct-needed terminal 门，并用 clean-rootfs production import、GPU/Office 验收覆盖 Paddle/torch/vLLM
+可选 native 路径，不在 #46 中把宿主扫描结果伪装成发行闭包。
 
 显式 wheel 路径只用于取得输入，不能直接交给 `pip`：否则 wheel 在 metadata/SHA-256 校验后、`pip`
 重新打开路径前被同名同版本文件原子替换，会让实际安装字节与 profile/provenance 分离。stager 必须在任何

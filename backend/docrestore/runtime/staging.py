@@ -20,6 +20,7 @@ import platform
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import tempfile
 import zipfile
@@ -27,7 +28,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from email.parser import Parser
 from pathlib import Path, PurePosixPath
-from typing import cast
+from typing import BinaryIO, cast
 
 from docrestore.runtime.dependencies import (
     DEFAULT_DEPENDENCIES_RELATIVE_PATH,
@@ -113,6 +114,27 @@ _CONTROL_PRUNABLE_TREE_PARTS = frozenset(
 _PADDLE_SERVER_PRESERVED_RUNTIME_SUBTREES = frozenset(
     {PurePosixPath("numpy/_core/tests")},
 )
+_PADDLE_SERVER_PRESERVED_RUNTIME_FILES = frozenset(
+    {PurePosixPath("numpy/_core/tests/_natype.py")},
+)
+_MODEL_EXCLUDED_DEVELOPMENT_FILES = frozenset({".gitattributes"})
+_ELF_HEADER_FORMAT = "<HHIQQQIHHHHHH"
+_ELF_PROGRAM_FORMAT = "<IIQQQQQQ"
+_ELF_DYNAMIC_FORMAT = "<qQ"
+_MAX_ELF_DYNAMIC_BYTES = 64 * 1024 * 1024
+_ELF_DYNAMIC_STRING_TAGS = frozenset(
+    {
+        1,  # DT_NEEDED
+        14,  # DT_SONAME
+        15,  # DT_RPATH
+        29,  # DT_RUNPATH
+        0x6FFFFEFA,  # DT_CONFIG
+        0x6FFFFEFB,  # DT_DEPAUDIT
+        0x6FFFFEFC,  # DT_AUDIT
+        0x7FFFFFFD,  # DT_AUXILIARY
+        0x7FFFFFFF,  # DT_FILTER
+    },
+)
 _FIXED_VENV_BIN_FILES = frozenset(
     {
         "Activate.ps1",
@@ -145,7 +167,7 @@ _OPENCV_DISTRIBUTIONS = frozenset(
     },
 )
 _INLINE_SOURCE_MAP_PATTERN = re.compile(
-    br"sourceMappingURL\s*=\s*data:",
+    rb"sourceMappingURL\s*=\s*data:",
     re.IGNORECASE,
 )
 _RECORD_HASH_PATTERN = re.compile(
@@ -163,6 +185,38 @@ _FLASH_ATTN_DIST_INFO_PATTERN = re.compile(
 )
 _DOCRESTORE_DIST_INFO_PATTERN = re.compile(
     r"^docrestore-[A-Za-z0-9][A-Za-z0-9._+!]*\.dist-info$",
+)
+_RAY_DIST_INFO_PATTERN = re.compile(
+    r"^ray-[A-Za-z0-9][A-Za-z0-9._+!]*\.dist-info$",
+)
+_PANDAS_DIST_INFO_PATTERN = re.compile(
+    r"^pandas-[A-Za-z0-9][A-Za-z0-9._+!]*\.dist-info$",
+)
+_LITELLM_DIST_INFO_PATTERN = re.compile(
+    r"^litellm-[A-Za-z0-9][A-Za-z0-9._+!]*\.dist-info$",
+)
+_PYCRYPTODOME_DIST_INFO_PATTERN = re.compile(
+    r"^pycryptodome-[A-Za-z0-9][A-Za-z0-9._+!]*\.dist-info$",
+)
+_PYCRYPTODOME_SELFTEST_RELATIVE_PATH = PurePosixPath("Crypto/SelfTest")
+_RELEASE_DEVELOPMENT_TREE_RULES: tuple[
+    tuple[PurePosixPath, re.Pattern[str]],
+    ...,
+] = ((PurePosixPath("ray/dashboard/client/build"), _RAY_DIST_INFO_PATTERN),)
+_RELEASE_DEVELOPMENT_FILE_RULES: tuple[
+    tuple[PurePosixPath, re.Pattern[str]],
+    ...,
+] = (
+    (PurePosixPath("pandas/pyproject.toml"), _PANDAS_DIST_INFO_PATTERN),
+    (PurePosixPath("litellm/proxy/.gitignore"), _LITELLM_DIST_INFO_PATTERN),
+    (
+        PurePosixPath("litellm/proxy/_experimental/mcp_server/AGENTS.md"),
+        _LITELLM_DIST_INFO_PATTERN,
+    ),
+    (
+        PurePosixPath("litellm/proxy/_experimental/mcp_server/CLAUDE.md"),
+        _LITELLM_DIST_INFO_PATTERN,
+    ),
 )
 
 
@@ -299,6 +353,31 @@ class _InstalledDistributionRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class _ReleasePruningCandidate:
+    """一个路径与 RECORD owner 同时固定的发行裁剪目标。"""
+
+    path: Path
+    is_tree: bool
+    owner_pattern: re.Pattern[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _ElfSearchPathEdit:
+    """一个 ELF dynamic table 的确定性原位缩短计划。"""
+
+    dynamic_offset: int
+    dynamic_size: int
+    entries: tuple[tuple[int, int], ...]
+    replacements: tuple[tuple[int, bytes, bytes], ...]
+    removed_entry_indexes: frozenset[int]
+
+    @property
+    def changed(self) -> bool:
+        """是否需要改写 dynamic string/table。"""
+        return bool(self.replacements or self.removed_entry_indexes)
+
+
+@dataclass(frozen=True, slots=True)
 class _ControlPythonIdentity:
     """wheel 安装前后必须保持不变的 control Python 文件身份。"""
 
@@ -413,10 +492,7 @@ def _require_fixed_paddle_profile_identity(
     """要求 aggregate profile 使用首版固定供应链身份。"""
     _require_safe_label(profile_id, "paddle_profile_id")
     _require_safe_label(profile_revision, "paddle_profile_revision")
-    if (
-        profile_id != PADDLE_PROFILE_ID
-        or profile_revision != PADDLE_PROFILE_REVISION
-    ):
+    if profile_id != PADDLE_PROFILE_ID or profile_revision != PADDLE_PROFILE_REVISION:
         raise StagingError("Paddle aggregate profile 必须使用固定供应链身份")
 
 
@@ -495,9 +571,7 @@ def _require_source_directory(
 def _paths_overlap(first: Path, second: Path) -> bool:
     """判断两个绝对路径是否相同或互为祖先。"""
     return (
-        first == second
-        or first.is_relative_to(second)
-        or second.is_relative_to(first)
+        first == second or first.is_relative_to(second) or second.is_relative_to(first)
     )
 
 
@@ -684,10 +758,7 @@ def _snapshot_wheel_set(
     """把一套已验证 wheel 复制进独立私有目录。"""
     role_root = snapshot_root / label
     role_root.mkdir(mode=0o700)
-    return tuple(
-        _snapshot_wheel(wheel, role_root / wheel.filename)
-        for wheel in wheels
-    )
+    return tuple(_snapshot_wheel(wheel, role_root / wheel.filename) for wheel in wheels)
 
 
 def _copy_regular_file(source: Path, target: Path, *, mode: int = 0o644) -> None:
@@ -797,16 +868,13 @@ def _iter_tree_files(
                 inside_preserved_runtime_subtree
                 or entry_path in preserved_runtime_subtrees
             )
-            if (
-                entry.name in _FORBIDDEN_TREE_PARTS
-                and not (
-                    (
-                        preserved_license
-                        or inside_distribution_license_tree
-                        or preserved_runtime
-                    )
-                    and entry.name in _CONTROL_PRUNABLE_TREE_PARTS
+            if entry.name in _FORBIDDEN_TREE_PARTS and not (
+                (
+                    preserved_license
+                    or inside_distribution_license_tree
+                    or preserved_runtime
                 )
+                and entry.name in _CONTROL_PRUNABLE_TREE_PARTS
             ):
                 raise StagingError("构建输入树包含禁止目录或文件")
             if stat.S_ISDIR(entry_stat.st_mode):
@@ -915,8 +983,7 @@ def _walk_control_tree_for_pruning(
 
         entry_path = Path(entry.path)
         preserved_runtime = (
-            inside_preserved_runtime_subtree
-            or entry_path in preserved_runtime_subtrees
+            inside_preserved_runtime_subtree or entry_path in preserved_runtime_subtrees
         )
         is_license_material = _is_distribution_license_material(
             relative,
@@ -1019,11 +1086,7 @@ def _record_target_path(
     value: str,
 ) -> Path:
     """按 PEP 376 的 site-packages 相对语义解析并约束 RECORD 路径。"""
-    if (
-        not value
-        or "\\" in value
-        or any(ord(character) < 32 for character in value)
-    ):
+    if not value or "\\" in value or any(ord(character) < 32 for character in value):
         raise StagingError("distribution RECORD 路径格式异常")
     relative = PurePosixPath(value)
     if (
@@ -1165,8 +1228,12 @@ def _verify_record_owned_file(
         with path.open("rb") as handle:
             while chunk := handle.read(1 << 20):
                 digest.update(chunk)
-        actual = base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode(
-            "ascii",
+        actual = (
+            base64.urlsafe_b64encode(digest.digest())
+            .rstrip(b"=")
+            .decode(
+                "ascii",
+            )
         )
     except (OSError, TypeError, ValueError) as exc:
         raise StagingError("无法复核 distribution RECORD hash") from exc
@@ -1335,12 +1402,16 @@ def _verify_site_packages_file_ownership(
         path_owners = owners.get(path, [])
         if len(path_owners) != 1:
             raise StagingError("site-packages 文件缺少唯一 distribution owner")
-        if _path_is_in_any_subtree(
-            path,
-            tuple(preserved_runtime_subtrees),
-        ) and _NUMPY_DIST_INFO_PATTERN.fullmatch(
-            path_owners[0][0].path.parent.name,
-        ) is None:
+        if (
+            _path_is_in_any_subtree(
+                path,
+                tuple(preserved_runtime_subtrees),
+            )
+            and _NUMPY_DIST_INFO_PATTERN.fullmatch(
+                path_owners[0][0].path.parent.name,
+            )
+            is None
+        ):
             raise StagingError("NumPy 运行时 tests 子树 owner 异常")
 
 
@@ -1371,6 +1442,984 @@ def _verify_control_distribution_files(
         records,
         preserved_runtime_subtrees=preserved_runtime_subtrees,
     )
+    if preserved_runtime_subtrees:
+        _verify_paddle_server_numpy_runtime_files(
+            control,
+            records,
+            preserved_runtime_subtrees=preserved_runtime_subtrees,
+        )
+
+
+def _strict_pruning_candidate_files(
+    candidate: Path,
+    *,
+    expect_directory: bool,
+) -> set[Path]:
+    """在任何 RECORD 改写前严格枚举一个精确裁剪目标。"""
+    try:
+        candidate_stat = candidate.stat(follow_symlinks=False)
+    except OSError as exc:
+        raise StagingError("发行裁剪目标不可访问") from exc
+    _require_pruning_target_type(
+        candidate_stat,
+        expect_directory=expect_directory,
+    )
+    if not expect_directory:
+        return {candidate}
+
+    files: set[Path] = set()
+    pending = [candidate]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name)
+        except OSError as exc:
+            raise StagingError("无法遍历发行裁剪目录") from exc
+        for entry in entries:
+            _collect_pruning_entry(entry, pending=pending, files=files)
+    return files
+
+
+def _require_pruning_target_type(
+    target_stat: os.stat_result,
+    *,
+    expect_directory: bool,
+) -> None:
+    """要求一个精确裁剪根的文件类型与规则一致。"""
+    if stat.S_ISLNK(target_stat.st_mode):
+        raise StagingError("发行裁剪目标不得为符号链接")
+    if expect_directory and not stat.S_ISDIR(target_stat.st_mode):
+        raise StagingError("发行裁剪目录类型异常")
+    if not expect_directory and not stat.S_ISREG(target_stat.st_mode):
+        raise StagingError("发行裁剪文件类型异常")
+
+
+def _collect_pruning_entry(
+    entry: os.DirEntry[str],
+    *,
+    pending: list[Path],
+    files: set[Path],
+) -> None:
+    """严格分类一个裁剪树条目。"""
+    if any(ord(character) < 32 for character in entry.name):
+        raise StagingError("发行裁剪路径含控制字符")
+    try:
+        entry_stat = entry.stat(follow_symlinks=False)
+    except OSError as exc:
+        raise StagingError("发行裁剪条目不可访问") from exc
+    entry_path = Path(entry.path)
+    if stat.S_ISDIR(entry_stat.st_mode):
+        pending.append(entry_path)
+        return
+    if stat.S_ISREG(entry_stat.st_mode):
+        files.add(entry_path)
+        return
+    if stat.S_ISLNK(entry_stat.st_mode):
+        raise StagingError("发行裁剪目标不得为符号链接")
+    raise StagingError("发行裁剪目标不得包含特殊文件")
+
+
+def _verify_paddle_server_numpy_runtime_files(
+    control: Path,
+    records: Sequence[_InstalledDistributionRecord],
+    *,
+    preserved_runtime_subtrees: frozenset[Path],
+) -> None:
+    """复核 NumPy tests 容器最终只剩运行时确需的 ``_natype.py``。"""
+    expected_subtrees = _paddle_server_runtime_subtrees(control)
+    if preserved_runtime_subtrees != expected_subtrees:
+        raise StagingError("runtime tests 保留路径不在精确 allowlist")
+    owners = _record_owner_index(records)
+    for site_root, subtree in zip(
+        _control_site_package_roots(control),
+        sorted(expected_subtrees),
+        strict=True,
+    ):
+        expected_files = {
+            site_root / relative.as_posix()
+            for relative in _PADDLE_SERVER_PRESERVED_RUNTIME_FILES
+        }
+        physical_files = _strict_pruning_candidate_files(
+            subtree,
+            expect_directory=True,
+        )
+        if physical_files != expected_files:
+            raise StagingError("NumPy 运行时 tests 文件集合不精确")
+        for path in expected_files:
+            path_owners = owners.get(path, [])
+            if (
+                len(path_owners) != 1
+                or _NUMPY_DIST_INFO_PATTERN.fullmatch(
+                    path_owners[0][0].path.parent.name,
+                )
+                is None
+            ):
+                raise StagingError("NumPy 运行时 tests 文件 owner 异常")
+            _verify_record_owned_file(
+                path,
+                path_owners[0][1],
+                require_hash_and_size=True,
+            )
+
+
+def _prune_paddle_server_numpy_tests(control: Path) -> None:
+    """裁剪 NumPy tests，仅保留 ``numpy.testing`` 真实导入的文件。"""
+    subtrees = _paddle_server_runtime_subtrees(control)
+    records = _installed_distribution_records(control)
+    owners = _record_owner_index(records)
+    removals: dict[Path, set[Path]] = {}
+    physical_by_subtree: dict[Path, set[Path]] = {}
+
+    for site_root, subtree in zip(
+        _control_site_package_roots(control),
+        sorted(subtrees),
+        strict=True,
+    ):
+        physical_files = _strict_pruning_candidate_files(
+            subtree,
+            expect_directory=True,
+        )
+        physical_by_subtree[subtree] = physical_files
+        expected_files = {
+            site_root / relative.as_posix()
+            for relative in _PADDLE_SERVER_PRESERVED_RUNTIME_FILES
+        }
+        if not expected_files.issubset(physical_files):
+            raise StagingError("NumPy 运行时 tests 缺少 _natype.py")
+        _plan_numpy_test_removals(
+            subtree=subtree,
+            physical_files=physical_files,
+            expected_files=expected_files,
+            owners=owners,
+            removals=removals,
+        )
+
+    documents_by_path = {document.path: document for document in records}
+    for record_path in sorted(removals):
+        _rewrite_record_without_targets(
+            documents_by_path[record_path],
+            frozenset(removals[record_path]),
+        )
+    _remove_numpy_test_files(removals, tuple(physical_by_subtree))
+
+    _verify_paddle_server_numpy_runtime_files(
+        control,
+        _installed_distribution_records(control),
+        preserved_runtime_subtrees=subtrees,
+    )
+
+
+def _plan_numpy_test_removals(
+    *,
+    subtree: Path,
+    physical_files: set[Path],
+    expected_files: set[Path],
+    owners: dict[
+        Path,
+        list[tuple[_InstalledDistributionRecord, _InstalledRecordEntry]],
+    ],
+    removals: dict[Path, set[Path]],
+) -> None:
+    """闭合 NumPy tests 物理树、owner 与待删集合。"""
+    for path in sorted(physical_files):
+        path_owners = owners.get(path, [])
+        if len(path_owners) != 1:
+            raise StagingError("NumPy tests 文件缺少唯一 RECORD owner")
+        document, entry = path_owners[0]
+        if _NUMPY_DIST_INFO_PATTERN.fullmatch(document.path.parent.name) is None:
+            raise StagingError("NumPy tests 文件 owner 不属于 NumPy")
+        _verify_record_owned_file(path, entry, require_hash_and_size=True)
+        if path not in expected_files:
+            removals.setdefault(document.path, set()).add(path)
+    for target, target_owners in owners.items():
+        if not target.is_relative_to(subtree):
+            continue
+        if (
+            target not in physical_files
+            or len(target_owners) != 1
+            or _NUMPY_DIST_INFO_PATTERN.fullmatch(
+                target_owners[0][0].path.parent.name,
+            )
+            is None
+        ):
+            raise StagingError("NumPy RECORD 与 tests 物理树不一致")
+
+
+def _remove_numpy_test_files(
+    removals: dict[Path, set[Path]],
+    subtrees: Sequence[Path],
+) -> None:
+    """删除已从 RECORD 移除的 NumPy 测试文件和空目录。"""
+    try:
+        for removed_paths in removals.values():
+            for path in sorted(removed_paths):
+                path.unlink()
+        for subtree in sorted(subtrees):
+            directories = sorted(
+                (path for path in subtree.rglob("*") if path.is_dir()),
+                key=lambda path: len(path.parts),
+                reverse=True,
+            )
+            for directory in directories:
+                try:
+                    directory.rmdir()
+                except OSError as exc:
+                    if any(directory.iterdir()):
+                        continue
+                    raise StagingError("无法清理 NumPy tests 空目录") from exc
+    except OSError as exc:
+        raise StagingError("无法删除已验证的 NumPy tests 文件") from exc
+
+
+def _prune_release_development_artifacts(control: Path) -> None:
+    """按精确 package path 与唯一 owner 删除已知发行开发物。"""
+    records = _installed_distribution_records(control)
+    owners = _record_owner_index(records)
+    candidates = _release_pruning_candidates(control)
+    if not candidates:
+        return
+
+    removals: dict[Path, set[Path]] = {}
+    for candidate in candidates:
+        physical_files = _strict_pruning_candidate_files(
+            candidate.path,
+            expect_directory=candidate.is_tree,
+        )
+        _plan_release_candidate_removal(
+            candidate=candidate,
+            physical_files=physical_files,
+            owners=owners,
+            removals=removals,
+        )
+
+    documents_by_path = {document.path: document for document in records}
+    for record_path in sorted(removals):
+        _rewrite_record_without_targets(
+            documents_by_path[record_path],
+            frozenset(removals[record_path]),
+        )
+    _remove_release_pruning_candidates(candidates)
+    _verify_release_pruning_records(control, candidates)
+
+
+def _prune_paddle_pycryptodome_selftests(
+    control: Path,
+    *,
+    environment_relative_path: PurePosixPath,
+) -> None:
+    """从 Paddle client/server 精确删除 PyCryptodome 自测试发行开发树。"""
+    if environment_relative_path not in {
+        PADDLE_CLIENT_RELATIVE_PATH,
+        PADDLE_SERVER_RELATIVE_PATH,
+    }:
+        raise StagingError(
+            "PyCryptodome SelfTest 只允许从 Paddle client/server 裁剪",
+        )
+    records = _installed_distribution_records(control)
+    owners = _record_owner_index(records)
+    subtrees = tuple(
+        site_root / _PYCRYPTODOME_SELFTEST_RELATIVE_PATH.as_posix()
+        for site_root in _control_site_package_roots(control)
+        if (site_root / _PYCRYPTODOME_SELFTEST_RELATIVE_PATH.as_posix()).exists()
+        or (site_root / _PYCRYPTODOME_SELFTEST_RELATIVE_PATH.as_posix()).is_symlink()
+    )
+    if not subtrees:
+        return
+
+    removals: dict[Path, set[Path]] = {}
+    for subtree in subtrees:
+        physical_files = _strict_pruning_candidate_files(
+            subtree,
+            expect_directory=True,
+        )
+        _plan_pycryptodome_selftest_removal(
+            subtree=subtree,
+            physical_files=physical_files,
+            owners=owners,
+            removals=removals,
+        )
+
+    documents_by_path = {document.path: document for document in records}
+    for record_path in sorted(removals):
+        _rewrite_record_without_targets(
+            documents_by_path[record_path],
+            frozenset(removals[record_path]),
+        )
+    try:
+        for subtree in subtrees:
+            shutil.rmtree(subtree)
+    except OSError as exc:
+        raise StagingError("无法删除已验证的 PyCryptodome SelfTest 树") from exc
+    _verify_pycryptodome_selftests_removed(control, subtrees)
+
+
+def _plan_pycryptodome_selftest_removal(
+    *,
+    subtree: Path,
+    physical_files: set[Path],
+    owners: dict[
+        Path,
+        list[tuple[_InstalledDistributionRecord, _InstalledRecordEntry]],
+    ],
+    removals: dict[Path, set[Path]],
+) -> None:
+    """闭合 PyCryptodome SelfTest 物理树与直接 RECORD owner。"""
+    for path in sorted(physical_files):
+        path_owners = owners.get(path, [])
+        if len(path_owners) != 1:
+            raise StagingError("PyCryptodome SelfTest 文件缺少唯一 RECORD owner")
+        document, entry = path_owners[0]
+        if (
+            _PYCRYPTODOME_DIST_INFO_PATTERN.fullmatch(
+                document.path.parent.name,
+            )
+            is None
+        ):
+            raise StagingError("PyCryptodome SelfTest RECORD owner 不匹配")
+        _verify_record_owned_file(path, entry, require_hash_and_size=True)
+        removals.setdefault(document.path, set()).add(path)
+
+    for target, target_owners in owners.items():
+        if not target.is_relative_to(subtree):
+            continue
+        if (
+            target not in physical_files
+            or len(target_owners) != 1
+            or _PYCRYPTODOME_DIST_INFO_PATTERN.fullmatch(
+                target_owners[0][0].path.parent.name,
+            )
+            is None
+        ):
+            raise StagingError(
+                "PyCryptodome SelfTest RECORD 与物理树不一致",
+            )
+
+
+def _verify_pycryptodome_selftests_removed(
+    control: Path,
+    subtrees: Sequence[Path],
+) -> None:
+    """重新读取 RECORD，确认 PyCryptodome SelfTest 路径完全消失。"""
+    if any(subtree.exists() or subtree.is_symlink() for subtree in subtrees):
+        raise StagingError("PyCryptodome SelfTest 物理树裁剪不完整")
+    for document in _installed_distribution_records(control):
+        if any(
+            entry.target.is_relative_to(subtree)
+            for entry in document.entries
+            for subtree in subtrees
+        ):
+            raise StagingError("PyCryptodome SelfTest RECORD 裁剪不完整")
+
+
+def _release_pruning_candidates(
+    control: Path,
+) -> tuple[_ReleasePruningCandidate, ...]:
+    """只解析代码内固定的 package-relative 发行裁剪目标。"""
+    candidates: list[_ReleasePruningCandidate] = []
+    for site_root in _control_site_package_roots(control):
+        rules = (
+            *(
+                (relative, owner, True)
+                for relative, owner in _RELEASE_DEVELOPMENT_TREE_RULES
+            ),
+            *(
+                (relative, owner, False)
+                for relative, owner in _RELEASE_DEVELOPMENT_FILE_RULES
+            ),
+        )
+        for relative, owner_pattern, is_tree in rules:
+            path = site_root / relative.as_posix()
+            if path.exists() or path.is_symlink():
+                candidates.append(
+                    _ReleasePruningCandidate(
+                        path=path,
+                        is_tree=is_tree,
+                        owner_pattern=owner_pattern,
+                    ),
+                )
+    return tuple(sorted(candidates, key=lambda item: item.path.as_posix()))
+
+
+def _candidate_selects_path(
+    candidate: _ReleasePruningCandidate,
+    path: Path,
+) -> bool:
+    """判断 RECORD target 是否属于精确发行裁剪目标。"""
+    return (
+        path.is_relative_to(candidate.path)
+        if candidate.is_tree
+        else path == candidate.path
+    )
+
+
+def _plan_release_candidate_removal(
+    *,
+    candidate: _ReleasePruningCandidate,
+    physical_files: set[Path],
+    owners: dict[
+        Path,
+        list[tuple[_InstalledDistributionRecord, _InstalledRecordEntry]],
+    ],
+    removals: dict[Path, set[Path]],
+) -> None:
+    """验证一个固定目标的 owner/hash/size 并加入删除计划。"""
+    for path in sorted(physical_files):
+        path_owners = owners.get(path, [])
+        if len(path_owners) != 1:
+            raise StagingError("发行开发物缺少唯一 RECORD owner")
+        document, entry = path_owners[0]
+        if candidate.owner_pattern.fullmatch(document.path.parent.name) is None:
+            raise StagingError("发行开发物 RECORD owner 不匹配")
+        _verify_record_owned_file(path, entry, require_hash_and_size=True)
+        removals.setdefault(document.path, set()).add(path)
+    for target, target_owners in owners.items():
+        if not _candidate_selects_path(candidate, target):
+            continue
+        if (
+            target not in physical_files
+            or len(target_owners) != 1
+            or candidate.owner_pattern.fullmatch(
+                target_owners[0][0].path.parent.name,
+            )
+            is None
+        ):
+            raise StagingError("发行开发物 RECORD 与物理树不一致")
+
+
+def _remove_release_pruning_candidates(
+    candidates: Sequence[_ReleasePruningCandidate],
+) -> None:
+    """删除已经全部完成 RECORD 改写的发行开发物。"""
+    try:
+        for candidate in candidates:
+            if candidate.is_tree:
+                shutil.rmtree(candidate.path)
+            else:
+                candidate.path.unlink()
+    except OSError as exc:
+        raise StagingError("无法删除已验证的发行开发物") from exc
+
+
+def _verify_release_pruning_records(
+    control: Path,
+    candidates: Sequence[_ReleasePruningCandidate],
+) -> None:
+    """最终 RECORD 不得继续引用已删除发行开发物。"""
+    for document in _installed_distribution_records(control):
+        for entry in document.entries:
+            if any(
+                _candidate_selects_path(candidate, entry.target)
+                for candidate in candidates
+            ):
+                raise StagingError("发行开发物 RECORD 裁剪不完整")
+
+
+def _read_elf_at(handle: BinaryIO, offset: int, size: int) -> bytes:
+    """从已打开普通文件读取精确 ELF 区间。"""
+    if offset < 0 or size < 0:
+        raise StagingError("ELF offset/size 无效")
+    try:
+        handle.seek(offset)
+        payload = handle.read(size)
+    except OSError as exc:
+        raise StagingError("ELF payload 不可读取") from exc
+    if len(payload) != size:
+        raise StagingError("ELF payload 被截断")
+    return payload
+
+
+def _normalise_elf_search_path_value(
+    value: str,
+    *,
+    object_relative: PurePosixPath,
+    environment_root: Path | None,
+) -> str:
+    """移除空项/宿主绝对项，只保留不越界的 ``$ORIGIN`` 项。"""
+    kept: list[str] = []
+    for raw_item in value.split(":"):
+        if not raw_item:
+            continue
+        if "\\" in raw_item or any(ord(character) < 32 for character in raw_item):
+            raise StagingError("ELF RPATH/RUNPATH 路径格式异常")
+        if raw_item.startswith("/"):
+            continue
+        origin_prefix = next(
+            (
+                token
+                for token in ("${ORIGIN}", "$ORIGIN")
+                if raw_item == token or raw_item.startswith(f"{token}/")
+            ),
+            None,
+        )
+        if origin_prefix is None or "$" in raw_item[len(origin_prefix) :]:
+            raise StagingError("ELF RPATH/RUNPATH 含不受支持的相对项")
+        suffix = raw_item[len(origin_prefix) :].removeprefix("/")
+        resolved = _resolve_elf_origin_path(object_relative.parent, suffix)
+        if environment_root is not None:
+            target = environment_root / resolved.as_posix()
+            try:
+                target_stat = target.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(target_stat.st_mode):
+                continue
+        if raw_item not in kept:
+            kept.append(raw_item)
+    return ":".join(kept)
+
+
+def _resolve_elf_origin_path(
+    origin: PurePosixPath,
+    suffix: str,
+) -> PurePosixPath:
+    """词法解析 ``$ORIGIN``，禁止越过当前 Python environment。"""
+    parts = list(origin.parts)
+    for part in PurePosixPath(suffix).parts:
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if not parts:
+                raise StagingError("ELF RPATH/RUNPATH 越过 runtime environment")
+            parts.pop()
+            continue
+        if "$" in part:
+            raise StagingError("ELF RPATH/RUNPATH 含不受支持的 token")
+        parts.append(part)
+    return PurePosixPath(*parts)
+
+
+def _elf_loads_and_dynamic(
+    handle: BinaryIO,
+    *,
+    file_size: int,
+) -> tuple[tuple[tuple[int, int, int], ...], tuple[int, int] | None]:
+    """严格解析 ELF64 little-endian x86_64 program headers。"""
+    ident = _read_elf_at(handle, 0, 16)
+    if ident[:4] != b"\x7fELF":
+        raise StagingError("ELF magic 不一致")
+    if ident[4:7] != b"\x02\x01\x01":
+        raise StagingError("ELF class/endianness/version 不受支持")
+    header_size = struct.calcsize(_ELF_HEADER_FORMAT)
+    fields = struct.unpack(
+        _ELF_HEADER_FORMAT,
+        _read_elf_at(handle, 16, header_size),
+    )
+    if fields[1] != 62:
+        raise StagingError("ELF machine 不是 x86_64")
+    program_offset = fields[4]
+    declared_header_size = fields[7]
+    program_entry_size = fields[8]
+    program_count = fields[9]
+    standard_program_size = struct.calcsize(_ELF_PROGRAM_FORMAT)
+    if (
+        declared_header_size != 16 + header_size
+        or (program_count and program_entry_size != standard_program_size)
+        or program_count > 65_535
+        or program_offset + program_count * program_entry_size > file_size
+    ):
+        raise StagingError("ELF program header table 无效")
+
+    loads: list[tuple[int, int, int]] = []
+    dynamics: list[tuple[int, int]] = []
+    for index in range(program_count):
+        values = struct.unpack(
+            _ELF_PROGRAM_FORMAT,
+            _read_elf_at(
+                handle,
+                program_offset + index * program_entry_size,
+                program_entry_size,
+            ),
+        )
+        segment_type = values[0]
+        file_offset, virtual_address = values[2], values[3]
+        file_bytes, memory_bytes = values[5], values[6]
+        if file_offset + file_bytes > file_size or file_bytes > memory_bytes:
+            raise StagingError("ELF program segment 越界")
+        if segment_type == 1:
+            loads.append((virtual_address, file_offset, file_bytes))
+        elif segment_type == 2:
+            dynamics.append((file_offset, file_bytes))
+    if len(dynamics) > 1:
+        raise StagingError("ELF dynamic segment 不唯一")
+    return tuple(loads), dynamics[0] if dynamics else None
+
+
+def _elf_dynamic_entries(
+    handle: BinaryIO,
+    dynamic: tuple[int, int],
+) -> tuple[tuple[tuple[int, int], ...], int]:
+    """读取到首个 ``DT_NULL`` 为止并返回其 slot index。"""
+    dynamic_offset, dynamic_size = dynamic
+    entry_size = struct.calcsize(_ELF_DYNAMIC_FORMAT)
+    if (
+        dynamic_size <= 0
+        or dynamic_size > _MAX_ELF_DYNAMIC_BYTES
+        or dynamic_size % entry_size
+    ):
+        raise StagingError("ELF dynamic table 大小无效")
+    blob = _read_elf_at(handle, dynamic_offset, dynamic_size)
+    entries = tuple(
+        struct.unpack(_ELF_DYNAMIC_FORMAT, blob[offset : offset + entry_size])
+        for offset in range(0, dynamic_size, entry_size)
+    )
+    null_indexes = [index for index, (tag, _value) in enumerate(entries) if tag == 0]
+    if not null_indexes:
+        raise StagingError("ELF dynamic table 未终止")
+    return entries, null_indexes[0]
+
+
+def _elf_string_table_offset(
+    entries: Sequence[tuple[int, int]],
+    loads: Sequence[tuple[int, int, int]],
+) -> tuple[int, int]:
+    """把唯一 ``DT_STRTAB`` guest address 映射到文件 offset。"""
+    addresses = [value for tag, value in entries if tag == 5]
+    sizes = [value for tag, value in entries if tag == 10]
+    if len(addresses) != 1 or len(sizes) != 1:
+        raise StagingError("ELF dynamic string table 声明不唯一")
+    address, table_size = addresses[0], sizes[0]
+    if table_size <= 0 or table_size > _MAX_ELF_DYNAMIC_BYTES:
+        raise StagingError("ELF dynamic string table 大小无效")
+    candidates = {
+        file_offset + address - virtual_address
+        for virtual_address, file_offset, file_bytes in loads
+        if 0 <= address - virtual_address
+        and address - virtual_address + table_size <= file_bytes
+    }
+    if len(candidates) != 1:
+        raise StagingError("ELF DT_STRTAB 映射不唯一")
+    return candidates.pop(), table_size
+
+
+def _elf_c_string_bytes(table: bytes, offset: int, *, label: str) -> bytes:
+    """从 dynamic string table 读取非空 UTF-8 C string。"""
+    if offset < 0 or offset >= len(table):
+        raise StagingError(f"ELF {label} string offset 越界")
+    end = table.find(b"\0", offset)
+    if end < 0:
+        raise StagingError(f"ELF {label} string 未终止")
+    value = table[offset:end]
+    try:
+        decoded = value.decode("utf-8")
+    except UnicodeError as exc:
+        raise StagingError(f"ELF {label} string 不是 UTF-8") from exc
+    if not decoded or any(ord(character) < 32 for character in decoded):
+        raise StagingError(f"ELF {label} string 无效")
+    return value
+
+
+def _validate_elf_path_string_isolation(
+    table: bytes,
+    entries: Sequence[tuple[int, int]],
+    *,
+    path_indexes: Sequence[int],
+) -> None:
+    """RPATH/RUNPATH dynstr 不得与其他 dynamic string 重叠。"""
+    path_index_set = set(path_indexes)
+    ranges: list[tuple[int, int, int]] = []
+    for index, (tag, offset) in enumerate(entries):
+        if tag not in _ELF_DYNAMIC_STRING_TAGS:
+            continue
+        value = _elf_c_string_bytes(table, offset, label=f"DT_{tag:x}")
+        ranges.append((index, offset, offset + len(value) + 1))
+    for path_index, path_start, path_end in ranges:
+        if path_index not in path_index_set:
+            continue
+        for other_index, other_start, other_end in ranges:
+            if other_index == path_index:
+                continue
+            overlaps = path_start < other_end and other_start < path_end
+            same_path_string = (
+                other_index in path_index_set
+                and other_start == path_start
+                and other_end == path_end
+            )
+            if overlaps and not same_path_string:
+                raise StagingError("ELF RPATH/RUNPATH dynstr 与其他字段重叠")
+
+
+def _plan_elf_search_path_edit(
+    handle: BinaryIO,
+    *,
+    file_size: int,
+    object_relative: PurePosixPath,
+    environment_root: Path | None = None,
+) -> _ElfSearchPathEdit | None:
+    """解析一个文件，非 ELF 返回 ``None``，ELF 返回原位编辑计划。"""
+    if file_size < 4 or _read_elf_at(handle, 0, 4) != b"\x7fELF":
+        return None
+    loads, dynamic = _elf_loads_and_dynamic(handle, file_size=file_size)
+    if dynamic is None:
+        return _ElfSearchPathEdit(0, 0, (), (), frozenset())
+    entries, null_index = _elf_dynamic_entries(handle, dynamic)
+    active_entries = entries[:null_index]
+    path_indexes = [
+        index for index, (tag, _value) in enumerate(active_entries) if tag in {15, 29}
+    ]
+    if len([index for index in path_indexes if active_entries[index][0] == 15]) > 1:
+        raise StagingError("ELF DT_RPATH 声明重复")
+    if len([index for index in path_indexes if active_entries[index][0] == 29]) > 1:
+        raise StagingError("ELF DT_RUNPATH 声明重复")
+    if not path_indexes:
+        return _ElfSearchPathEdit(*dynamic, entries, (), frozenset())
+
+    table_offset, table_size = _elf_string_table_offset(active_entries, loads)
+    table = _read_elf_at(handle, table_offset, table_size)
+    _validate_elf_path_string_isolation(
+        table,
+        active_entries,
+        path_indexes=path_indexes,
+    )
+    replacements_by_offset: dict[int, tuple[bytes, bytes]] = {}
+    removed: set[int] = set()
+    for index in path_indexes:
+        tag, string_offset = active_entries[index]
+        label = "DT_RPATH" if tag == 15 else "DT_RUNPATH"
+        before = _elf_c_string_bytes(table, string_offset, label=label)
+        after = _normalise_elf_search_path_value(
+            before.decode("utf-8"),
+            object_relative=object_relative,
+            environment_root=environment_root,
+        ).encode("utf-8")
+        if after == before:
+            continue
+        replacement_offset = table_offset + string_offset
+        existing = replacements_by_offset.get(replacement_offset)
+        if existing is not None and existing != (before, after):
+            raise StagingError("ELF RPATH/RUNPATH 共享字符串归一化冲突")
+        replacements_by_offset[replacement_offset] = (before, after)
+        if not after:
+            removed.add(index)
+    return _ElfSearchPathEdit(
+        dynamic_offset=dynamic[0],
+        dynamic_size=dynamic[1],
+        entries=entries,
+        replacements=tuple(
+            (offset, before, after)
+            for offset, (before, after) in sorted(replacements_by_offset.items())
+        ),
+        removed_entry_indexes=frozenset(removed),
+    )
+
+
+def _apply_elf_search_path_edit(
+    handle: BinaryIO,
+    edit: _ElfSearchPathEdit,
+) -> None:
+    """只做不增长的 string 覆盖和 dynamic entry 删除。"""
+    try:
+        for offset, before, after in edit.replacements:
+            if len(after) >= len(before):
+                raise StagingError("ELF search path 原位编辑不得增长")
+            handle.seek(offset)
+            if handle.read(len(before) + 1) != before + b"\0":
+                raise StagingError("ELF search path 在编辑前发生变化")
+            handle.seek(offset)
+            handle.write(after + b"\0" + b"\0" * (len(before) - len(after)))
+        if edit.removed_entry_indexes:
+            first_null = next(
+                index for index, (tag, _value) in enumerate(edit.entries) if tag == 0
+            )
+            kept = [
+                entry
+                for index, entry in enumerate(edit.entries[:first_null])
+                if index not in edit.removed_entry_indexes
+            ]
+            packed = b"".join(
+                struct.pack(_ELF_DYNAMIC_FORMAT, *entry) for entry in kept
+            )
+            if len(packed) + struct.calcsize(_ELF_DYNAMIC_FORMAT) > edit.dynamic_size:
+                raise StagingError("ELF dynamic table 无法原位收缩")
+            packed += b"\0" * (edit.dynamic_size - len(packed))
+            handle.seek(edit.dynamic_offset)
+            handle.write(packed)
+        handle.flush()
+        os.fsync(handle.fileno())
+    except OSError as exc:
+        raise StagingError("无法原位规范化 ELF search path") from exc
+
+
+def _rewrite_record_file_identities(
+    document: _InstalledDistributionRecord,
+    changed: frozenset[Path],
+) -> None:
+    """原子更新发生确定性原位编辑的 RECORD hash/size。"""
+    if not changed:
+        return
+    targets = {entry.target for entry in document.entries}
+    if not changed.issubset(targets):
+        raise StagingError("ELF RECORD 更新集合不一致")
+    rows: list[tuple[str, str, str]] = []
+    for entry in document.entries:
+        if entry.target not in changed:
+            rows.append(entry.row)
+            continue
+        digest = hashlib.sha256()
+        try:
+            with entry.target.open("rb") as handle:
+                while chunk := handle.read(1 << 20):
+                    digest.update(chunk)
+            size = entry.target.stat(follow_symlinks=False).st_size
+        except OSError as exc:
+            raise StagingError("无法更新 ELF RECORD 身份") from exc
+        encoded = base64.urlsafe_b64encode(digest.digest()).rstrip(b"=")
+        rows.append(
+            (
+                entry.row[0],
+                f"sha256={encoded.decode('ascii')}",
+                str(size),
+            ),
+        )
+    _replace_record_rows(document.path, rows)
+
+
+def _replace_record_rows(
+    record_path: Path,
+    rows: Sequence[tuple[str, str, str]],
+) -> None:
+    """以相同 mode 原子替换已完成结构校验的 RECORD。"""
+    try:
+        record_mode = stat.S_IMODE(record_path.stat(follow_symlinks=False).st_mode)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=".RECORD.identity-",
+            dir=record_path.parent,
+        )
+    except OSError as exc:
+        raise StagingError("无法准备 ELF RECORD 更新") from exc
+    temporary = Path(temporary_name)
+    descriptor_open = True
+    try:
+        with os.fdopen(descriptor, "w", newline="", encoding="utf-8") as handle:
+            descriptor_open = False
+            csv.writer(handle, lineterminator="\n").writerows(rows)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.chmod(record_mode)
+        os.replace(temporary, record_path)
+    except (OSError, UnicodeError, csv.Error) as exc:
+        raise StagingError("无法同步 ELF RECORD 更新") from exc
+    finally:
+        if descriptor_open:
+            os.close(descriptor)
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise StagingError("无法清理 ELF RECORD 临时文件") from exc
+
+
+def _normalise_control_elf_search_paths(
+    control: Path,
+    *,
+    preserved_runtime_subtrees: frozenset[Path] = frozenset(),
+) -> None:
+    """审计全部 ELF，并原位移除空项与宿主 build search path。"""
+    records = _installed_distribution_records(control)
+    owners = _record_owner_index(records)
+    changed_by_record: dict[Path, set[Path]] = {}
+    documents = {document.path: document for document in records}
+    changed_paths: list[tuple[Path, PurePosixPath]] = []
+    for path, relative in _iter_tree_files(
+        control,
+        control_prefix=PurePosixPath(),
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
+    ):
+        owner = _normalise_one_control_elf(
+            path,
+            relative=relative,
+            environment_root=control,
+            owners=owners,
+        )
+        if owner is None:
+            continue
+        changed_by_record.setdefault(owner.path, set()).add(path)
+        changed_paths.append((path, relative))
+
+    for record_path in sorted(changed_by_record):
+        _rewrite_record_file_identities(
+            documents[record_path],
+            frozenset(changed_by_record[record_path]),
+        )
+    for path, relative in changed_paths:
+        _verify_normalised_elf(
+            path,
+            relative=relative,
+            environment_root=control,
+        )
+
+
+def _normalise_one_control_elf(
+    path: Path,
+    *,
+    relative: PurePosixPath,
+    environment_root: Path,
+    owners: dict[
+        Path,
+        list[tuple[_InstalledDistributionRecord, _InstalledRecordEntry]],
+    ],
+) -> _InstalledDistributionRecord | None:
+    """审计并原位规范化一个 ELF，返回需要更新的 RECORD owner。"""
+    try:
+        path_stat = path.stat(follow_symlinks=False)
+        with path.open("rb") as handle:
+            edit = _plan_elf_search_path_edit(
+                handle,
+                file_size=path_stat.st_size,
+                object_relative=relative,
+                environment_root=environment_root,
+            )
+    except OSError as exc:
+        raise StagingError("无法审计 control ELF") from exc
+    if edit is None or not edit.changed:
+        return None
+    path_owners = owners.get(path, [])
+    if len(path_owners) != 1:
+        raise StagingError("待规范化 ELF 缺少唯一 RECORD owner")
+    document, record_entry = path_owners[0]
+    _verify_record_owned_file(path, record_entry, require_hash_and_size=True)
+    try:
+        descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise StagingError("无法安全打开待规范化 ELF") from exc
+    try:
+        with os.fdopen(descriptor, "r+b") as handle:
+            current_stat = os.fstat(handle.fileno())
+            current_edit = _plan_elf_search_path_edit(
+                handle,
+                file_size=current_stat.st_size,
+                object_relative=relative,
+                environment_root=environment_root,
+            )
+            if current_edit != edit:
+                raise StagingError("ELF 在规范化前发生变化")
+            _apply_elf_search_path_edit(handle, edit)
+    except OSError as exc:
+        raise StagingError("无法规范化 control ELF") from exc
+    return document
+
+
+def _verify_normalised_elf(
+    path: Path,
+    *,
+    relative: PurePosixPath,
+    environment_root: Path,
+) -> None:
+    """重新解析已经修改的 ELF，必须不再产生编辑计划。"""
+    try:
+        path_stat = path.stat(follow_symlinks=False)
+        with path.open("rb") as handle:
+            final_edit = _plan_elf_search_path_edit(
+                handle,
+                file_size=path_stat.st_size,
+                object_relative=relative,
+                environment_root=environment_root,
+            )
+    except OSError as exc:
+        raise StagingError("无法复核规范化 ELF") from exc
+    if final_edit is None or final_edit.changed:
+        raise StagingError("ELF search path 规范化不完整")
 
 
 def _forbidden_subtree_files(candidates: Sequence[Path]) -> set[Path]:
@@ -1579,10 +2628,7 @@ def _control_bin_owner_record(
         raise StagingError("control venv bin 条目不可访问") from exc
     if not stat.S_ISREG(entry_stat.st_mode):
         raise StagingError("control venv 固定 bin 文件类型异常")
-    if (
-        entry.name.startswith("python")
-        and _sha256_file(entry) != control_python_sha256
-    ):
+    if entry.name.startswith("python") and _sha256_file(entry) != control_python_sha256:
         raise StagingError("control venv Python 副本内容不一致")
     return None
 
@@ -1785,21 +2831,35 @@ def _normalise_control_environment(
     control: Path,
     staging_root: Path,
     *,
+    environment_relative_path: PurePosixPath,
     preserve_setuptools: bool = False,
     preserved_runtime_subtrees: frozenset[Path] = frozenset(),
     prune_flash_attn_hopper: bool = False,
 ) -> Path:
     """移除目标路径相关激活脚本/bytecode，并拒绝残留 symlink。"""
+    if environment_relative_path not in _PYTHON_ENVIRONMENT_RELATIVE_PATHS:
+        raise StagingError("Python 环境 release path 不在 allowlist")
     control_python = _trim_control_bin(control)
     _prune_control_forbidden_subtrees(
         control,
         preserved_runtime_subtrees=preserved_runtime_subtrees,
     )
+    if preserved_runtime_subtrees:
+        _prune_paddle_server_numpy_tests(control)
     if prune_flash_attn_hopper:
         _prune_flash_attn_hopper(
             control,
             preserved_runtime_subtrees=preserved_runtime_subtrees,
         )
+    if environment_relative_path in {
+        PADDLE_CLIENT_RELATIVE_PATH,
+        PADDLE_SERVER_RELATIVE_PATH,
+    }:
+        _prune_paddle_pycryptodome_selftests(
+            control,
+            environment_relative_path=environment_relative_path,
+        )
+    _prune_release_development_artifacts(control)
     records = _installed_distribution_records(control)
     _remove_control_bytecode_and_reject_links(control, records)
     _remove_control_packaging_tools(
@@ -1808,6 +2868,10 @@ def _normalise_control_environment(
     )
     _remove_direct_url_records(control)
     _normalise_nvidia_namespace_ownership(control)
+    _normalise_control_elf_search_paths(
+        control,
+        preserved_runtime_subtrees=preserved_runtime_subtrees,
+    )
     _normalise_pyvenv(control)
     _verify_control_distribution_files(
         control,
@@ -1956,6 +3020,7 @@ def _create_python_environment(
     control_python = _normalise_control_environment(
         control,
         prefix,
+        environment_relative_path=relative_path,
         preserve_setuptools=relative_path != CONTROL_RELATIVE_PATH,
         preserved_runtime_subtrees=preserved_runtime_subtrees,
         prune_flash_attn_hopper=relative_path == PADDLE_SERVER_RELATIVE_PATH,
@@ -1965,9 +3030,7 @@ def _create_python_environment(
             control_python,
             wheels=wheels,
             environment=(
-                "client"
-                if relative_path == PADDLE_CLIENT_RELATIVE_PATH
-                else "server"
+                "client" if relative_path == PADDLE_CLIENT_RELATIVE_PATH else "server"
             ),
         )
     return control_python
@@ -2032,37 +3095,91 @@ def _write_json(path: Path, payload: dict[str, object]) -> None:
         raise StagingError("无法写入 staging JSON") from exc
 
 
-def _copy_paddle_model_tree(source: Path, target: Path) -> None:
-    """把已验证模型树复制为固定 0644/0755 release tree。"""
+def _projected_paddle_model_tree(source: Path) -> tuple[str, int, int]:
+    """计算精确排除发行开发元数据后的模型交付树身份。"""
+    rows: list[tuple[bytes, bytes, int]] = []
+    for path, relative in _iter_tree_files(source):
+        if relative.name in _MODEL_EXCLUDED_DEVELOPMENT_FILES:
+            continue
+        path_stat = path.stat(follow_symlinks=False)
+        relative_bytes = relative.as_posix().encode("utf-8")
+        row = (
+            relative_bytes
+            + b"\0"
+            + b"0644"
+            + b"\0"
+            + str(path_stat.st_size).encode("ascii")
+            + b"\0"
+            + _sha256_file(path).encode("ascii")
+            + b"\n"
+        )
+        rows.append((relative_bytes, row, path_stat.st_size))
+    if not rows:
+        raise StagingError("Paddle 模型交付投影不能为空")
+    rows.sort(key=lambda item: item[0])
+    digest = hashlib.sha256()
+    for _relative, row, _size in rows:
+        digest.update(row)
+    return digest.hexdigest(), len(rows), sum(item[2] for item in rows)
+
+
+def _copy_paddle_model_tree(source: Path, target: Path) -> tuple[str, ...]:
+    """把模型复制为固定 release tree，并精确排除开发元数据。"""
     try:
         target.mkdir(parents=True, mode=0o755)
     except OSError as exc:
         raise StagingError("无法创建 Paddle 模型目标目录") from exc
 
-    pending = [(source, target)]
+    pending = [(source, target, PurePosixPath())]
+    excluded: list[str] = []
     while pending:
-        source_dir, target_dir = pending.pop()
+        source_dir, target_dir, relative_dir = pending.pop()
         try:
             children = sorted(os.scandir(source_dir), key=lambda item: item.name)
         except OSError as exc:
             raise StagingError("无法遍历 Paddle 模型 source tree") from exc
         for child in reversed(children):
-            source_path = Path(child.path)
-            target_path = target_dir / child.name
-            try:
-                child_stat = child.stat(follow_symlinks=False)
-            except OSError as exc:
-                raise StagingError("Paddle 模型 source 文件不可访问") from exc
-            if stat.S_ISDIR(child_stat.st_mode):
-                try:
-                    target_path.mkdir(mode=0o755)
-                except OSError as exc:
-                    raise StagingError("无法创建 Paddle 模型子目录") from exc
-                pending.append((source_path, target_path))
-                continue
-            if not stat.S_ISREG(child_stat.st_mode):
-                raise StagingError("Paddle 模型 source 只能包含普通文件和目录")
-            _copy_regular_file(source_path, target_path)
+            _copy_paddle_model_entry(
+                child,
+                target_dir=target_dir,
+                relative_dir=relative_dir,
+                pending=pending,
+                excluded=excluded,
+            )
+    return tuple(sorted(excluded))
+
+
+def _copy_paddle_model_entry(
+    child: os.DirEntry[str],
+    *,
+    target_dir: Path,
+    relative_dir: PurePosixPath,
+    pending: list[tuple[Path, Path, PurePosixPath]],
+    excluded: list[str],
+) -> None:
+    """复制或精确排除一个模型 source 条目。"""
+    source_path = Path(child.path)
+    target_path = target_dir / child.name
+    relative = relative_dir / child.name
+    try:
+        child_stat = child.stat(follow_symlinks=False)
+    except OSError as exc:
+        raise StagingError("Paddle 模型 source 文件不可访问") from exc
+    if stat.S_ISDIR(child_stat.st_mode):
+        if child.name in _MODEL_EXCLUDED_DEVELOPMENT_FILES:
+            raise StagingError("Paddle 模型开发元数据必须是普通文件")
+        try:
+            target_path.mkdir(mode=0o755)
+        except OSError as exc:
+            raise StagingError("无法创建 Paddle 模型子目录") from exc
+        pending.append((source_path, target_path, relative))
+        return
+    if not stat.S_ISREG(child_stat.st_mode):
+        raise StagingError("Paddle 模型 source 只能包含普通文件和目录")
+    if child.name in _MODEL_EXCLUDED_DEVELOPMENT_FILES:
+        excluded.append(relative.as_posix())
+        return
+    _copy_regular_file(source_path, target_path)
 
 
 def _copy_paddle_models(
@@ -2074,6 +3191,7 @@ def _copy_paddle_models(
     for model in models:
         try:
             before = compute_model_tree(model.path)
+            projected = _projected_paddle_model_tree(model.path)
             relative = PADDLE_MODELS_RELATIVE_ROOT / model.key
             target = prefix / relative.as_posix()
             _copy_paddle_model_tree(model.path, target)
@@ -2081,7 +3199,12 @@ def _copy_paddle_models(
             packaged = compute_model_tree(target)
         except PaddleProfileError as exc:
             raise StagingError("Paddle 模型 tree 校验失败") from exc
-        if before != after or packaged != before:
+        packaged_identity = (
+            packaged.digest,
+            packaged.file_count,
+            packaged.total_bytes,
+        )
+        if before != after or packaged_identity != projected:
             raise StagingError(
                 "Paddle 模型 source 在构建期间变化或权限未规范化",
             )
@@ -2265,10 +3388,7 @@ def _copy_paddle_server_bootstrap(prefix: Path) -> None:
     if len(source_owners) != 1:
         raise StagingError("Paddle server bootstrap 缺少唯一 RECORD owner")
     document, entry = source_owners[0]
-    if (
-        _DOCRESTORE_DIST_INFO_PATTERN.fullmatch(document.path.parent.name)
-        is None
-    ):
+    if _DOCRESTORE_DIST_INFO_PATTERN.fullmatch(document.path.parent.name) is None:
         raise StagingError("Paddle server bootstrap owner 不是 docrestore")
     _verify_record_owned_file(source, entry, require_hash_and_size=True)
     _copy_regular_file(
@@ -2316,9 +3436,7 @@ def _validated_wheels(
     if {"pip", "setuptools"}.intersection(names):
         raise StagingError("control runtime 不得交付 pip/setuptools wheel")
     project_wheels = [
-        wheel
-        for wheel in wheel_metadata
-        if wheel.normalized_name == "docrestore"
+        wheel for wheel in wheel_metadata if wheel.normalized_name == "docrestore"
     ]
     if len(project_wheels) != 1:
         raise StagingError("离线 wheel 必须包含且只包含一个 docrestore")
@@ -2459,10 +3577,9 @@ def _validated_inputs(spec: StagingSpec) -> _ResolvedStagingInputs:
     ):
         raise StagingError("Paddle VL 模型与 pipeline version 不一致")
     backend_config_name = spec.paddle_server_backend_config_name
-    if (
-        Path(backend_config_name).name != backend_config_name
-        or Path(backend_config_name).suffix.lower() not in {".json", ".yaml", ".yml"}
-    ):
+    if Path(backend_config_name).name != backend_config_name or Path(
+        backend_config_name
+    ).suffix.lower() not in {".json", ".yaml", ".yml"}:
         raise StagingError("Paddle backend config 必须是安全 JSON/YAML basename")
     wheel_metadata = _validated_wheels(source_root, spec)
     paddle_client_wheels = _validate_paddle_runtime_wheels(
@@ -2670,13 +3787,10 @@ def build_runtime_prefix(spec: StagingSpec) -> StagingResult:
                 server_wheels=server_wheels,
                 artifacts=paddle_artifacts,
                 server_backend_config=(
-                    CONFIG_RELATIVE_PATH
-                    / spec.paddle_server_backend_config_name
+                    CONFIG_RELATIVE_PATH / spec.paddle_server_backend_config_name
                 ).as_posix(),
                 server_model_name=spec.paddle_server_model_name,
-                server_pipeline_version=(
-                    spec.paddle_server_pipeline_version
-                ),
+                server_pipeline_version=(spec.paddle_server_pipeline_version),
             )
         except PaddleProfileError as exc:
             raise StagingError("无法构造 Paddle runtime profile") from exc

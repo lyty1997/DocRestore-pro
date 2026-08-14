@@ -72,6 +72,7 @@ _CP312_WHEEL_FIXTURE_ONLY = pytest.mark.skipif(
     sys.implementation.cache_tag != "cpython-312",
     reason="完整 staging fixture 必须从当前 3.12 解释器重打 native wheel",
 )
+_GCC = Path("/usr/bin/gcc")
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,11 +301,7 @@ def _write_minimal_wheel(
     wheel = root / "dist" / f"docrestore-{_CORE_VERSION}-py3-none-any.whl"
     wheel.parent.mkdir(parents=True, exist_ok=True)
     dist_info = f"docrestore-{_CORE_VERSION}.dist-info"
-    metadata = (
-        "Metadata-Version: 2.1\n"
-        "Name: docrestore\n"
-        f"Version: {_CORE_VERSION}\n"
-    )
+    metadata = f"Metadata-Version: 2.1\nName: docrestore\nVersion: {_CORE_VERSION}\n"
     if requires_dist is not None:
         metadata += f"Requires-Dist: {requires_dist}\n"
     payloads: dict[str, str] = {
@@ -329,15 +326,12 @@ def _write_minimal_wheel(
         )
     if hijack_control_python:
         payloads[f"docrestore-{_CORE_VERSION}.data/scripts/python"] = (
-            "#!/bin/sh\n"
-            "printf executed > pip-check-executed\n"
-            "exit 91\n"
+            "#!/bin/sh\nprintf executed > pip-check-executed\nexit 91\n"
         )
     if include_host and empty_host:
         payloads["docrestore/runtime/host.py"] = "def main() -> int:\n    return 0\n"
         payloads["docrestore/runtime/paddle_server_bootstrap.py"] = (
-            _PROJECT_ROOT
-            / "backend/docrestore/runtime/paddle_server_bootstrap.py"
+            _PROJECT_ROOT / "backend/docrestore/runtime/paddle_server_bootstrap.py"
         ).read_text(encoding="utf-8")
     elif include_host:
         payloads.update(_runtime_host_payloads())
@@ -371,9 +365,7 @@ def _write_named_minimal_wheel(
     """生成仅用于 staging 依赖角色测试的无外部依赖 wheel。"""
     normalized = name.replace("-", "_").replace(".", "_")
     import_name = (
-        "paddle"
-        if name in {"paddlepaddle", "paddlepaddle-gpu"}
-        else normalized
+        "paddle" if name in {"paddlepaddle", "paddlepaddle-gpu"} else normalized
     )
     dist_info = f"{normalized}-{version}.dist-info"
     wheel = root / "paddle-dist" / f"{normalized}-{version}-py3-none-any.whl"
@@ -385,8 +377,7 @@ def _write_named_minimal_wheel(
             f"Name: {name}\n"
             f"Version: {version}\n"
             + "".join(
-                f"Requires-Dist: {requirement}\n"
-                for requirement in requires_dist
+                f"Requires-Dist: {requirement}\n" for requirement in requires_dist
             )
         ),
         f"{dist_info}/WHEEL": (
@@ -443,8 +434,7 @@ def _write_named_minimal_wheel(
                 ),
                 "paddlex/inference/genai/__init__.py": "\n",
                 "paddlex/inference/genai/server.py": (
-                    "def get_arg_parser():\n"
-                    "    return None\n"
+                    "def get_arg_parser():\n    return None\n"
                 ),
             },
         )
@@ -476,8 +466,7 @@ def _write_named_minimal_wheel(
                 "vllm/entrypoints/__init__.py": "\n",
                 "vllm/entrypoints/openai/__init__.py": "\n",
                 "vllm/entrypoints/openai/api_server.py": (
-                    "import numpy.testing\n"
-                    "SERVER_REGISTERED = True\n"
+                    "import numpy.testing\nSERVER_REGISTERED = True\n"
                 ),
                 "vllm/tests/test_development.py": "TEST_ONLY = True\n",
             },
@@ -529,17 +518,14 @@ def test_accepts_owned_vendored_dist_info_and_preserves_license(
             b"Metadata-Version: 2.1\nName: packaging\nVersion: 26.0\n"
         ),
         vendored / "licenses/examples/NOTICE": b"vendored notice\n",
-        direct / "METADATA": (
-            b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\n"
-        ),
+        direct / "METADATA": (b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\n"),
     }
     for path, payload in payloads.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(payload)
     record = direct / "RECORD"
     record_rows = [
-        (*_installed_record_row(path, site_root),)
-        for path in sorted(payloads)
+        (*_installed_record_row(path, site_root),) for path in sorted(payloads)
     ]
     record_rows.append((record.relative_to(site_root).as_posix(), "", ""))
     with record.open("w", newline="", encoding="utf-8") as handle:
@@ -679,6 +665,10 @@ def _make_sources(tmp_path: Path) -> tuple[Path, StagingSpec]:
         model_root = source / "models" / key
         model_root.mkdir(parents=True)
         _materialize_paddle_model(model_root, key)
+        (model_root / ".gitattributes").write_text(
+            "*.safetensors filter=lfs diff=lfs merge=lfs -text\n",
+            encoding="utf-8",
+        )
         model_sources.append(
             PaddleModelSource(
                 key=key,
@@ -996,8 +986,7 @@ def _paddle_wheel_paths(
 ) -> tuple[Path, ...]:
     """生成并返回相对 source root 的 Paddle role fixture wheel。"""
     return tuple(
-        _write_named_minimal_wheel(source, name).relative_to(source)
-        for name in names
+        _write_named_minimal_wheel(source, name).relative_to(source) for name in names
     )
 
 
@@ -1230,9 +1219,7 @@ def test_builds_offline_prefix_with_complete_allowlist(
     assert not (prefix / "share/docrestore/frontend/assets/app.js.map").exists()
     assert (prefix / "share/docrestore/frontend/assets/app.js").is_file()
     assert (prefix / "libexec/docrestore/paddle_ocr_worker.py").is_file()
-    assert (
-        prefix / "libexec/docrestore/paddle_server_bootstrap.py"
-    ).is_file()
+    assert (prefix / "libexec/docrestore/paddle_server_bootstrap.py").is_file()
     assert not (prefix / "libexec/docrestore/deepseek_ocr_worker.py").exists()
     profile_path = prefix / PADDLE_PROFILE_RELATIVE_PATH.as_posix()
     assert profile_path.is_file()
@@ -1269,6 +1256,11 @@ def test_builds_offline_prefix_with_complete_allowlist(
         iter(paddle_server.glob("lib/python*/site-packages")),
     )
     assert (server_site_root / "numpy/_core/tests/_natype.py").is_file()
+    assert {
+        path.relative_to(server_site_root / "numpy/_core/tests").as_posix()
+        for path in (server_site_root / "numpy/_core/tests").rglob("*")
+        if path.is_file()
+    } == {"_natype.py"}
     assert not (server_site_root / "numpy/tests").exists()
     assert not (server_site_root / "vllm/tests").exists()
     assert not (server_site_root / "hopper").exists()
@@ -1281,7 +1273,7 @@ def test_builds_offline_prefix_with_complete_allowlist(
     assert "LITELLM_LOCAL_MODEL_COST_MAP=True" in wrapper_text
     assert "DOCRESTORE_RUNTIME_WRAPPER=1" in wrapper_text
     assert "unset LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD" in wrapper_text
-    assert "python\" -B -I" in wrapper_text
+    assert 'python" -B -I' in wrapper_text
     assert "docrestore.runtime.host" in wrapper_text
     assert str(prefix) not in wrapper_text
     assert str(source) not in wrapper_text
@@ -1343,9 +1335,7 @@ def test_builds_offline_prefix_with_complete_allowlist(
         },
     ]
     profile = _json_object(profile_path)
-    assert cast(dict[str, object], profile["profile"])["id"] == (
-        spec.paddle_profile_id
-    )
+    assert cast(dict[str, object], profile["profile"])["id"] == (spec.paddle_profile_id)
     assert cast(dict[str, object], profile["server"]) == {
         "backend_config": "share/docrestore/config/ppocr.yaml",
         "model_name": PADDLE_VL_SERVER_MODEL_NAME,
@@ -1384,17 +1374,23 @@ def test_builds_offline_prefix_with_complete_allowlist(
         for path, role in roles_by_path.items()
         if path.startswith("runtime/paddle-server/")
     } == {"paddle-server-runtime"}
-    assert roles_by_path[PADDLE_PROFILE_RELATIVE_PATH.as_posix()] == (
-        "paddle-profile"
+    assert roles_by_path[PADDLE_PROFILE_RELATIVE_PATH.as_posix()] == ("paddle-profile")
+    assert (
+        roles_by_path["libexec/docrestore/paddle_server_bootstrap.py"]
+        == "server-bootstrap"
     )
-    assert roles_by_path[
-        "libexec/docrestore/paddle_server_bootstrap.py"
-    ] == "server-bootstrap"
     assert {
         role
         for path, role in roles_by_path.items()
         if path.startswith("share/docrestore/models/paddle/")
     } == {"paddle-model"}
+    assert not tuple(
+        (prefix / "share/docrestore/models/paddle").rglob(".gitattributes"),
+    )
+    assert all(
+        (source / "models" / key / ".gitattributes").is_file()
+        for key in PADDLE_ARTIFACT_KEYS
+    )
 
     dependencies = _json_object(result.dependencies_path)
     distribution = cast(dict[str, object], dependencies["distribution"])
@@ -1530,8 +1526,7 @@ def test_prunes_owned_subtrees_and_updates_only_owner_record(
     assert fixture.license_file.read_text(encoding="utf-8") == "fixture license\n"
     rows = _read_record(fixture.record)
     assert all(
-        _PRUNABLE_CONTROL_PARTS.isdisjoint(PurePosixPath(row[0]).parts)
-        for row in rows
+        _PRUNABLE_CONTROL_PARTS.isdisjoint(PurePosixPath(row[0]).parts) for row in rows
     )
     assert _installed_record_row(fixture.license_file, fixture.site_root) in rows
 
@@ -1653,6 +1648,475 @@ def test_server_preserves_only_numpy_runtime_tests_subtree(
     )
 
 
+def _make_pycryptodome_selftest_fixture(
+    tmp_path: Path,
+) -> tuple[Path, Path, Path, tuple[Path, ...], Path]:
+    """创建 Paddle client 中 PyCryptodome SelfTest 与直接 owner 图。"""
+    control = tmp_path / "paddle-client"
+    site_root = control / "lib/python3.12/site-packages"
+    selftest_files = (
+        site_root / "Crypto/SelfTest/__init__.py",
+        site_root / "Crypto/SelfTest/Cipher/test_pkcs1_15.py",
+    )
+    runtime_file = site_root / "Crypto/Cipher/PKCS1_v1_5.py"
+    for path in (*selftest_files, runtime_file):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"FIXTURE = {path.name!r}\n", encoding="utf-8")
+    record = site_root / "pycryptodome-3.23.0.dist-info/RECORD"
+    _write_record(
+        record,
+        [
+            *(
+                _installed_record_row(path, site_root)
+                for path in (*selftest_files, runtime_file)
+            ),
+            (record.relative_to(site_root).as_posix(), "", ""),
+        ],
+    )
+    return control, site_root, record, selftest_files, runtime_file
+
+
+@pytest.mark.parametrize(
+    "environment_relative_path",
+    [
+        staging_module.PADDLE_CLIENT_RELATIVE_PATH,
+        staging_module.PADDLE_SERVER_RELATIVE_PATH,
+    ],
+)
+def test_prunes_paddle_pycryptodome_selftests(
+    tmp_path: Path,
+    environment_relative_path: PurePosixPath,
+) -> None:
+    """Paddle client/server 均在同步 owner RECORD 后删除 SelfTest。"""
+    control, site_root, record, selftest_files, runtime_file = (
+        _make_pycryptodome_selftest_fixture(tmp_path)
+    )
+
+    staging_module._prune_paddle_pycryptodome_selftests(
+        control,
+        environment_relative_path=environment_relative_path,
+    )
+    staging_module._verify_control_distribution_files(control)
+
+    assert not (site_root / "Crypto/SelfTest").exists()
+    assert all(not path.exists() for path in selftest_files)
+    assert runtime_file.is_file()
+    assert _installed_record_row(runtime_file, site_root) in _read_record(record)
+    assert all(
+        not PurePosixPath(row[0]).is_relative_to(
+            PurePosixPath("Crypto/SelfTest"),
+        )
+        for row in _read_record(record)
+    )
+
+
+@pytest.mark.parametrize("owner_state", ["unregistered", "multiple", "wrong"])
+def test_rejects_pycryptodome_selftest_malicious_owner(
+    tmp_path: Path,
+    owner_state: str,
+) -> None:
+    """未登记、多 owner 或非 PyCryptodome owner 都不得先改 RECORD。"""
+    control, site_root, record, selftest_files, _runtime_file = (
+        _make_pycryptodome_selftest_fixture(tmp_path)
+    )
+    target = selftest_files[-1]
+    target_name = target.relative_to(site_root).as_posix()
+    original_rows = _read_record(record)
+    malicious_record = site_root / "malicious-1.0.dist-info/RECORD"
+    if owner_state in {"unregistered", "wrong"}:
+        _write_record(
+            record,
+            [row for row in original_rows if row[0] != target_name],
+        )
+    if owner_state in {"multiple", "wrong"}:
+        _write_record(
+            malicious_record,
+            [
+                _installed_record_row(target, site_root),
+                (malicious_record.relative_to(site_root).as_posix(), "", ""),
+            ],
+        )
+    rows_before = _read_record(record)
+    malicious_rows_before = (
+        _read_record(malicious_record) if malicious_record.exists() else None
+    )
+
+    expected = "缺少唯一 RECORD owner" if owner_state != "wrong" else "owner 不匹配"
+    with pytest.raises(StagingError, match=expected):
+        staging_module._prune_paddle_pycryptodome_selftests(
+            control,
+            environment_relative_path=(staging_module.PADDLE_CLIENT_RELATIVE_PATH),
+        )
+
+    assert target.is_file()
+    assert _read_record(record) == rows_before
+    if malicious_rows_before is not None:
+        assert _read_record(malicious_record) == malicious_rows_before
+
+
+@pytest.mark.parametrize("field", ["hash", "size"])
+def test_rejects_pycryptodome_selftest_record_identity_gap(
+    tmp_path: Path,
+    field: str,
+) -> None:
+    """SelfTest 文件缺 hash/size 时必须保留物理树和原 RECORD。"""
+    control, site_root, record, selftest_files, _runtime_file = (
+        _make_pycryptodome_selftest_fixture(tmp_path)
+    )
+    target_name = selftest_files[-1].relative_to(site_root).as_posix()
+    rows = _read_record(record)
+    _write_record(
+        record,
+        [
+            (
+                path,
+                "" if field == "hash" else hash_value,
+                "" if field == "size" else size_value,
+            )
+            if path == target_name
+            else (path, hash_value, size_value)
+            for path, hash_value, size_value in rows
+        ],
+    )
+    rows_before = _read_record(record)
+
+    with pytest.raises(StagingError, match="缺少 hash 或 size"):
+        staging_module._prune_paddle_pycryptodome_selftests(
+            control,
+            environment_relative_path=(staging_module.PADDLE_CLIENT_RELATIVE_PATH),
+        )
+
+    assert all(path.is_file() for path in selftest_files)
+    assert _read_record(record) == rows_before
+
+
+@pytest.mark.parametrize("entry_kind", ["symlink", "fifo"])
+def test_rejects_pycryptodome_selftest_unsafe_entry_type(
+    tmp_path: Path,
+    entry_kind: str,
+) -> None:
+    """SelfTest 树内 symlink/特殊文件不得被当普通测试物静默删除。"""
+    control, _site_root, record, selftest_files, runtime_file = (
+        _make_pycryptodome_selftest_fixture(tmp_path)
+    )
+    target = selftest_files[-1]
+    target.unlink()
+    if entry_kind == "symlink":
+        target.symlink_to(runtime_file)
+    else:
+        os.mkfifo(target)
+    rows_before = _read_record(record)
+
+    with pytest.raises(StagingError, match="符号链接|特殊文件"):
+        staging_module._prune_paddle_pycryptodome_selftests(
+            control,
+            environment_relative_path=(staging_module.PADDLE_CLIENT_RELATIVE_PATH),
+        )
+
+    assert target.exists() or target.is_symlink()
+    assert _read_record(record) == rows_before
+
+
+def test_rejects_pycryptodome_selftest_pruning_from_control(
+    tmp_path: Path,
+) -> None:
+    """control 角色不能复用 Paddle SelfTest 裁剪口。"""
+    control, _site_root, record, selftest_files, _runtime_file = (
+        _make_pycryptodome_selftest_fixture(tmp_path)
+    )
+    rows_before = _read_record(record)
+
+    with pytest.raises(StagingError, match="只允许从 Paddle client/server 裁剪"):
+        staging_module._prune_paddle_pycryptodome_selftests(
+            control,
+            environment_relative_path=staging_module.CONTROL_RELATIVE_PATH,
+        )
+
+    assert all(path.is_file() for path in selftest_files)
+    assert _read_record(record) == rows_before
+
+
+def _make_release_pruning_fixture(
+    tmp_path: Path,
+) -> tuple[Path, Path, dict[str, Path]]:
+    """创建真实 package-relative 发行开发物与完整 owner 图。"""
+    control = tmp_path / "release-control"
+    site_root = control / "lib/python3.12/site-packages"
+    paths = {
+        "ray": site_root / "ray/dashboard/client/build/static/js/main.js.map",
+        "ray_runtime": site_root / "ray/dashboard/modules/dashboard_sdk.py",
+        "pandas": site_root / "pandas/pyproject.toml",
+        "pandas_runtime": site_root / "pandas/__init__.py",
+        "litellm_gitignore": site_root / "litellm/proxy/.gitignore",
+        "litellm_agents": (
+            site_root / "litellm/proxy/_experimental/mcp_server/AGENTS.md"
+        ),
+        "litellm_claude": (
+            site_root / "litellm/proxy/_experimental/mcp_server/CLAUDE.md"
+        ),
+        "litellm_runtime": site_root / "litellm/__init__.py",
+    }
+    for name, path in paths.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{name}\n", encoding="utf-8")
+    distributions = {
+        "ray-2.56.0.dist-info/RECORD": (paths["ray"], paths["ray_runtime"]),
+        "pandas-3.0.5.dist-info/RECORD": (
+            paths["pandas"],
+            paths["pandas_runtime"],
+        ),
+        "litellm-1.96.0.dist-info/RECORD": (
+            paths["litellm_gitignore"],
+            paths["litellm_agents"],
+            paths["litellm_claude"],
+            paths["litellm_runtime"],
+        ),
+    }
+    for relative_record, owned in distributions.items():
+        record = site_root / relative_record
+        _write_record(
+            record,
+            [
+                *(_installed_record_row(path, site_root) for path in owned),
+                (record.relative_to(site_root).as_posix(), "", ""),
+            ],
+        )
+    return control, site_root, paths
+
+
+def test_prunes_only_fixed_release_development_artifacts(tmp_path: Path) -> None:
+    """真实 Ray/pandas/LiteLLM 开发物按唯一 owner 精确裁剪。"""
+    control, _site_root, paths = _make_release_pruning_fixture(tmp_path)
+
+    staging_module._prune_release_development_artifacts(control)
+    staging_module._verify_control_distribution_files(control)
+
+    for name in (
+        "ray",
+        "pandas",
+        "litellm_gitignore",
+        "litellm_agents",
+        "litellm_claude",
+    ):
+        assert not paths[name].exists()
+    for name in ("ray_runtime", "pandas_runtime", "litellm_runtime"):
+        assert paths[name].is_file()
+    assert not (paths["ray"].parents[2] / "build").exists()
+
+
+def test_rejects_release_development_artifact_wrong_owner(
+    tmp_path: Path,
+) -> None:
+    """恶意 distribution 不能通过 RECORD 接管精确发行裁剪目标。"""
+    control, site_root, paths = _make_release_pruning_fixture(tmp_path)
+    ray_record = site_root / "ray-2.56.0.dist-info/RECORD"
+    ray_path = paths["ray"].relative_to(site_root).as_posix()
+    _write_record(
+        ray_record,
+        [row for row in _read_record(ray_record) if row[0] != ray_path],
+    )
+    malicious_record = site_root / "malicious-1.0.dist-info/RECORD"
+    _write_record(
+        malicious_record,
+        [
+            _installed_record_row(paths["ray"], site_root),
+            (malicious_record.relative_to(site_root).as_posix(), "", ""),
+        ],
+    )
+
+    with pytest.raises(StagingError, match="owner 不匹配"):
+        staging_module._prune_release_development_artifacts(control)
+
+    assert paths["ray"].is_file()
+
+
+@pytest.mark.parametrize("field", ["hash", "size"])
+def test_rejects_release_development_artifact_record_identity_drift(
+    tmp_path: Path,
+    field: str,
+) -> None:
+    """发行开发物 RECORD hash/size 缺失或漂移时不先删除文件。"""
+    control, site_root, paths = _make_release_pruning_fixture(tmp_path)
+    pandas_record = site_root / "pandas-3.0.5.dist-info/RECORD"
+    pandas_path = paths["pandas"].relative_to(site_root).as_posix()
+    rows = _read_record(pandas_record)
+    _write_record(
+        pandas_record,
+        [
+            (
+                path,
+                "" if field == "hash" else hash_value,
+                "" if field == "size" else size_value,
+            )
+            if path == pandas_path
+            else (path, hash_value, size_value)
+            for path, hash_value, size_value in rows
+        ],
+    )
+
+    with pytest.raises(StagingError, match="缺少 hash 或 size"):
+        staging_module._prune_release_development_artifacts(control)
+
+    assert paths["pandas"].is_file()
+
+
+def test_rejects_unrecorded_numpy_test_before_pruning(tmp_path: Path) -> None:
+    """NumPy tests 未登记 payload 不能在精确裁剪中被静默移除。"""
+    fixture = _make_control_pruning_fixture(tmp_path)
+    natype = fixture.site_root / "numpy/_core/tests/_natype.py"
+    unrecorded = fixture.site_root / "numpy/_core/tests/test_hidden.py"
+    for path in (natype, unrecorded):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("RUNTIME_FIXTURE = True\n", encoding="utf-8")
+    numpy_record = fixture.site_root / "numpy-2.2.6.dist-info/RECORD"
+    _write_record(
+        numpy_record,
+        [
+            _installed_record_row(natype, fixture.site_root),
+            (numpy_record.relative_to(fixture.site_root).as_posix(), "", ""),
+        ],
+    )
+
+    with pytest.raises(StagingError, match="缺少唯一 RECORD owner"):
+        staging_module._prune_paddle_server_numpy_tests(fixture.control)
+
+    assert natype.is_file()
+    assert unrecorded.is_file()
+
+
+def _make_elf_search_path_fixture(
+    tmp_path: Path,
+    *,
+    search_path: str,
+) -> tuple[Path, Path, Path]:
+    """构造一个带 RUNPATH 的已安装 ELF 与完整 RECORD。"""
+    control = tmp_path / "elf-control"
+    site_root = control / "lib/python3.12/site-packages"
+    library = site_root / "native/libfixture.so"
+    source = tmp_path / "elf-fixture.c"
+    source.write_text("int docrestore_fixture(void) { return 48; }\n", encoding="utf-8")
+    library.parent.mkdir(parents=True)
+    subprocess.run(  # noqa: S603
+        [
+            str(_GCC),
+            "-shared",
+            "-fPIC",
+            f"-Wl,-rpath,{search_path}",
+            "-o",
+            str(library),
+            str(source),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    record = site_root / "native-1.0.dist-info/RECORD"
+    _write_record(
+        record,
+        [
+            _installed_record_row(library, site_root),
+            (record.relative_to(site_root).as_posix(), "", ""),
+        ],
+    )
+    return control, library, record
+
+
+@pytest.mark.skipif(not _GCC.is_file(), reason="ELF fixture 需要系统 GCC")
+def test_normalises_elf_search_path_in_place_and_updates_record(
+    tmp_path: Path,
+) -> None:
+    """空项/宿主绝对项从 RUNPATH 移除，安全 ORIGIN 与 RECORD 同步。"""
+    control, library, record = _make_elf_search_path_fixture(
+        tmp_path,
+        search_path=(
+            "$ORIGIN:$ORIGIN/missing:/usr/lib/x86_64-linux-gnu:"
+            "/__w/_temp/conda_environment/lib:"
+            "/usr/lib/libnvinfer.so:"
+        ),
+    )
+    before = library.read_bytes()
+    before_record = _read_record(record)
+
+    staging_module._normalise_control_elf_search_paths(control)
+    staging_module._verify_control_distribution_files(control)
+
+    after = library.read_bytes()
+    after_record = _read_record(record)
+    assert len(after) == len(before)
+    assert after != before
+    assert b"/__w/_temp" not in after
+    assert b"/usr/lib/libnvinfer.so" not in after
+    dynamic = subprocess.run(  # noqa: S603
+        ["/usr/bin/readelf", "--wide", "--dynamic", str(library)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "Library runpath: [$ORIGIN]" in dynamic
+    assert after_record != before_record
+    assert _installed_record_row(library, record.parent.parent) in after_record
+
+
+@pytest.mark.skipif(not _GCC.is_file(), reason="ELF fixture 需要系统 GCC")
+def test_removes_elf_search_path_tag_when_no_safe_entry(tmp_path: Path) -> None:
+    """RUNPATH 全部来自宿主绝对目录时删除 dynamic tag，不留下空路径。"""
+    control, library, _record = _make_elf_search_path_fixture(
+        tmp_path,
+        search_path="/__w/_temp/build/lib:/usr/lib/libnvinfer.so",
+    )
+    before = library.read_bytes()
+    assert b"/__w/_temp/build/lib" in before
+    assert b"/usr/lib/libnvinfer.so" in before
+
+    staging_module._normalise_control_elf_search_paths(control)
+
+    after = library.read_bytes()
+    assert b"/__w/_temp/build/lib" not in after
+    assert b"/usr/lib/libnvinfer.so" not in after
+    dynamic = subprocess.run(  # noqa: S603
+        ["/usr/bin/readelf", "--wide", "--dynamic", str(library)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "RUNPATH" not in dynamic
+    assert "RPATH" not in dynamic
+
+
+@pytest.mark.skipif(not _GCC.is_file(), reason="ELF fixture 需要系统 GCC")
+def test_rejects_unowned_elf_before_search_path_edit(tmp_path: Path) -> None:
+    """没有唯一 RECORD owner 的 ELF 不得先被原位修改。"""
+    control, library, record = _make_elf_search_path_fixture(
+        tmp_path,
+        search_path="$ORIGIN:",
+    )
+    _write_record(
+        record,
+        [(record.relative_to(record.parent.parent).as_posix(), "", "")],
+    )
+    before = library.read_bytes()
+
+    with pytest.raises(StagingError, match="缺少唯一 RECORD owner"):
+        staging_module._normalise_control_elf_search_paths(control)
+
+    assert library.read_bytes() == before
+
+
+@pytest.mark.skipif(not _GCC.is_file(), reason="ELF fixture 需要系统 GCC")
+def test_rejects_unsupported_relative_elf_search_path(tmp_path: Path) -> None:
+    """非 ORIGIN 相对路径不能被当作安全 guest 路径保留或静默删除。"""
+    control, library, _record = _make_elf_search_path_fixture(
+        tmp_path,
+        search_path="relative/build/lib",
+    )
+    before = library.read_bytes()
+
+    with pytest.raises(StagingError, match="不受支持的相对项"):
+        staging_module._normalise_control_elf_search_paths(control)
+
+    assert library.read_bytes() == before
+
+
 def test_rejects_broad_runtime_tests_preservation(tmp_path: Path) -> None:
     """调用方不能把 NumPy 精确例外扩展到其他 package。"""
     fixture = _make_control_pruning_fixture(tmp_path)
@@ -1746,9 +2210,7 @@ def test_rejects_license_material_without_record_hash_or_size(
     fixture = _make_control_pruning_fixture(tmp_path)
     rows = _read_record(fixture.record)
     license_path = fixture.license_file.relative_to(fixture.site_root).as_posix()
-    rows = [
-        (license_path, "", "") if row[0] == license_path else row for row in rows
-    ]
+    rows = [(license_path, "", "") if row[0] == license_path else row for row in rows]
     _write_record(fixture.record, rows)
 
     with pytest.raises(StagingError, match="许可证 RECORD 缺少 hash 或 size"):
@@ -1781,9 +2243,7 @@ def test_license_material_does_not_bypass_other_forbidden_names(
 ) -> None:
     """许可证树只豁免五个开发目录名，不豁免源码控制或 bytecode cache。"""
     fixture = _make_control_pruning_fixture(tmp_path)
-    forbidden_file = (
-        fixture.record.parent / "licenses" / forbidden_name / "payload.txt"
-    )
+    forbidden_file = fixture.record.parent / "licenses" / forbidden_name / "payload.txt"
     forbidden_file.parent.mkdir(parents=True)
     forbidden_file.write_text("forbidden payload\n", encoding="utf-8")
     rows = _read_record(fixture.record)
@@ -1957,8 +2417,7 @@ def test_full_build_preserves_package_resource_and_nested_license(
     site_root = result.prefix / "runtime/control/lib/python3.12/site-packages"
     package_resource = site_root / "docrestore/direct_url.json"
     nested_notice = (
-        site_root
-        / f"docrestore-{_CORE_VERSION}.dist-info/licenses/examples/NOTICE.txt"
+        site_root / f"docrestore-{_CORE_VERSION}.dist-info/licenses/examples/NOTICE.txt"
     )
     assert package_resource.read_text(encoding="utf-8") == "package resource\n"
     assert nested_notice.read_text(encoding="utf-8") == "nested license notice\n"
@@ -1989,9 +2448,7 @@ def test_rejects_unowned_forbidden_file_without_deleting(
 def test_rejects_ambiguous_record_owner_without_deleting(tmp_path: Path) -> None:
     """两个 distribution 同时声明待删文件时失败关闭。"""
     fixture = _make_control_pruning_fixture(tmp_path)
-    second_record = (
-        fixture.site_root / "other_package-1.0.0.dist-info/RECORD"
-    )
+    second_record = fixture.site_root / "other_package-1.0.0.dist-info/RECORD"
     _write_record(
         second_record,
         [

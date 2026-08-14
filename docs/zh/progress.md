@@ -9,6 +9,111 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-14 · #48 Linux internal-only rootfs 技术闭环
+
+**状态与边界**：#46 的 Paddle-only 自包含 OCR / 模型供应链已经在 Linux 真实 GPU/Office 环境闭合。
+#48 本轮只收口 Linux technical artifact：代码、聚焦回归、静态门禁、受控 base、独立 A/B prefix 与
+最终 `.wsl` 的确定性证据，以及 clean-rootfs GPU/Office 动态验收均已完成。本制品始终为
+`internal-only`、`c0-approved=false`，不包含 Windows 导入、launcher、注册表、WebView2、升级/卸载
+或真机生命周期，也不代表 #47 `C0` 已批准，不得发布或对外交付。
+
+**受控 base 与 provenance**：
+
+- base 从固定 Ubuntu 24.04 `linux/amd64` OCI manifest digest 出发，安全处理 OCI layer/whiteout，随后在
+  `--network none` 下只消费同一离线闭包。package lock 精确登记 361 个包（354 个 `.deb`、7 个由固定
+  OCI layer 继承），覆盖 CPython 3.12/venv/headers、glibc、GCC/binutils、LibreOffice 24.2.7、
+  pandoc 3.1.3 与受控 fonts；361 份 notice、dpkg ownership、installed-tree digest 和九项 capability
+  证据形成闭环。独立 A/B base 的规范 tar 字节一致，SHA-256 均为
+  `fa8467d78026f228a174009418f172023d36e3ed6f6fd3bf23819ebb87f92b62`；package lock SHA-256 为
+  `9c7704d334a4cf3536cf63bdd47ccf470648ae02b10323e7f2822fb371c17384`，base build lock 与合并后
+  provenance SHA-256 分别同为 `847843d88854e37ee689dca4edfebda1516ecef5142fb92db7e0ceb4610a213f` 与
+  `b08816b1efd797b43a79ed1a21837b84687b6095794bcac3ff89586854c29228`。
+- materializer 先复核完整上游 dpkg payload，再只清理名称精确为 `ubuntu` 且 UID/GID 精确为 1000 的
+  预置账户、同名组、shadow/gshadow、附加组成员和 subordinate ID；其他身份占用 1000 或交叉文件不一致
+  一律 fail-closed。改写后的账户文件重新进入 owner、逐文件 SHA-256、installed-tree、base tar 与
+  build lock，不能用清理前的上游 md5 冒充最终内容。
+- 固定 `libllvm20:amd64@1:20.1.2-0ubuntu1~24.04.3` 的
+  `/usr/lib/x86_64-linux-gnu/libLLVM.so.20.1` 带有指向不存在 guest 目录的上游
+  `DT_RUNPATH=$ORIGIN/../lib`。materializer 只在 package/version/architecture、`.deb` SHA-256、owner、
+  原始文件 SHA-256 与原 search path 全部精确匹配时原位删除该 tag 并覆盖旧 dynstr；变更后的文件、
+  installed-tree、base tar、provenance 与 SBOM 全部重新计算，未创建虚假的 `/usr/lib/lib`，也未放宽
+  rootfs native 结构、RPATH/RUNPATH 与 control Python 直接依赖门。
+- 构建入口只接受严格 provenance schema v2。base fragment 绑定 OCI digest/diffID、package lock、清理
+  路径、package→file owner、notice 与 capability；合并器先执行完整 #46 release verifier，再按唯一
+  `.dist-info/RECORD`、模型 profile 和 manifest role 给 prefix 的每个非目录成员建立精确归属。未知来源、
+  占位许可证、未登记文件或 hash/size 漂移都不能生成技术 SBOM。
+- rootfs verifier 扫描 base 与 prefix 的全部 ELF，校验格式、machine、`PT_INTERP`、`DT_NEEDED` 字符串
+  结构及 RPATH/RUNPATH；interpreter 与每个 search directory 都按 guest 语义解析，不借用目标文件父目录、
+  构建 cwd、宿主 `LD_LIBRARY_PATH` 或 `ldd`。control Python 的 interpreter 与 direct `DT_NEEDED` 继续按
+  冻结 terminal path/hash/size/mode 精确闭合；Paddle/torch/vLLM 的可选 native 对象则由最终 clean-rootfs
+  production import、GPU 与 Office 动态验收覆盖。只有显式 WSL external-driver allowlist 可由平台注入，
+  宿主 GPU driver 不进入 artifact。
+- PEM 内容门禁只对
+  `usr/lib/x86_64-linux-gnu/libgnutls.so.30.37.1` 的上游 GnuTLS FIPS/KAT 公开向量设置整文件身份例外；
+  路径、文件 SHA-256、dpkg owner/source/version、`.deb` 输入、installed-tree、SBOM component 与上述
+  package lock 必须全部精确匹配，且 leak marker/source-map 扫描仍执行。该例外不得泛化到 ELF、包或目录。
+
+**staging 与 A/B prefix 确定性**：
+
+- wheel 在安装前进入不可变快照；NumPy、Ray、pandas、LiteLLM、模型 `.gitattributes` 和 PyCryptodome
+  `Crypto/SelfTest/**` 只按确认过的精确路径处理。PyCryptodome 裁剪仅允许 Paddle client/server，要求整树
+  普通文件全部由直接 `pycryptodome-*.dist-info/RECORD` 唯一拥有且 hash/size 匹配，固定执行“原子更新
+  RECORD → 删除整树 → 复核”；control/其他角色、symlink、特殊文件、未登记或多 owner 均拒绝。
+- pure-Python wheel 中 ELF 的 RPATH/RUNPATH 只保留有效 guest 相对搜索项，并同步更新唯一 RECORD 的
+  hash/size；绝对、空、越界或不存在项不会随 prefix 交付。rootfs 复制阶段不再用二次静默删除掩盖
+  staging 缺口。
+- clean-rootfs 容器中的 `runtime-host` 合法作为 PID namespace 的 PID 1。watchdog 旧参数门误拒
+  `expected_parent_pid=1`，导致监督器在 target 启动前固定返回 125；现只拒绝小于 1 的 PID，PPID 精确
+  匹配与 liveness pipe EOF fail-closed 语义不变，并由真实 watchdog/target/session/pipe 回归覆盖。
+- 两个不同绝对 source root 使用相同冻结输入独立构建，最终各含 62,310 个普通文件；DocRestore wheel
+  SHA-256 为 `f33c2ea011fe7a7bc6eb877c5f629ea7117744fec969274cdd09ea348cbdd0e0`，逻辑 source
+  inventory SHA-256 均为 `5333581c07fbcce339cda91d0ade54bd52a6fda74f55c424fe6ea740e3a1b886`，source
+  revision 为 `worktree-5333581c07fbcce339cda91d0ade54bd52a6fda7`。A/B prefix
+  `diff -qr --no-dereference` 无差异，manifest、runtime dependencies 与 Paddle profile SHA-256 分别同为
+  `022fe560aa66e10e79c41f42bb3229691f04c06d59afb1314668bed13e2b03e2`、
+  `ab4a736e373562ff901a038594cc828cf62e0b9ddde0d4d7e396e3078e3e11c1` 与
+  `c2b2cd0aaebc1093da793d0a6e343950963a7713a482b3caf2509deac5c141d6`；prefix 内容与元数据
+  inventory SHA-256 分别同为 `858df84be58fc57e8e6415e8262c39d20817a98452c25dae3b0ddcc16cb80e4e`
+  与 `6f09e0321ef54c16f21ee2b0d3c0958a1fce606c67c4c0b75dba7692de1c141e`，A/B regular file
+  不共享 inode。
+
+**最终制品与动态证据**：
+
+- 独立 A/B `.wsl` 均为 11,701,539,554 bytes、88,914 个 rootfs member，SHA-256 均为
+  `0926e767e2ba7f73765cf922b4f0d5e90be3ea337ab2ae6d2a621f110b231be7`；`cmp` 逐字节一致，
+  且 A/B regular file 的 device/inode 交集为空。
+- A/B `artifact-inventory.json`、`sbom.cdx.json`、`notices-input.json` 与 `INTERNAL-ONLY.txt`
+  逐字节一致，SHA-256 分别为 `6c783305012344a3425e788c2a3558305ee991384133a56d566293fe22c966d5`、
+  `9da44c0ecf3f57a35f9f5d100c33ad08b2490ffb7ced6069f93106d401dc7d0a`、
+  `8d0ab6ccbb3f62afb8be334fe164fd6e793bc49fdc2ab68fc5623fe6068661c7` 与
+  `228659ad372f132fbf785e970e136712d825ba07740482ef159fda9933535c0a`。notices tree 的内容与
+  元数据 inventory SHA-256 分别同为 `1fc0fdedcf3e991b0de5ed80a3dab278c410423f9741854480710b4c9f30685b`
+  与 `e79f2c047803d84e6b15861987d2e69c715a371b3b181a1554e82a97e2eec944`；完整 artifact tree
+  对应摘要分别为 `ed3886300447289802568220f9112749697e8212528af4326fd9234fb5f551f9` 与
+  `463010c97bfcc2d8d4c0aacdad3f5720092b030f7c15b6f1ecaf2f1759d31442`。
+- 直接导入 `.wsl` 后，在无 checkout、宿主 prefix/Python/stdlib/headers/system library/pandoc bind，
+  `--network none`、rootfs 只读、UID/GID 1000 和最小可写根条件下的 install verify、profile readiness、
+  malformed 隔离、document-VL+DOCX、code-basic+ZIP、PPT-VL+PPTX、`503 starting → 200 ready`、日志/环境
+  sentinel、GPU active、SIGTERM exit 0、进程/端口/GPU/registry/lease 清理均通过。证据目录为
+  `/tmp/docrestore48-clean-rootfs-final.pid1-v6.AL9YkW`；`final.json` 与 `artifacts/final.json` 字节一致，
+  SHA-256 为 `7122873cc5c2036cd353ad445eb6af6d01b159c4660c1bbff6282838ec96b2ee`，状态为
+  `passed`；`evidence-digests.json` 覆盖其余 34 个 artifact 文件且逐项摘要通过。
+- NVIDIA Container Toolkit 为 `--gpus device=0` 向 guest 注入 103 个新增和 18 个元数据变更路径；精确
+  policy 只允许受控 NVIDIA `/etc`、`/run`、`/usr` A/C 项，并继续拒绝删除、应用路径和未知库。
+  `HostConfig.ReadonlyRootfs=true` 与 guest `/` 为只读同时成立。首次 finalizer 的“diff 必须为空”误判后
+  未重跑业务链；image identity/layer 与 ports-clear 只由已存在的 import 和 sanitized container inspect
+  离线推导，`image-derivation.json` 明确不声称新增 raw image-inspect 采样。
+- 运行前后 `.wsl` SHA-256 均为
+  `0926e767e2ba7f73765cf922b4f0d5e90be3ea337ab2ae6d2a621f110b231be7`，verify before/after 均通过；
+  最终进程、18080/18119 端口、GPU compute、registry、临时 registry、lease、容器、镜像与挂载均无残留。
+
+**最终门禁**：staging、base materializer、provenance merge、rootfs artifact 与 watchdog 聚焦组合为
+`221 passed`。显式绑定本仓 `backend` 后，全仓 `scripts/check_quality.sh` 通过：strict mypy 检查 358 个
+source file，完整 Python 回归为 `2706 passed, 27 skipped, 3 warnings`（19 条既有 OCR fixture 缺失零执行
+基线未扩大），前端 Vitest 为 `347 passed`；Ruff、typos、TypeScript typecheck、secret scan、文档链接、
+license boundary 与 `git diff --check` 均通过。首次在受限 sandbox 运行 pytest 时因异步 I/O 停在
+`ep_poll`，宿主同命令已越过对应测试并完整通过，不把被中止的 sandbox 运行计作门禁证据。
+
 ## 2026-08-13 · #46 Paddle-only 自包含 OCR / 模型供应链 Linux 闭环
 
 **结论**：#46 在本机 Linux Paddle-only 边界内已完成代码与真实 GPU/Office 验收。这不包含
@@ -77,8 +182,9 @@ Ruff、strict mypy、TypeScript typecheck/lint、Vitest、文档链接、PlantUM
 27 passed。提交前完整 Python 回归为 `2607 passed, 27 skipped`（19 条既有 OCR fixture 缺失零执行，
 基线未扩大），前端 Vitest 为 `347 passed`，`pre-commit run --all-files` 全部通过。C0 仍因正式 EULA、
 第三方/模型再分发结论、最终 SBOM/签名/真实发行包复核
-而关闭；本 prefix 只是 internal-only Linux 验收制品。#48 的完整 base provenance、递归 native
-closure 与 clean-rootfs/WSL 动态验收仍是独立后续，不用本次 GPU 容器证据替代。
+而关闭；本 prefix 只是 internal-only Linux 验收制品。当时 #48 的完整 base provenance、全量 ELF
+结构/guest search path、control Python direct-needed terminal 门与 clean-rootfs/WSL 动态验收仍是独立
+后续，不用本次 GPU 容器证据替代。
 
 ## 2026-08-13 · #46 Paddle aggregate profile 固定身份收口
 

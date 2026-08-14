@@ -145,10 +145,7 @@ def _parent_is_alive(
     expected_parent_pid: int,
 ) -> bool:
     """pipe 与 PPID 双重确认 host 仍是启动本 watchdog 的实例。"""
-    return (
-        os.getppid() == expected_parent_pid
-        and _writer_is_alive(descriptor, poller)
-    )
+    return os.getppid() == expected_parent_pid and _writer_is_alive(descriptor, poller)
 
 
 def _wait_for_target(
@@ -281,7 +278,7 @@ def _parse_arguments(argv: Sequence[str]) -> tuple[int, int, tuple[str, ...]]:
     descriptor = int(argv[0])
     expected_parent_pid = int(argv[1])
     target_argv = tuple(argv[3:])
-    if descriptor <= 2 or expected_parent_pid <= 1 or not target_argv[0]:
+    if descriptor <= 2 or expected_parent_pid < 1 or not target_argv[0]:
         raise ValueError
     return descriptor, expected_parent_pid, target_argv
 

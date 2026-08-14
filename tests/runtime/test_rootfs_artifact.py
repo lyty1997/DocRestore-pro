@@ -10,6 +10,7 @@ import io
 import json
 import os
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -20,6 +21,22 @@ from typing import Literal, cast
 import pytest
 
 from docrestore.runtime.manifest import compute_frontend_tree_digest
+from docrestore.runtime.paddle_profile import (
+    MODEL_TREE_DIGEST_ALGORITHM,
+    PADDLE_ARTIFACT_IDS,
+    PADDLE_ARTIFACT_KEYS,
+    PADDLE_ARTIFACT_REVISIONS,
+    PADDLE_MODELS_RELATIVE_ROOT,
+    PADDLE_PROFILE_ID,
+    PADDLE_PROFILE_RELATIVE_PATH,
+    PADDLE_PROFILE_REVISION,
+    PADDLE_VL_PIPELINE_VERSION,
+    PADDLE_VL_SERVER_MODEL_NAME,
+    PaddleModelArtifact,
+    PaddleWheelArtifact,
+    build_paddle_profile_payload,
+    compute_model_tree,
+)
 from docrestore.runtime.rootfs import (
     ARTIFACT_FILENAME,
     INTERNAL_MARKER_FILENAME,
@@ -30,6 +47,7 @@ from docrestore.runtime.rootfs import (
     RootfsArtifactSpec,
     build_rootfs_artifact,
 )
+from docrestore.runtime import rootfs as rootfs_module
 
 
 _VERSION = "1.2.3"
@@ -42,6 +60,35 @@ _PYTHON_STDLIB_FILE = b"name = 'fixture-os'\n"
 _ELF_LOADER = b"fixture-elf-loader\n"
 _LIBC = b"fixture-libc\n"
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_GNUTLS_EXCEPTION_PATH = "usr/lib/x86_64-linux-gnu/libgnutls.so.30.37.1"
+_SERVER_NATYPE_RELATIVE = (
+    "runtime/paddle-server/lib/python3.12/site-packages/numpy/_core/tests/_natype.py"
+)
+_SERVER_NATYPE_PAYLOAD = b"# NumPy import-time compatibility module.\n"
+_LITELLM_CREDENTIALS_RELATIVE = (
+    "runtime/control/lib/python3.12/site-packages/"
+    "litellm/proxy/_experimental/out/chat/credentials"
+)
+_LITELLM_CREDENTIAL_FILES = (
+    "__next._full.txt",
+    "__next._head.txt",
+    "__next._index.txt",
+    "__next._tree.txt",
+    "__next.chat.credentials.__PAGE__.txt",
+    "__next.chat.credentials.txt",
+    "__next.chat.txt",
+    "index.html",
+    "index.txt",
+)
+_COMPLETE_PRIVATE_KEY = (
+    b"-----"
+    + b"BEGIN PRIVATE KEY"
+    + b"-----\n"
+    + b"ZmFrZS1wcml2YXRlLWtleS1maXh0dXJl\n"
+    + b"-----"
+    + b"END PRIVATE KEY"
+    + b"-----\n"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,7 +231,9 @@ def _write_base_tar(path: Path, members: list[_BaseMember]) -> None:
                 archive.addfile(info)
 
 
-def _prefix_records(prefix: Path) -> list[dict[str, object]]:
+def _prefix_records(  # noqa: C901 — fixture 与生产 role 投影同构
+    prefix: Path,
+) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
     manifest_path = "share/docrestore/runtime-manifest.json"
     for path in sorted(item for item in prefix.rglob("*") if item.is_file()):
@@ -196,10 +245,22 @@ def _prefix_records(prefix: Path) -> list[dict[str, object]]:
             role = "entrypoint"
         elif relative.startswith("runtime/control/"):
             role = "control-runtime"
+        elif relative.startswith("runtime/paddle-client/"):
+            role = "paddle-client-runtime"
+        elif relative.startswith("runtime/paddle-server/"):
+            role = "paddle-server-runtime"
+        elif relative == "libexec/docrestore/paddle_server_bootstrap.py":
+            role = "server-bootstrap"
         elif relative.startswith("libexec/docrestore/"):
             role = "worker"
         elif relative.startswith("share/docrestore/frontend/"):
             role = "frontend"
+        elif relative.startswith("share/docrestore/config/"):
+            role = "config"
+        elif relative.startswith("share/docrestore/models/paddle/"):
+            role = "paddle-model"
+        elif relative == PADDLE_PROFILE_RELATIVE_PATH.as_posix():
+            role = "paddle-profile"
         path_stat = path.stat(follow_symlinks=False)
         records.append(
             {
@@ -211,6 +272,209 @@ def _prefix_records(prefix: Path) -> list[dict[str, object]]:
             },
         )
     return sorted(records, key=lambda record: str(record["path"]))
+
+
+def _paddle_wheel(name: str) -> PaddleWheelArtifact:
+    version = "1.0.0"
+    filename = f"{name.replace('-', '_')}-{version}-py3-none-any.whl"
+    return PaddleWheelArtifact(
+        filename=filename,
+        name=name,
+        version=version,
+        sha256=_sha256(filename.encode()),
+        size=len(filename),
+    )
+
+
+def _paddle_wheels(*names: str) -> tuple[PaddleWheelArtifact, ...]:
+    return tuple(
+        sorted(
+            (_paddle_wheel(name) for name in names),
+            key=lambda wheel: (
+                wheel.name.replace("_", "-").lower(),
+                wheel.version,
+                wheel.filename,
+            ),
+        ),
+    )
+
+
+def _write_fake_safetensors(path: Path) -> None:
+    data = b"data"
+    header = json.dumps(
+        {
+            "weight": {
+                "dtype": "F32",
+                "shape": [1],
+                "data_offsets": [0, len(data)],
+            },
+        },
+        separators=(",", ":"),
+    ).encode()
+    _write_file(path, struct.pack("<Q", len(header)) + header + data)
+
+
+def _materialise_inference_model(model_dir: Path, key: str) -> None:
+    yaml_lines = ["Global:", f"  model_name: {PADDLE_ARTIFACT_IDS[key]}"]
+    if key in {"structure-layout", "vl-layout"}:
+        yaml_lines.append("arch: DETR")
+    if key == "text-detection":
+        yaml_lines.extend(("PostProcess:", "  name: DBPostProcess"))
+    if key == "text-recognition":
+        yaml_lines.extend(
+            (
+                "PostProcess:",
+                "  name: CTCLabelDecode",
+                "  character_dict:",
+                "  - a",
+            ),
+        )
+    _write_file(
+        model_dir / "inference.yml",
+        ("\n".join(yaml_lines) + "\n").encode(),
+    )
+    _write_file(
+        model_dir / "inference.json",
+        json.dumps(
+            {"base_code": {"magic": "pir"}, "program": {"regions": [{}]}},
+        ).encode(),
+    )
+    _write_file(model_dir / "inference.pdiparams", b"parameters")
+
+
+def _materialise_vl_model(model_dir: Path) -> None:
+    _write_file(
+        model_dir / "inference.yml",
+        b"Global:\n  model_name: PaddleOCR-VL-1.6-0.9B\n",
+    )
+    for filename in (
+        "configuration_paddleocr_vl.py",
+        "image_processing_paddleocr_vl.py",
+        "modeling_paddleocr_vl.py",
+        "processing_paddleocr_vl.py",
+    ):
+        _write_file(model_dir / filename, b"# model code\n")
+    _write_file(
+        model_dir / "config.json",
+        json.dumps(
+            {
+                "architectures": ["PaddleOCRVLForConditionalGeneration"],
+                "model_type": "paddleocr_vl",
+                "auto_map": {
+                    "AutoConfig": "configuration_paddleocr_vl.PaddleOCRVLConfig",
+                    "AutoModel": (
+                        "modeling_paddleocr_vl.PaddleOCRVLForConditionalGeneration"
+                    ),
+                    "AutoModelForCausalLM": (
+                        "modeling_paddleocr_vl.PaddleOCRVLForConditionalGeneration"
+                    ),
+                },
+            },
+        ).encode(),
+    )
+    processor_map = {
+        "AutoProcessor": "processing_paddleocr_vl.PaddleOCRVLProcessor",
+    }
+    for filename, payload in (
+        (
+            "tokenizer_config.json",
+            {
+                "auto_map": processor_map,
+                "processor_class": "PaddleOCRVLProcessor",
+                "tokenizer_class": "LlamaTokenizer",
+            },
+        ),
+        (
+            "processor_config.json",
+            {
+                "auto_map": processor_map,
+                "processor_class": "PaddleOCRVLProcessor",
+            },
+        ),
+        (
+            "preprocessor_config.json",
+            {
+                "auto_map": {
+                    "AutoImageProcessor": (
+                        "image_processing_paddleocr_vl.PaddleOCRVLImageProcessor"
+                    ),
+                    **processor_map,
+                },
+                "processor_class": "PaddleOCRVLProcessor",
+                "image_processor_type": "PaddleOCRVLImageProcessor",
+            },
+        ),
+        ("tokenizer.json", {"model": {"type": "BPE", "vocab": {"x": 0}}}),
+    ):
+        _write_file(model_dir / filename, json.dumps(payload).encode())
+    _write_file(model_dir / "tokenizer.model", b"sentencepiece")
+    _write_fake_safetensors(model_dir / "model.safetensors")
+
+
+def _materialise_paddle_profile(prefix: Path) -> str:
+    artifacts: list[PaddleModelArtifact] = []
+    for key in PADDLE_ARTIFACT_KEYS:
+        model_dir = prefix / PADDLE_MODELS_RELATIVE_ROOT.as_posix() / key
+        model_dir.mkdir(parents=True)
+        if key == "vl-recognition":
+            _materialise_vl_model(model_dir)
+        else:
+            _materialise_inference_model(model_dir, key)
+        identity = compute_model_tree(model_dir)
+        artifacts.append(
+            PaddleModelArtifact(
+                key=key,
+                id=PADDLE_ARTIFACT_IDS[key],
+                revision=PADDLE_ARTIFACT_REVISIONS[key],
+                path=(PADDLE_MODELS_RELATIVE_ROOT / key).as_posix(),
+                digest_algorithm=MODEL_TREE_DIGEST_ALGORITHM,
+                digest=identity.digest,
+                file_count=identity.file_count,
+                total_bytes=identity.total_bytes,
+            ),
+        )
+    client_wheels = _paddle_wheels(
+        "lxml",
+        "paddleocr",
+        "paddlepaddle-gpu",
+        "paddlex",
+    )
+    server_wheels = _paddle_wheels(
+        "flash-attn",
+        "paddlex",
+        "torch",
+        "vllm",
+        "xformers",
+    )
+    for environment, wheels in (
+        ("paddle-client", client_wheels),
+        ("paddle-server", server_wheels),
+    ):
+        for wheel in wheels:
+            dist_info = wheel.name.replace("-", "_")
+            _write_file(
+                prefix
+                / f"runtime/{environment}/lib/python3.12/site-packages"
+                / f"{dist_info}-{wheel.version}.dist-info/METADATA",
+                (
+                    "Metadata-Version: 2.1\n"
+                    f"Name: {wheel.name}\n"
+                    f"Version: {wheel.version}\n"
+                ).encode(),
+            )
+    payload = build_paddle_profile_payload(
+        profile_id=PADDLE_PROFILE_ID,
+        profile_revision=PADDLE_PROFILE_REVISION,
+        client_wheels=client_wheels,
+        server_wheels=server_wheels,
+        artifacts=artifacts,
+        server_backend_config="share/docrestore/config/backend.yaml",
+        server_model_name=PADDLE_VL_SERVER_MODEL_NAME,
+        server_pipeline_version=PADDLE_VL_PIPELINE_VERSION,
+    )
+    encoded = json.dumps(payload, sort_keys=True).encode() + b"\n"
+    _write_file(prefix / PADDLE_PROFILE_RELATIVE_PATH.as_posix(), encoded)
+    return _sha256(encoded)
 
 
 def _fixture_stdlib_digest(
@@ -388,6 +652,27 @@ def _make_prefix(
             "executable = /usr/bin/python3.12\n"
         ).encode(),
     )
+    for environment in ("paddle-client", "paddle-server"):
+        _write_file(
+            prefix / f"runtime/{environment}/bin/python",
+            _PYTHON_EXECUTABLE,
+            mode=0o755,
+        )
+        _write_file(
+            prefix / f"runtime/{environment}/pyvenv.cfg",
+            (
+                "home = /usr/bin\n"
+                "include-system-site-packages = false\n"
+                f"version = {_PYTHON_VERSION}\n"
+                "executable = /usr/bin/python3.12\n"
+            ).encode(),
+        )
+    _write_file(prefix / _SERVER_NATYPE_RELATIVE, _SERVER_NATYPE_PAYLOAD)
+    for filename in _LITELLM_CREDENTIAL_FILES:
+        _write_file(
+            prefix / _LITELLM_CREDENTIALS_RELATIVE / filename,
+            f"LiteLLM static UI fixture: {filename}\n".encode(),
+        )
     metadata = (
         f"Metadata-Version: 2.1\nName: docrestore\nVersion: {_VERSION}\n"
     ).encode()
@@ -420,6 +705,14 @@ def _make_prefix(
         prefix / "libexec/docrestore/paddle_ocr_worker.py",
         b"PROTOCOL = 'jsonl-v1'\n",
     )
+    _write_file(
+        prefix / "libexec/docrestore/paddle_server_bootstrap.py",
+        b"PROTOCOL = 'jsonl-v1'\n",
+    )
+    _write_file(
+        prefix / "share/docrestore/config/backend.yaml",
+        b"enforce_eager: true\n",
+    )
     frontend = prefix / "share/docrestore/frontend"
     _write_file(frontend / "index.html", b"<!doctype html>\n")
     _write_file(frontend / "assets/app.js", b"globalThis.ready = true;\n")
@@ -428,6 +721,7 @@ def _make_prefix(
         json.dumps(_runtime_dependencies(contract_members), sort_keys=True).encode()
         + b"\n",
     )
+    paddle_profile_digest = _materialise_paddle_profile(prefix)
     manifest = {
         "build": {
             "build_id": "rootfs-fixture-1",
@@ -442,7 +736,15 @@ def _make_prefix(
             "path": "share/docrestore/frontend",
             "version": _VERSION,
         },
-        "models": [],
+        "models": [
+            {
+                "engine": "paddle",
+                "id": PADDLE_PROFILE_ID,
+                "revision": PADDLE_PROFILE_REVISION,
+                "manifest_digest": paddle_profile_digest,
+                "required": True,
+            },
+        ],
         "protocols": {"api": "v1", "workers": {"paddle": "jsonl-v1"}},
         "schema_version": 1,
     }
@@ -489,7 +791,9 @@ def _provenance_files(
             continue
         records.append(
             {
+                "kind": member.kind,
                 "license": "MIT",
+                "owner": "dpkg:fixture-base:all",
                 "path": member.path,
                 "scope": "base-rootfs",
                 "sha256": _base_record_hash(member, members),
@@ -500,6 +804,7 @@ def _provenance_files(
     for path in sorted(item for item in prefix.rglob("*") if item.is_file()):
         records.append(
             {
+                "kind": "file",
                 "license": "LicenseRef-DocRestore-Commercial",
                 "path": path.relative_to(prefix).as_posix(),
                 "scope": "runtime-prefix",
@@ -509,6 +814,62 @@ def _provenance_files(
             },
         )
     return sorted(records, key=lambda item: (str(item["scope"]), str(item["path"])))
+
+
+def _fixture_base_build(
+    base: Path,
+    provenance_files: list[dict[str, object]],
+) -> dict[str, object]:
+    digest = hashlib.sha256()
+    for item in provenance_files:
+        if item["scope"] != "base-rootfs":
+            continue
+        digest.update(
+            str(item["path"]).encode()
+            + b"\0"
+            + str(item["kind"]).encode()
+            + b"\0"
+            + str(item["sha256"]).encode()
+            + b"\n"
+        )
+    return {
+        "recipe_version": "ubuntu-oci-deb-v1",
+        "base_rootfs_sha256": _file_sha256(base),
+        "oci_manifest_digest": f"sha256:{'1' * 64}",
+        "oci_config_digest": f"sha256:{'2' * 64}",
+        "oci_layer_digests": [f"sha256:{'3' * 64}"],
+        "oci_layer_diff_ids": [f"sha256:{'4' * 64}"],
+        "removed_paths": [
+            ".dockerenv",
+            "etc/hostname",
+            "etc/hosts",
+            "etc/resolv.conf",
+        ],
+        "cleanup_policy": "ubuntu-oci-deb-cleanup-v1",
+        "package_lock_sha256": "5" * 64,
+        "capabilities": [
+            "binutils",
+            "fonts",
+            "gcc",
+            "libreoffice-impress",
+            "libreoffice-writer",
+            "pandoc",
+            "python3.12",
+            "python3.12-headers",
+            "python3.12-venv",
+        ],
+        "packages": [
+            {
+                "name": "fixture-base",
+                "version": "1",
+                "architecture": "all",
+                "source_kind": "deb",
+                "deb_sha256": "6" * 64,
+                "installed_tree_sha256": digest.hexdigest(),
+                "notice_target": "base.txt",
+            },
+        ],
+    }
 
 
 def _make_fixture(
@@ -533,7 +894,9 @@ def _make_fixture(
         python_contract_members,
         include_real_package_tree=include_real_package_tree,
     )
+    provenance_files = _provenance_files(actual_members, prefix)
     provenance_payload = {
+        "base_build": _fixture_base_build(base, provenance_files),
         "components": [
             {
                 "bom_ref": "pkg:generic/fixture-base@1",
@@ -545,7 +908,7 @@ def _make_fixture(
                 "version": "1",
             },
         ],
-        "files": _provenance_files(actual_members, prefix),
+        "files": provenance_files,
         "leak_markers": [_SENTINEL],
         "notices": [
             {
@@ -557,7 +920,7 @@ def _make_fixture(
                 "version": "1",
             },
         ],
-        "schema_version": 1,
+        "schema_version": 2,
     }
     provenance = source / "provenance.json"
     _write_file(
@@ -565,6 +928,57 @@ def _make_fixture(
         json.dumps(provenance_payload, sort_keys=True).encode() + b"\n",
     )
     return _ArtifactFixture(source, base, prefix, provenance)
+
+
+def _configure_fixture_gnutls_exception(
+    fixture: _ArtifactFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    expected_payload: bytes,
+) -> dict[str, object]:
+    """用合成身份复用生产例外的完整绑定逻辑。"""
+    provenance = cast(
+        dict[str, object],
+        json.loads(fixture.provenance.read_text(encoding="utf-8")),
+    )
+    files = cast(list[dict[str, object]], provenance["files"])
+    file_record = next(item for item in files if item["path"] == _GNUTLS_EXCEPTION_PATH)
+    base_build = cast(dict[str, object], provenance["base_build"])
+    packages = cast(list[dict[str, object]], base_build["packages"])
+    package = packages[0]
+    components = cast(list[dict[str, object]], provenance["components"])
+    component = components[0]
+    # component 与 package 必须共同绑定同一个合成 .deb 输入摘要。
+    component["sha256"] = package["deb_sha256"]
+    fixture.provenance.write_text(json.dumps(provenance), encoding="utf-8")
+
+    exception = replace(
+        rootfs_module._GNUTLS_KAT_PEM_SCAN_EXCEPTION,
+        file_sha256=_sha256(expected_payload),
+        file_owner=str(file_record["owner"]),
+        file_source=str(file_record["source"]),
+        file_version=str(file_record["version"]),
+        file_license=str(file_record["license"]),
+        package_name=str(package["name"]),
+        package_architecture=str(package["architecture"]),
+        package_source_kind=str(package["source_kind"]),
+        package_deb_sha256=str(package["deb_sha256"]),
+        package_installed_tree_sha256=str(package["installed_tree_sha256"]),
+        package_notice_target=str(package["notice_target"]),
+        package_lock_sha256=str(base_build["package_lock_sha256"]),
+        component_bom_ref=str(component["bom_ref"]),
+        component_type=str(component["type"]),
+        component_source=str(component["source"]),
+        component_licenses=tuple(
+            str(item) for item in cast(list[object], component["licenses"])
+        ),
+    )
+    monkeypatch.setattr(
+        rootfs_module,
+        "_GNUTLS_KAT_PEM_SCAN_EXCEPTION",
+        exception,
+    )
+    return provenance
 
 
 def _read_tar_file(archive: tarfile.TarFile, name: str) -> bytes:
@@ -580,6 +994,69 @@ def _tree_hashes(root: Path) -> dict[str, str]:
     }
 
 
+def _compile_shared(
+    directory: Path,
+    *,
+    name: str,
+    source: str,
+    arguments: tuple[str, ...] = (),
+) -> Path:
+    source_path = directory / f"{name}.c"
+    output = directory / name
+    source_path.write_text(source, encoding="utf-8")
+    subprocess.run(  # noqa: S603
+        (
+            "/usr/bin/gcc",
+            "-shared",
+            "-fPIC",
+            str(source_path),
+            *arguments,
+            "-o",
+            str(output),
+        ),
+        check=True,
+        capture_output=True,
+    )
+    return output
+
+
+def _elf_entry(path: Path, guest_path: str) -> rootfs_module._Entry:
+    path_stat = path.stat(follow_symlinks=False)
+    return rootfs_module._Entry(
+        path=PurePosixPath(guest_path),
+        kind="file",
+        payload=path,
+        linkname="",
+        sha256=_file_sha256(path),
+        size=path_stat.st_size,
+        mode=0o755,
+        uid=0,
+        gid=0,
+        mtime=_EPOCH,
+        source="fixture-elf",
+        version="1",
+        license="MIT",
+    )
+
+
+def _elf_directory(guest_path: str) -> rootfs_module._Entry:
+    return rootfs_module._Entry(
+        path=PurePosixPath(guest_path),
+        kind="directory",
+        payload=None,
+        linkname="",
+        sha256=_sha256(b""),
+        size=0,
+        mode=0o755,
+        uid=0,
+        gid=0,
+        mtime=_EPOCH,
+        source="fixture-elf",
+        version="1",
+        license="MIT",
+    )
+
+
 def _tree_metadata(root: Path) -> dict[str, tuple[int, int]]:
     result: dict[str, tuple[int, int]] = {}
     for path in sorted(root.rglob("*")):
@@ -589,6 +1066,72 @@ def _tree_metadata(root: Path) -> dict[str, tuple[int, int]]:
             int(path_stat.st_mtime),
         )
     return result
+
+
+def test_builder_revision_binds_paddle_profile_source() -> None:
+    module_root = _PROJECT_ROOT / "backend/docrestore/runtime"
+    expected = hashlib.sha256()
+    for name in (
+        "dependencies.py",
+        "manifest.py",
+        "paddle_profile.py",
+        "rootfs.py",
+    ):
+        expected.update(name.encode("ascii"))
+        expected.update(b"\0")
+        expected.update(_file_sha256(module_root / name).encode("ascii"))
+        expected.update(b"\n")
+
+    assert rootfs_module._builder_revision_sha256() == expected.hexdigest()
+
+
+def test_rootfs_prefix_requires_unique_paddle_profile_and_fixed_roles(
+    tmp_path: Path,
+) -> None:
+    fixture = _make_fixture(tmp_path)
+    manifest_path = fixture.runtime_prefix / "share/docrestore/runtime-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["models"] = []
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(RootfsArtifactError, match="唯一 required Paddle"):
+        rootfs_module._verify_prefix(fixture.runtime_prefix)
+
+    fixture = _make_fixture(tmp_path / "role")
+    manifest_path = fixture.runtime_prefix / "share/docrestore/runtime-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    bootstrap = next(
+        item
+        for item in manifest["files"]
+        if item["path"] == "libexec/docrestore/paddle_server_bootstrap.py"
+    )
+    bootstrap["role"] = "worker"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(RootfsArtifactError, match="#46 manifest"):
+        rootfs_module._verify_prefix(fixture.runtime_prefix)
+
+
+def test_rootfs_prefix_rejects_rebound_nonfixed_paddle_pyvenv(tmp_path: Path) -> None:
+    fixture = _make_fixture(tmp_path)
+    relative = "runtime/paddle-client/pyvenv.cfg"
+    pyvenv = fixture.runtime_prefix / relative
+    pyvenv.write_text(
+        "home = /tmp\n"  # noqa: S108 - 恶意 fixture
+        "include-system-site-packages = false\n"
+        f"version = {_PYTHON_VERSION}\n"
+        "executable = /usr/bin/python3.12\n",
+        encoding="utf-8",
+    )
+    manifest_path = fixture.runtime_prefix / "share/docrestore/runtime-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    record = next(item for item in manifest["files"] if item["path"] == relative)
+    record["sha256"] = _file_sha256(pyvenv)
+    record["size"] = pyvenv.stat().st_size
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(RootfsArtifactError, match="pyvenv"):
+        rootfs_module._verify_prefix(fixture.runtime_prefix)
 
 
 def test_double_clean_build_is_byte_identical_and_auditable(tmp_path: Path) -> None:
@@ -654,6 +1197,20 @@ def test_double_clean_build_is_byte_identical_and_auditable(tmp_path: Path) -> N
         )
         assert b"C0 commercial release gate is closed" in marker
         assert f"opt/docrestore/releases/{_VERSION}/bin/runtime-host" in names
+        installed_natype = (
+            f"opt/docrestore/releases/{_VERSION}/{_SERVER_NATYPE_RELATIVE}"
+        )
+        assert archive.getmember(installed_natype).isreg()
+        assert _read_tar_file(archive, installed_natype) == _SERVER_NATYPE_PAYLOAD
+        installed_credentials = (
+            f"opt/docrestore/releases/{_VERSION}/{_LITELLM_CREDENTIALS_RELATIVE}"
+        )
+        assert archive.getmember(installed_credentials).isdir()
+        assert {
+            PurePosixPath(name).name
+            for name in names
+            if PurePosixPath(name).parent == PurePosixPath(installed_credentials)
+        } == set(_LITELLM_CREDENTIAL_FILES)
 
     inventory = json.loads((first / INVENTORY_FILENAME).read_text(encoding="utf-8"))
     assert inventory["artifact"]["distribution_channel"] == "internal-only"
@@ -709,6 +1266,158 @@ def test_real_package_tree_full_scan_does_not_self_trigger(tmp_path: Path) -> No
         )
 
 
+def test_distribution_metadata_identity_ignores_body_field_like_text(
+    tmp_path: Path,
+) -> None:
+    metadata = tmp_path / "METADATA"
+    metadata.write_text(
+        "Metadata-Version: 2.4\n"
+        "Name: fixture-dist\n"
+        "Version: 1.2.3\n"
+        "\n"
+        "Long description.\n"
+        "Name: this-is-body-text\n"
+        "Version: also-body-text\n",
+        encoding="utf-8",
+    )
+
+    assert rootfs_module._metadata_identity(metadata) == ("fixture-dist", "1.2.3")
+
+
+def test_prefix_test_path_exception_is_exact_server_natype_only() -> None:
+    allowed = PurePosixPath(_SERVER_NATYPE_RELATIVE)
+    assert rootfs_module._forbidden_prefix_path(allowed) is False
+    assert rootfs_module._forbidden_prefix_path(
+        allowed.with_name("test_numeric.py"),
+    )
+    assert rootfs_module._forbidden_prefix_path(
+        PurePosixPath(
+            "runtime/paddle-client/lib/python3.12/site-packages/"
+            "numpy/_core/tests/_natype.py",
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("guest_path", "kind"),
+    [
+        (
+            f"opt/docrestore/releases/9.9.9/{_SERVER_NATYPE_RELATIVE}",
+            "file",
+        ),
+        (
+            f"srv/docrestore/releases/{_VERSION}/{_SERVER_NATYPE_RELATIVE}",
+            "file",
+        ),
+        (
+            "opt/docrestore/releases/1.2.3/runtime/paddle-client/"
+            "lib/python3.12/site-packages/numpy/_core/tests/_natype.py",
+            "file",
+        ),
+        (
+            "opt/docrestore/releases/1.2.3/runtime/paddle-server/"
+            "lib/python3.12/site-packages/numpy/_core/tests/test_numeric.py",
+            "file",
+        ),
+        (
+            f"opt/docrestore/releases/{_VERSION}/{_SERVER_NATYPE_RELATIVE}",
+            "directory",
+        ),
+    ],
+)
+def test_final_prefix_test_exception_rejects_nonexact_or_nonfile_entries(
+    tmp_path: Path,
+    guest_path: str,
+    kind: Literal["file", "directory"],
+) -> None:
+    path = PurePosixPath(guest_path)
+    if kind == "file":
+        payload = tmp_path / "payload"
+        _write_file(payload, b"fixture")
+        entry = _elf_entry(payload, guest_path)
+    else:
+        entry = _elf_directory(guest_path)
+    spec = RootfsArtifactSpec(
+        source_root=tmp_path,
+        base_rootfs=Path("base.tar"),
+        runtime_prefix=tmp_path / "prefix",
+        provenance=Path("provenance.json"),
+        target=tmp_path / "artifact",
+        artifact_version=_VERSION,
+        architecture="x86_64",
+        source_date_epoch=_EPOCH,
+    )
+
+    with pytest.raises(RootfsArtifactError, match="最终 rootfs 路径"):
+        rootfs_module._normalise_final_entries({path: entry}, spec)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "other-release",
+        "paddle-client",
+        "credentials-file",
+        "empty-directory",
+        "neighbour-directory",
+        "nested-directory",
+        "forbidden-child",
+    ],
+)
+def test_final_litellm_credentials_exception_rejects_nonexact_shapes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    release_root = PurePosixPath("opt/docrestore/releases") / _VERSION
+    target = release_root / _LITELLM_CREDENTIALS_RELATIVE
+    if case == "other-release":
+        target = (
+            PurePosixPath("opt/docrestore/releases/9.9.9")
+            / _LITELLM_CREDENTIALS_RELATIVE
+        )
+    elif case == "paddle-client":
+        target = release_root / PurePosixPath(
+            _LITELLM_CREDENTIALS_RELATIVE.replace(
+                "runtime/control/",
+                "runtime/paddle-client/",
+                1,
+            ),
+        )
+    elif case == "neighbour-directory":
+        target = target.with_name("credentials.json")
+
+    payload = tmp_path / "payload"
+    _write_file(payload, b"fixture")
+    if case == "credentials-file":
+        entries = {target: _elf_entry(payload, target.as_posix())}
+    else:
+        entries = {target: _elf_directory(target.as_posix())}
+        if case not in {"empty-directory"}:
+            child = target / "index.txt"
+            if case == "nested-directory":
+                child = target / "nested"
+                entries[child] = _elf_directory(child.as_posix())
+                grandchild = child / "index.txt"
+                entries[grandchild] = _elf_entry(payload, grandchild.as_posix())
+            else:
+                if case == "forbidden-child":
+                    child = target / "credentials.json"
+                entries[child] = _elf_entry(payload, child.as_posix())
+    spec = RootfsArtifactSpec(
+        source_root=tmp_path,
+        base_rootfs=Path("base.tar"),
+        runtime_prefix=tmp_path / "prefix",
+        provenance=Path("provenance.json"),
+        target=tmp_path / "artifact",
+        artifact_version=_VERSION,
+        architecture="x86_64",
+        source_date_epoch=_EPOCH,
+    )
+
+    with pytest.raises(RootfsArtifactError, match="最终 rootfs 路径"):
+        rootfs_module._normalise_final_entries(entries, spec)
+
+
 @pytest.mark.parametrize(
     ("case", "payload"),
     [
@@ -762,6 +1471,234 @@ def test_allows_external_source_map_reference(tmp_path: Path) -> None:
 
     with tarfile.open(result.artifact_path, mode="r:gz") as archive:
         assert _read_tar_file(archive, "usr/lib/app.js") == payload
+
+
+def test_content_scanner_allows_binary_single_private_key_header() -> None:
+    header = b"-----" + b"BEGIN PRIVATE KEY" + b"-----"
+    payload = (
+        b"\x7fELF\x02\x01\x01\x00"
+        + (b"\x00" * 32)
+        + b"LibreOffice signing message: "
+        + header
+        + b"\x00%s\x00invalid-as-a-pem-body"
+    )
+    split = payload.index(header) + 9
+    scanner = rootfs_module._ContentScanner(())
+
+    scanner.scan(payload[:split])
+    scanner.scan(payload[split : split + 11])
+    scanner.scan(payload[split + 11 :])
+
+
+def test_gnutls_kat_exception_is_bound_to_reviewed_supply_chain_identity() -> None:
+    exception = rootfs_module._GNUTLS_KAT_PEM_SCAN_EXCEPTION
+
+    assert (
+        exception.path.as_posix(),
+        exception.file_sha256,
+        exception.file_owner,
+        exception.file_source,
+        exception.file_version,
+        exception.package_name,
+        exception.package_architecture,
+        exception.package_source_kind,
+        exception.package_deb_sha256,
+        exception.package_installed_tree_sha256,
+        exception.package_lock_sha256,
+        exception.component_bom_ref,
+    ) == (
+        _GNUTLS_EXCEPTION_PATH,
+        "ddbae2995750875c07bc218d12a062d73f8250678f54dedda7e9be5068781c98",
+        "dpkg:libgnutls30t64:amd64",
+        "ubuntu:libgnutls30t64",
+        "3.8.3-1.1ubuntu3.6",
+        "libgnutls30t64",
+        "amd64",
+        "deb",
+        "b8944756260c5ea6b7fac019745f931f905aa7a4df0763676b1b25c911b692e2",
+        "618a8e7d9d9a1eb36be4b2360983437f4134dbf456c1601212ad6a20a864291b",
+        "9c7704d334a4cf3536cf63bdd47ccf470648ae02b10323e7f2822fb371c17384",
+        "pkg:deb/ubuntu/libgnutls30t64@3.8.3-1.1ubuntu3.6?arch=amd64",
+    )
+
+
+def test_allows_exact_gnutls_kat_file_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = _make_fixture(
+        tmp_path,
+        members=[
+            *_default_base_members(),
+            _BaseMember(_GNUTLS_EXCEPTION_PATH, "file", _COMPLETE_PRIVATE_KEY),
+        ],
+    )
+    _configure_fixture_gnutls_exception(
+        fixture,
+        monkeypatch,
+        expected_payload=_COMPLETE_PRIVATE_KEY,
+    )
+
+    result = build_rootfs_artifact(fixture.spec(tmp_path / "artifact"))
+
+    with tarfile.open(result.artifact_path, mode="r:gz") as archive:
+        assert _read_tar_file(archive, _GNUTLS_EXCEPTION_PATH) == (
+            _COMPLETE_PRIVATE_KEY
+        )
+
+
+def test_rejects_gnutls_kat_file_with_appended_private_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = _make_fixture(
+        tmp_path,
+        members=[
+            *_default_base_members(),
+            _BaseMember(
+                _GNUTLS_EXCEPTION_PATH,
+                "file",
+                _COMPLETE_PRIVATE_KEY + _COMPLETE_PRIVATE_KEY,
+            ),
+        ],
+    )
+    _configure_fixture_gnutls_exception(
+        fixture,
+        monkeypatch,
+        expected_payload=_COMPLETE_PRIVATE_KEY,
+    )
+
+    with pytest.raises(RootfsArtifactError, match="GnuTLS KAT.*身份不匹配"):
+        build_rootfs_artifact(fixture.spec(tmp_path / "artifact"))
+
+
+@pytest.mark.parametrize(
+    "drift",
+    [
+        "file-sha",
+        "owner",
+        "file-version",
+        "package-version",
+        "component-version",
+        "package-input",
+        "installed-tree",
+        "package-lock",
+    ],
+)
+def test_rejects_gnutls_kat_audit_identity_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    drift: str,
+) -> None:
+    fixture = _make_fixture(
+        tmp_path,
+        members=[
+            *_default_base_members(),
+            _BaseMember(_GNUTLS_EXCEPTION_PATH, "file", _COMPLETE_PRIVATE_KEY),
+        ],
+    )
+    provenance = _configure_fixture_gnutls_exception(
+        fixture,
+        monkeypatch,
+        expected_payload=_COMPLETE_PRIVATE_KEY,
+    )
+    files = cast(list[dict[str, object]], provenance["files"])
+    file_record = next(item for item in files if item["path"] == _GNUTLS_EXCEPTION_PATH)
+    base_build = cast(dict[str, object], provenance["base_build"])
+    packages = cast(list[dict[str, object]], base_build["packages"])
+    package = packages[0]
+    components = cast(list[dict[str, object]], provenance["components"])
+    component = components[0]
+    if drift == "file-sha":
+        file_record["sha256"] = "0" * 64
+    elif drift == "owner":
+        file_record["owner"] = "dpkg:other-package:all"
+    elif drift == "file-version":
+        file_record["version"] = "2"
+    elif drift == "package-version":
+        package["version"] = "2"
+    elif drift == "component-version":
+        component["version"] = "2"
+    elif drift == "package-input":
+        package["deb_sha256"] = "7" * 64
+        component["sha256"] = "7" * 64
+    elif drift == "installed-tree":
+        package["installed_tree_sha256"] = "7" * 64
+    else:
+        assert drift == "package-lock"
+        base_build["package_lock_sha256"] = "7" * 64
+    fixture.provenance.write_text(json.dumps(provenance), encoding="utf-8")
+
+    with pytest.raises(RootfsArtifactError, match="GnuTLS KAT.*身份不匹配"):
+        build_rootfs_artifact(fixture.spec(tmp_path / "artifact"))
+
+
+def test_gnutls_kat_exception_still_rejects_explicit_leak_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _SENTINEL.encode() + b"\n" + _COMPLETE_PRIVATE_KEY
+    fixture = _make_fixture(
+        tmp_path,
+        members=[
+            *_default_base_members(),
+            _BaseMember(_GNUTLS_EXCEPTION_PATH, "file", payload),
+        ],
+    )
+    _configure_fixture_gnutls_exception(
+        fixture,
+        monkeypatch,
+        expected_payload=payload,
+    )
+
+    with pytest.raises(RootfsArtifactError, match="泄漏扫描"):
+        build_rootfs_artifact(fixture.spec(tmp_path / "artifact"))
+
+
+def test_regular_base_file_still_rejects_complete_private_key_pem(
+    tmp_path: Path,
+) -> None:
+    fixture = _make_fixture(
+        tmp_path,
+        members=[
+            *_default_base_members(),
+            _BaseMember("usr/lib/ordinary.bin", "file", _COMPLETE_PRIVATE_KEY),
+        ],
+    )
+
+    with pytest.raises(RootfsArtifactError, match="泄漏扫描"):
+        build_rootfs_artifact(fixture.spec(tmp_path / "artifact"))
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        b"PRIVATE KEY",
+        b"RSA PRIVATE KEY",
+        b"EC PRIVATE KEY",
+        b"OPENSSH PRIVATE KEY",
+    ],
+)
+def test_content_scanner_rejects_complete_private_key_pem_across_chunks(
+    label: bytes,
+) -> None:
+    payload = (
+        b"-----"
+        + b"BEGIN "
+        + label
+        + b"-----\r\n"
+        + b"ZmFrZS1wcml2YXRlLWtleS1maXh0dXJl\r\n"
+        + b"-----"
+        + b"END "
+        + label
+        + b"-----"
+    )
+    scanner = rootfs_module._ContentScanner(())
+
+    for byte in payload[:-1]:
+        scanner.scan(bytes((byte,)))
+    with pytest.raises(RootfsArtifactError, match="泄漏扫描"):
+        scanner.scan(payload[-1:])
 
 
 @pytest.mark.parametrize(
@@ -893,22 +1830,6 @@ def test_rejects_leak_marker_archive_bomb_and_nonempty_target(
     with pytest.raises(RootfsArtifactError, match="泄漏扫描"):
         build_rootfs_artifact(leaked.spec(tmp_path / "leaked-output"))
 
-    default_marker = _make_fixture(
-        tmp_path / "default-marker",
-        members=[
-            *_default_base_members(),
-            _BaseMember(
-                "etc/private-key",
-                "file",
-                b"-----BEGIN PRIVATE KEY-----",  # pragma: allowlist secret
-            ),
-        ],
-    )
-    with pytest.raises(RootfsArtifactError, match="泄漏扫描"):
-        build_rootfs_artifact(
-            default_marker.spec(tmp_path / "default-marker-output"),
-        )
-
     bomb = _make_fixture(tmp_path / "bomb")
     monkeypatch.setattr("docrestore.runtime.rootfs._MAX_EXPANDED_BYTES", 8)
     with pytest.raises(RootfsArtifactError, match="展开大小"):
@@ -1014,6 +1935,213 @@ def test_rejects_architecture_machine_mismatch(tmp_path: Path) -> None:
         build_rootfs_artifact(spec)
 
 
+def test_provenance_v2_rejects_installed_tree_tampering(tmp_path: Path) -> None:
+    fixture = _make_fixture(tmp_path)
+    payload = json.loads(fixture.provenance.read_text(encoding="utf-8"))
+    payload["base_build"]["packages"][0]["installed_tree_sha256"] = "7" * 64
+    fixture.provenance.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(RootfsArtifactError, match="installed tree"):
+        build_rootfs_artifact(fixture.spec(tmp_path / "artifact"))
+
+
+def test_provenance_v2_rejects_unbound_component_hash(tmp_path: Path) -> None:
+    fixture = _make_fixture(tmp_path)
+    payload = json.loads(fixture.provenance.read_text(encoding="utf-8"))
+    payload["components"][0]["sha256"] = "8" * 64
+    fixture.provenance.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(RootfsArtifactError, match="component SHA-256"):
+        build_rootfs_artifact(fixture.spec(tmp_path / "artifact"))
+
+
+def test_elf_structure_allows_unresolved_optional_needed(tmp_path: Path) -> None:
+    libraries = tmp_path / "libs"
+    plugins = tmp_path / "plugins"
+    libraries.mkdir()
+    plugins.mkdir()
+    _compile_shared(
+        libraries,
+        name="libb.so",
+        source="int fixture_b(void) { return 1; }\n",
+        arguments=("-Wl,-soname,libb.so",),
+    )
+    liba = _compile_shared(
+        plugins,
+        name="liba.so",
+        source=(
+            "extern int fixture_b(void);\nint fixture_a(void) { return fixture_b(); }\n"
+        ),
+        arguments=(
+            f"-L{libraries}",
+            "-Wl,--no-as-needed",
+            "-l:libb.so",
+            "-Wl,--as-needed",
+            "-Wl,-soname,liba.so",
+            "-Wl,-rpath,$ORIGIN/../libs",
+        ),
+    )
+    entries = {
+        PurePosixPath("opt"): _elf_directory("opt"),
+        PurePosixPath("opt/plugins"): _elf_directory("opt/plugins"),
+        PurePosixPath("opt/libs"): _elf_directory("opt/libs"),
+        PurePosixPath("opt/plugins/liba.so"): _elf_entry(
+            liba,
+            "opt/plugins/liba.so",
+        ),
+    }
+
+    rootfs_module._verify_native_elf_structure(
+        entries,
+        architecture="x86_64",
+    )
+
+
+def test_elf_closure_rejects_wrong_machine(tmp_path: Path) -> None:
+    library = _compile_shared(
+        tmp_path,
+        name="libfixture.so",
+        source="int fixture(void) { return 1; }\n",
+    )
+    payload = bytearray(library.read_bytes())
+    payload[18:20] = struct.pack("<H", 183)
+    library.write_bytes(payload)
+    entries = {
+        PurePosixPath("opt/libfixture.so"): _elf_entry(
+            library,
+            "opt/libfixture.so",
+        ),
+    }
+
+    with pytest.raises(RootfsArtifactError, match="ELF machine"):
+        rootfs_module._verify_native_elf_structure(
+            entries,
+            architecture="x86_64",
+        )
+
+
+def test_elf_closure_rejects_unused_build_host_runpath(tmp_path: Path) -> None:
+    library = _compile_shared(
+        tmp_path,
+        name="libfixture.so",
+        source="int fixture(void) { return 1; }\n",
+        arguments=("-Wl,-rpath,/build/host-only",),
+    )
+    entries = {
+        PurePosixPath("opt"): _elf_directory("opt"),
+        PurePosixPath("opt/libfixture.so"): _elf_entry(
+            library,
+            "opt/libfixture.so",
+        ),
+    }
+
+    with pytest.raises(RootfsArtifactError, match="guest directory"):
+        rootfs_module._verify_native_elf_structure(
+            entries,
+            architecture="x86_64",
+        )
+
+
+def test_elf_closure_rejects_origin_substitution_inside_path(tmp_path: Path) -> None:
+    library = _compile_shared(
+        tmp_path,
+        name="libfixture.so",
+        source="int fixture(void) { return 1; }\n",
+        arguments=("-Wl,-rpath,/tmp/$ORIGIN/lib",),  # noqa: S108
+    )
+    entries = {
+        PurePosixPath("opt"): _elf_directory("opt"),
+        PurePosixPath("opt/libfixture.so"): _elf_entry(
+            library,
+            "opt/libfixture.so",
+        ),
+    }
+
+    with pytest.raises(RootfsArtifactError, match="不受支持的 token"):
+        rootfs_module._verify_native_elf_structure(
+            entries,
+            architecture="x86_64",
+        )
+
+
+def test_elf_closure_allows_only_fixed_external_gpu_soname(tmp_path: Path) -> None:
+    driver = _compile_shared(
+        tmp_path,
+        name="libcuda.so.1",
+        source="int cuda_driver_fixture(void) { return 1; }\n",
+        arguments=("-Wl,-soname,libcuda.so.1",),
+    )
+    consumer = _compile_shared(
+        tmp_path,
+        name="consumer.so",
+        source=(
+            "extern int cuda_driver_fixture(void);\n"
+            "int fixture(void) { return cuda_driver_fixture(); }\n"
+        ),
+        arguments=(
+            f"-L{tmp_path}",
+            "-Wl,--no-as-needed",
+            "-l:libcuda.so.1",
+            "-Wl,--as-needed",
+        ),
+    )
+    driver_payload = driver.read_bytes()
+    driver.unlink()
+    entries = {
+        PurePosixPath("opt"): _elf_directory("opt"),
+        PurePosixPath("opt/consumer.so"): _elf_entry(
+            consumer,
+            "opt/consumer.so",
+        ),
+    }
+
+    rootfs_module._verify_native_elf_structure(
+        entries,
+        architecture="x86_64",
+    )
+
+    driver.write_bytes(driver_payload)
+    entries[PurePosixPath("opt/libcuda.so.1")] = _elf_entry(
+        driver,
+        "opt/libcuda.so.1",
+    )
+    with pytest.raises(RootfsArtifactError, match="不得打包"):
+        rootfs_module._verify_native_elf_structure(
+            entries,
+            architecture="x86_64",
+        )
+
+
+def test_final_expanded_limit_counts_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = _make_fixture(tmp_path)
+    with tarfile.open(fixture.base_rootfs, mode="r:") as archive:
+        base_bytes = sum(
+            member.size for member in archive.getmembers() if member.isreg()
+        )
+    base_bytes += sum(
+        len(
+            next(
+                target.payload
+                for target in _default_base_members()
+                if target.path == member.linkname
+            ),
+        )
+        for member in _default_base_members()
+        if member.kind == "hardlink"
+    )
+    monkeypatch.setattr(
+        rootfs_module,
+        "_MAX_EXPANDED_BYTES",
+        base_bytes + 1,
+    )
+
+    with pytest.raises(RootfsArtifactError, match="rootfs 展开大小"):
+        build_rootfs_artifact(fixture.spec(tmp_path / "artifact"))
+
+
 def test_failed_atomic_replace_preserves_existing_empty_target(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1033,8 +2161,15 @@ def test_failed_atomic_replace_preserves_existing_empty_target(
     assert list(target.iterdir()) == []
 
 
-def test_cli_builds_without_exposing_host_paths(tmp_path: Path) -> None:
+def test_cli_rejects_fixture_provenance_v1(tmp_path: Path) -> None:
     fixture = _make_fixture(tmp_path)
+    provenance = json.loads(fixture.provenance.read_text(encoding="utf-8"))
+    provenance["schema_version"] = 1
+    provenance.pop("base_build")
+    for item in provenance["files"]:
+        item.pop("kind", None)
+        item.pop("owner", None)
+    fixture.provenance.write_text(json.dumps(provenance), encoding="utf-8")
     target = tmp_path / "cli-artifact"
     script = Path(__file__).parents[2] / "scripts/build_internal_wsl_artifact.py"
     result = subprocess.run(  # noqa: S603
@@ -1064,12 +2199,12 @@ def test_cli_builds_without_exposing_host_paths(tmp_path: Path) -> None:
         env={**os.environ, "PYTHONPATH": "backend"},
     )
 
-    assert result.returncode == 0, result.stderr
-    response = json.loads(result.stdout)
-    assert response["status"] == "ok"
-    assert response["artifact"] == ARTIFACT_FILENAME
-    assert str(tmp_path) not in result.stdout
-    assert (target / ARTIFACT_FILENAME).is_file()
+    assert result.returncode == 2
+    response = json.loads(result.stderr)
+    assert response["status"] == "failed"
+    assert "schema v2" in response["detail"]
+    assert str(tmp_path) not in result.stderr
+    assert not target.exists()
 
 
 def test_cli_has_no_arbitrary_overlay_option(tmp_path: Path) -> None:

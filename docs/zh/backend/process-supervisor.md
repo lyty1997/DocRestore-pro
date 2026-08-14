@@ -286,6 +286,11 @@ stdin/stdout/stderr 与调用方指定的 env，但 `close_fds=True` 确保目�
 liveness read fd。watchdog 自身捕获 SIGTERM 但不退出，exec 后的目标恢复系统默认
 信号处置。这保证 host 正常 TERM 整组时 watchdog 仍能收割目标。
 
+`expected_parent_pid=1` 是合法协议值：直接作为容器 PID namespace init 运行的 `runtime-host`
+本身就是 PID 1，并非“父进程未知”或孤儿标记。watchdog 对该形态仍同时要求当前 `PPID` 与
+`expected_parent_pid` 精确相等且专用 liveness pipe 的 writer 存活；任一条件不成立仍立即整组
+fail-closed。参数解析只拒绝小于 1 的 PID，不因 host 位于 namespace 根而放宽身份或 EOF 检查。
+
 pipe EOF 或 watchdog 发现预期父 PID 已消失时，立即向自身进程组发 SIGKILL，
 覆盖 fork/exec、spawn 返回、registry track 与 ready 之间的所有 host `SIGKILL` 窗口。
 目标先行退出时，watchdog 先对同组其余成员 TERM，有界等待后 KILL，然后镜像
@@ -373,6 +378,7 @@ editable checkout 或 `PYTHONPATH`。判据：
 | 目标与 fork 孙进程同组，且不持有 liveness fd | watchdog 可观测 EOF，killpg 可整树带走 |
 | target fork 之前真实 `SIGKILL` host | watchdog 恢复运行后不启动 target，整组消失 |
 | target 及孙进程已存在后真实 `SIGKILL` host | pipe EOF 当下收口 watchdog/target/孙进程 |
+| `expected_parent_pid=1` + 真实 liveness pipe | 容器 namespace init 可启动目标；writer EOF 仍判定 parent lost |
 | 目标正常退出或被信号终止 | watchdog 镜像退出码/信号 |
 | 目标先退但孙进程忽略 TERM | watchdog 有界 TERM 后 KILL，确认整组消失 |
 

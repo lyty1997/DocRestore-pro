@@ -343,10 +343,13 @@ raise SystemExit(23)
             int(descendant_path.read_text(encoding="ascii")),
         )
         assert descendant is not None
-        assert await asyncio.wait_for(
-            proc.wait(),
-            timeout=_PROCESS_TIMEOUT_SECONDS,
-        ) == 23
+        assert (
+            await asyncio.wait_for(
+                proc.wait(),
+                timeout=_PROCESS_TIMEOUT_SECONDS,
+            )
+            == 23
+        )
         await _wait_identity_gone_async(descendant)
     finally:
         supervisor.untrack(proc)
@@ -369,10 +372,13 @@ async def test_target_signal_is_mirrored_by_watchdog(
         ],
     )
     try:
-        assert await asyncio.wait_for(
-            proc.wait(),
-            timeout=_PROCESS_TIMEOUT_SECONDS,
-        ) == -signal.SIGUSR1
+        assert (
+            await asyncio.wait_for(
+                proc.wait(),
+                timeout=_PROCESS_TIMEOUT_SECONDS,
+            )
+            == -signal.SIGUSR1
+        )
     finally:
         supervisor.untrack(proc)
         await _force_cleanup(proc)
@@ -437,6 +443,93 @@ async def test_target_popen_failure_is_stable_nonzero(
     finally:
         supervisor.untrack(proc)
         await _force_cleanup(proc)
+
+
+def test_pid_one_parent_starts_target_and_pipe_eof_kills_group(
+    isolated_control_python: Path,
+    tmp_path: Path,
+) -> None:
+    """模拟容器 PID namespace init：PID 1 合法，writer EOF 仍整组强杀。"""
+    target_pid_path = tmp_path / "target.pid"
+    target_code = (
+        "from pathlib import Path; import os,sys,time; "
+        "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)"
+    )
+    watchdog_code = (
+        "import sys; import docrestore.supervisor.watchdog as watchdog; "
+        "watchdog.os.getppid = lambda: 1; "
+        "raise SystemExit(watchdog.main(sys.argv[1:]))"
+    )
+    read_descriptor, write_descriptor = os.pipe2(os.O_CLOEXEC)
+    os.write(write_descriptor, b"D")
+    proc = subprocess.Popen(  # noqa: S603 - 固定测试解释器与列表 argv
+        [
+            str(isolated_control_python),
+            "-I",
+            "-c",
+            watchdog_code,
+            str(read_descriptor),
+            "1",
+            "--",
+            str(isolated_control_python),
+            "-I",
+            "-c",
+            target_code,
+            str(target_pid_path),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+        pass_fds=(read_descriptor,),
+    )
+    os.close(read_descriptor)
+    target_identity: _Identity | None = None
+    try:
+        _wait_path(target_pid_path)
+        target_identity = _read_identity(
+            int(target_pid_path.read_text(encoding="ascii")),
+        )
+        assert target_identity is not None
+        os.close(write_descriptor)
+        write_descriptor = -1
+        assert proc.wait(timeout=2.0) == -signal.SIGKILL
+        _wait_identity_gone(target_identity)
+    finally:
+        if write_descriptor >= 0:
+            os.close(write_descriptor)
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=2.0)
+        if target_identity is not None:
+            _wait_identity_gone(target_identity)
+
+
+def test_nonpositive_parent_pid_is_rejected(
+    isolated_control_python: Path,
+) -> None:
+    """PID 1 是唯一新增边界；0 仍以稳定协议失败码拒绝。"""
+    completed = subprocess.run(  # noqa: S603 - 固定测试解释器与列表 argv
+        [
+            str(isolated_control_python),
+            "-I",
+            "-m",
+            "docrestore.supervisor.watchdog",
+            "3",
+            "0",
+            "--",
+            str(isolated_control_python),
+        ],
+        check=False,
+        capture_output=True,
+    )
+    assert (completed.stdout, completed.stderr, completed.returncode) == (
+        b"",
+        b"",
+        125,
+    )
 
 
 def test_host_sigkill_before_target_fork_never_runs_target(
