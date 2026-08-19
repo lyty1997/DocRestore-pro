@@ -9,6 +9,56 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-20 · issue #50：第二位置加密备份与外部恢复演练闭环
+
+**结论与边界**：schema v2 加密备份已写入本人受控局域网 NAS 的专用目录，并直接从该第二存储位置完成
+独立恢复复验；这次演练闭合 #50 的 Linux 侧第二位置验收。NAS 只保存备份文件，没有在 NAS 上安装程序、
+修改服务配置或运行 DocRestore；Windows/WSL 设备就绪后的再次传输与复验仍是条件项，移交 #12/#13
+跟踪，不作为 #50 的 Linux/运维收口门槛，也不用本次 Linux 演练替代 W0/Windows 真机验收。
+
+**外部物料与访问边界**：
+
+- 备份运行名为 `docrestore-pro-20260819T231712Z-eb9b86213cda`。源仓创建时工作树干净，记录
+  `dev` HEAD `eb9b86213cda4adb32034667feb94dfcdaa18bc8`、8 个 refs、1 个 symbolic ref 和 537 个
+  commits；manifest SHA-256 为
+  `21a1930741213f6b4f49a39f3c0b943211bd0b44905ac62092b7be76b922cee3`。
+- 口令由开发机仓库外的 `0600` 普通文件单独保存，没有写入仓库、NAS、日志或对话内容。NAS 通过开发机
+  临时 CIFS 挂载映射为当前用户，专用目录为 `0700`、密文为 `0600`；记录中不保存 NAS 地址、share、
+  挂载点或口令绝对路径。
+- 复制先写同目录隐藏 partial，逐文件 SHA-256 与本机 staging 完全一致并 `sync`，再原子改名为最终
+  run。外部复验通过后已删除本机加密 staging、明文 bundle 临时目录和摘要临时文件；NAS 最终副本与
+  分离保存的口令是保留物料。
+
+**恢复证据**：
+
+- 直接以 NAS 最终目录运行 `scripts/offline_backup.py verify`，在全新的本机临时恢复根中完成 bundle
+  解密、`git bundle verify`、bare fetch、HEAD/symbolic refs/refs 摘要/commit 数量比对与
+  `git fsck --full`，恢复结果为上述 `dev` HEAD、8 refs、1 symbolic ref、537 commits。
+- `source.bundle.enc` 为 42,966,992 bytes，SHA-256
+  `e501c8e7f63dc7618f5aec88a5f7a4c0d9abfdacb2dd9c91a80d87bf04129a46`；结构化 snapshot 为 1 份。
+  `benchmark-evidence.tar.gz.enc` 为 23,468,848 bytes，SHA-256
+  `1575b97e21b81db23453b6e21c27016c62fefe5364f530f6768d04868eead4ca`；解密流复核覆盖 181 个文件、
+  192,565,511 bytes，证据树 SHA-256 为
+  `9df2529aca8bff842e7643c06c2afd031945497f8822f48c73e79e629b1706f4`。
+- manifest、verification 及各自认证 sidecar 均通过；最终 verification 明确记录
+  `bundle_restore_verified=true`、`git_fsck_verified=true`、`evidence_tree_verified=true` 和
+  `remote_ci_verified=false`。全过程未向公开仓、公开 registry 或第三方网盘上传私有材料，也未备份
+  模型。
+
+**异常处置与门禁**：
+
+- 首次创建按设计 fail-loud：2026-07-31 遗留、已被 PID 1 收养的 `gpu_sampler.py` 与 `nvidia-smi`
+  仍在向后来改名的 aborted benchmark CSV 追加数据，导致解密复验发现证据总字节数不一致；partial
+  自动清理，没有生成假成功备份。按进程身份、打开文件和父子关系确认后发送正常 `SIGTERM`，两进程
+  均退出；证据树连续复核稳定后重建成功。该强杀父 benchmark 可遗留独立 session sampler 的问题已
+  登记到 `known-issues.md`，不在 #50 中用宽松快照绕过。
+- 沙箱内完整 pytest 再次停在已登记的 `test_code_mode_e2e.py` event-loop 唤醒问题；沙箱外完整串行运行
+  `PYTHONPATH=backend bash scripts/check_quality.sh`、`bash scripts/check_diagrams.sh` 和
+  `pre-commit run --all-files` 全部通过。Python 为 `2706 passed / 27 skipped`，其中 19 条是既有 OCR
+  fixture 缺失基线；前端为 42 个文件、347 tests passed，lint 仅 2 条既有 Fast Refresh warning、无
+  error。mypy strict 358 个 source、Ruff、typos、secret scan、文档链接、许可边界和全部 PlantUML 均
+  通过；本地结果没有冒充远端 CI。
+
 ## 2026-08-14 · #48 Linux internal-only rootfs 技术闭环
 
 **状态与边界**：#46 的 Paddle-only 自包含 OCR / 模型供应链已经在 Linux 真实 GPU/Office 环境闭合。

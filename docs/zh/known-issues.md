@@ -1876,3 +1876,20 @@ OCR runtime 历史缺口。
 - 正式 EULA、第三方/模型许可批准、完整发行 SBOM、签名、真实安装包复核与 `C0` tag 仍属于 #47。
   #48 产物只允许标记 `internal-only`、`c0-approved=false`，不得发布或对外交付；#47 的关闭状态不影响
   #48 Linux technical 证据本身是否成立。
+
+## benchmark 父进程被强杀后遗留独立 session GPU sampler（#50 演练发现，未修复 2026-08-20）
+
+**现象与风险**：`bench_ocr.py` 以 `start_new_session=True` 启动 `gpu_sampler.py`，正常异常路径会在
+`finally` 中执行 `SIGTERM -> wait -> SIGKILL`；但 benchmark 父进程若被 `SIGKILL`，Python `finally`
+无法运行，独立 session 的 sampler 与 `nvidia-smi` 会被 PID 1 收养并继续写 `gpu_trace.csv`。目录随后
+即使改名为 aborted，打开的 inode 仍持续增长，既浪费进程/GPU 查询资源，也使离线证据无法形成一致快照。
+
+**本次处置与保护效果**：#50 外部演练首次创建时，离线备份工具在流式解密复验阶段发现证据总字节数
+不一致并自动清理 partial，没有签发假成功 verification。通过进程开始时间、PPID/UID、cmdline、打开
+文件 inode 和父子关系确认这是 2026-07-31 遗留 sampler 后，按 sampler 自身契约发送 `SIGTERM`；
+sampler 将信号转发给 `nvidia-smi`，两者正常退出，证据树连续复核无变化后才重建备份。
+
+**后续约束**：当前只完成现场清理，未修改 benchmark 生命周期。后续应在性能工具设计中为 sampler
+增加明确的父进程 liveness 契约，并以真实父进程强杀回归验证 sampler、`nvidia-smi` 和输出文件停止；
+终止前仍须复核保存的进程身份，不能仅凭可能复用的裸 PID 杀进程。离线备份继续保持 fail-loud，不能以
+忽略活动文件、复制过程中重试单文件或放宽 tree digest 作为兜底。
