@@ -291,13 +291,15 @@ production host 在导入应用前安装进程级 `Logger.makeRecord` 后置边�
   `RUNTIME_LOG_EXCEPTION` 与进程随机密钥生成的 HMAC-SHA256 引用；异常对象同时作为
   `%s` 参数时也应用同一规则，`stack_info` 必须清除。Starlette/Uvicorn 把 lifespan traceback
   已格式化为普通 message 的情形也必须识别并整条不可逆化，不能因 `exc_info=None` 绕过边界。
+  中央稳定摘要必须捕获异常 `__str__`、类型身份读取或编码期间抛出的任意 `BaseException`，渲染失败时只用
+  安全的类型身份生成引用，不能让摘要过程覆盖原始业务失败或阻断任务终态持久化。
 - Uvicorn `AccessFormatter` 的五元组与 `DefaultFormatter` 的 `color_message` 仍保留逐项
   脱敏后的位置参数；异常 access record 使用固定安全五元组，异常 `color_message` 必须与正文使用同一
   不可逆引用。日志隐私不得以破坏 formatter 契约或输出字面 `%s` / `%d` 为代价。
 - 客户代码文件名是原始文件名，包括 `.cc` / `.py` 以及无扩展名的 `BUILD` /
   `Makefile`。不在中央脱敏器中把所有普通字符串猜成文件名；明确的文件名/路径
   日志调用必须传 `PathLike`，由 production factory 统一替换为 `<path>`，开发日志仍显示
-  原值。
+  原值。即使调用方只希望记录 basename，也必须构造 `PathLike` 参数，不能先取 `.name` 退化成普通字符串。
 
 验收必须使用真实 `logging.Formatter` 与 Uvicorn formatter，并覆盖普通参数化日志、
 `AccessFormatter` 五元组、TTY `DefaultFormatter` color template、`exc_info` / 预格式化

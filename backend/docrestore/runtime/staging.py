@@ -24,7 +24,7 @@ import struct
 import subprocess
 import tempfile
 import zipfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from email.parser import Parser
 from pathlib import Path, PurePosixPath
@@ -761,8 +761,14 @@ def _snapshot_wheel_set(
     return tuple(_snapshot_wheel(wheel, role_root / wheel.filename) for wheel in wheels)
 
 
-def _copy_regular_file(source: Path, target: Path, *, mode: int = 0o644) -> None:
-    """以 O_NOFOLLOW 读取来源并独占创建目标。"""
+def _copy_regular_file(
+    source: Path,
+    target: Path,
+    *,
+    mode: int = 0o644,
+    content_validator: Callable[[bytes], None] | None = None,
+) -> None:
+    """以 O_NOFOLLOW 读取来源并独占创建目标，可校验同一 descriptor 的字节。"""
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
     flags = os.O_RDONLY | os.O_NOFOLLOW
     try:
@@ -776,9 +782,20 @@ def _copy_regular_file(source: Path, target: Path, *, mode: int = 0o644) -> None
         with os.fdopen(descriptor, "rb", closefd=False) as source_handle:
             try:
                 with target.open("xb") as target_handle:
-                    shutil.copyfileobj(source_handle, target_handle, length=1 << 20)
+                    if content_validator is None:
+                        shutil.copyfileobj(
+                            source_handle,
+                            target_handle,
+                            length=1 << 20,
+                        )
+                    else:
+                        payload = source_handle.read()
+                        content_validator(payload)
+                        target_handle.write(payload)
             except FileExistsError as exc:
                 raise StagingError("staging 目标文件发生冲突") from exc
+            except OSError as exc:
+                raise StagingError("无法复制显式来源文件") from exc
         target.chmod(mode)
     finally:
         os.close(descriptor)
@@ -907,14 +924,21 @@ def _copy_frontend(source: Path, target: Path) -> tuple[str, ...]:
         if _has_source_map_suffix(source_file):
             excluded.append(relative.as_posix())
             continue
-        if source_file.suffix.lower() in {".css", ".js", ".mjs"}:
-            try:
-                payload = source_file.read_bytes()
-            except OSError as exc:
-                raise StagingError("无法检查 frontend 构建文件") from exc
+
+        def reject_inline_source_map(payload: bytes) -> None:
             if _INLINE_SOURCE_MAP_PATTERN.search(payload) is not None:
                 raise StagingError("frontend dist 包含内联 source map")
-        _copy_regular_file(source_file, target / relative.as_posix())
+
+        validator = (
+            reject_inline_source_map
+            if source_file.suffix.lower() in {".css", ".js", ".mjs"}
+            else None
+        )
+        _copy_regular_file(
+            source_file,
+            target / relative.as_posix(),
+            content_validator=validator,
+        )
         copied += 1
     if copied == 0 or not (target / "index.html").is_file():
         raise StagingError("frontend dist 没有可交付文件")
@@ -3667,6 +3691,33 @@ def _finalise_target(staging: Path, target: Path) -> None:
         raise StagingError("无法原子完成 runtime prefix") from exc
 
 
+def _cleanup_wheel_snapshot(snapshot_root: Path) -> None:
+    """删除私有 wheel 快照，并确认目录在发布前确实消失。"""
+    try:
+        shutil.rmtree(snapshot_root)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise StagingError("无法清理私有 wheel 快照") from exc
+    try:
+        snapshot_root.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise StagingError("无法确认私有 wheel 快照已清理") from exc
+    raise StagingError("私有 wheel 快照清理后仍然存在")
+
+
+def _publish_runtime_prefix(
+    staging: Path,
+    target: Path,
+    snapshot_root: Path,
+) -> None:
+    """先确认快照消失，再原子提交完整 runtime prefix。"""
+    _cleanup_wheel_snapshot(snapshot_root)
+    _finalise_target(staging, target)
+
+
 def _verify_staged_runtime(prefix: Path) -> None:
     """从空 cwd/清洁环境实际执行交付 wrapper 的完整离线校验。"""
     wrapper = prefix / WRAPPER_RELATIVE_PATH.as_posix()
@@ -3724,9 +3775,10 @@ def build_runtime_prefix(spec: StagingSpec) -> StagingResult:
             dir=target.parent,
         ),
     )
-    snapshot_root.chmod(0o700)
     staging: Path | None = None
+    published = False
     try:
+        snapshot_root.chmod(0o700)
         control_wheels = _snapshot_wheel_set(
             inputs.wheels,
             snapshot_root,
@@ -3890,13 +3942,18 @@ def build_runtime_prefix(spec: StagingSpec) -> StagingResult:
         expected_count = len(records) + 1
         if len(final_files) != expected_count:
             raise StagingError("manifest allowlist 与 staging 文件集不一致")
-        _finalise_target(staging, target)
+        # 快照不是 release 内容；必须先确认删除，再提交完整 target。
+        _publish_runtime_prefix(staging, target, snapshot_root)
+        published = True
     except BaseException:
         if staging is not None and staging.exists():
             shutil.rmtree(staging)
         raise
     finally:
-        shutil.rmtree(snapshot_root)
+        # 成功发布前已确认快照消失；发布后不再执行可能失败的清理，避免
+        # 外部同名路径重建把已提交 target 反转成“调用方收到失败”。
+        if not published:
+            _cleanup_wheel_snapshot(snapshot_root)
 
     return StagingResult(
         prefix=target,

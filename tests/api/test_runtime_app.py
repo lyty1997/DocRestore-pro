@@ -104,6 +104,7 @@ class _FakeEngineManager:
         self.failure = failure
         self.ensure_called = 0
         self.shutdown_called = 0
+        self.rejected_codes: list[str] = []
         self.is_ready = True
         self.is_switching = False
         self.runtime_versions = {
@@ -122,6 +123,10 @@ class _FakeEngineManager:
 
     async def shutdown(self) -> None:
         self.shutdown_called += 1
+
+    async def reject_runtime(self, code: str) -> None:
+        self.rejected_codes.append(code)
+        self.is_ready = False
 
 
 class _VersionMismatchRuntimeContext(_FakeRuntimeContext):
@@ -687,6 +692,7 @@ async def test_version_mismatch_code_is_not_overwritten_by_warmup_wrapper(
         assert "failed:OCR_INIT_FAILED" not in context.transitions
 
     assert context.transitions == ["failed:MODEL_VERSION_MISMATCH", "stopping"]
+    assert engine_manager.rejected_codes == ["MODEL_VERSION_MISMATCH"]
 
 
 @pytest.mark.asyncio
@@ -754,6 +760,7 @@ async def test_production_shutdown_is_bounded_and_continues_after_failures(  # n
     """生产单步超时/异常只记稳定信息，并继续释放后续资源。"""
     sensitive_message = "sensitive shutdown path /customer/private/database.sqlite"
     events: list[str] = []
+    release_manager_shutdown = asyncio.Event()
     engine_manager = _FakeEngineManager()
 
     async def noop_pipeline_initialize(_pipeline: object) -> None:
@@ -767,7 +774,11 @@ async def test_production_shutdown_is_bounded_and_continues_after_failures(  # n
 
     async def block_manager_shutdown(_manager: object) -> None:
         events.append("manager")
-        await asyncio.Event().wait()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # 模拟 upload/task rmtree 的 shield+循环：收到取消后仍等待线程收口。
+            await release_manager_shutdown.wait()
 
     async def start_recording_cleanup_task(
         _runtime: object,
@@ -846,7 +857,22 @@ async def test_production_shutdown_is_bounded_and_continues_after_failures(  # n
             async with app.router.lifespan_context(app):
                 await _wait_for_status(context, "ready")
 
-    await asyncio.wait_for(run_lifespan(), timeout=0.5)
+    started = asyncio.get_running_loop().time()
+    try:
+        await asyncio.wait_for(run_lifespan(), timeout=0.5)
+        elapsed = asyncio.get_running_loop().time() - started
+        assert elapsed < 0.2
+        assert any(
+            not operation.done()
+            for operation in app.state.pending_lifecycle_operations
+        )
+    finally:
+        release_manager_shutdown.set()
+        for _ in range(100):
+            if not app.state.pending_lifecycle_operations:
+                break
+            await asyncio.sleep(0)
+    assert not app.state.pending_lifecycle_operations
 
     records = [
         record for record in caplog.records if record.name == app_module.__name__

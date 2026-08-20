@@ -315,6 +315,11 @@ Paddle worker/server 调用链不得把该异常当作普通 shutdown warning：
 旧组消失，本 manager 也不能重建；只有完整重启 host、重新取得 lease 并执行启动恢复后才能创建下一组。
 这样不会在旧组状态未知时叠加第二套 worker/server 或第二份 GPU 占用。
 
+取消可能先落在 worker 的 graceful command，也可能落在 `terminate_tree` 内部。前者必须跳过剩余 graceful
+等待，立即用原受管句柄进入强制终止；后者在传播 `CancelledError` 前后仍须用同一句柄完成一次有界确认。
+只有确认整组已经消失的路径才能清除 worker/server 句柄；确认本身失败或再次被取消时，调用方必须保留
+句柄并锁存 termination failure。`CancelledError` 的传播不构成放弃进程所有权的授权。
+
 #46 的持久化恢复仅对 Paddle-only 实际拓扑成立：server ready 后刷新所有当时存在的
 EngineCore，每次 worker/server 重建后再刷新。任意未来 provider 若能在 ready 后生成持久孙进程，
 须重新证明所有权链。无任何旧成员指纹命中时不得凭 PGID/SID/uid 杀组，因为新 session

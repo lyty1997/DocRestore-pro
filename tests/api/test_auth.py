@@ -530,6 +530,41 @@ class TestTokenResolution:
         assert token_file.is_file()
         assert token_file.read_text(encoding="utf-8").strip() == generated
 
+    def test_production_rejects_device_token_persistence_failure(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """production 不能用操作者无法取得的随机内存 token 伪装启动成功。"""
+        existing = "already-configured"
+        configure_auth(existing)
+
+        def fail_create(_path: Path, _token: str) -> None:
+            raise OSError("fixture disk failure")
+
+        monkeypatch.setattr(auth_module, "_create_device_token", fail_create)
+
+        with pytest.raises(DeviceTokenFileError, match="^TOKEN_PERSIST_FAILED$"):
+            configure_auth_from_env(allow_insecure=False)
+
+        assert auth_module._API_TOKEN == existing
+        assert current_token_source() == "unknown"
+
+    def test_development_ephemeral_token_is_not_marked_as_device_file(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """开发临时 token 可保留，但不得宣称存在可读取/轮换的 device 文件。"""
+        monkeypatch.setattr(
+            auth_module,
+            "_create_device_token",
+            lambda _path, _token: (_ for _ in ()).throw(OSError("fixture")),
+        )
+
+        configure_auth_from_env(allow_insecure=True)
+
+        assert auth_module._API_TOKEN
+        assert current_token_source() == "unknown"
+
     def test_default_token_reused_across_restart(self) -> None:
         """二次解析复用已落地 token（重启后配对不失效）。"""
         configure_auth_from_env()

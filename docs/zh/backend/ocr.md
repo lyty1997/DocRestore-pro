@@ -163,7 +163,7 @@ class EngineManager:
 - PaddleOCR 需要先启动 ppocr genai_server。EngineManager 在切换到 PaddleOCR 时自动以子进程启动 server，切走时自动关闭。
 - worker 与 server 使用不同复用边界：仅切换 `paddle_use_doc_unwarping` 时只重建 worker，并复用同一
   模型、GPU 和 server 配置下已就绪的 ppocr-server；不得为客户端预处理开关重复冷启动 vLLM。
-- 启动后通过 TCP 端口轮询健康检查，探测超时 `paddle_server_connect_timeout`（默认 `2.0s`），轮询间隔 `paddle_server_poll_interval`（默认 `2.0s`）；总超时 `paddle_server_startup_timeout`。
+- 启动后通过 TCP 端口轮询健康检查，探测超时 `paddle_server_connect_timeout`（默认 `2.0s`），轮询间隔 `paddle_server_poll_interval`（默认 `2.0s`）；总超时 `paddle_server_startup_timeout`。单次身份探测的 connect、request drain、完整受限响应读取与连接关闭共享一个绝对 deadline，且该 deadline 不得晚于剩余 startup deadline；逐字节慢速响应不能刷新超时预算。
 - 关闭策略：SIGTERM → wait(`paddle_server_shutdown_timeout`，默认 `10.0s`) → SIGKILL。
 
 **配置语义**：`ensure()` 直接接收完整 `OCRConfig`（或 `None`）。请求级字段合成由 API 路由层一次性完成，下游各层（TaskManager / Pipeline / EngineManager）只认完整快照，不再做字段级合并。

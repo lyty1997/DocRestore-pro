@@ -239,6 +239,11 @@ class WorkerBackedOCREngine(ABC):
         return self._termination_failure_process_id
 
     @property
+    def managed_process_id(self) -> int | None:
+        """返回仍由本 engine 持有的 worker ID；仅用于所有权收口判断。"""
+        return self._process.pid if self._process is not None else None
+
+    @property
     def _production_runtime(self) -> bool:
         """是否启用不可回显客户内容的 production 诊断边界。"""
         return self._config.production_runtime
@@ -601,6 +606,22 @@ class WorkerBackedOCREngine(ABC):
         if not termination_unconfirmed:
             self._process = None
 
+    async def _confirm_termination_after_cancel(
+        self,
+        proc: SupervisedProcess,
+    ) -> bool:
+        """取消后用同一句柄再次强杀并确认；失败时锁存所有权。"""
+        try:
+            await self._supervisor.terminate_tree(proc, grace_seconds=0.0)
+        except BaseException:
+            self._termination_failure_process_id = proc.pid
+            logger.error(
+                "worker 取消收口未确认: code=%s",
+                ProcessTerminationError.code,
+            )
+            return False
+        return True
+
     async def shutdown(self, *, force: bool = False) -> None:
         """通用 shutdown：可选 graceful 命令 → 终止进程 → 关闭 stdin。
 
@@ -612,25 +633,44 @@ class WorkerBackedOCREngine(ABC):
         self._ready = False
         self._runtime_versions = {}
         if self._process is not None:
+            proc = self._process
+            cancellation: asyncio.CancelledError | None = None
             if not force:
-                await self._send_graceful_shutdown_command()
+                try:
+                    await self._send_graceful_shutdown_command()
+                except asyncio.CancelledError as exc:
+                    # 取消可能发生在 supervisor 接管前；仍须用原句柄强杀。
+                    cancellation = exc
             termination_unconfirmed = False
             try:
                 # 终止收口到 supervisor：独占进程组的 worker（DeepSeek）整树
                 # 带走，普通 worker 单进程终止；两者都是 TERM → grace → KILL，
                 # 取消路径也会强杀兜底后重抛，不留孤儿（#11）。
                 await self._supervisor.terminate_tree(
-                    self._process,
-                    grace_seconds=self._config.worker_terminate_timeout,
+                    proc,
+                    grace_seconds=(
+                        0.0
+                        if cancellation is not None
+                        else self._config.worker_terminate_timeout
+                    ),
+                )
+            except asyncio.CancelledError as exc:
+                if cancellation is None:
+                    cancellation = exc
+                termination_unconfirmed = not (
+                    await self._confirm_termination_after_cancel(proc)
                 )
             except ProcessTerminationError as exc:
                 termination_unconfirmed = True
                 self._termination_failure_process_id = exc.process_id
-                raise
+                if cancellation is None:
+                    raise
             finally:
                 await self._close_worker_streams(
                     termination_unconfirmed=termination_unconfirmed,
                 )
+            if cancellation is not None:
+                raise cancellation
 
         logger.info("%s 引擎已关闭", self.engine_name)
 

@@ -647,6 +647,27 @@ def _source_file(source_root: Path, relative: str, *, label: str) -> Path:
     return resolved
 
 
+def _validated_source_root(path: Path) -> Path:
+    """先按词法路径拒绝相对输入与 symlink 链，再解析真实来源根。"""
+    if not path.is_absolute():
+        raise ControlledBaseError("source_root 必须是绝对普通目录")
+    current = Path(path.anchor)
+    try:
+        for part in path.parts[1:]:
+            current /= part
+            if stat.S_ISLNK(current.lstat().st_mode):
+                raise ControlledBaseError("source_root 不得经过 symlink")
+        resolved = path.resolve(strict=True)
+        source_stat = resolved.stat(follow_symlinks=False)
+    except ControlledBaseError:
+        raise
+    except OSError as exc:
+        raise ControlledBaseError("source_root 不存在或不可访问") from exc
+    if not stat.S_ISDIR(source_stat.st_mode):
+        raise ControlledBaseError("source_root 必须是绝对普通目录")
+    return resolved
+
+
 def _validated_inputs(  # noqa: C901 — 路径与严格 lock 必须在写输出前闭合
     spec: ControlledBaseSpec,
 ) -> tuple[Path, Path, Path, ControlledBasePackageLock, str]:
@@ -661,13 +682,7 @@ def _validated_inputs(  # noqa: C901 — 路径与严格 lock 必须在写输出
         or not 0 <= spec.source_date_epoch <= 0xFFFFFFFF
     ):
         raise ControlledBaseError("source_date_epoch 超出 gzip 可表示范围")
-    try:
-        source_root = spec.source_root.resolve(strict=True)
-        source_stat = source_root.stat(follow_symlinks=False)
-    except OSError as exc:
-        raise ControlledBaseError("source_root 不存在或不可访问") from exc
-    if not source_root.is_absolute() or not stat.S_ISDIR(source_stat.st_mode):
-        raise ControlledBaseError("source_root 必须是绝对普通目录")
+    source_root = _validated_source_root(spec.source_root)
     try:
         oci_relative = spec.oci_archive.relative_to(source_root).as_posix()
         lock_relative = spec.package_lock.relative_to(source_root).as_posix()
@@ -2645,12 +2660,7 @@ def _validate_lock_spec(  # noqa: C901 — 所有锁生成输入须在物化前�
         or not 0 <= spec.source_date_epoch <= 0xFFFFFFFF
     ):
         raise ControlledBaseError("source_date_epoch 超出 gzip 可表示范围")
-    try:
-        source_root = spec.source_root.resolve(strict=True)
-    except OSError as exc:
-        raise ControlledBaseError("source_root 不存在") from exc
-    if not source_root.is_absolute() or not source_root.is_dir():
-        raise ControlledBaseError("source_root 必须是绝对普通目录")
+    source_root = _validated_source_root(spec.source_root)
     archive, _archive_relative = _path_inside_source(
         source_root,
         spec.oci_archive,
@@ -3083,10 +3093,8 @@ def generate_controlled_base_package_lock(
 
 def _finalise_target(temp_target: Path, target: Path) -> None:
     try:
-        if target.exists():
-            if any(target.iterdir()):
-                raise ControlledBaseError("target 在构建期间变为非空")
-            target.rmdir()
+        # Linux rename 可直接原子替换空目录；先 rmdir 会在 replace 失败时
+        # 永久删除调用方原有 target，并制造两个系统调用之间的可见空窗。
         os.replace(temp_target, target)
     except OSError as exc:
         raise ControlledBaseError("无法原子发布受控 base 输出") from exc

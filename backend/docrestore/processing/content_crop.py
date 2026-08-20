@@ -250,7 +250,7 @@ def _save_cropped(
     try:
         crop_dir.mkdir(parents=True, exist_ok=True)
         if not cv2.imwrite(str(after_path), cropped):
-            logger.warning("裁剪图写盘失败，回退原图：%s", image_path.name)
+            logger.warning("裁剪图写盘失败，回退原图：%s", Path(image_path.name))
             return image_path
         if save_debug:
             vis = image.copy()
@@ -260,7 +260,7 @@ def _save_cropped(
             cv2.imwrite(str(crop_dir / f"{stem}_box{suffix}"), vis)
     except (OSError, cv2.error):
         logger.warning(
-            "裁剪图落盘异常，回退原图：%s", image_path.name, exc_info=True,
+            "裁剪图落盘异常，回退原图：%s", Path(image_path.name), exc_info=True,
         )
         return image_path
     return after_path
@@ -285,7 +285,7 @@ def _crop_sync(
     if box is None:
         logger.info(
             "未检测到可裁剪正文区（已裁剪 / 无侧栏 / 检测不可靠），回退原图：%s",
-            image_path.name,
+            Path(image_path.name),
         )
         return image_path
     x0, x1 = box

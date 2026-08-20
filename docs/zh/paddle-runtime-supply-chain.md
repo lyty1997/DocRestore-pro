@@ -58,7 +58,9 @@ venv 创建、wheel 安装或 import probe 之前，把 control、client、serve
 目标使用 `O_EXCL|O_NOFOLLOW` 创建为单链接普通文件，复制后改为只读，并重新解析完整 wheel identity；
 filename/name/version/requires-dist/member 集与 SHA-256 任一漂移都失败关闭。三个 `pip` 进程此后只接收
 私有快照路径，profile/dependencies 绑定的仍是快照取得时的原始 filename 与字节身份；快照不进入 release
-allowlist，成功或失败都必须清理。快照取得完成后的外部 source 路径变化不再影响本次构建。
+allowlist，成功或失败都必须清理。成功路径必须在原子发布 target **之前**完成并确认快照删除；清理失败时
+target 保持未发布，不能形成“输出已经提交、调用方却收到构建失败”的状态。快照取得完成后的外部 source
+路径变化不再影响本次构建。
 
 PaddleX 3.7.x 的 vLLM server plugin 在 CUDA 主机上还会硬检查 `xformers` 和
 `flash-attn`；只在无 GPU builder 上 import `paddlex` / `vllm` 会错过这个条件分支，不能证明
@@ -285,7 +287,9 @@ worker 只有在目标 pipeline 实际构造成功后才返回：
 任一 package 版本、profile 身份、文件 hash、槽位、路径或 pipeline 能力不匹配都以稳定失败码结束
 warmup，readiness 保持 503；不得回退 basic、默认模型、宿主 cache 或其他 OCR provider。retry/resume
 只保留业务字段，interpreter、worker、profile、server model dir 和 allowlist 必须从当前 production
-runtime 重新绑定。
+runtime 重新绑定。首次 worker 已初始化、但顶层 `mark_ready` 拒绝其 profile/model 身份时，也必须在同一
+失败路径立即锁存当前 `EngineManager` 为不可服务并关闭该 worker/server；后续业务请求不得复用或重新拉起
+这套已被 runtime 拒绝的身份。
 
 VL server 的“就绪”不能只等价为 TCP 端口可连接。production 在 spawn 前必须确认目标 loopback
 端口可独占绑定，避免把预先存在的 listener 当成本轮 server；spawn 后每轮同时确认受管子进程仍存活，

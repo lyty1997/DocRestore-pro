@@ -137,7 +137,9 @@ cache，以及 LLM timing log 都必须落到显式 `cache-root` / `config-root`
 
 `runtime-host` 默认只允许 loopback 地址，且 production entrypoint 无条件拒绝
 `DOCRESTORE_ALLOW_INSECURE`；必须使用显式 API token 或固定 `config-root` 中的 device token。即使只监听
-loopback，也不能把本机其他进程或浏览器请求当作天然可信。生产路径只构造一次
+loopback，也不能把本机其他进程或浏览器请求当作天然可信。默认 device token 创建、写入或安全回读失败时
+production 必须拒绝启动；只有开发入口可明确使用进程内临时 token，且不得把它标成可持久管理的
+`device_file`。生产路径只构造一次
 `LocalFileSystemStorage`，再把同一实例注入 FastAPI、上传 API、TaskManager 和导出链路。
 
 `--graceful-shutdown-timeout` 默认 30 秒，只接受 1 到 300 秒，并直接传给 uvicorn 的 graceful shutdown
@@ -259,6 +261,8 @@ map、cache、凭据、客户输入或输出。`runtime-dependencies.json` 保�
 frontend 复制阶段对 `.js`、`.mjs`、`.css` 扩展名按 ASCII 大小写不敏感识别；这些文件中的内联
 `sourceMappingURL` 允许常规空白但一律拒绝，不能依赖 Vite 当前恰好输出小写扩展名或无空白格式。任一
 复合 suffix 中出现独立 `.map` 段的文件也必须排除，包括 `.js.map.gz`、`.css.map.br` 及大小写变体。
+扫描必须与复制绑定到同一来源 descriptor，或改为扫描已经复制到私有 staging 的目标文件；不得先按来源路径
+扫描、再重新打开同一路径复制，以免原子替换输入绕过门禁。
 
 这一步只缩小内部 Linux prefix 的第三方交付面，不改变依赖许可证判断，也不代表这些 wheel 已通过 `C0`
 再分发审核。
@@ -362,6 +366,10 @@ host 在前台接收 `SIGINT`/`SIGTERM`，顺序停止接单、标记 `RUNTIME_S
 子进程的内部关闭升级仍由 ProcessSupervisor 在其自身契约内执行。退出前关闭 SQLite、删除 host 协调锁，并
 验证监听端口已释放。lease 文件在任何 `chmod` / truncate / 诊断写入前必须是当前 euid 拥有、`st_nlink == 1`
 的普通文件；hardlink、外部 owner 或 symlink 都以 `RUNTIME_STORAGE_INVALID` 拒绝，且不得修改目标内容或 mode。
+
+逐资源上限是绝对截止时间：外层不得使用会在取消后继续等待协程退出的 `wait_for` 语义来冒充硬上限。截止时
+取消该步骤、保留未完成 task 的强引用与结果回收回调，然后立即执行下一资源；内部若为收口线程或受管进程而
+屏蔽取消，只能在已跟踪的后台步骤中继续，不能再次阻塞 lifespan 编排。
 
 Uvicorn 可能在 graceful shutdown 完成后恢复进入 `Server.run()` 前的 signal handler，再把捕获的
 `SIGINT` / `SIGTERM` 重新投递给当前进程。host 必须在 Uvicorn 的 signal context 退出前把已经完成

@@ -266,6 +266,52 @@ async def test_unconfirmed_worker_keeps_handle_and_blocks_restart() -> None:
     assert supervisor.spawn_calls == []
 
 
+@pytest.mark.asyncio
+async def test_cancelled_graceful_shutdown_still_force_terminates_worker() -> None:
+    """取消落在 graceful command 时仍用原句柄零宽限收口，再传播取消。"""
+    proc = make_supervised_process(isolate_group=True)
+    proc.raw.stdin = None
+    supervisor = SpySupervisor(proc)
+    engine = PaddleOCREngine(OCRConfig(paddle_pipeline="basic"), supervisor)
+    engine._process = proc  # noqa: SLF001
+    engine._ready = True  # noqa: SLF001
+    graceful = AsyncMock(side_effect=asyncio.CancelledError())
+    engine._send_graceful_shutdown_command = graceful  # type: ignore[method-assign]
+
+    with pytest.raises(asyncio.CancelledError):
+        await engine.shutdown()
+
+    graceful.assert_awaited_once()
+    assert supervisor.terminated == [(proc, 0.0)]
+    assert engine.managed_process_id is None
+    assert engine.termination_failure_process_id is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_worker_confirmation_failure_keeps_handle_and_latch() -> None:
+    """terminate 被取消且二次确认失败时优先传播取消，但保留所有权。"""
+    proc = make_supervised_process(isolate_group=True)
+    proc.raw.stdin = None
+    supervisor = SpySupervisor(proc)
+    terminate = AsyncMock(
+        side_effect=[
+            asyncio.CancelledError(),
+            ProcessTerminationError(proc.pid),
+        ],
+    )
+    supervisor.terminate_tree = terminate  # type: ignore[method-assign]
+    engine = PaddleOCREngine(OCRConfig(paddle_pipeline="basic"), supervisor)
+    engine._process = proc  # noqa: SLF001
+    engine._ready = True  # noqa: SLF001
+
+    with pytest.raises(asyncio.CancelledError):
+        await engine.shutdown(force=True)
+
+    assert terminate.await_count == 2
+    assert engine.managed_process_id == proc.pid
+    assert engine.termination_failure_process_id == proc.pid
+
+
 class MockProcess:
     """模拟 asyncio.subprocess.Process。"""
 

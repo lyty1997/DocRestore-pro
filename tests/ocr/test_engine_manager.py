@@ -833,7 +833,7 @@ class TestShutdown:
         create.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_shutdown_stops_ppocr_even_if_engine_shutdown_cancelled(
+    async def test_cancelled_unknown_engine_is_retained_and_blocks_rebuild(
         self,
     ) -> None:
         """engine.shutdown 抛 CancelledError 时 _stop_ppocr_server 仍被调用。
@@ -859,11 +859,36 @@ class TestShutdown:
         ):
             await manager.shutdown()
 
-        # 关键断言：即便 engine.shutdown 抛 CancelledError，
-        # ppocr-server 清理也必须被调用（否则孤儿进程）
+        # 即便 engine.shutdown 被取消，独立 server 仍须收口；未知 engine
+        # 无法证明资源已释放，因此句柄与不可恢复 latch 都必须保留。
         stop_ppocr_mock.assert_awaited_once()
-        assert manager.engine is None
+        assert manager.engine is engine
         assert manager.current_model == ""
+        with pytest.raises(ProcessTerminationError) as blocked:
+            await manager.ensure()
+        assert blocked.value.process_id == 0
+
+    @pytest.mark.asyncio
+    async def test_runtime_rejection_shuts_down_and_permanently_blocks_ensure(
+        self,
+    ) -> None:
+        """首次顶层握手拒绝后不得继续复用或重建已初始化 worker。"""
+        manager, _ = _make_manager(model="deepseek/ocr-2")
+        engine = _make_mock_engine()
+        with patch(
+            "docrestore.ocr.engine_manager.create_engine",
+            return_value=engine,
+        ) as create:
+            await manager.ensure()
+            await manager.reject_runtime("MODEL_VERSION_MISMATCH")
+            await manager.reject_runtime("OCR_RUNTIME_UNAVAILABLE")
+
+            with pytest.raises(RuntimeError, match="^MODEL_VERSION_MISMATCH$"):
+                await manager.ensure()
+
+        engine.shutdown.assert_awaited_once()
+        assert manager.engine is None
+        assert create.call_count == 1
 
 
 class TestExtractStderrMessage:
@@ -1100,6 +1125,58 @@ class TestPpocrServerIdentity:
         finally:
             server.close()
             await server.wait_closed()
+
+    @pytest.mark.asyncio
+    async def test_slow_trickle_response_cannot_refresh_probe_timeout(
+        self,
+    ) -> None:
+        """每次在旧 read timeout 前送一字节也必须受单次总 deadline 限制。"""
+        class SlowReader:
+            def __init__(self) -> None:
+                self.response = (
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+                b'{"object":"list","data":[{"id":"expected-model"}]}'
+                )
+                self.offset = 0
+
+            async def read(self, _size: int) -> bytes:
+                await asyncio.sleep(0.02)
+                if self.offset == len(self.response):
+                    return b""
+                value = self.response[self.offset : self.offset + 1]
+                self.offset += 1
+                return value
+
+        class Writer:
+            def write(self, _payload: bytes) -> None:
+                return None
+
+            async def drain(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+            async def wait_closed(self) -> None:
+                return None
+
+        started = asyncio.get_running_loop().time()
+        with patch(
+            "docrestore.ocr.engine_manager.asyncio.open_connection",
+            new=AsyncMock(return_value=(SlowReader(), Writer())),
+        ):
+            ready = await asyncio.wait_for(
+                EngineManager._probe_ppocr_server_model(
+                    18119,
+                    "expected-model",
+                    request_timeout=0.05,
+                    production_runtime=True,
+                ),
+                timeout=0.3,
+            )
+
+        assert ready is False
+        assert asyncio.get_running_loop().time() - started < 0.2
 
     @pytest.mark.asyncio
     async def test_wait_rejects_foreign_listener_with_expected_model(self) -> None:
@@ -1403,10 +1480,36 @@ class TestStopPpocrOrchestration:
         assert [grace for _, grace in spy.terminated] == [17]
 
     @pytest.mark.asyncio
-    async def test_handles_cleared_even_when_terminate_cancelled(self) -> None:
-        """终止被取消时异常照常上抛，但句柄必须清空（否则下次拿到死进程句柄）。"""
+    async def test_cancelled_unconfirmed_termination_keeps_server_handle(
+        self,
+    ) -> None:
+        """两次终止确认都被取消时保留句柄并锁存，禁止叠加新 server。"""
         spy = SpySupervisor()
         spy.terminate_error = asyncio.CancelledError()
+        config = OCRConfig(model="paddle-ocr/ppocr-vl")
+        manager = EngineManager(
+            config, asyncio.Lock(), spy,
+        )
+        manager._ppocr_server_proc = spy.next_proc  # noqa: SLF001
+        manager._ppocr_server_config = config  # noqa: SLF001
+
+        with pytest.raises(asyncio.CancelledError):
+            await manager._stop_ppocr_server()  # noqa: SLF001
+
+        assert len(spy.terminated) == 2
+        assert manager._ppocr_server_proc is spy.next_proc  # noqa: SLF001
+        assert manager._ppocr_server_config is config  # noqa: SLF001
+        with pytest.raises(ProcessTerminationError):
+            await manager.ensure()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_termination_clears_handle_after_confirmation(
+        self,
+    ) -> None:
+        """首次 terminate 被取消、同句柄二次确认成功后才可清空。"""
+        spy = SpySupervisor()
+        terminate = AsyncMock(side_effect=[asyncio.CancelledError(), None])
+        spy.terminate_tree = terminate  # type: ignore[method-assign]
         manager = EngineManager(
             OCRConfig(model="paddle-ocr/ppocr-vl"), asyncio.Lock(), spy,
         )
@@ -1415,8 +1518,9 @@ class TestStopPpocrOrchestration:
         with pytest.raises(asyncio.CancelledError):
             await manager._stop_ppocr_server()  # noqa: SLF001
 
+        assert terminate.await_count == 2
         assert manager._ppocr_server_proc is None  # noqa: SLF001
-        assert manager._ppocr_server_config is None  # noqa: SLF001
+        assert manager._termination_failure_process_id is None  # noqa: SLF001
 
     @pytest.mark.asyncio
     async def test_noop_without_process(self) -> None:

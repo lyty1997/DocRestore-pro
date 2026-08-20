@@ -168,6 +168,40 @@ def test_sanitization_uses_process_hmac_without_raw_text() -> None:
     assert stable_failure_summary("TASK_FAILED", legacy) == legacy
 
 
+def test_stable_failure_summary_survives_exception_str_baseexception() -> None:
+    """第三方异常的 __str__ 即使抛 BaseException，也只能退化为类型身份摘要。"""
+
+    class UnrenderableError(Exception):
+        def __str__(self) -> str:
+            raise KeyboardInterrupt
+
+    failure = stable_failure_summary(
+        "TASK_PROCESSING_FAILED",
+        UnrenderableError(),
+    )
+
+    assert _STABLE_ERROR_RE.fullmatch(failure)
+
+
+def test_stable_failure_summary_survives_hostile_str_encode() -> None:
+    """字符串子类覆盖 encode 也不能越过中央稳定摘要边界。"""
+
+    class UnencodableDetail(str):
+        def encode(
+            self,
+            _encoding: str = "utf-8",
+            _errors: str = "strict",
+        ) -> bytes:
+            raise KeyboardInterrupt
+
+    failure = stable_failure_summary(
+        "TASK_PROCESSING_FAILED",
+        UnencodableDetail("customer detail"),
+    )
+
+    assert _STABLE_ERROR_RE.fullmatch(failure)
+
+
 @pytest.mark.asyncio
 async def test_code_refiner_logs_no_source_or_response_fragments(
     caplog: pytest.LogCaptureFixture,

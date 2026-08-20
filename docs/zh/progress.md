@@ -9,6 +9,49 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-20 · runtime 关停、身份握手、隐私与 staging 评审缺口收口
+
+**结论**：复核代码评审提出的 11 项缺陷后，确认均可在当前实现中触发，已按既有生产契约全部修复。
+本轮只修改内部 Linux runtime、后端与测试/设计文档；没有构建、发布或分发新的 `.wsl`/安装包，没有
+触碰客户数据、远端 issue、Git 历史或外部服务，`C0` 发行门状态不变。
+
+**进程所有权与 runtime 状态**：
+
+- worker graceful command 或 worker/server `terminate_tree()` 被取消后，仍以原受管句柄执行零宽限强杀
+  和确认；只有确认整组消失才清句柄，否则保留 worker/server owner 并永久锁存 termination failure，
+  `ensure()` 不得叠加第二套 GPU 进程。未知 engine 的取消结果也保守保留句柄并阻断重建。
+- 首次 OCR warmup 已完成、但顶层 `mark_ready()` 因模型/profile 身份拒绝时，先同步锁存 manager 的
+  runtime rejection，再在 GPU/switch 锁内关闭 worker/server；即使清理失败，后续状态与业务请求也不能
+  复用或重建被拒绝身份。server `/v1/models` 的连接、写入、完整响应读取和关闭改为共享单一绝对
+  deadline，并受剩余 startup deadline 限制，慢速逐字节响应不能刷新预算。
+- production lifespan 单资源超时不再使用会等待取消收口完成的 `wait_for`；达到绝对 deadline 后取消并
+  强引用跟踪未完成 task、回收其最终结果，同时立即继续 TaskManager、Pipeline 和 DB 等后续步骤。
+
+**隐私与鉴权**：
+
+- `slide_rectify` 与 `content_crop` 的明确客户 basename 统一作为 `PathLike` 交给 production 日志边界，
+  含空格、无扩展名或未知扩展名的名称不再依赖有限正则猜测。中央稳定异常摘要捕获第三方 `__str__`
+  乃至类型身份渲染抛出的任意 `BaseException`，回退为安全类型身份 HMAC，确保 TaskManager 仍持久化
+  `FAILED`。
+- production 在默认 device token 无法创建/持久化时以稳定 `TOKEN_PERSIST_FAILED` 拒绝启动；只有开发
+  入口可保留临时认证 token，且来源标为 `unknown`，不伪装成可读取和轮换的 `device_file`。
+
+**构建原子性与供应链门禁**：
+
+- controlled base 的两个入口在 `resolve()` 前验证 `source_root` 的词法绝对性并逐级 `lstat` 拒绝
+  symlink；已有空 target 由 `os.replace()` 直接原子替换，不再先删目录制造空窗或在发布失败时丢失目标。
+- runtime prefix 的私有 wheel 快照须在 target 发布前删除并确认消失；清理失败保持 target 未发布。
+  frontend `.js`/`.mjs`/`.css` 从同一个 `O_NOFOLLOW` descriptor 读取、扫描内联 source map 并复制，
+  消除扫描与二次按路径打开之间的原子替换窗口。
+
+**验证证据**：新增 21 项精确回归全部通过；受影响的 9 个测试文件合并回归为 `443 passed`。完整
+`scripts/check_quality.sh` 各功能门完成：strict mypy 检查 358 个 source、Ruff、typos、TypeScript
+typecheck、secret scan、文档链接和前端 42 个文件/347 tests 均通过；完整 Python 为
+`2723 passed / 27 skipped / 3 warnings`，其中 19 条仍是既有 OCR fixture 缺失基线，未扩大零覆盖面。
+首次完整门禁发现 `slide_rectify.py` 的公开基线混合许可声明缺失；补齐 Apache-2.0 与商业后继 SPDX
+标记后，license boundary 独立复跑通过 358 条路径变化；纳入本条进度与已知问题文档后，完整统一门禁
+再次运行并以 exit 0 结束。
+
 ## 2026-08-20 · issue #50：第二位置加密备份与外部恢复演练闭环
 
 **结论与边界**：schema v2 加密备份已写入本人受控局域网 NAS 的专用目录，并直接从该第二存储位置完成

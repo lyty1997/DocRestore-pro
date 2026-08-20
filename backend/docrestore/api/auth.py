@@ -326,24 +326,27 @@ def _write_device_token(
         raise
 
 
-def _load_or_create_device_token() -> str:
+def _load_or_create_device_token(
+    *,
+    allow_ephemeral: bool,
+) -> tuple[str, bool]:
     """读取持久化 device token；不存在/为空则生成强随机 token 落地（POSIX 0600）。
 
-    落地失败时回退内存临时 token（重启后配对失效，打 warning），保证服务仍
-    fail-closed（始终有 token 强制校验）。
+    返回 ``(token, persisted)``。production 禁止临时 token；开发入口可在
+    明确允许时回退进程内 token，但不得把来源伪装成 ``device_file``。
     """
     with _TOKEN_FILE_LOCK:
         token_path = device_token_path()
         existing = _read_device_token(token_path)
         if existing:
-            return existing
+            return existing, True
 
         token = _generate_device_token()
         try:
             token_path.parent.mkdir(parents=True, exist_ok=True)
             _create_device_token(token_path, token)
             logger.info("已生成并落地 device token: %s", token_path)
-            return token
+            return token, True
         except FileExistsError:
             # 跨进程竞争创建：只能安全读回复用，异常文件不得降级。
             existing = _read_device_token(token_path)
@@ -351,15 +354,17 @@ def _load_or_create_device_token() -> str:
                 raise DeviceTokenFileError(
                     "DEVICE_TOKEN_FILE_INVALID",
                 ) from None
-            return existing
+            return existing, True
         except DeviceTokenFileError:
             raise
-        except OSError:
+        except OSError as exc:
+            if not allow_ephemeral:
+                raise DeviceTokenFileError("TOKEN_PERSIST_FAILED") from exc
             logger.warning(
                 "device token persistence failed: code=TOKEN_PERSIST_FAILED; "
                 "using ephemeral authenticated token",
             )
-            return token
+            return token, False
 
 
 def configure_auth(token: str, *, source: TokenSource = "unknown") -> None:
@@ -405,7 +410,15 @@ def configure_auth_from_env(*, allow_insecure: bool = True) -> None:
         )
         return
 
-    configure_auth(_load_or_create_device_token(), source="device_file")
+    device_token, persisted = _load_or_create_device_token(
+        allow_ephemeral=allow_insecure,
+    )
+    configure_auth(
+        device_token,
+        source="device_file" if persisted else "unknown",
+    )
+    if not persisted:
+        return
     # 操作者友好：在服务端日志直说「如何拿到 token」（只打印路径与命令，绝不打印
     # token 值），让自部署用户无需翻源码就能在前端「Token 设置」完成配对。
     logger.info(

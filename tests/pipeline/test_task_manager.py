@@ -639,6 +639,45 @@ class TestFinalizeRace:
         mgr = _make_manager()
         assert await mgr._finalize("ghost", TaskStatus.COMPLETED) is False
 
+    @pytest.mark.asyncio
+    async def test_unrenderable_production_exception_still_finalizes_failed(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """异常摘要不得因第三方 __str__ 再抛错而把任务留在 PROCESSING。"""
+
+        class UnrenderableError(Exception):
+            def __str__(self) -> str:
+                raise KeyboardInterrupt
+
+        pipeline = MagicMock()
+        pipeline.config = PipelineConfig(
+            ocr=OCRConfig(production_runtime=True),
+            debug=False,
+        )
+        mgr = TaskManager(
+            pipeline=pipeline,
+            scheduler=None,
+            storage=_make_storage(tmp_path),
+        )
+        task = Task(
+            task_id="unrenderable",
+            status=TaskStatus.PROCESSING,
+            image_dir="input",
+            output_dir=str(tmp_path / "outputs" / "unrenderable"),
+        )
+        mgr._tasks[task.task_id] = task
+
+        await mgr._handle_unexpected_failure(
+            task.task_id,
+            task,
+            UnrenderableError(),
+        )
+
+        assert task.status is TaskStatus.FAILED
+        assert task.error is not None
+        assert task.error.startswith("TASK_PROCESSING_FAILED; ref=hmac-sha256:")
+
 
 class TestTaskOutputStorage:
     """run_task 的完整输出工作区与失败收回语义。"""

@@ -16,6 +16,8 @@ import pytest
 from uvicorn.logging import AccessFormatter, DefaultFormatter
 
 from docrestore.processing import code_diagnostics as code_diagnostics_module
+from docrestore.processing import content_crop as content_crop_module
+from docrestore.processing import slide_rectify as slide_rectify_module
 from docrestore.runtime.logging import (
     RuntimeLogRedactor,
     _restore_runtime_log_factory_for_tests,
@@ -441,4 +443,65 @@ def test_code_diagnostic_filename_boundary_uses_pathlike_redaction(
 
     assert result == 0
     assert filename not in caplog.text
+    assert "<path>" in caplog.text
+
+
+def test_slide_rectify_customer_basename_uses_pathlike_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """含空格且无已知扩展名的客户 basename 也不能依赖字符串正则猜测。"""
+    install_runtime_log_redaction(roots=[tmp_path / "unrelated-root"])
+    caplog.set_level(logging.INFO, logger=slide_rectify_module.__name__)
+    monkeypatch.setattr(
+        "docrestore.processing.slide_rectify.cv2.imread",
+        lambda _path: object(),
+    )
+    monkeypatch.setattr(
+        slide_rectify_module,
+        "detect_slide_quad",
+        lambda _image: None,
+    )
+
+    slide_rectify_module._rectify_sync(
+        Path("Acme merger"),
+        tmp_path,
+        save_debug=False,
+        debug_dir="debug",
+        top_extend_ratio=0.0,
+    )
+
+    assert "Acme" not in caplog.text
+    assert "merger" not in caplog.text
+    assert "<path>" in caplog.text
+
+
+def test_content_crop_customer_basename_uses_pathlike_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """content crop 的明确客户文件名参数必须作为 PathLike 交给日志边界。"""
+    install_runtime_log_redaction(roots=[tmp_path / "unrelated-root"])
+    caplog.set_level(logging.INFO, logger=content_crop_module.__name__)
+    monkeypatch.setattr(
+        "docrestore.processing.content_crop.cv2.imread",
+        lambda _path: object(),
+    )
+    monkeypatch.setattr(
+        content_crop_module,
+        "compute_crop_box",
+        lambda _image: None,
+    )
+
+    content_crop_module._crop_sync(
+        Path("Acme BUILD"),
+        tmp_path,
+        save_debug=False,
+        debug_dir="debug",
+    )
+
+    assert "Acme" not in caplog.text
+    assert "BUILD" not in caplog.text
     assert "<path>" in caplog.text

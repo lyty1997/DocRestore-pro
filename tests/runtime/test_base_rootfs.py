@@ -12,7 +12,7 @@ import json
 import subprocess
 import sys
 import tarfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -1058,6 +1058,83 @@ def test_rejects_unmatched_shared_owner_rule(tmp_path: Path) -> None:
 
     with pytest.raises(ControlledBaseError, match="shared file"):
         build_controlled_base(fixture.spec(tmp_path / "output"))
+
+
+def test_both_base_entrypoints_reject_relative_source_root_before_resolve(
+    tmp_path: Path,
+) -> None:
+    """物化与 lock 生成都不能让 resolve 把相对来源根洗成绝对路径。"""
+    fixture = _write_fixture(tmp_path / "base-source")
+    lock_root = tmp_path / "lock-source"
+    lock_root.mkdir()
+    lock_spec = _lock_generation_spec(
+        lock_root,
+        final_version="1.0-2",
+        deb_version="1.0-2",
+    )
+
+    with pytest.raises(ControlledBaseError, match="source_root 必须是绝对"):
+        build_controlled_base(
+            replace(fixture.spec(tmp_path / "base-output"), source_root=Path(".")),
+        )
+    with pytest.raises(ControlledBaseError, match="source_root 必须是绝对"):
+        generate_controlled_base_package_lock(
+            replace(lock_spec, source_root=Path(".")),
+        )
+
+
+def test_both_base_entrypoints_reject_symlinked_source_root(
+    tmp_path: Path,
+) -> None:
+    """叶节点或祖先 symlink 都必须在 resolve 丢失链接身份前被拒绝。"""
+    fixture = _write_fixture(tmp_path / "base-source")
+    base_link = tmp_path / "base-link"
+    base_link.symlink_to(fixture.root, target_is_directory=True)
+    lock_parent = tmp_path / "lock-parent"
+    lock_root = lock_parent / "lock-source"
+    lock_root.mkdir(parents=True)
+    lock_spec = _lock_generation_spec(
+        lock_root,
+        final_version="1.0-2",
+        deb_version="1.0-2",
+    )
+    lock_parent_link = tmp_path / "lock-parent-link"
+    lock_parent_link.symlink_to(lock_parent, target_is_directory=True)
+    lock_link = lock_parent_link / lock_root.name
+
+    with pytest.raises(ControlledBaseError, match="不得经过 symlink"):
+        build_controlled_base(
+            replace(fixture.spec(tmp_path / "base-output"), source_root=base_link),
+        )
+    with pytest.raises(ControlledBaseError, match="不得经过 symlink"):
+        generate_controlled_base_package_lock(
+            replace(lock_spec, source_root=lock_link),
+        )
+
+
+def test_failed_controlled_base_replace_preserves_existing_empty_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """发布失败不能先删除调用方已有的空 target。"""
+    staging = tmp_path / "staging"
+    target = tmp_path / "target"
+    staging.mkdir()
+    target.mkdir()
+
+    def fail_replace(_source: Path, _target: Path) -> None:
+        raise OSError("fixture replace failure")
+
+    monkeypatch.setattr(
+        "docrestore.runtime.base_rootfs.os.replace",
+        fail_replace,
+    )
+    with pytest.raises(ControlledBaseError, match="无法原子发布"):
+        base_rootfs_module._finalise_target(staging, target)
+
+    assert target.is_dir()
+    assert not tuple(target.iterdir())
+    assert staging.is_dir()
 
 
 def test_cli_reports_stable_failure_without_host_paths(tmp_path: Path) -> None:

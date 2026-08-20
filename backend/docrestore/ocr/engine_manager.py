@@ -187,6 +187,8 @@ class EngineManager:
         self._worker_restart_active = False
         # 任一 worker/server 终止无法确认后，本 manager 永久禁止再 spawn。
         self._termination_failure_process_id: int | None = None
+        # production 顶层握手拒绝当前 runtime 身份后，本 manager 永久停用。
+        self._runtime_rejection_code: str | None = None
 
     @property
     def current_model(self) -> str:
@@ -226,7 +228,10 @@ class EngineManager:
     @property
     def is_ready(self) -> bool:
         """当前 worker 与 VL 所需受管 server 是否都仍存活。"""
-        if self._termination_failure_process_id is not None:
+        if (
+            self._termination_failure_process_id is not None
+            or self._runtime_rejection_code is not None
+        ):
             return False
         if self._engine is None or not self._engine.is_ready:
             return False
@@ -349,6 +354,19 @@ class EngineManager:
         )
         raise ProcessTerminationError(process_id)
 
+    def _raise_if_runtime_rejected(self) -> None:
+        """顶层身份握手拒绝后阻断所有复用与 spawn。"""
+        if self._runtime_rejection_code is not None:
+            raise RuntimeError(self._runtime_rejection_code)
+
+    async def reject_runtime(self, code: str) -> None:
+        """锁存顶层 runtime 拒绝并在 GPU 边界内关闭当前 worker/server。"""
+        if self._runtime_rejection_code is None:
+            self._runtime_rejection_code = code.strip() or _OCR_RUNTIME_UNAVAILABLE
+        async with self._switch_lock:
+            async with self._gpu_lock:
+                await self._shutdown_current()
+
     def on_switch_starting(self) -> None:
         """Paddle worker 内部重启前同步撤销 readiness。"""
         self._worker_restart_active = True
@@ -459,6 +477,7 @@ class EngineManager:
         4. 创建新配置 + 按需复用或启动 ppocr-server
         5. 创建 + initialize 新引擎
         """
+        self._raise_if_runtime_rejected()
         config = ocr or self._default_config
         # gpu_id=None 表示 "自动"：此处落地为具体物理索引，后续 _is_matched /
         # _start_ppocr_server / env 组装全部基于字符串，避免再判 None。
@@ -498,6 +517,7 @@ class EngineManager:
             return self._engine  # type: ignore[return-value]
 
         async with self._switch_lock:
+            self._raise_if_runtime_rejected()
             self._raise_if_termination_failed()
             # ready 后的 worker/server 意外退出是 host 终态，不是一次普通
             # 配置切换。先于锁内匹配双检同步撤销 readiness，禁止 monitor
@@ -517,6 +537,7 @@ class EngineManager:
 
             # 获取 gpu_lock，等待当前 OCR 操作完成后再切换
             async with self._gpu_lock:
+                self._raise_if_runtime_rejected()
                 self._raise_if_termination_failed()
                 # 等待在途 OCR 时 worker/server 仍可能退出；真正拆旧进程前
                 # 再检查一次。受控 Paddle restart 在持锁期间由
@@ -725,7 +746,22 @@ class EngineManager:
         try:
             await engine.shutdown()
         except asyncio.CancelledError:
-            self._engine = None
+            if isinstance(engine, WorkerBackedOCREngine):
+                process_id = (
+                    engine.termination_failure_process_id
+                    or engine.managed_process_id
+                )
+                if process_id is None:
+                    # engine 仅在同一句柄已确认消失后才清自身句柄。
+                    self._engine = None
+                else:
+                    self._record_termination_failure(
+                        ProcessTerminationError(process_id),
+                    )
+            else:
+                # 未知实现无法证明取消时已释放 GPU/进程资源；保留句柄并
+                # 使用 0 表示无公开进程 ID 的不可恢复所有权失败。
+                self._record_termination_failure(ProcessTerminationError(0))
             raise
         except ProcessTerminationError as exc:
             self._record_termination_failure(exc)
@@ -794,6 +830,7 @@ class EngineManager:
         production_runtime: bool,
     ) -> SupervisedProcess:
         """启动 server；production 把底层 spawn 异常收口为稳定摘要。"""
+        self._raise_if_runtime_rejected()
         self._raise_if_termination_failed()
         try:
             return await self._supervisor.spawn(
@@ -999,6 +1036,22 @@ class EngineManager:
             deep=True,
         )
 
+    async def _confirm_server_termination_after_cancel(
+        self,
+        proc: SupervisedProcess,
+    ) -> bool:
+        """取消后再次强杀/确认 server；任何失败都保留句柄并锁存。"""
+        try:
+            await self._supervisor.terminate_tree(proc, grace_seconds=0.0)
+        except BaseException:
+            self._record_termination_failure(ProcessTerminationError(proc.pid))
+            logger.error(
+                "ppocr-server 取消收口未确认: code=%s",
+                ProcessTerminationError.code,
+            )
+            return False
+        return True
+
     async def _stop_ppocr_server(self) -> None:
         """关闭 ppocr-server 整个进程组（含 vLLM EngineCore 子进程）。
 
@@ -1030,6 +1083,11 @@ class EngineManager:
                     self._default_config.paddle_server_shutdown_timeout
                 ),
             )
+        except asyncio.CancelledError:
+            termination_unconfirmed = not (
+                await self._confirm_server_termination_after_cancel(proc)
+            )
+            raise
         except ProcessTerminationError as exc:
             termination_unconfirmed = True
             self._record_termination_failure(exc)
@@ -1160,11 +1218,20 @@ class EngineManager:
         *,
         request_timeout: float,
     ) -> tuple[int, bytes] | None:
-        """受限读取 `/v1/models`；端口尚未监听时返回 ``None``。"""
+        """在单一绝对 deadline 内受限读取 `/v1/models`。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + request_timeout
+
+        def remaining_timeout() -> float:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError
+            return remaining
+
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection("127.0.0.1", port),
-                timeout=request_timeout,
+                timeout=remaining_timeout(),
             )
         except (OSError, TimeoutError):
             return None
@@ -1176,14 +1243,17 @@ class EngineManager:
                 b"Accept: application/json\r\n"
                 b"Connection: close\r\n\r\n",
             )
-            await asyncio.wait_for(writer.drain(), timeout=request_timeout)
+            await asyncio.wait_for(
+                writer.drain(),
+                timeout=remaining_timeout(),
+            )
             chunks: list[bytes] = []
             total = 0
             while True:
                 remaining = _SERVER_IDENTITY_RESPONSE_LIMIT + 1 - total
                 chunk = await asyncio.wait_for(
                     reader.read(min(8192, remaining)),
-                    timeout=request_timeout,
+                    timeout=remaining_timeout(),
                 )
                 if not chunk:
                     break
@@ -1194,8 +1264,13 @@ class EngineManager:
             response = b"".join(chunks)
         finally:
             writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
+            close_timeout = deadline - loop.time()
+            if close_timeout > 0:
+                with suppress(OSError, TimeoutError):
+                    await asyncio.wait_for(
+                        writer.wait_closed(),
+                        timeout=close_timeout,
+                    )
 
         header, separator, body = response.partition(b"\r\n\r\n")
         if not separator:
@@ -1351,10 +1426,11 @@ class EngineManager:
         - stderr 中的关键信息 → 通过 on_progress 推送给前端
         """
         stderr_buf: list[str] = []
-        deadline = asyncio.get_event_loop().time() + startup_timeout
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + startup_timeout
         attempt = 0
 
-        while asyncio.get_event_loop().time() < deadline:
+        while loop.time() < deadline:
             await EngineManager._collect_stderr_progress(
                 proc,
                 stderr_buf,
@@ -1368,10 +1444,14 @@ class EngineManager:
             )
 
             attempt += 1
+            remaining_startup = deadline - loop.time()
             if await EngineManager._probe_ppocr_server_model(
                 port,
                 expected_model_name,
-                request_timeout=connect_timeout,
+                request_timeout=min(
+                    connect_timeout,
+                    max(0.0, remaining_startup),
+                ),
                 production_runtime=production_runtime,
             ):
                 EngineManager._check_process_alive(
@@ -1396,12 +1476,15 @@ class EngineManager:
                 )
                 return
             try:
-                await asyncio.sleep(poll_interval)
+                remaining_startup = deadline - loop.time()
+                await asyncio.sleep(
+                    min(poll_interval, max(0.0, remaining_startup)),
+                )
             except asyncio.CancelledError:
                 raise
             if attempt % 5 == 0:
                 elapsed = startup_timeout - (
-                    deadline - asyncio.get_event_loop().time()
+                    deadline - loop.time()
                 )
                 if on_progress is not None:
                     on_progress(

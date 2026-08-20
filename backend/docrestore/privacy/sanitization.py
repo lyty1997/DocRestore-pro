@@ -38,6 +38,19 @@ def opaque_text_metadata(value: str | bytes) -> str:
     )
 
 
+def _exception_type_identity(detail: BaseException) -> str:
+    """不调用异常或 metaclass 自定义渲染，取得可哈希的类型身份。"""
+    try:
+        detail_type = type(detail)
+        module = object.__getattribute__(detail_type, "__module__")
+        qualname = object.__getattribute__(detail_type, "__qualname__")
+        if isinstance(module, str) and isinstance(qualname, str):
+            return f"{module}.{qualname}"
+    except BaseException:
+        return "builtins.BaseException"
+    return "builtins.BaseException"
+
+
 def stable_failure_summary(
     code: str,
     detail: str | BaseException,
@@ -50,12 +63,22 @@ def stable_failure_summary(
     if isinstance(detail, str) and _STABLE_FAILURE_RE.fullmatch(detail):
         return detail
     if isinstance(detail, BaseException):
-        text = (
-            f"{type(detail).__module__}.{type(detail).__qualname__}\0{detail}"
-        )
+        type_identity = _exception_type_identity(detail)
+        try:
+            text = f"{type_identity}\0{detail}"
+        except BaseException:
+            # 第三方异常允许实现任意 __str__；摘要边界不能因此再抛异常。
+            text = type_identity
+        fallback_text = type_identity
     else:
         text = detail
-    digest = _hmac_digest(text.encode("utf-8", errors="surrogatepass"))
+        fallback_text = "builtins.str"
+    try:
+        payload = text.encode("utf-8", errors="surrogatepass")
+    except BaseException:
+        # str 子类也可覆盖 encode；最终兜底只消费本模块自有 ASCII 常量。
+        payload = fallback_text.encode("ascii")
+    digest = _hmac_digest(payload)
     return f"{code}; ref=hmac-sha256:{digest}"
 
 

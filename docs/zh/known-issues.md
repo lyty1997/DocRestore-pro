@@ -1877,6 +1877,33 @@ OCR runtime 历史缺口。
   #48 产物只允许标记 `internal-only`、`c0-approved=false`，不得发布或对外交付；#47 的关闭状态不影响
   #48 Linux technical 证据本身是否成立。
 
+## runtime 所有权、关停与 staging 原子性评审缺口（已修复 2026-08-20）
+
+**现象与风险**：同轮评审确认 11 个可触发缺口：OCR worker/server 的 graceful 或终止步骤被取消后会
+提前丢失受管句柄并允许重建第二套 GPU 进程；首次 `mark_ready` 身份拒绝后 manager 仍可能公开 ready；
+单次 server 身份读取可被慢速逐字节响应无限刷新；production 逐资源 `wait_for` 会等待吞取消的
+`rmtree` 永久退出。日志还把部分明确客户 basename 降成普通字符串，异常摘要会被恶意 `__str__`
+再次打断，device token 落盘失败时会启动一个操作者无法取得的认证状态。构建侧另有相对/symlink
+`source_root` 被 `resolve` 洗白、空 target 先删后换、wheel 快照在发布后才清理，以及 frontend
+source-map 扫描与复制二次打开的 TOCTOU 窗口。
+
+**处理**：取消收口统一保留原句柄执行强杀确认，未确认时保留 owner 并锁存不可恢复终止失败；runtime
+身份拒绝先同步锁存 manager，再关闭当前 worker/server。server probe 与 startup 使用嵌套的绝对
+deadline；lifespan 超时 task 取消后由强引用集合和回调继续跟踪，不阻断下一资源。明确 basename 改传
+`PathLike`，异常摘要渲染捕获 `BaseException`，production token 持久化失败直接拒启。base 输入在
+`resolve` 前做词法与逐级 symlink 校验并直接原子替换空 target；wheel 快照在发布前确认删除；frontend
+从同一个 `O_NOFOLLOW` descriptor 完成扫描和复制。
+
+**可复用经验**：取消异常只描述调用协程，不代表受管资源已经消失；任何清句柄、解锁重建或发布 target
+的动作都必须建立在可验证的物理终态上。安全扫描若与消费不共享 descriptor/私有副本，路径本身不能充当
+文件身份。production 默认生成的凭据若无法持久化和交付给操作者，应 fail-closed，而不是用不可访问的
+随机值制造表面认证成功。
+
+**证据**：21 项精确回归与受影响文件合并回归 `443 passed`；完整 Python 回归为
+`2723 passed / 27 skipped`，前端 347 tests、strict mypy 358 source、Ruff、typos、secret scan、文档
+链接和许可边界均通过。19 条 OCR fixture 缺失基线未扩大。本轮没有以 Linux 单元/集成证据替代真实
+Windows/WSL 或 `C0` 发行验收。
+
 ## benchmark 父进程被强杀后遗留独立 session GPU sampler（#50 演练发现，未修复 2026-08-20）
 
 **现象与风险**：`bench_ocr.py` 以 `start_new_session=True` 启动 `gpu_sampler.py`，正常异常路径会在

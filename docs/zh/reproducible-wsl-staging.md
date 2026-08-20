@@ -33,7 +33,9 @@ OOBE、快捷方式或 Windows Terminal profile。
 
 一次构建的全部输入必须显式给出：
 
-1. `source_root`：无 symlink 的绝对来源根；base tar、provenance JSON 和 notice 文件均位于其中；
+1. `source_root`：无 symlink 的绝对来源根；必须先按调用方传入的词法路径检查绝对性并遍历 `lstat` 拒绝
+   symlink 链，再允许 `resolve`，不能让解析结果掩盖相对路径或链接输入；base tar、provenance JSON 和
+   notice 文件均位于其中；
 2. `base_rootfs`：干净、固定版本和 SHA-256 的 tar 或 gzip tar，不接受在线下载或隐式容器 tag；
 3. `runtime_prefix`：独立的 #46 prefix，完整验证后才允许 overlay；
 4. `provenance`：逐输入文件来源与许可证、技术组件、notice 和额外泄漏哨兵；
@@ -424,7 +426,9 @@ installed tree、component 或 package lock 漂移均 fail-closed。不得按 EL
 不得修改、裁剪或重写 base 文件来消除上游 KAT 向量。
 
 构建结束后重新读取 `.wsl` 并验证：member 集与 inventory 一致、配置/marker 字节正确、没有
-`/etc/resolv.conf`、kernel/initramfs、危险类型或链接逃逸。只有这一复核通过才原子完成 target。
+`/etc/resolv.conf`、kernel/initramfs、危险类型或链接逃逸。只有这一复核通过才原子完成 target。调用方
+预先创建的空 target 目录应由 Linux `rename`/`os.replace` 直接原子替换；不得先 `rmdir` 再发布，否则
+替换失败会删除调用方目录并产生可见空窗。
 
 此门禁不替代[商业发行边界](commercial-boundary.md) §7–§8：当前依赖/模型许可证、正式 EULA、完整
 SBOM、签名和真实安装包复核仍未完成，`C0` 保持关闭。CLI 不提供 publish、push、sign、install、import

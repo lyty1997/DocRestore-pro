@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import csv
 import hashlib
 import json
@@ -2600,14 +2600,30 @@ def test_rejects_host_wheel_that_cannot_self_verify(tmp_path: Path) -> None:
 
 
 @_CP312_WHEEL_FIXTURE_ONLY
-def test_accepts_existing_empty_target(tmp_path: Path) -> None:
+def test_accepts_existing_empty_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """已存在空目录可被完整 prefix 原子替换。"""
     _, spec = _make_sources(tmp_path)
     spec.target.mkdir()
+    cleanup_snapshot = staging_module._cleanup_wheel_snapshot
+    cleanup_calls: list[Path] = []
+
+    def track_cleanup(path: Path) -> None:
+        cleanup_calls.append(path)
+        cleanup_snapshot(path)
+
+    monkeypatch.setattr(
+        staging_module,
+        "_cleanup_wheel_snapshot",
+        track_cleanup,
+    )
 
     result = build_runtime_prefix(spec)
 
     assert result.manifest_path.is_file()
+    assert len(cleanup_calls) == 1
 
 
 def test_atomic_replace_failure_preserves_existing_empty_target(
@@ -2631,6 +2647,38 @@ def test_atomic_replace_failure_preserves_existing_empty_target(
     assert target.is_dir()
     assert not tuple(target.iterdir())
     assert staging.is_dir()
+
+
+def test_wheel_snapshot_cleanup_failure_prevents_target_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """快照未确认删除时不得调用最终原子发布。"""
+    staging = tmp_path / "staging"
+    target = tmp_path / "target"
+    snapshot_root = tmp_path / "snapshots"
+    staging.mkdir()
+    snapshot_root.mkdir()
+    published: list[tuple[Path, Path]] = []
+
+    def fail_cleanup(_path: Path) -> None:
+        raise OSError("fixture snapshot cleanup failure")
+
+    def record_publish(source: Path, destination: Path) -> None:
+        published.append((source, destination))
+
+    monkeypatch.setattr(
+        "docrestore.runtime.staging.shutil.rmtree",
+        fail_cleanup,
+    )
+    monkeypatch.setattr(staging_module, "_finalise_target", record_publish)
+
+    with pytest.raises(StagingError, match="无法清理私有 wheel 快照"):
+        staging_module._publish_runtime_prefix(staging, target, snapshot_root)
+
+    assert published == []
+    assert not target.exists()
+    assert snapshot_root.is_dir()
 
 
 def test_rejects_worker_symlink_even_when_target_stays_inside_root(
@@ -2712,6 +2760,51 @@ def test_rejects_inline_sourcemap(tmp_path: Path) -> None:
         build_runtime_prefix(spec)
 
     assert not spec.target.exists()
+
+
+def test_inline_sourcemap_scan_uses_same_descriptor_as_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """来源路径在旧扫描/复制间被替换时，实际复制字节仍须过内联 map 门禁。"""
+    source = tmp_path / "frontend"
+    assets = source / "assets"
+    assets.mkdir(parents=True)
+    (source / "index.html").write_text("<!doctype html>\n", encoding="utf-8")
+    asset = assets / "app.js"
+    asset.write_text("console.log('safe');\n", encoding="utf-8")
+    replacement = tmp_path / "replacement.js"
+    replacement.write_text(
+        "//# sourceMappingURL=data:application/json;base64,AAAA\n",
+        encoding="utf-8",
+    )
+    original_copy = staging_module._copy_regular_file
+    replaced = False
+
+    def replace_then_copy(
+        source_file: Path,
+        target_file: Path,
+        *,
+        mode: int = 0o644,
+        content_validator: Callable[[bytes], None] | None = None,
+    ) -> None:
+        nonlocal replaced
+        if source_file == asset and not replaced:
+            os.replace(replacement, asset)
+            replaced = True
+        original_copy(
+            source_file,
+            target_file,
+            mode=mode,
+            content_validator=content_validator,
+        )
+
+    monkeypatch.setattr(staging_module, "_copy_regular_file", replace_then_copy)
+
+    with pytest.raises(StagingError, match="内联 source map"):
+        staging_module._copy_frontend(source, tmp_path / "target")
+
+    assert replaced is True
 
 
 @pytest.mark.parametrize("filename", ["APP.JS", "APP.MJS", "APP.CSS"])
