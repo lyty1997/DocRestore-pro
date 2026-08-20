@@ -55,6 +55,7 @@ from docrestore.pipeline.config import (
     CodeRestoreConfig,
     LLMConfig,
     OCRConfig,
+    PipelineConfig,
     PowerPointRestoreConfig,
 )
 from docrestore.pipeline.task_manager import (
@@ -90,6 +91,57 @@ def _make_storage(root: Path) -> LocalFileSystemStorage:
         StorageArea.OUTPUTS: root / "outputs",
         StorageArea.UPLOADS: root / "uploads",
     })
+
+
+def test_production_rebinds_historical_ocr_infrastructure(
+    tmp_path: Path,
+) -> None:
+    """旧 DB 快照只能延续业务选项，不得恢复旧 worker/解释器。"""
+    current = OCRConfig(
+        allowed_providers=("paddle-ocr",),
+        paddle_python="/current/paddle-python",
+        paddle_worker_script="/current/paddle-worker.py",
+        paddle_server_python="/current/server-python",
+        paddle_server_url="http://127.0.0.1:18119/v1",
+        model_path="/current/models/deepseek",
+        max_tokens=4096,
+        production_runtime=True,
+    )
+    pipeline = MagicMock()
+    pipeline.config = PipelineConfig(ocr=current)
+    manager = TaskManager(
+        pipeline=pipeline,
+        scheduler=None,
+        storage=_make_storage(tmp_path),
+    )
+    historical = OCRConfig(
+        model="deepseek/ocr-2",
+        allowed_providers=None,
+        paddle_python="/old/paddle-python",
+        paddle_worker_script="/old/source/scripts/paddle.py",
+        paddle_server_python="/old/server-python",
+        paddle_server_url="http://old-runtime.invalid/v1",
+        model_path="/old/models/deepseek",
+        exclude_images=["drop.png"],
+        crop_boxes={"keep.png": (1, 2, 30, 40)},
+        max_tokens=123,
+        production_runtime=False,
+    )
+
+    rebound = manager.rebind_ocr_for_runtime(historical)
+
+    assert rebound is not None
+    assert rebound.model == current.model
+    assert rebound.exclude_images == ["drop.png"]
+    assert rebound.crop_boxes == {"keep.png": (1, 2, 30, 40)}
+    assert rebound.allowed_providers == ("paddle-ocr",)
+    assert rebound.paddle_python == "/current/paddle-python"
+    assert rebound.paddle_worker_script == "/current/paddle-worker.py"
+    assert rebound.paddle_server_python == "/current/server-python"
+    assert rebound.paddle_server_url == "http://127.0.0.1:18119/v1"
+    assert rebound.model_path == "/current/models/deepseek"
+    assert rebound.max_tokens == 4096
+    assert rebound.production_runtime is True
 
 
 class _RecordingStorage(LocalFileSystemStorage):
@@ -586,6 +638,45 @@ class TestFinalizeRace:
     async def test_finalize_missing_task_returns_false(self) -> None:
         mgr = _make_manager()
         assert await mgr._finalize("ghost", TaskStatus.COMPLETED) is False
+
+    @pytest.mark.asyncio
+    async def test_unrenderable_production_exception_still_finalizes_failed(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """异常摘要不得因第三方 __str__ 再抛错而把任务留在 PROCESSING。"""
+
+        class UnrenderableError(Exception):
+            def __str__(self) -> str:
+                raise KeyboardInterrupt
+
+        pipeline = MagicMock()
+        pipeline.config = PipelineConfig(
+            ocr=OCRConfig(production_runtime=True),
+            debug=False,
+        )
+        mgr = TaskManager(
+            pipeline=pipeline,
+            scheduler=None,
+            storage=_make_storage(tmp_path),
+        )
+        task = Task(
+            task_id="unrenderable",
+            status=TaskStatus.PROCESSING,
+            image_dir="input",
+            output_dir=str(tmp_path / "outputs" / "unrenderable"),
+        )
+        mgr._tasks[task.task_id] = task
+
+        await mgr._handle_unexpected_failure(
+            task.task_id,
+            task,
+            UnrenderableError(),
+        )
+
+        assert task.status is TaskStatus.FAILED
+        assert task.error is not None
+        assert task.error.startswith("TASK_PROCESSING_FAILED; ref=hmac-sha256:")
 
 
 class TestTaskOutputStorage:

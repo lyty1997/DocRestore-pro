@@ -92,9 +92,7 @@ async def test_create_app_shares_one_storage_and_clears_manager(
     assert routes_module._task_manager is None
     current = asyncio.current_task()
     leaked = [
-        task
-        for task in asyncio.all_tasks()
-        if task is not current and not task.done()
+        task for task in asyncio.all_tasks() if task is not current and not task.done()
     ]
     assert leaked == []
 
@@ -153,7 +151,10 @@ async def test_shutdown_failure_does_not_skip_later_cleanup(
     async def record_referenced_cleanup(
         _manager: TaskManager,
         _runtime: UploadRuntime,
+        *,
+        production: bool = False,
     ) -> None:
+        assert production is False
         events.append("referenced_uploads")
 
     async def record_pipeline_shutdown(

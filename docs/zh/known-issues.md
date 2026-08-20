@@ -1219,12 +1219,17 @@ resume 时若 OCR/精修缓存命中，`layout_regions` 不重建（VL 块坐标
 （保留首跑产物），或把 `layout_regions` 一并持久化以便 resume 回读重建。修前先复现：对同一任务先跑成功、
 再触发 resume，比对 `.layout.json` 前后是否被截短/清空。
 
-## curl localhost 返回 Privoxy 502：环境 http_proxy 拦截本地请求
+## localhost 请求被环境代理截获：curl 502 或 OCR worker `Connection error`
 
 现象：`curl http://127.0.0.1:8000/...` 返回 `502 ... (Privoxy@localhost)`，但服务其实正常。
-根因：环境设了 `http_proxy`/`https_proxy` 指向 Privoxy，curl 默认走代理，代理转发不到本地端口。
-处理：本地 curl 加 `--noproxy '*'`（或 `NO_PROXY=127.0.0.1`）。Playwright/浏览器访问 localhost
-不受影响（自有网络栈）。
+另一种表现是后端和 ppocr-server 都正常监听，但 Paddle worker 请求
+`http://localhost:<port>/v1` 报 `Connection error`，server 完全收不到请求。根因相同：进程继承了
+`http_proxy`/`https_proxy`，却没有 `NO_PROXY/no_proxy`，HTTP 客户端把 loopback 请求送进代理。
+
+处理：本地 curl 加 `--noproxy '*'`；启动服务前同时设置
+`NO_PROXY=no_proxy=localhost,127.0.0.1`，或从 runtime 环境移除这两个代理变量。只修 curl 不够，OCR
+worker 也必须继承 loopback bypass。Playwright/浏览器可能使用自有网络栈，不能以其成功反证 worker
+环境正确。生产 runtime 必须显式装配 bypass，不能依赖调用者 shell 恰好有 `NO_PROXY`。
 
 ## 错误处理：掩盖问题的兜底（landmine）批量整改（2026-06-29 审计）
 
@@ -1464,6 +1469,20 @@ Python 3.12.13，`requires-python = ">=3.11"` 只是允许的下限、并未被�
 `python_version` 只影响 mypy 自身的类型检查假设，不影响 `requires-python` 声明的运行时下限，
 也不影响 CI 里实际跑代码的解释器版本）。改完本地 `mypy --strict` **98 个源文件全绿**，
 之前被 abort 挡住、从未被真正检查过的文件也一并过了。
+
+**Linux runtime 后续更新（2026-08-12）**：runtime stager 已把 production control ABI 固定为
+Python 3.12，但 CI Quality lane 仍停在 3.11。fixture 会从 pytest 解释器的已安装 distribution 重打
+`pydantic-core`，于是生成 `cp311` wheel 后交给固定 3.12 control 安装，门禁正确拒绝，却让 CI 在进入
+业务断言前失败。Quality lane 现对齐 Python 3.12；另保留 Python 3.11 backend compatibility lane。
+该 lane 仍运行完整 `test_dependencies.py` 和 staging 的其余门禁，只让五项必须把当前解释器 native
+wheel 安装进固定 3.12 control 的完整构建用例按 `cache_tag` 明确 skip，继续为
+`requires-python >=3.11` 的应用与非 ABI 专属边界提供真实执行证据，不能用伪造 native wheel tag
+代替兼容性。
+同轮确认 GitHub runner 预装的 `python-is-python3` 会增加 `/usr/bin/python` alias；CPython 按 venv
+launcher basename 优先选中该路径，使 `sys._base_executable` 偏离冻结的 `/usr/bin/python3`。两个 CI
+lane 都先移除该 alias，并断言 `/usr/bin/python3 -> python3.12` 与版本化 executable 存在，而不是把
+隐式路径加入 allowlist；production 继续复核终端 hash/size/mode、stdlib 与 ELF 身份，未放宽 rootfs
+边界。
 
 ## 本机 `bash scripts/check_quality.sh` 裸 `pytest` 步骤 ModuleNotFoundError（机器局部问题，非回归）
 
@@ -1748,3 +1767,156 @@ OpenSSL 流式 stderr 改写入受管临时文件，避免 `PIPE` 无人持续 d
 **回归**：`tests/scripts/test_offline_backup.py` 共 11 项，覆盖联合篡改 manifest + snapshot、篡改既有
 verification、dirty snapshot 必须来自 HEAD、固定临时名 symlink、三种目录重叠、symbolic ref 往返、
 密文/证据恢复、口令权限与路径穿越。
+
+## Linux production runtime 的文件实体与生命周期假成功（#46，已修复 2026-08-12）
+
+**现象与风险**：
+
+- host lease 只拒绝 symlink 和非普通文件；同一 inode 的 hardlink 会在拿锁时被 `chmod` / truncate，
+  从而修改声明根之外的文件，且没有验证 owner。可写根只做词法互斥和 `mkdir`，bind mount 等 inode
+  别名可让两个用途落到同一实体，目录存在也不能证明 write/fsync/unlink 真正可用。
+- manifest 把 worker/config role 绑定到 basename；同名文件放在任意 release 目录仍可能被 host 选中。
+  `uvicorn.Server.run()` 在 lifespan startup 失败时可以返回，旧 host 无条件返回 0，形成启动假成功。
+- 应用 shutdown 虽会在前一步异常后继续，但每一步都可无限等待；production startup rollback/shutdown
+  还会用 traceback 记录任意异常原文，可能把客户路径或 secret 带入日志。
+
+**修复与约束**：
+
+- lease 在任何 mode/内容修改前以及 release 清空前都复核普通文件、`st_nlink == 1` 与
+  `st_uid == geteuid()`；不满足时只释放 descriptor，不改目标。八个可写根打开为不跟随 symlink 的
+  directory descriptor，按 `(st_dev, st_ino)` 拒绝实体别名，并逐根完成排他探针创建、write、file
+  `fsync`、unlink 与 directory `fsync`，失败统一映射 `RUNTIME_STORAGE_INVALID`。
+- Paddle/DeepSeek worker 固定到 `libexec/docrestore/` 的精确路径，config role 只允许
+  `share/docrestore/config/` 的直接 JSON/YAML 子文件；serve 在创建 roots 前按精确 config 名完成解析。
+  Uvicorn 返回后必须已进入 `started`，否则转换成 `RUNTIME_START_FAILED` 与非零退出。
+- production lifespan 为每个资源释放步骤设置独立、明确的有界上限；某步超时/异常会记录稳定 code
+  并继续后续清理。production startup rollback 和 shutdown 不记录异常原文或 traceback，开发入口仍
+  保留详细 traceback。
+
+**边界与回归**：root inode 检查是启动时快照，不替代 mount namespace；有权在运行中重新挂载目录的
+主体仍需后续 sandbox/mount 隔离。项目明确不覆盖 `HOME`，未适配第三方写 HOME 的风险保持登记。
+`tests/runtime/test_runtime_config.py`、`test_runtime_manifest.py`、`test_runtime_host.py` 覆盖 inode alias、
+探针清理、固定 release 路径、hardlink/owner 无修改与 Uvicorn 假成功；API lifecycle 测试覆盖逐步超时
+继续清理和 production 日志不泄漏 sentinel。
+
+**后续发行复核补强（2026-08-12）**：首次实现仍有几组不能视为取舍的边界缺陷，现已继续收口：
+
+- rootfs 默认内容哨兵以连续字节存在于随 wheel 安装的 builder 源码中，导致完整 prefix 必然扫描命中
+  自身。签名现由源码分段在运行时构造，不跳过任何文件；回归把真实 `backend/docrestore` package tree
+  放入安装布局后走完整 builder。hardlink 完成解析并物化为普通文件后，必须按每个最终 regular 路径
+  重新累计逻辑展开量，再执行 fixed overlay；共享 payload 不能让最终归档绕过展开上限。
+- source map 内容扫描以流式状态机统一大小写、ASCII 空白和 chunk 边界语义；路径门禁检查全部复合
+  suffix，`.map.gz` / `.map.br` 同样拒绝。外部 `.map` URL 可以通过，但内联 `data:` 与实际 map 文件
+  不能交付。
+- staging 删除 console script 前先按精确路径找到唯一 RECORD owner、核对 hash/size 并原子重写；最终
+  每条 RECORD 目标必须存在，site-packages 每个普通文件必须有唯一 owner。`direct_url.json` 只允许清理
+  direct dist-info 的 PEP 610 文件，不能按 basename 误删包资源。许可证识别覆盖 `licenses/`、
+  `license_files/` 与 direct `LICENSE` / `LICENCE` / `NOTICE` / `COPYING*`，在任何 bytecode 或开发目录
+  清理前先验证唯一 owner 与非空 hash/size；许可证材料中的合法 `examples/tests` 不裁剪，其余禁止目录
+  仍拒绝。wheel 安装前后的 control Python 还绑定 descriptor/inode/mode/size/SHA-256，并在再次运行前
+  拒绝 distribution 声明固定 venv `bin`，避免安装输入先覆盖解释器、后由 `pip check` 执行。
+- production 日志必须在 `Logger.makeRecord` 合并 `extra` 后统一处理，否则 Uvicorn `color_message` 可绕过
+  脱敏；异常记录整条收敛为稳定码与进程内 HMAC，且清空 traceback、`exc_text`、`stack_info`，同时保留
+  AccessFormatter 五元组和 DefaultFormatter 彩色模板的安全结构。明确的客户文件名参数传 `PathLike`，
+  不能靠有限扩展名列表猜测代码文件名。Uvicorn shutdown 失败可能只落在 `shutdown_failed` 或
+  `error_occurred` 而正常返回；host 强制 `lifespan=on` 并检查两者，以 `RUNTIME_SHUTDOWN_FAILED` 非零退出。
+- host lease 诊断 JSON 与原子 ownership registry 不能组成跨文件原子事务；若恢复还交叉依赖诊断内容，
+  host 在 registry 提交后、诊断覆盖前被 SIGKILL 会令后续启动永久拒绝。恢复现只以 registry 为真相源，
+  lease inode 负责 `flock` 与 device/inode 绑定，JSON 仅诊断；同 release scope 的 build id 漂移允许回收。
+  atexit、SIGHUP、正常 TERM→KILL 与启动恢复也不能向裸 PGID 发信号：每次 TERM/KILL 前都重新要求至少
+  一个保存的 `pid + starttime + pgid + sid + uid` 精确命中，避免两阶段间 PGID 复用误杀。
+  新组必须先原子提交 registry 再发布 atexit/SIGHUP 内存项；后者失败也保留登记。同步恢复 KILL 后有界
+  确认，未确认则拒绝新 host，避免写入与发布窗口留下无归属孙进程。
+
+这些回归在 2026-08-12 当时只闭合 Linux 构建/日志/生命周期的阶段边界；下节记录其后对模型、自包含
+OCR runtime 和内部 rootfs 技术缺口的最终处置，不用历史结论覆盖新证据。
+
+## Linux Paddle/runtime 历史缺口已解决（#46 Resolved；#48 Linux technical Resolved，2026-08-14）
+
+**结论**：本条原来登记的 `models=[]`、隔离 Paddle server 缺少 PaddlePaddle、模型/Office 未受
+manifest 约束、只校验 control Python 直接 ELF 依赖、强杀后孙进程缺少证据等问题，已经由 #46 的
+Paddle-only 自包含供应链和真实 Linux GPU/Office 验收解决，#46 已闭合。canonical aggregate profile
+固定六个模型的 id/revision/content/tree digest 与八个 slot；control、Paddle client/server、worker、
+backend config 和模型均由不可变 prefix 契约约束，不再读取 user site 或靠开发环境泄漏启动；Office/
+pandoc 则由 #48 的受控 base 契约锁定。正常关闭和 SIGKILL 恢复都已有 registry/lease、端口、进程组与
+GPU 回基线证据。
+
+**#48 Linux technical 状态**：代码、静态门、最终 artifact 与动态验收均已完成。固定 Ubuntu 24.04 OCI
+输入和 361-package 离线闭包
+经安全 layer/whiteout 物化、精确 dpkg ownership/notice 与账户清理生成确定性 base；严格 schema v2
+provenance 合并器先执行完整 #46 release verifier，再覆盖 prefix 的每个非目录成员。rootfs verifier 已对
+base/prefix 全部 ELF 执行格式、machine、`PT_INTERP`、`DT_NEEDED` 字符串结构与 guest RPATH/RUNPATH
+门，并对 control Python 的 interpreter/direct-needed terminal 精确闭合；Paddle/torch/vLLM 的可选 native
+对象由最终 clean-rootfs production import、GPU 与 Office 动态验收覆盖。staging 已用唯一 RECORD
+owner/hash/size 闭合开发物裁剪与 ELF search-path 规范化。独立 A/B base tar 与 62,310-file prefix 均已
+逐字节一致；
+GnuTLS FIPS/KAT PEM 只存在一个由路径、整文件 hash、package/owner/source/version、`.deb`、
+installed-tree、SBOM component 和 package lock 共同绑定的精确例外，不存在按 ELF、包或目录跳过扫描。
+
+clean-rootfs 首轮还发现 namespace PID 1 的 host 被 watchdog 参数门误拒：旧实现把合法的
+`expected_parent_pid=1` 判为无效并在 target 启动前固定返回 125。参数门现只拒绝小于 1 的值，PPID 精确
+匹配与 liveness writer/EOF 双条件未放宽，真实 watchdog/target/session/pipe 回归覆盖 PID 1 与 PID 0
+边界。
+
+**最终证据**：最终 A/B `.wsl` 均为 11,701,539,554 bytes、88,914 个 rootfs member，SHA-256
+同为 `0926e767e2ba7f73765cf922b4f0d5e90be3ea337ab2ae6d2a621f110b231be7`；归档、三份 sidecar、
+notices tree、双重 `INTERNAL-ONLY.txt` 与完整 artifact tree 均逐字节/元数据一致，且两套 regular file
+不共享 inode。直接导入该 `.wsl` 后的 clean-rootfs GPU/Office、只读/断网/最小挂载、三模式导出、切换
+readiness、sentinel、优雅退出与零残留均通过；证据目录为
+`/tmp/docrestore48-clean-rootfs-final.pid1-v6.AL9YkW`，`final.json` SHA-256 为
+`7122873cc5c2036cd353ad445eb6af6d01b159c4660c1bbff6282838ec96b2ee`，状态为 `passed`。
+NVIDIA runtime 注入只按精确 A/C path policy 接受；image layer 与 ports-clear 是从本次已有 import/inspect
+证据离线推导并显式标记，不冒充重新采样或重跑业务链。本结论不重新打开已经解决的 `models=[]` 或外部
+OCR runtime 历史缺口。
+
+**剩余产品边界（不阻塞 Linux 技术闭环）**：
+
+- Windows `.wsl` 安装/导入、localhost/GPU、launcher、注册表、WebView2、升级/卸载与真机生命周期仍属于
+  W3/W5；当前明确不实现、不验收，也不用 Linux 容器证据冒充 Windows 结果。
+- 正式 EULA、第三方/模型许可批准、完整发行 SBOM、签名、真实安装包复核与 `C0` tag 仍属于 #47。
+  #48 产物只允许标记 `internal-only`、`c0-approved=false`，不得发布或对外交付；#47 的关闭状态不影响
+  #48 Linux technical 证据本身是否成立。
+
+## runtime 所有权、关停与 staging 原子性评审缺口（已修复 2026-08-20）
+
+**现象与风险**：同轮评审确认 11 个可触发缺口：OCR worker/server 的 graceful 或终止步骤被取消后会
+提前丢失受管句柄并允许重建第二套 GPU 进程；首次 `mark_ready` 身份拒绝后 manager 仍可能公开 ready；
+单次 server 身份读取可被慢速逐字节响应无限刷新；production 逐资源 `wait_for` 会等待吞取消的
+`rmtree` 永久退出。日志还把部分明确客户 basename 降成普通字符串，异常摘要会被恶意 `__str__`
+再次打断，device token 落盘失败时会启动一个操作者无法取得的认证状态。构建侧另有相对/symlink
+`source_root` 被 `resolve` 洗白、空 target 先删后换、wheel 快照在发布后才清理，以及 frontend
+source-map 扫描与复制二次打开的 TOCTOU 窗口。
+
+**处理**：取消收口统一保留原句柄执行强杀确认，未确认时保留 owner 并锁存不可恢复终止失败；runtime
+身份拒绝先同步锁存 manager，再关闭当前 worker/server。server probe 与 startup 使用嵌套的绝对
+deadline；lifespan 超时 task 取消后由强引用集合和回调继续跟踪，不阻断下一资源。明确 basename 改传
+`PathLike`，异常摘要渲染捕获 `BaseException`，production token 持久化失败直接拒启。base 输入在
+`resolve` 前做词法与逐级 symlink 校验并直接原子替换空 target；wheel 快照在发布前确认删除；frontend
+从同一个 `O_NOFOLLOW` descriptor 完成扫描和复制。
+
+**可复用经验**：取消异常只描述调用协程，不代表受管资源已经消失；任何清句柄、解锁重建或发布 target
+的动作都必须建立在可验证的物理终态上。安全扫描若与消费不共享 descriptor/私有副本，路径本身不能充当
+文件身份。production 默认生成的凭据若无法持久化和交付给操作者，应 fail-closed，而不是用不可访问的
+随机值制造表面认证成功。
+
+**证据**：21 项精确回归与受影响文件合并回归 `443 passed`；完整 Python 回归为
+`2723 passed / 27 skipped`，前端 347 tests、strict mypy 358 source、Ruff、typos、secret scan、文档
+链接和许可边界均通过。19 条 OCR fixture 缺失基线未扩大。本轮没有以 Linux 单元/集成证据替代真实
+Windows/WSL 或 `C0` 发行验收。
+
+## benchmark 父进程被强杀后遗留独立 session GPU sampler（#50 演练发现，未修复 2026-08-20）
+
+**现象与风险**：`bench_ocr.py` 以 `start_new_session=True` 启动 `gpu_sampler.py`，正常异常路径会在
+`finally` 中执行 `SIGTERM -> wait -> SIGKILL`；但 benchmark 父进程若被 `SIGKILL`，Python `finally`
+无法运行，独立 session 的 sampler 与 `nvidia-smi` 会被 PID 1 收养并继续写 `gpu_trace.csv`。目录随后
+即使改名为 aborted，打开的 inode 仍持续增长，既浪费进程/GPU 查询资源，也使离线证据无法形成一致快照。
+
+**本次处置与保护效果**：#50 外部演练首次创建时，离线备份工具在流式解密复验阶段发现证据总字节数
+不一致并自动清理 partial，没有签发假成功 verification。通过进程开始时间、PPID/UID、cmdline、打开
+文件 inode 和父子关系确认这是 2026-07-31 遗留 sampler 后，按 sampler 自身契约发送 `SIGTERM`；
+sampler 将信号转发给 `nvidia-smi`，两者正常退出，证据树连续复核无变化后才重建备份。
+
+**后续约束**：当前只完成现场清理，未修改 benchmark 生命周期。后续应在性能工具设计中为 sampler
+增加明确的父进程 liveness 契约，并以真实父进程强杀回归验证 sampler、`nvidia-smi` 和输出文件停止；
+终止前仍须复核保存的进程身份，不能仅凭可能复用的裸 PID 杀进程。离线备份继续保持 fail-loud，不能以
+忽略活动文件、复制过程中重试单文件或放宽 tree digest 作为兜底。

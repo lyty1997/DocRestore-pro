@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """诊断驱动的代码 scoped repair。
 
 该模块实现“编辑范围小、只读上下文大”的 LLM 修复基础能力。LLM 只能返回
@@ -40,6 +47,7 @@ from docrestore.llm.prompts import (
     build_code_consistency_audit_prompt,
     build_code_repair_prompt,
 )
+from docrestore.privacy.sanitization import stable_failure_summary
 from docrestore.processing.code_diagnostics import (
     CodeDiagnostic,
     CodeDiagnosticRunner,
@@ -198,6 +206,7 @@ class DiagnosticCodeRepairer:
         diagnostic_runner: CodeDiagnosticRunner | None = None,
         window_radius: int = 8,
         redact: RedactText | None = None,
+        production_runtime: bool = False,
     ) -> None:
         self._base = base
         self._diagnostic_runner = diagnostic_runner
@@ -205,6 +214,7 @@ class DiagnosticCodeRepairer:
         # #36：file_path / related_snippets / path_candidates / diagnostics 拼进
         # 云端 prompt 前的脱敏函数；None = 未开 PII，不脱。
         self._redact = redact
+        self._production_runtime = production_runtime
 
     async def repair(
         self,
@@ -387,10 +397,22 @@ class DiagnosticCodeRepairer:
         try:
             response = await self._base._call_llm(kwargs)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("CodeRepair LLM 调用失败，跳过窗口: %s", exc)
+            if self._production_runtime:
+                logger.warning(
+                    "CodeRepair LLM 调用失败，跳过窗口: %s",
+                    stable_failure_summary("CODE_REPAIR_LLM_FAILED", exc),
+                )
+                failure_flag = "code.repair.llm_error"
+            else:
+                logger.warning(
+                    "CodeRepair LLM 调用失败，跳过窗口: %s",
+                    exc,
+                    exc_info=True,
+                )
+                failure_flag = f"code.repair.llm_error={type(exc).__name__}"
             return CodeRepairAttempt(
                 context=context,
-                flags=[f"code.repair.llm_error={type(exc).__name__}"],
+                flags=[failure_flag],
             )
         return parse_repair_response(response, context)
 
@@ -405,12 +427,14 @@ class CodeConsistencyAuditor:
         diagnostic_runner: CodeDiagnosticRunner | None = None,
         excerpt_radius: int = 4,
         redact: RedactText | None = None,
+        production_runtime: bool = False,
     ) -> None:
         self._base = base
         self._diagnostic_runner = diagnostic_runner
         self._excerpt_radius = excerpt_radius
         # #36：审计 prompt 同样脱敏 file_path / related_snippets / diagnostics
         self._redact = redact
+        self._production_runtime = production_runtime
 
     async def audit(
         self,
@@ -557,10 +581,22 @@ class CodeConsistencyAuditor:
         try:
             response = await self._base._call_llm(kwargs)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("CodeConsistencyAudit LLM 调用失败，跳过: %s", exc)
+            if self._production_runtime:
+                logger.warning(
+                    "CodeConsistencyAudit LLM 调用失败，跳过: %s",
+                    stable_failure_summary("CODE_AUDIT_LLM_FAILED", exc),
+                )
+                failure_flag = "code.audit.llm_error"
+            else:
+                logger.warning(
+                    "CodeConsistencyAudit LLM 调用失败，跳过: %s",
+                    exc,
+                    exc_info=True,
+                )
+                failure_flag = f"code.audit.llm_error={type(exc).__name__}"
             return CodeConsistencyAuditAttempt(
                 context=context,
-                flags=[f"code.audit.llm_error={type(exc).__name__}"],
+                flags=[failure_flag],
             )
         return parse_consistency_audit_response(response, context)
 

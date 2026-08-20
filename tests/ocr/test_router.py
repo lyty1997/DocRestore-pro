@@ -106,3 +106,13 @@ class TestCreateEngine:
         config = OCRConfig(model="unknown/model")
         with pytest.raises(ValueError, match="不支持的 OCR provider"):
             create_engine("unknown/model", config)
+
+    def test_manifest_provider_allowlist_is_fail_closed(self) -> None:
+        """制品未打包 DeepSeek worker 时不得回退开发脚本。"""
+        config = OCRConfig(
+            model="deepseek/ocr-2",
+            allowed_providers=("paddle-ocr",),
+        )
+
+        with pytest.raises(ValueError, match="runtime manifest"):
+            create_engine(config.model, config)

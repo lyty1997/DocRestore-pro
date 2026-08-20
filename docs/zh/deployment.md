@@ -551,6 +551,10 @@ python scripts/run_e2e.py \
 
 ## 6. 生产部署
 
+> 本节的 systemd + Nginx 配置是既有源码/服务器部署方式。面向独立发行 prefix 的生产入口、固定数据根、
+> 同源 SPA、readiness 和安装校验以 [Linux 生产运行时与独立 staging 契约](linux-production-runtime.md)
+> 为准；独立 prefix 不依赖 Nginx、Node、Vite、源码 checkout 或 Conda 激活命令。
+
 ### 6.1 后端（systemd）
 
 创建 `/etc/systemd/system/docrestore.service`：

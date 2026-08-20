@@ -732,6 +732,9 @@ wsl --unregister DocRestoreProRuntime
 | W4 更新与数据生命周期 | A/B runtime/DB generation、单写者迁移、回滚、外置备份、保留数据卸载 | 故障注入后无半更新、孤儿进程和数据丢失 |
 | W5 认证与发行 | 硬件/驱动/WSL/企业策略矩阵、签名、EULA、C0 | 支持矩阵与已验证 artifact 绑定后才能交付 |
 
+W1 的当前实现契约以 [Linux 生产运行时与独立 staging 契约](linux-production-runtime.md) 为准。W1/W2
+阶段不实现 Windows/WSL 实机安装与运行代码；W2 只能整体消费 W1 staging prefix，不能从源码树补件。
+
 关键依赖：
 
 - 完成 Storage #10 生产调用点收口和 WSL ext4 数据根；
@@ -775,6 +778,7 @@ wsl --unregister DocRestoreProRuntime
 - [商业发行边界](commercial-boundary.md)
 - [第三方许可审计](third-party-license-audit.md)
 - [Linux/源码部署指南](deployment.md)
+- [Linux 生产运行时与独立 staging 契约](linux-production-runtime.md)
 - [OCR 层](backend/ocr.md)
 - [Storage](backend/storage.md)
 - [ProcessSupervisor](backend/process-supervisor.md)

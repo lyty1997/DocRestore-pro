@@ -36,18 +36,705 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.metadata
 import json
 import os
+import re
 import shutil
+import stat
+import struct
 import sys
+import sysconfig
 from pathlib import Path
+from pathlib import PurePosixPath
 from typing import Protocol, cast
+
+import yaml  # type: ignore[import-untyped]
 
 # 禁用 PaddleOCR 的模型源连接检查，加速启动
 os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
 
 _BASIC_CACHE_FILENAME = "basic_cache.json"
 _BASIC_CACHE_TMP_FILENAME = ".basic_cache.tmp.json"
+
+_PADDLE_PROFILE_RELATIVE_PATH = PurePosixPath(
+    "share/docrestore/paddle-runtime.json",
+)
+_PADDLE_PROFILE_ID = "docrestore-paddle-suite"
+_PADDLE_PROFILE_REVISION = "paddleocr-3.7.0-v1"
+_PADDLE_MODELS_RELATIVE_ROOT = PurePosixPath(
+    "share/docrestore/models/paddle",
+)
+_PADDLE_CLIENT_INTERPRETER = "runtime/paddle-client/bin/python"
+_PADDLE_SERVER_INTERPRETER = "runtime/paddle-server/bin/python"
+_PADDLE_CAPABILITIES = ("basic", "structure", "vl")
+_PADDLE_VL_ARTIFACT_ID = "PaddleOCR-VL-1.6"
+_PADDLE_VL_SERVER_MODEL_NAME = "PaddleOCR-VL-1.6-0.9B"
+_PADDLE_VL_PIPELINE_VERSION = "v1.6"
+_PADDLE_ARTIFACT_KEYS = (
+    "doc-unwarping",
+    "structure-layout",
+    "text-detection",
+    "text-recognition",
+    "vl-layout",
+    "vl-recognition",
+)
+_PADDLE_ARTIFACT_IDS = {
+    "doc-unwarping": "UVDoc",
+    "structure-layout": "PP-DocLayout_plus-L",
+    "text-detection": "PP-OCRv6_medium_det",
+    "text-recognition": "PP-OCRv6_medium_rec",
+    "vl-layout": "PP-DocLayoutV3",
+    "vl-recognition": _PADDLE_VL_ARTIFACT_ID,
+}
+_PADDLE_ARTIFACT_REVISIONS = {
+    "doc-unwarping": "16c3f0ea9c2f0c6a57e24160f7eeaa7574613fa3",
+    "structure-layout": "aa52b8528c84f9b1a34ac3a88fe0e576edb9d11d",
+    "text-detection": "8e0f56fb2ef86b461d99cfc7ac5c137738985f61",
+    "text-recognition": "e5a92bcbc5cc1b494628e458d267778f0704fd7c",
+    "vl-layout": "759fee3ee5c7f6038d721b0932fbac806ea39040",
+    "vl-recognition": "676e2aad67375fec9c7dcc9740babec7a0d0d110",
+}
+_PADDLE_SLOT_TO_ARTIFACT = {
+    "basic_text_detection": "text-detection",
+    "basic_text_recognition": "text-recognition",
+    "doc_unwarping": "doc-unwarping",
+    "structure_layout": "structure-layout",
+    "structure_text_detection": "text-detection",
+    "structure_text_recognition": "text-recognition",
+    "vl_layout": "vl-layout",
+    "vl_recognition": "vl-recognition",
+}
+_PROFILE_TOP_LEVEL_KEYS = frozenset(
+    {
+        "schema_version",
+        "profile",
+        "environments",
+        "runtime_versions",
+        "server",
+        "artifacts",
+        "slots",
+    },
+)
+_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_COMMIT_REVISION_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+_SAFE_LABEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]{0,127}$")
+_WHEEL_NAME_NORMALIZE = re.compile(r"[-_.]+")
+_FORBIDDEN_MODEL_PARTS = frozenset(
+    {
+        ".cache",
+        ".git",
+        ".hg",
+        ".svn",
+        "__pycache__",
+        "node_modules",
+    },
+)
+_FORBIDDEN_MODEL_SUFFIXES = frozenset({".lock", ".pyc", ".pyo"})
+_MAX_PROFILE_BYTES = 64 * 1024 * 1024
+_MAX_MODEL_METADATA_BYTES = 64 * 1024 * 1024
+_MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
+_MAX_MODEL_FILES = 1_000_000
+_MAX_MODEL_BYTES = 64 * 1024 * 1024 * 1024
+_GIT_LFS_VERSION_LINE = b"version " + b"https://git-lfs.github.com/spec/v1"
+_PADDLE_INFERENCE_KEYS = frozenset(_PADDLE_ARTIFACT_KEYS[:-1])
+_PADDLE_INFERENCE_ARCH = {
+    "structure-layout": "DETR",
+    "vl-layout": "DETR",
+}
+_PADDLE_INFERENCE_POSTPROCESS = {
+    "text-detection": "DBPostProcess",
+    "text-recognition": "CTCLabelDecode",
+}
+_VL_CONFIG_AUTO_MAP = {
+    "AutoConfig": "configuration_paddleocr_vl.PaddleOCRVLConfig",
+    "AutoModel": "modeling_paddleocr_vl.PaddleOCRVLForConditionalGeneration",
+    "AutoModelForCausalLM": (
+        "modeling_paddleocr_vl.PaddleOCRVLForConditionalGeneration"
+    ),
+}
+_VL_PROCESSOR_AUTO_MAP = {
+    "AutoProcessor": "processing_paddleocr_vl.PaddleOCRVLProcessor",
+}
+_VL_PREPROCESSOR_AUTO_MAP = {
+    "AutoImageProcessor": (
+        "image_processing_paddleocr_vl.PaddleOCRVLImageProcessor"
+    ),
+    "AutoProcessor": "processing_paddleocr_vl.PaddleOCRVLProcessor",
+}
+_VL_REMOTE_CODE_FILES = (
+    "configuration_paddleocr_vl.py",
+    "image_processing_paddleocr_vl.py",
+    "modeling_paddleocr_vl.py",
+    "processing_paddleocr_vl.py",
+)
+
+
+class _ProfileValidationError(RuntimeError):
+    """聚合 Paddle profile 不满足 worker production 契约。"""
+
+
+class _YamlNode(Protocol):
+    """PyYAML mapping node 的最小运行时接口。"""
+
+    value: list[tuple[object, object]]
+
+
+class _YamlLoader(Protocol):
+    """PyYAML loader 构造值所需的最小接口。"""
+
+    def construct_object(self, node: object, *, deep: bool = False) -> object:
+        """构造一个 safe YAML node。"""
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):  # type: ignore[misc]
+    """拒绝任意层级重复 mapping key 的 SafeLoader。"""
+
+
+def _construct_unique_yaml_mapping(
+    loader: _YamlLoader,
+    node: _YamlNode,
+    *,
+    deep: bool = False,
+) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if not isinstance(key, str) or key in result:
+            raise ValueError("YAML mapping key 必须是唯一字符串")
+        result[key] = loader.construct_object(value_node, deep=deep)
+    return result
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_yaml_mapping,
+)
+
+
+def _profile_object(
+    value: object,
+    *,
+    label: str,
+    keys: frozenset[str],
+) -> dict[str, object]:
+    """收窄严格 JSON object，并拒绝漏字段和扩展字段。"""
+    if not isinstance(value, dict) or set(value) != keys:
+        raise _ProfileValidationError(f"Paddle profile {label} schema 无效")
+    if not all(isinstance(key, str) for key in value):
+        raise _ProfileValidationError(f"Paddle profile {label} schema 无效")
+    return cast(dict[str, object], value)
+
+
+def _profile_array(value: object, *, label: str) -> list[object]:
+    if not isinstance(value, list):
+        raise _ProfileValidationError(f"Paddle profile {label} 必须是 array")
+    return cast(list[object], value)
+
+
+def _profile_string(value: object, *, label: str) -> str:
+    if not isinstance(value, str) or not _SAFE_LABEL_PATTERN.fullmatch(value):
+        raise _ProfileValidationError(f"Paddle profile {label} 格式无效")
+    return value
+
+
+def _profile_sha256(value: object, *, label: str) -> str:
+    if not isinstance(value, str) or not _SHA256_PATTERN.fullmatch(value):
+        raise _ProfileValidationError(f"Paddle profile {label} 格式无效")
+    return value
+
+
+def _profile_positive_int(
+    value: object,
+    *,
+    label: str,
+    maximum: int,
+) -> int:
+    if type(value) is not int or not 0 < value <= maximum:
+        raise _ProfileValidationError(f"Paddle profile {label} 格式无效")
+    return value
+
+
+def _release_relative_path(value: object, *, label: str) -> str:
+    if not isinstance(value, str) or not value or "\\" in value:
+        raise _ProfileValidationError(f"Paddle profile {label} 路径无效")
+    path = PurePosixPath(value)
+    if (
+        path.is_absolute()
+        or path.as_posix() != value
+        or any(part in {"", ".", ".."} for part in path.parts)
+        or any(ord(char) < 32 for char in value)
+    ):
+        raise _ProfileValidationError(f"Paddle profile {label} 路径无效")
+    return value
+
+
+def _reject_duplicate_json_pairs(
+    pairs: list[tuple[str, object]],
+) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("JSON key 重复")
+        result[key] = value
+    return result
+
+
+def _worker_runtime_prefix() -> Path:
+    """从固定 ``libexec/docrestore`` worker 位置解析 runtime prefix。"""
+    worker_path = Path(__file__)
+    if not worker_path.is_absolute():
+        worker_path = Path.cwd() / worker_path
+    if worker_path.name != "paddle_ocr_worker.py":
+        raise _ProfileValidationError("Paddle worker release path 无效")
+    return worker_path.parent.parent.parent
+
+
+def _require_prefix_path(
+    prefix: Path,
+    path: Path,
+    *,
+    final_kind: str,
+) -> None:
+    """要求 prefix 内路径全链路不含 symlink，且末项类型固定。"""
+    try:
+        relative = path.relative_to(prefix)
+    except ValueError as exc:
+        raise _ProfileValidationError("Paddle profile 路径逃逸 runtime prefix") from exc
+    if not relative.parts:
+        raise _ProfileValidationError("Paddle profile 路径不能等于 runtime prefix")
+
+    current = prefix
+    chain = (Path(), *tuple(Path(part) for part in relative.parts))
+    for index, component in enumerate(chain):
+        if index:
+            current /= component
+        try:
+            path_stat = current.lstat()
+        except OSError as exc:
+            raise _ProfileValidationError("Paddle profile 声明路径不可访问") from exc
+        if stat.S_ISLNK(path_stat.st_mode):
+            raise _ProfileValidationError("Paddle profile 声明路径不得包含 symlink")
+        is_final = index == len(chain) - 1
+        if not is_final and not stat.S_ISDIR(path_stat.st_mode):
+            raise _ProfileValidationError("Paddle profile 声明路径父项不是目录")
+        if is_final:
+            expected = stat.S_ISREG if final_kind == "file" else stat.S_ISDIR
+            if not expected(path_stat.st_mode):
+                raise _ProfileValidationError("Paddle profile 声明路径类型无效")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _reject_git_lfs_pointer(path: Path) -> None:
+    """拒绝常见或损坏的 Git LFS v1 pointer，而不依赖后续字段。"""
+    try:
+        with path.open("rb") as handle:
+            first_line = handle.readline(1024).rstrip(b"\r\n")
+    except OSError as exc:
+        raise _ProfileValidationError("无法读取 Paddle 模型文件") from exc
+    if first_line == _GIT_LFS_VERSION_LINE:
+        raise _ProfileValidationError("Paddle 模型包含 Git LFS pointer")
+
+
+def _validate_model_relative(relative: PurePosixPath) -> None:
+    if any(part in _FORBIDDEN_MODEL_PARTS for part in relative.parts):
+        raise _ProfileValidationError("Paddle 模型包含禁止目录")
+    if relative.suffix.lower() in _FORBIDDEN_MODEL_SUFFIXES:
+        raise _ProfileValidationError("Paddle 模型包含禁止文件")
+    try:
+        encoded = relative.as_posix().encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _ProfileValidationError("Paddle 模型路径不是 UTF-8") from exc
+    if any(byte < 32 for byte in encoded):
+        raise _ProfileValidationError("Paddle 模型路径包含控制字符")
+
+
+def _compute_model_tree(root: Path) -> tuple[str, int, int]:
+    """独立计算 ``sha256-model-tree-v1``，不依赖控制面 package。"""
+    rows: list[tuple[bytes, bytes, int]] = []
+    pending = [(root, PurePosixPath())]
+    while pending:
+        directory, relative_root = pending.pop()
+        try:
+            children = sorted(os.scandir(directory), key=lambda item: item.name)
+        except OSError as exc:
+            raise _ProfileValidationError("无法遍历 Paddle 模型目录") from exc
+        for child in reversed(children):
+            path = Path(child.path)
+            relative = relative_root / child.name
+            _validate_model_relative(relative)
+            try:
+                path_stat = child.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise _ProfileValidationError("Paddle 模型文件不可访问") from exc
+            if stat.S_ISDIR(path_stat.st_mode):
+                pending.append((path, relative))
+                continue
+            if not stat.S_ISREG(path_stat.st_mode) or stat.S_ISLNK(path_stat.st_mode):
+                raise _ProfileValidationError(
+                    "Paddle 模型只能包含普通文件和目录",
+                )
+            if stat.S_IMODE(path_stat.st_mode) & 0o111:
+                raise _ProfileValidationError("Paddle 模型文件不得可执行")
+            _reject_git_lfs_pointer(path)
+            relative_bytes = relative.as_posix().encode("utf-8")
+            # 与控制面 sha256-model-tree-v1 一致：交付模型普通文件固定 0644。
+            mode = 0o644
+            row = (
+                relative_bytes
+                + b"\0"
+                + f"{mode:04o}".encode("ascii")
+                + b"\0"
+                + str(path_stat.st_size).encode("ascii")
+                + b"\0"
+                + _sha256_file(path).encode("ascii")
+                + b"\n"
+            )
+            rows.append((relative_bytes, row, path_stat.st_size))
+            if len(rows) > _MAX_MODEL_FILES:
+                raise _ProfileValidationError("Paddle 模型文件数超过上限")
+
+    if not rows:
+        raise _ProfileValidationError("Paddle 模型目录不能为空")
+    rows.sort(key=lambda item: item[0])
+    total_bytes = sum(item[2] for item in rows)
+    if total_bytes > _MAX_MODEL_BYTES:
+        raise _ProfileValidationError("Paddle 模型总字节超过上限")
+    digest = hashlib.sha256()
+    for _relative, row, _size in rows:
+        digest.update(row)
+    return digest.hexdigest(), len(rows), total_bytes
+
+
+def _required_model_file(
+    root: Path,
+    filename: str,
+    *,
+    max_bytes: int | None = None,
+) -> Path:
+    path = root / filename
+    try:
+        path_stat = path.lstat()
+    except OSError as exc:
+        raise _ProfileValidationError("Paddle 模型缺少必需文件") from exc
+    if (
+        not stat.S_ISREG(path_stat.st_mode)
+        or stat.S_ISLNK(path_stat.st_mode)
+        or path_stat.st_size <= 0
+        or (max_bytes is not None and path_stat.st_size > max_bytes)
+    ):
+        raise _ProfileValidationError("Paddle 模型必需文件类型或大小无效")
+    _reject_git_lfs_pointer(path)
+    return path
+
+
+def _string_object_mapping(value: object, *, label: str) -> dict[str, object]:
+    if not isinstance(value, dict) or not all(
+        isinstance(key, str) for key in value
+    ):
+        raise _ProfileValidationError(f"Paddle 模型 {label} 必须是 object")
+    return cast(dict[str, object], value)
+
+
+def _read_model_json(root: Path, filename: str) -> dict[str, object]:
+    path = _required_model_file(
+        root,
+        filename,
+        max_bytes=_MAX_MODEL_METADATA_BYTES,
+    )
+    try:
+        parsed = cast(
+            object,
+            json.loads(
+                path.read_bytes(),
+                object_pairs_hook=_reject_duplicate_json_pairs,
+            ),
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+        raise _ProfileValidationError("Paddle 模型 JSON 格式无效") from exc
+    return _string_object_mapping(parsed, label=filename)
+
+
+def _read_model_yaml(root: Path, filename: str) -> dict[str, object]:
+    path = _required_model_file(
+        root,
+        filename,
+        max_bytes=_MAX_MODEL_METADATA_BYTES,
+    )
+    try:
+        text = path.read_bytes().decode("utf-8")
+        parsed = cast(
+            object,
+            yaml.load(
+                text,
+                Loader=_UniqueKeySafeLoader,  # noqa: S506 - SafeLoader 子类
+            ),
+        )
+    except (OSError, UnicodeError, yaml.YAMLError, ValueError) as exc:
+        raise _ProfileValidationError("Paddle 模型 YAML 格式无效") from exc
+    return _string_object_mapping(parsed, label=filename)
+
+
+def _verify_pir_inference_artifact(artifact_key: str, root: Path) -> None:
+    inference = _read_model_yaml(root, "inference.yml")
+    global_config = _string_object_mapping(
+        inference.get("Global"),
+        label="inference.yml Global",
+    )
+    if global_config.get("model_name") != _PADDLE_ARTIFACT_IDS[artifact_key]:
+        raise _ProfileValidationError("Paddle inference model_name 不匹配")
+    expected_arch = _PADDLE_INFERENCE_ARCH.get(artifact_key)
+    if expected_arch is not None and inference.get("arch") != expected_arch:
+        raise _ProfileValidationError("Paddle layout arch 不匹配")
+    expected_postprocess = _PADDLE_INFERENCE_POSTPROCESS.get(artifact_key)
+    if expected_postprocess is not None:
+        postprocess = _string_object_mapping(
+            inference.get("PostProcess"),
+            label="inference.yml PostProcess",
+        )
+        if postprocess.get("name") != expected_postprocess:
+            raise _ProfileValidationError("Paddle PostProcess 身份不匹配")
+        if artifact_key == "text-recognition":
+            character_dict = postprocess.get("character_dict")
+            if (
+                not isinstance(character_dict, list)
+                or not character_dict
+                or not all(isinstance(item, str) for item in character_dict)
+            ):
+                raise _ProfileValidationError(
+                    "Paddle recognizer character_dict 无效",
+                )
+
+    pir = _read_model_json(root, "inference.json")
+    base_code = _string_object_mapping(
+        pir.get("base_code"),
+        label="inference.json base_code",
+    )
+    program = _string_object_mapping(
+        pir.get("program"),
+        label="inference.json program",
+    )
+    regions = program.get("regions")
+    if base_code.get("magic") != "pir" or not isinstance(regions, list) or not regions:
+        raise _ProfileValidationError("Paddle inference PIR 身份无效")
+    _required_model_file(root, "inference.pdiparams")
+
+
+def _optional_model_file_exists(root: Path, filename: str) -> bool:
+    try:
+        (root / filename).lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise _ProfileValidationError("Paddle 模型文件不可访问") from exc
+    return True
+
+
+def _safe_weight_filename(value: object) -> str:
+    if not isinstance(value, str) or not value or "\\" in value:
+        raise _ProfileValidationError("Paddle VL 权重分片路径无效")
+    path = PurePosixPath(value)
+    if (
+        path.is_absolute()
+        or len(path.parts) != 1
+        or path.name != value
+        or path.suffix != ".safetensors"
+        or any(ord(char) < 32 for char in value)
+    ):
+        raise _ProfileValidationError("Paddle VL 权重分片路径无效")
+    return value
+
+
+def _safetensors_weight_files(root: Path) -> tuple[Path, ...]:
+    has_single = _optional_model_file_exists(root, "model.safetensors")
+    has_index = _optional_model_file_exists(root, "model.safetensors.index.json")
+    if has_single == has_index:
+        raise _ProfileValidationError("Paddle VL 权重入口必须唯一")
+    if has_single:
+        return (_required_model_file(root, "model.safetensors"),)
+
+    index = _read_model_json(root, "model.safetensors.index.json")
+    weight_map = _string_object_mapping(
+        index.get("weight_map"),
+        label="safetensors weight_map",
+    )
+    if not weight_map or any(not key for key in weight_map):
+        raise _ProfileValidationError("Paddle VL weight_map 为空")
+    filenames = tuple(
+        sorted({_safe_weight_filename(value) for value in weight_map.values()})
+    )
+    return tuple(_required_model_file(root, filename) for filename in filenames)
+
+
+def _verify_safetensors_file(path: Path) -> None:
+    try:
+        file_size = path.lstat().st_size
+        with path.open("rb") as handle:
+            prefix = handle.read(8)
+            if len(prefix) != 8:
+                raise _ProfileValidationError(
+                    "Paddle VL safetensors header 无效",
+                )
+            header_size = struct.unpack("<Q", prefix)[0]
+            if (
+                header_size <= 0
+                or header_size > _MAX_SAFETENSORS_HEADER_BYTES
+                or header_size > file_size - 8
+            ):
+                raise _ProfileValidationError(
+                    "Paddle VL safetensors header 无效",
+                )
+            header_bytes = handle.read(header_size)
+    except _ProfileValidationError:
+        raise
+    except (OSError, struct.error) as exc:
+        raise _ProfileValidationError(
+            "Paddle VL safetensors 不可读取",
+        ) from exc
+    try:
+        parsed = cast(
+            object,
+            json.loads(
+                header_bytes,
+                object_pairs_hook=_reject_duplicate_json_pairs,
+            ),
+        )
+    except (UnicodeError, json.JSONDecodeError, ValueError) as exc:
+        raise _ProfileValidationError(
+            "Paddle VL safetensors header JSON 无效",
+        ) from exc
+    header = _string_object_mapping(parsed, label="safetensors header")
+    data_size = file_size - 8 - header_size
+    tensor_count = 0
+    for tensor_name, raw_tensor in header.items():
+        if tensor_name == "__metadata__":
+            continue
+        tensor = _string_object_mapping(
+            raw_tensor,
+            label="safetensors tensor",
+        )
+        shape = tensor.get("shape")
+        offsets = tensor.get("data_offsets")
+        if (
+            not isinstance(tensor.get("dtype"), str)
+            or not tensor["dtype"]
+            or not isinstance(shape, list)
+            or not all(type(dimension) is int and dimension >= 0 for dimension in shape)
+            or not isinstance(offsets, list)
+            or len(offsets) != 2
+            or not all(type(offset) is int for offset in offsets)
+        ):
+            raise _ProfileValidationError("Paddle VL safetensors tensor 无效")
+        start, end = cast(list[int], offsets)
+        if start < 0 or end < start or end > data_size:
+            raise _ProfileValidationError("Paddle VL safetensors offset 无效")
+        tensor_count += 1
+    if tensor_count == 0:
+        raise _ProfileValidationError("Paddle VL safetensors 不含 tensor")
+
+
+def _verify_vl_recognition_artifact(root: Path) -> None:
+    inference = _read_model_yaml(root, "inference.yml")
+    global_config = _string_object_mapping(
+        inference.get("Global"),
+        label="inference.yml Global",
+    )
+    if global_config.get("model_name") != _PADDLE_VL_SERVER_MODEL_NAME:
+        raise _ProfileValidationError("Paddle VL inference model_name 不匹配")
+
+    for filename in _VL_REMOTE_CODE_FILES:
+        _required_model_file(root, filename, max_bytes=_MAX_MODEL_METADATA_BYTES)
+    config = _read_model_json(root, "config.json")
+    config_auto_map = _string_object_mapping(
+        config.get("auto_map"),
+        label="config.json auto_map",
+    )
+    if (
+        config.get("architectures")
+        != ["PaddleOCRVLForConditionalGeneration"]
+        or config.get("model_type") != "paddleocr_vl"
+        or config_auto_map != _VL_CONFIG_AUTO_MAP
+    ):
+        raise _ProfileValidationError("Paddle VL config 身份不匹配")
+
+    tokenizer_config = _read_model_json(root, "tokenizer_config.json")
+    tokenizer_auto_map = _string_object_mapping(
+        tokenizer_config.get("auto_map"),
+        label="tokenizer_config.json auto_map",
+    )
+    if (
+        tokenizer_auto_map != _VL_PROCESSOR_AUTO_MAP
+        or tokenizer_config.get("processor_class") != "PaddleOCRVLProcessor"
+        or tokenizer_config.get("tokenizer_class") != "LlamaTokenizer"
+    ):
+        raise _ProfileValidationError(
+            "Paddle VL tokenizer config 身份不匹配",
+        )
+
+    processor_config = _read_model_json(root, "processor_config.json")
+    processor_auto_map = _string_object_mapping(
+        processor_config.get("auto_map"),
+        label="processor_config.json auto_map",
+    )
+    if (
+        processor_auto_map != _VL_PROCESSOR_AUTO_MAP
+        or processor_config.get("processor_class") != "PaddleOCRVLProcessor"
+    ):
+        raise _ProfileValidationError(
+            "Paddle VL processor config 身份不匹配",
+        )
+
+    preprocessor_config = _read_model_json(root, "preprocessor_config.json")
+    preprocessor_auto_map = _string_object_mapping(
+        preprocessor_config.get("auto_map"),
+        label="preprocessor_config.json auto_map",
+    )
+    if (
+        preprocessor_auto_map != _VL_PREPROCESSOR_AUTO_MAP
+        or preprocessor_config.get("processor_class")
+        != "PaddleOCRVLProcessor"
+        or preprocessor_config.get("image_processor_type")
+        != "PaddleOCRVLImageProcessor"
+    ):
+        raise _ProfileValidationError(
+            "Paddle VL preprocessor config 身份不匹配",
+        )
+
+    tokenizer = _read_model_json(root, "tokenizer.json")
+    tokenizer_model = _string_object_mapping(
+        tokenizer.get("model"),
+        label="tokenizer.json model",
+    )
+    vocab = _string_object_mapping(
+        tokenizer_model.get("vocab"),
+        label="tokenizer.json vocab",
+    )
+    if (
+        tokenizer_model.get("type") != "BPE"
+        or not vocab
+        or not all(type(token_id) is int and token_id >= 0 for token_id in vocab.values())
+    ):
+        raise _ProfileValidationError("Paddle VL tokenizer identity 无效")
+    _required_model_file(root, "tokenizer.model")
+    for weight_file in _safetensors_weight_files(root):
+        _verify_safetensors_file(weight_file)
+
+
+def _verify_paddle_model_content(artifact_key: str, root: Path) -> None:
+    """验证固定 Paddle artifact 的模型格式与可加载内容身份。"""
+    if artifact_key in _PADDLE_INFERENCE_KEYS:
+        _verify_pir_inference_artifact(artifact_key, root)
+        return
+    if artifact_key != "vl-recognition":
+        raise _ProfileValidationError("未知 Paddle artifact key")
+    _verify_vl_recognition_artifact(root)
 
 
 class _PipelineConfigLoader(Protocol):
@@ -122,6 +809,546 @@ def _runtime_ocr_versions() -> dict[str, str]:
     return versions
 
 
+def _installed_distribution_versions() -> dict[str, str]:
+    """枚举当前隔离解释器的完整 distribution 集。"""
+    versions: dict[str, str] = {}
+    try:
+        roots = sorted(
+            {
+                sysconfig.get_path("purelib"),
+                sysconfig.get_path("platlib"),
+            },
+        )
+        distributions = importlib.metadata.distributions(path=roots)
+        for distribution in distributions:
+            name = distribution.metadata["Name"]
+            version = distribution.version
+            if (
+                not isinstance(name, str)
+                or not name.strip()
+                or not isinstance(version, str)
+                or not version.strip()
+            ):
+                raise _ProfileValidationError(
+                    "Paddle worker distribution metadata 无效",
+                )
+            normalized = _WHEEL_NAME_NORMALIZE.sub("-", name).lower()
+            if normalized in versions:
+                raise _ProfileValidationError(
+                    "Paddle worker distribution metadata 重复",
+                )
+            versions[normalized] = version
+    except _ProfileValidationError:
+        raise
+    except (KeyError, OSError, UnicodeError, ValueError) as exc:
+        raise _ProfileValidationError(
+            "无法枚举 Paddle worker distribution",
+        ) from exc
+    return versions
+
+
+def _validate_profile_wheels(
+    value: object,
+    *,
+    label: str,
+) -> dict[str, str]:
+    """校验 wheel 身份数组并返回规范化 distribution 版本。"""
+    wheel_values = _profile_array(value, label=f"{label}.wheels")
+    if not wheel_values:
+        raise _ProfileValidationError(f"Paddle profile {label}.wheels 不能为空")
+    identities: list[tuple[str, str, str]] = []
+    versions: dict[str, str] = {}
+    wheel_keys = frozenset({"filename", "name", "version", "sha256", "size"})
+    for wheel_value in wheel_values:
+        wheel = _profile_object(
+            wheel_value,
+            label=f"{label}.wheel",
+            keys=wheel_keys,
+        )
+        filename = _profile_string(
+            wheel["filename"],
+            label=f"{label}.wheel.filename",
+        )
+        name = _profile_string(
+            wheel["name"],
+            label=f"{label}.wheel.name",
+        )
+        version = _profile_string(
+            wheel["version"],
+            label=f"{label}.wheel.version",
+        )
+        _profile_sha256(
+            wheel["sha256"],
+            label=f"{label}.wheel.sha256",
+        )
+        _profile_positive_int(
+            wheel["size"],
+            label=f"{label}.wheel.size",
+            maximum=2**63 - 1,
+        )
+        normalized = _WHEEL_NAME_NORMALIZE.sub("-", name).lower()
+        if normalized in versions:
+            raise _ProfileValidationError(
+                f"Paddle profile {label}.wheels distribution 重复",
+            )
+        versions[normalized] = version
+        identities.append((normalized, version, filename))
+    if identities != sorted(identities):
+        raise _ProfileValidationError(
+            f"Paddle profile {label}.wheels 未按身份排序",
+        )
+    return versions
+
+
+def _validate_profile_environments(
+    value: object,
+) -> tuple[dict[str, str], dict[str, str]]:
+    environments = _profile_object(
+        value,
+        label="environments",
+        keys=frozenset({"client", "server"}),
+    )
+    results: list[dict[str, str]] = []
+    for label, expected_interpreter in (
+        ("client", _PADDLE_CLIENT_INTERPRETER),
+        ("server", _PADDLE_SERVER_INTERPRETER),
+    ):
+        environment = _profile_object(
+            environments[label],
+            label=f"environments.{label}",
+            keys=frozenset({"interpreter", "wheels"}),
+        )
+        interpreter = _release_relative_path(
+            environment["interpreter"],
+            label=f"environments.{label}.interpreter",
+        )
+        if interpreter != expected_interpreter:
+            raise _ProfileValidationError(
+                f"Paddle profile {label} interpreter 路径不固定",
+            )
+        results.append(
+            _validate_profile_wheels(
+                environment["wheels"],
+                label=f"environments.{label}",
+            ),
+        )
+    return results[0], results[1]
+
+
+def _validate_profile_runtime_versions(
+    value: object,
+    *,
+    client_wheels: dict[str, str],
+    server_wheels: dict[str, str],
+) -> dict[str, str]:
+    keys = frozenset({"paddlepaddle", "paddleocr", "paddlex", "torch", "vllm"})
+    raw_versions = _profile_object(
+        value,
+        label="runtime_versions",
+        keys=keys,
+    )
+    versions = {
+        key: _profile_string(raw_versions[key], label=f"runtime_versions.{key}")
+        for key in keys
+    }
+    paddle_families = [
+        name for name in ("paddlepaddle", "paddlepaddle-gpu") if name in client_wheels
+    ]
+    if len(paddle_families) != 1:
+        raise _ProfileValidationError(
+            "Paddle profile client 缺少唯一 PaddlePaddle distribution",
+        )
+    if (
+        client_wheels[paddle_families[0]] != versions["paddlepaddle"]
+        or client_wheels.get("paddleocr") != versions["paddleocr"]
+        or client_wheels.get("paddlex") != versions["paddlex"]
+        or server_wheels.get("paddlex") != versions["paddlex"]
+        or server_wheels.get("torch") != versions["torch"]
+        or server_wheels.get("vllm") != versions["vllm"]
+    ):
+        raise _ProfileValidationError(
+            "Paddle profile runtime_versions 与 wheel 集不一致",
+        )
+    return versions
+
+
+def _validate_profile_artifacts(
+    value: object,
+    *,
+    prefix: Path,
+) -> dict[str, dict[str, object]]:
+    artifact_values = _profile_array(value, label="artifacts")
+    if len(artifact_values) != len(_PADDLE_ARTIFACT_KEYS):
+        raise _ProfileValidationError("Paddle profile artifacts 不完整")
+    artifact_keys = frozenset(
+        {
+            "key",
+            "id",
+            "revision",
+            "path",
+            "digest_algorithm",
+            "digest",
+            "file_count",
+            "total_bytes",
+        },
+    )
+    artifacts: dict[str, dict[str, object]] = {}
+    identities: set[tuple[str, str]] = set()
+    paths: set[str] = set()
+    ordered_keys: list[str] = []
+    for artifact_value in artifact_values:
+        artifact = _profile_object(
+            artifact_value,
+            label="artifact",
+            keys=artifact_keys,
+        )
+        key = _profile_string(artifact["key"], label="artifact.key")
+        model_id = _profile_string(artifact["id"], label="artifact.id")
+        if _PADDLE_ARTIFACT_IDS.get(key) != model_id:
+            raise _ProfileValidationError(
+                "Paddle profile artifact key 与固定模型 ID 不一致",
+            )
+        revision = _profile_string(
+            artifact["revision"],
+            label="artifact.revision",
+        )
+        if (
+            not _COMMIT_REVISION_PATTERN.fullmatch(revision)
+            or _PADDLE_ARTIFACT_REVISIONS.get(key) != revision
+        ):
+            raise _ProfileValidationError(
+                "Paddle profile artifact key 与固定 revision 不一致",
+            )
+        relative_path = _release_relative_path(
+            artifact["path"],
+            label="artifact.path",
+        )
+        expected_path = (_PADDLE_MODELS_RELATIVE_ROOT / key).as_posix()
+        if relative_path != expected_path:
+            raise _ProfileValidationError(
+                "Paddle profile artifact 未使用固定 release path",
+            )
+        if artifact["digest_algorithm"] != "sha256-model-tree-v1":
+            raise _ProfileValidationError(
+                "Paddle profile artifact digest algorithm 无效",
+            )
+        expected_digest = _profile_sha256(
+            artifact["digest"],
+            label="artifact.digest",
+        )
+        expected_file_count = _profile_positive_int(
+            artifact["file_count"],
+            label="artifact.file_count",
+            maximum=_MAX_MODEL_FILES,
+        )
+        expected_total_bytes = _profile_positive_int(
+            artifact["total_bytes"],
+            label="artifact.total_bytes",
+            maximum=_MAX_MODEL_BYTES,
+        )
+        identity = (model_id, revision)
+        if identity in identities or relative_path in paths or key in artifacts:
+            raise _ProfileValidationError(
+                "Paddle profile artifact 身份或路径重复",
+            )
+        identities.add(identity)
+        paths.add(relative_path)
+        ordered_keys.append(key)
+
+        model_dir = prefix / relative_path
+        _require_prefix_path(prefix, model_dir, final_kind="directory")
+        digest, file_count, total_bytes = _compute_model_tree(model_dir)
+        if (
+            digest != expected_digest
+            or file_count != expected_file_count
+            or total_bytes != expected_total_bytes
+        ):
+            raise _ProfileValidationError("Paddle 模型树与 profile 不一致")
+        _verify_paddle_model_content(key, model_dir)
+        artifacts[key] = artifact
+
+    if tuple(ordered_keys) != _PADDLE_ARTIFACT_KEYS:
+        raise _ProfileValidationError(
+            "Paddle profile artifacts 未按固定 key 排序",
+        )
+    return artifacts
+
+
+def _artifact_string(
+    artifacts: dict[str, dict[str, object]],
+    key: str,
+    field: str,
+) -> str:
+    value = artifacts[key][field]
+    if not isinstance(value, str):
+        raise _ProfileValidationError("Paddle profile artifact 字段类型无效")
+    return value
+
+
+def _verify_paddle_profile(
+    *,
+    profile_path: str,
+    profile_id: str,
+    profile_revision: str,
+    profile_manifest_digest: str,
+    pipeline: str,
+    pipeline_version: str,
+    server_url: str,
+    server_model_name: str,
+    server_model_dir: str,
+    structure_layout_model: str,
+    structure_layout_model_dir: str,
+    structure_text_det_model: str,
+    structure_text_det_model_dir: str,
+    structure_text_rec_model: str,
+    structure_text_rec_model_dir: str,
+    basic_text_det_model: str,
+    basic_text_det_model_dir: str,
+    basic_text_rec_model: str,
+    basic_text_rec_model_dir: str,
+    vl_layout_model: str,
+    vl_layout_model_dir: str,
+    doc_unwarping_model: str,
+    doc_unwarping_model_dir: str,
+) -> dict[str, str]:
+    """独立验证 aggregate profile，返回可进入握手的模型身份。"""
+    profile_inputs = (
+        profile_path,
+        profile_id,
+        profile_revision,
+        profile_manifest_digest,
+    )
+    if not any(profile_inputs):
+        return {}
+    if not all(profile_inputs):
+        raise _ProfileValidationError("Paddle profile 参数必须完整提供")
+    expected_id = _profile_string(profile_id, label="expected profile id")
+    expected_revision = _profile_string(
+        profile_revision,
+        label="expected profile revision",
+    )
+    if (
+        expected_id != _PADDLE_PROFILE_ID
+        or expected_revision != _PADDLE_PROFILE_REVISION
+    ):
+        raise _ProfileValidationError(
+            "Paddle aggregate profile 未使用固定供应链身份",
+        )
+    expected_digest = _profile_sha256(
+        profile_manifest_digest,
+        label="expected profile digest",
+    )
+
+    prefix = _worker_runtime_prefix()
+    candidate_path = Path(profile_path)
+    expected_path = prefix / _PADDLE_PROFILE_RELATIVE_PATH.as_posix()
+    if not candidate_path.is_absolute() or candidate_path != expected_path:
+        raise _ProfileValidationError(
+            "Paddle profile 未使用固定 release path",
+        )
+    _require_prefix_path(prefix, candidate_path, final_kind="file")
+    try:
+        profile_stat = candidate_path.lstat()
+        if profile_stat.st_size > _MAX_PROFILE_BYTES:
+            raise _ProfileValidationError("Paddle profile 文件超过大小上限")
+        payload = candidate_path.read_bytes()
+    except OSError as exc:
+        raise _ProfileValidationError("Paddle profile 文件不可访问") from exc
+    if hashlib.sha256(payload).hexdigest() != expected_digest:
+        raise _ProfileValidationError("Paddle profile 字节摘要不一致")
+    try:
+        parsed = json.loads(
+            payload,
+            object_pairs_hook=_reject_duplicate_json_pairs,
+        )
+    except (UnicodeError, json.JSONDecodeError, ValueError) as exc:
+        raise _ProfileValidationError("Paddle profile JSON 格式无效") from exc
+    profile = _profile_object(
+        parsed,
+        label="root",
+        keys=_PROFILE_TOP_LEVEL_KEYS,
+    )
+    if type(profile["schema_version"]) is not int or profile["schema_version"] != 1:
+        raise _ProfileValidationError("Paddle profile schema_version 无效")
+
+    identity = _profile_object(
+        profile["profile"],
+        label="profile",
+        keys=frozenset({"id", "revision", "capabilities"}),
+    )
+    actual_id = _profile_string(identity["id"], label="profile.id")
+    actual_revision = _profile_string(
+        identity["revision"],
+        label="profile.revision",
+    )
+    capabilities = _profile_array(
+        identity["capabilities"],
+        label="profile.capabilities",
+    )
+    if (
+        actual_id != _PADDLE_PROFILE_ID
+        or actual_revision != _PADDLE_PROFILE_REVISION
+    ):
+        raise _ProfileValidationError(
+            "Paddle aggregate profile 未使用固定供应链身份",
+        )
+    if (
+        actual_id != expected_id
+        or actual_revision != expected_revision
+        or tuple(capabilities) != _PADDLE_CAPABILITIES
+        or pipeline not in _PADDLE_CAPABILITIES
+    ):
+        raise _ProfileValidationError("Paddle profile 身份或 capability 不一致")
+
+    client_wheels, server_wheels = _validate_profile_environments(
+        profile["environments"],
+    )
+    expected_client_python = prefix / _PADDLE_CLIENT_INTERPRETER
+    _require_prefix_path(
+        prefix,
+        expected_client_python,
+        final_kind="file",
+    )
+    if Path(sys.executable) != expected_client_python or not os.access(
+        expected_client_python, os.X_OK
+    ):
+        raise _ProfileValidationError(
+            "Paddle worker 未使用 profile 固定 client interpreter",
+        )
+    if _installed_distribution_versions() != client_wheels:
+        raise _ProfileValidationError(
+            "Paddle worker distribution 与 profile 不一致",
+        )
+    expected_versions = _validate_profile_runtime_versions(
+        profile["runtime_versions"],
+        client_wheels=client_wheels,
+        server_wheels=server_wheels,
+    )
+    server = _profile_object(
+        profile["server"],
+        label="server",
+        keys=frozenset(
+            {"backend_config", "model_name", "pipeline_version"},
+        ),
+    )
+    backend_config = _release_relative_path(
+        server["backend_config"],
+        label="server.backend_config",
+    )
+    backend_path = PurePosixPath(backend_config)
+    if backend_path.parent != PurePosixPath(
+        "share/docrestore/config"
+    ) or backend_path.suffix.lower() not in {".json", ".yaml", ".yml"}:
+        raise _ProfileValidationError("Paddle server backend config 路径不固定")
+    _require_prefix_path(
+        prefix,
+        prefix / backend_config,
+        final_kind="file",
+    )
+    expected_server_model_name = _profile_string(
+        server["model_name"],
+        label="server.model_name",
+    )
+    expected_pipeline_version = _profile_string(
+        server["pipeline_version"],
+        label="server.pipeline_version",
+    )
+    if (
+        expected_server_model_name != _PADDLE_VL_SERVER_MODEL_NAME
+        or expected_pipeline_version != _PADDLE_VL_PIPELINE_VERSION
+        or server_model_name != expected_server_model_name
+        or pipeline_version != expected_pipeline_version
+    ):
+        raise _ProfileValidationError(
+            "Paddle VL 模型与 pipeline version 不一致",
+        )
+    if pipeline == "vl" and not server_url:
+        raise _ProfileValidationError("Paddle VL production 必须使用固定 server")
+
+    artifacts = _validate_profile_artifacts(
+        profile["artifacts"],
+        prefix=prefix,
+    )
+    slots = _profile_object(
+        profile["slots"],
+        label="slots",
+        keys=frozenset(_PADDLE_SLOT_TO_ARTIFACT),
+    )
+    if slots != _PADDLE_SLOT_TO_ARTIFACT:
+        raise _ProfileValidationError("Paddle profile slots 映射不固定")
+
+    expected_server_model_dir = prefix / _artifact_string(
+        artifacts,
+        _PADDLE_SLOT_TO_ARTIFACT["vl_recognition"],
+        "path",
+    )
+    expected_server_artifact_id = _artifact_string(
+        artifacts,
+        _PADDLE_SLOT_TO_ARTIFACT["vl_recognition"],
+        "id",
+    )
+    if (
+        expected_server_artifact_id != _PADDLE_VL_ARTIFACT_ID
+        or Path(server_model_dir) != expected_server_model_dir
+    ):
+        raise _ProfileValidationError(
+            "Paddle server 模型与 vl_recognition 槽位不一致",
+        )
+
+    model_bindings = {
+        "basic_text_detection": (
+            basic_text_det_model,
+            basic_text_det_model_dir,
+        ),
+        "basic_text_recognition": (
+            basic_text_rec_model,
+            basic_text_rec_model_dir,
+        ),
+        "doc_unwarping": (
+            doc_unwarping_model,
+            doc_unwarping_model_dir,
+        ),
+        "structure_layout": (
+            structure_layout_model,
+            structure_layout_model_dir,
+        ),
+        "structure_text_detection": (
+            structure_text_det_model,
+            structure_text_det_model_dir,
+        ),
+        "structure_text_recognition": (
+            structure_text_rec_model,
+            structure_text_rec_model_dir,
+        ),
+        "vl_layout": (vl_layout_model, vl_layout_model_dir),
+    }
+    for slot, (actual_name, actual_dir) in model_bindings.items():
+        artifact_key = _PADDLE_SLOT_TO_ARTIFACT[slot]
+        expected_name = _artifact_string(artifacts, artifact_key, "id")
+        expected_dir = prefix / _artifact_string(
+            artifacts,
+            artifact_key,
+            "path",
+        )
+        if actual_name != expected_name or Path(actual_dir) != expected_dir:
+            raise _ProfileValidationError(
+                f"Paddle pipeline 模型槽位 {slot} 与 profile 不一致",
+            )
+
+    actual_versions = _runtime_ocr_versions()
+    if any(
+        actual_versions[key] != expected_versions[key]
+        for key in ("paddlepaddle", "paddleocr", "paddlex")
+    ):
+        raise _ProfileValidationError("Paddle worker runtime 版本与 profile 不一致")
+    return {
+        "model_engine": "paddle",
+        "model_id": actual_id,
+        "model_revision": actual_revision,
+        "model_manifest_digest": expected_digest,
+    }
+
+
 def _extract_quality_evidence(
     json_data: dict[str, object],
 ) -> dict[str, object] | None:
@@ -145,10 +1372,7 @@ def _extract_quality_evidence(
     return {
         "width": width,
         "height": height,
-        "overall_ocr_res": {
-            key: overall[key]
-            for key in required
-        },
+        "overall_ocr_res": {key: overall[key] for key in required},
     }
 
 
@@ -181,6 +1405,7 @@ class Worker:
         self._pipeline_kind = "vl"
         self._geometry_cache_fingerprint = ""
         self._doc_unwarping_enabled = False
+        self._model_identity: dict[str, str] = {}
 
     def _initialize_success(
         self,
@@ -190,10 +1415,19 @@ class Worker:
     ) -> dict[str, object]:
         """提交初始化状态，并完成配置/运行时版本指纹握手。"""
         self._doc_unwarping_enabled = use_doc_unwarping
-        if not config_fingerprint:
+        if not config_fingerprint and not self._model_identity:
             self._geometry_cache_fingerprint = ""
             return {"ok": True}
         runtime_versions = _runtime_ocr_versions()
+        runtime_versions.update(self._model_identity)
+        if not config_fingerprint:
+            self._geometry_cache_fingerprint = ""
+            if self._model_identity:
+                return {
+                    "ok": True,
+                    "runtime_versions": runtime_versions,
+                }
+            return {"ok": True}
         final_fingerprint = _finalize_geometry_cache_fingerprint(
             config_fingerprint,
             runtime_versions,
@@ -252,13 +1486,29 @@ class Worker:
         self,
         server_url: str = "",
         server_model_name: str = "",
+        server_model_dir: str = "",
         pipeline: str = "vl",
         pipeline_version: str = "v1.6",
         device: str = "",
         cpu_threads: int = 0,
         structure_layout_model: str = "PP-DocLayout_plus-L",
+        structure_layout_model_dir: str = "",
         structure_text_det_model: str = "PP-OCRv6_medium_det",
+        structure_text_det_model_dir: str = "",
         structure_text_rec_model: str = "PP-OCRv6_medium_rec",
+        structure_text_rec_model_dir: str = "",
+        basic_text_det_model: str = "PP-OCRv6_medium_det",
+        basic_text_det_model_dir: str = "",
+        basic_text_rec_model: str = "PP-OCRv6_medium_rec",
+        basic_text_rec_model_dir: str = "",
+        vl_layout_model: str = "PP-DocLayoutV3",
+        vl_layout_model_dir: str = "",
+        doc_unwarping_model: str = "UVDoc",
+        doc_unwarping_model_dir: str = "",
+        profile_path: str = "",
+        profile_id: str = "",
+        profile_revision: str = "",
+        profile_manifest_digest: str = "",
         structure_text_det_thresh: float = 0.4,
         structure_text_det_box_thresh: float = 0.3,
         structure_text_det_unclip_ratio: float = 1.1,
@@ -286,8 +1536,34 @@ class Worker:
             self._device = device
             self._geometry_cache_fingerprint = ""
             self._doc_unwarping_enabled = False
+            self._model_identity = {}
             if pipeline == "basic" and paddle_use_doc_unwarping:
                 raise ValueError("basic pipeline 不支持文档去畸变")
+            self._model_identity = _verify_paddle_profile(
+                profile_path=profile_path,
+                profile_id=profile_id,
+                profile_revision=profile_revision,
+                profile_manifest_digest=profile_manifest_digest,
+                pipeline=pipeline,
+                pipeline_version=pipeline_version,
+                server_url=server_url,
+                server_model_name=server_model_name,
+                server_model_dir=server_model_dir,
+                structure_layout_model=structure_layout_model,
+                structure_layout_model_dir=structure_layout_model_dir,
+                structure_text_det_model=structure_text_det_model,
+                structure_text_det_model_dir=structure_text_det_model_dir,
+                structure_text_rec_model=structure_text_rec_model,
+                structure_text_rec_model_dir=structure_text_rec_model_dir,
+                basic_text_det_model=basic_text_det_model,
+                basic_text_det_model_dir=basic_text_det_model_dir,
+                basic_text_rec_model=basic_text_rec_model,
+                basic_text_rec_model_dir=basic_text_rec_model_dir,
+                vl_layout_model=vl_layout_model,
+                vl_layout_model_dir=vl_layout_model_dir,
+                doc_unwarping_model=doc_unwarping_model,
+                doc_unwarping_model_dir=doc_unwarping_model_dir,
+            )
             if device == "cpu":
                 os.environ["CUDA_VISIBLE_DEVICES"] = ""
                 # CPU profile 目标是稳定可跑，禁用 oneDNN/MKLDNN。部分
@@ -313,18 +1589,18 @@ class Worker:
                 # 图表区域裁图，关表格/公式识别。输出 markdown + parsing_res_list，
                 # 与 vl 同构，故 handle_ocr 走同一条非-basic 路径。
                 from paddleocr import PPStructureV3
+
                 paddlex_config = _load_paddlex_pipeline_config(
                     "PP-StructureV3",
                 )
                 # PaddleX LayoutParsingPipelineV2 会读取这三个顶层字段并用
                 # 缺省 True 做 OR。必须全部显式写入，才能真正关闭 UVDoc。
-                paddlex_config["use_doc_preprocessor"] = (
-                    paddle_use_doc_unwarping
-                )
+                paddlex_config["use_doc_preprocessor"] = paddle_use_doc_unwarping
                 paddlex_config["use_doc_orientation_classify"] = False
-                paddlex_config["use_doc_unwarping"] = (
-                    paddle_use_doc_unwarping
-                )
+                paddlex_config["use_doc_unwarping"] = paddle_use_doc_unwarping
+                # 默认 PP-StructureV3 还会启用独立 RegionDetection 与文字行
+                # 方向分类，二者不属于项目甜点配置且会隐式下载额外模型。
+                paddlex_config["use_region_detection"] = False
 
                 struct_kwargs: dict[str, object] = {
                     "paddlex_config": paddlex_config,
@@ -333,6 +1609,8 @@ class Worker:
                     "use_table_recognition": False,
                     "use_formula_recognition": False,
                     "use_chart_recognition": False,
+                    "use_region_detection": False,
+                    "use_textline_orientation": False,
                     "layout_detection_model_name": structure_layout_model,
                     "text_detection_model_name": structure_text_det_model,
                     "text_recognition_model_name": structure_text_rec_model,
@@ -345,6 +1623,21 @@ class Worker:
                     "text_det_limit_side_len": structure_text_det_limit_side_len,
                     "text_det_limit_type": structure_text_det_limit_type,
                 }
+                if structure_layout_model_dir:
+                    struct_kwargs["layout_detection_model_dir"] = (
+                        structure_layout_model_dir
+                    )
+                if structure_text_det_model_dir:
+                    struct_kwargs["text_detection_model_dir"] = (
+                        structure_text_det_model_dir
+                    )
+                if structure_text_rec_model_dir:
+                    struct_kwargs["text_recognition_model_dir"] = (
+                        structure_text_rec_model_dir
+                    )
+                if doc_unwarping_model_dir:
+                    struct_kwargs["doc_unwarping_model_name"] = doc_unwarping_model
+                    struct_kwargs["doc_unwarping_model_dir"] = doc_unwarping_model_dir
                 if device:
                     struct_kwargs["device"] = device
                 if device == "cpu":
@@ -379,14 +1672,22 @@ class Worker:
                     "text_det_box_thresh": 0.3,
                     "text_det_unclip_ratio": 1.8,
                 }
+                if basic_text_det_model_dir:
+                    ocr_kwargs["text_detection_model_name"] = basic_text_det_model
+                    ocr_kwargs["text_detection_model_dir"] = basic_text_det_model_dir
+                if basic_text_rec_model_dir:
+                    ocr_kwargs["text_recognition_model_name"] = basic_text_rec_model
+                    ocr_kwargs["text_recognition_model_dir"] = basic_text_rec_model_dir
                 if device:
                     ocr_kwargs["device"] = device
                 if device == "cpu":
-                    ocr_kwargs.update({
-                        "enable_mkldnn": False,
-                        "mkldnn_cache_capacity": 0,
-                        "cpu_threads": int(os.environ["OMP_NUM_THREADS"]),
-                    })
+                    ocr_kwargs.update(
+                        {
+                            "enable_mkldnn": False,
+                            "mkldnn_cache_capacity": 0,
+                            "cpu_threads": int(os.environ["OMP_NUM_THREADS"]),
+                        }
+                    )
                 self._pipeline = PaddleOCR(**ocr_kwargs)
                 print(
                     "PaddleOCR(basic) 初始化完成",
@@ -400,24 +1701,38 @@ class Worker:
             from paddleocr import PaddleOCRVL
 
             if server_url:
-                self._pipeline = PaddleOCRVL(
-                    pipeline_version=pipeline_version,
-                    use_doc_orientation_classify=False,
-                    use_doc_unwarping=paddle_use_doc_unwarping,
-                    vl_rec_backend="vllm-server",
-                    vl_rec_server_url=server_url,
-                    vl_rec_api_model_name=server_model_name,
-                )
+                vl_kwargs: dict[str, object] = {
+                    "pipeline_version": pipeline_version,
+                    "use_doc_orientation_classify": False,
+                    "use_doc_unwarping": paddle_use_doc_unwarping,
+                    "vl_rec_backend": "vllm-server",
+                    "vl_rec_server_url": server_url,
+                    "vl_rec_api_model_name": server_model_name,
+                }
+                if vl_layout_model_dir:
+                    vl_kwargs["layout_detection_model_name"] = vl_layout_model
+                    vl_kwargs["layout_detection_model_dir"] = vl_layout_model_dir
+                if doc_unwarping_model_dir:
+                    vl_kwargs["doc_unwarping_model_name"] = doc_unwarping_model
+                    vl_kwargs["doc_unwarping_model_dir"] = doc_unwarping_model_dir
+                self._pipeline = PaddleOCRVL(**vl_kwargs)
                 print(
                     f"PaddleOCRVL 初始化完成（server 模式: {server_url}）",
                     file=sys.stderr,
                 )
             else:
-                self._pipeline = PaddleOCRVL(
-                    pipeline_version=pipeline_version,
-                    use_doc_orientation_classify=False,
-                    use_doc_unwarping=paddle_use_doc_unwarping,
-                )
+                local_vl_kwargs: dict[str, object] = {
+                    "pipeline_version": pipeline_version,
+                    "use_doc_orientation_classify": False,
+                    "use_doc_unwarping": paddle_use_doc_unwarping,
+                }
+                if vl_layout_model_dir:
+                    local_vl_kwargs["layout_detection_model_name"] = vl_layout_model
+                    local_vl_kwargs["layout_detection_model_dir"] = vl_layout_model_dir
+                if doc_unwarping_model_dir:
+                    local_vl_kwargs["doc_unwarping_model_name"] = doc_unwarping_model
+                    local_vl_kwargs["doc_unwarping_model_dir"] = doc_unwarping_model_dir
+                self._pipeline = PaddleOCRVL(**local_vl_kwargs)
                 print(
                     "PaddleOCRVL 初始化完成（本地模式）",
                     file=sys.stderr,
@@ -430,6 +1745,7 @@ class Worker:
                 use_doc_unwarping=paddle_use_doc_unwarping,
             )
         except Exception as exc:
+            self._model_identity = {}
             return {"ok": False, "error": str(exc)}
 
     def handle_ocr(
@@ -567,23 +1883,20 @@ class Worker:
                 image_count = 0
                 # basic 模式 raw_text 用 lines 的 text 顺序拼接，给 OCR cache /
                 # 旧路径兼容（PageOCR.raw_text 仍非空）
-                raw_text = "\n".join(
-                    str(ln.get("text", "")) for ln in text_lines
-                )
+                raw_text = "\n".join(str(ln.get("text", "")) for ln in text_lines)
                 md_path.write_text(raw_text, encoding="utf-8")
                 # 同时把行级数据 dump 出来供缓存命中时重建 PageOCR.text_lines
                 lines_path = ocr_dir / "text_lines.jsonl"
                 lines_path.write_text(
-                    "\n".join(
-                        json.dumps(ln, ensure_ascii=False)
-                        for ln in text_lines
-                    ),
+                    "\n".join(json.dumps(ln, ensure_ascii=False) for ln in text_lines),
                     encoding="utf-8",
                 )
                 markdown_content = raw_text
             else:
                 md_path, image_count = self._reorganize_output(
-                    ocr_dir, stem, min_image_size,
+                    ocr_dir,
+                    stem,
+                    min_image_size,
                 )
                 # _reorganize_output 已证明这是本轮 save_to_markdown 新建并
                 # 提交的普通文件；禁止退回 res.text 或复用旧 result.mmd。
@@ -667,9 +1980,7 @@ class Worker:
             self._remove_content_artifacts(ocr_dir)
             self._remove_coordinate_artifacts(ocr_dir)
             self._remove_basic_cache_artifacts(ocr_dir)
-            print(
-                f"OCR 失败: {exc}", file=sys.stderr
-            )
+            print(f"OCR 失败: {exc}", file=sys.stderr)
             return {"ok": False, "error": str(exc)}
 
     @staticmethod
@@ -753,11 +2064,13 @@ class Worker:
 
             text = str(item.get("block_content", ""))
 
-            coordinates.append({
-                "label": label,
-                "bbox": bbox,
-                "text": text,
-            })
+            coordinates.append(
+                {
+                    "label": label,
+                    "bbox": bbox,
+                    "text": text,
+                }
+            )
 
         return coordinates
 
@@ -800,11 +2113,13 @@ class Worker:
                 if i < len(rec_scores) and rec_scores[i] is not None
                 else 0.0
             )
-            out.append({
-                "bbox": [x1, y1, x2, y2],
-                "text": text,
-                "score": score,
-            })
+            out.append(
+                {
+                    "bbox": [x1, y1, x2, y2],
+                    "text": text,
+                    "score": score,
+                }
+            )
         return out
 
     @staticmethod
@@ -838,11 +2153,13 @@ class Worker:
 
             text = str(item.get("block_content", ""))
 
-            coordinates.append({
-                "label": label,
-                "bbox": bbox,
-                "text": text,
-            })
+            coordinates.append(
+                {
+                    "label": label,
+                    "bbox": bbox,
+                    "text": text,
+                }
+            )
 
         return coordinates
 
@@ -1117,9 +2434,7 @@ class Worker:
             }
             if coordinate_space == "derived":
                 manifest["coordinate_image"] = image_path.name
-                manifest["coordinate_image_sha256"] = (
-                    coordinate_image_sha256
-                )
+                manifest["coordinate_image_sha256"] = coordinate_image_sha256
             manifest_tmp.write_text(
                 json.dumps(manifest, ensure_ascii=False),
                 encoding="utf-8",
@@ -1150,12 +2465,13 @@ class Worker:
             return None
 
         # rect 格式：[x1, y1, x2, y2]
-        if (
-            len(bbox_data) == 4
-            and all(isinstance(x, (int, float)) for x in bbox_data)
-        ):
-            return [int(bbox_data[0]), int(bbox_data[1]),
-                    int(bbox_data[2]), int(bbox_data[3])]
+        if len(bbox_data) == 4 and all(isinstance(x, (int, float)) for x in bbox_data):
+            return [
+                int(bbox_data[0]),
+                int(bbox_data[1]),
+                int(bbox_data[2]),
+                int(bbox_data[3]),
+            ]
 
         # quad/poly 格式：[[x,y], ...]
         if all(isinstance(p, list) and len(p) == 2 for p in bbox_data):
@@ -1205,10 +2521,9 @@ class Worker:
             src_imgs.rename(dst_imgs)
 
             # 过滤小图标 + 重命名
-            img_files, removed_names, old_to_new = (
-                Worker._filter_and_rename_images(
-                    dst_imgs, min_image_size,
-                )
+            img_files, removed_names, old_to_new = Worker._filter_and_rename_images(
+                dst_imgs,
+                min_image_size,
             )
             image_count = len(img_files)
 
@@ -1216,7 +2531,9 @@ class Worker:
             if dst_md.exists():
                 md_text = dst_md.read_text(encoding="utf-8")
                 md_text = Worker._update_image_refs_in_markdown(
-                    md_text, removed_names, old_to_new,
+                    md_text,
+                    removed_names,
+                    old_to_new,
                 )
                 dst_md.write_text(md_text, encoding="utf-8")
 
@@ -1225,9 +2542,7 @@ class Worker:
             md_text = dst_md.read_text(encoding="utf-8")
             md_text = md_text.replace("imgs/", "images/")
             dst_md.write_text(md_text, encoding="utf-8")
-            if dst_imgs.is_symlink() or (
-                dst_imgs.exists() and not dst_imgs.is_dir()
-            ):
+            if dst_imgs.is_symlink() or (dst_imgs.exists() and not dst_imgs.is_dir()):
                 raise OSError("PaddleOCR images 产物不是普通目录")
             dst_imgs.mkdir(exist_ok=True)
 
@@ -1260,7 +2575,8 @@ class Worker:
         removed_names: set[str] = set()
         for img_file in all_img_files:
             if min_image_size > 0 and Worker._is_image_too_small(
-                img_file, min_image_size,
+                img_file,
+                min_image_size,
             ):
                 print(
                     f"过滤小图标: {img_file.name}",
@@ -1292,10 +2608,12 @@ class Worker:
         # 移除被过滤图片的整行引用（含外层 div）
         for name in removed_names:
             md_text = Worker._remove_image_ref(
-                md_text, f"imgs/{name}",
+                md_text,
+                f"imgs/{name}",
             )
             md_text = Worker._remove_image_ref(
-                md_text, f"images/{name}",
+                md_text,
+                f"images/{name}",
             )
         # 替换旧文件名为新文件名
         for old_name, new_name in old_to_new.items():
@@ -1307,7 +2625,8 @@ class Worker:
 
     @staticmethod
     def _is_image_too_small(
-        img_path: Path, min_size: int,
+        img_path: Path,
+        min_size: int,
     ) -> bool:
         """检查图片的宽或高是否小于 min_size。"""
         try:
@@ -1321,7 +2640,8 @@ class Worker:
 
     @staticmethod
     def _remove_image_ref(
-        md_text: str, image_ref: str,
+        md_text: str,
+        image_ref: str,
     ) -> str:
         """从 markdown 中移除包含指定图片引用的整行（含外层 div 包裹）。
 
@@ -1334,9 +2654,7 @@ class Worker:
         # HTML div 包裹格式
         escaped = re.escape(image_ref)
         md_text = re.sub(
-            r"\n*<div[^>]*><img[^>]*"
-            + escaped
-            + r"[^>]*/>\s*</div>\s*\n*",
+            r"\n*<div[^>]*><img[^>]*" + escaped + r"[^>]*/>\s*</div>\s*\n*",
             "\n",
             md_text,
         )
@@ -1386,98 +2704,146 @@ def main() -> None:
             cpu_threads_raw = request.get("cpu_threads", 0)
             det_thresh_raw = request.get("structure_text_det_thresh", 0.4)
             box_thresh_raw = request.get(
-                "structure_text_det_box_thresh", 0.3,
+                "structure_text_det_box_thresh",
+                0.3,
             )
             unclip_raw = request.get(
-                "structure_text_det_unclip_ratio", 1.1,
+                "structure_text_det_unclip_ratio",
+                1.1,
             )
             limit_len_raw = request.get(
-                "structure_text_det_limit_side_len", 3072,
+                "structure_text_det_limit_side_len",
+                3072,
             )
             limit_type_raw = request.get(
-                "structure_text_det_limit_type", "max",
+                "structure_text_det_limit_type",
+                "max",
             )
             doc_unwarping_raw = request.get(
-                "paddle_use_doc_unwarping", False,
+                "paddle_use_doc_unwarping",
+                False,
             )
-            _send(worker.handle_initialize(
-                server_url=str(request.get("server_url", "")),
-                server_model_name=str(
-                    request.get("server_model_name", "")
+            _send(
+                worker.handle_initialize(
+                    server_url=str(request.get("server_url", "")),
+                    server_model_name=str(request.get("server_model_name", "")),
+                    server_model_dir=str(request.get("server_model_dir", "")),
+                    pipeline=str(request.get("pipeline", "vl")),
+                    pipeline_version=str(request.get("pipeline_version", "v1.6")),
+                    device=str(request.get("device", "")),
+                    cpu_threads=(
+                        int(cpu_threads_raw)
+                        if isinstance(cpu_threads_raw, (int, float))
+                        else 0
+                    ),
+                    structure_layout_model=str(
+                        request.get(
+                            "structure_layout_model",
+                            "PP-DocLayout_plus-L",
+                        )
+                    ),
+                    structure_layout_model_dir=str(
+                        request.get("structure_layout_model_dir", "")
+                    ),
+                    structure_text_det_model=str(
+                        request.get(
+                            "structure_text_det_model",
+                            "PP-OCRv6_medium_det",
+                        )
+                    ),
+                    structure_text_det_model_dir=str(
+                        request.get("structure_text_det_model_dir", "")
+                    ),
+                    structure_text_rec_model=str(
+                        request.get(
+                            "structure_text_rec_model",
+                            "PP-OCRv6_medium_rec",
+                        )
+                    ),
+                    structure_text_rec_model_dir=str(
+                        request.get("structure_text_rec_model_dir", "")
+                    ),
+                    basic_text_det_model=str(
+                        request.get(
+                            "basic_text_det_model",
+                            "PP-OCRv6_medium_det",
+                        )
+                    ),
+                    basic_text_det_model_dir=str(
+                        request.get("basic_text_det_model_dir", "")
+                    ),
+                    basic_text_rec_model=str(
+                        request.get(
+                            "basic_text_rec_model",
+                            "PP-OCRv6_medium_rec",
+                        )
+                    ),
+                    basic_text_rec_model_dir=str(
+                        request.get("basic_text_rec_model_dir", "")
+                    ),
+                    vl_layout_model=str(
+                        request.get("vl_layout_model", "PP-DocLayoutV3")
+                    ),
+                    vl_layout_model_dir=str(request.get("vl_layout_model_dir", "")),
+                    doc_unwarping_model=str(
+                        request.get("doc_unwarping_model", "UVDoc")
+                    ),
+                    doc_unwarping_model_dir=str(
+                        request.get("doc_unwarping_model_dir", "")
+                    ),
+                    profile_path=str(request.get("profile_path", "")),
+                    profile_id=str(request.get("profile_id", "")),
+                    profile_revision=str(request.get("profile_revision", "")),
+                    profile_manifest_digest=str(
+                        request.get("profile_manifest_digest", "")
+                    ),
+                    structure_text_det_thresh=(
+                        float(det_thresh_raw)
+                        if isinstance(det_thresh_raw, (int, float))
+                        else 0.4
+                    ),
+                    structure_text_det_box_thresh=(
+                        float(box_thresh_raw)
+                        if isinstance(box_thresh_raw, (int, float))
+                        else 0.3
+                    ),
+                    structure_text_det_unclip_ratio=(
+                        float(unclip_raw)
+                        if isinstance(unclip_raw, (int, float))
+                        else 1.1
+                    ),
+                    structure_text_det_limit_side_len=(
+                        int(limit_len_raw)
+                        if isinstance(limit_len_raw, (int, float))
+                        else 3072
+                    ),
+                    structure_text_det_limit_type=(
+                        limit_type_raw
+                        if isinstance(limit_type_raw, str)
+                        and limit_type_raw in {"min", "max"}
+                        else "max"
+                    ),
+                    paddle_use_doc_unwarping=(
+                        doc_unwarping_raw
+                        if isinstance(doc_unwarping_raw, bool)
+                        else False
+                    ),
+                    geometry_cache_fingerprint=str(
+                        request.get("geometry_cache_fingerprint", "")
+                    ),
                 ),
-                pipeline=str(request.get("pipeline", "vl")),
-                pipeline_version=str(
-                    request.get("pipeline_version", "v1.6")
-                ),
-                device=str(request.get("device", "")),
-                cpu_threads=(
-                    int(cpu_threads_raw)
-                    if isinstance(cpu_threads_raw, (int, float))
-                    else 0
-                ),
-                structure_layout_model=str(
-                    request.get(
-                        "structure_layout_model", "PP-DocLayout_plus-L",
-                    )
-                ),
-                structure_text_det_model=str(
-                    request.get(
-                        "structure_text_det_model", "PP-OCRv6_medium_det",
-                    )
-                ),
-                structure_text_rec_model=str(
-                    request.get(
-                        "structure_text_rec_model", "PP-OCRv6_medium_rec",
-                    )
-                ),
-                structure_text_det_thresh=(
-                    float(det_thresh_raw)
-                    if isinstance(det_thresh_raw, (int, float))
-                    else 0.4
-                ),
-                structure_text_det_box_thresh=(
-                    float(box_thresh_raw)
-                    if isinstance(box_thresh_raw, (int, float))
-                    else 0.3
-                ),
-                structure_text_det_unclip_ratio=(
-                    float(unclip_raw)
-                    if isinstance(unclip_raw, (int, float))
-                    else 1.1
-                ),
-                structure_text_det_limit_side_len=(
-                    int(limit_len_raw)
-                    if isinstance(limit_len_raw, (int, float))
-                    else 3072
-                ),
-                structure_text_det_limit_type=(
-                    limit_type_raw
-                    if isinstance(limit_type_raw, str)
-                    and limit_type_raw in {"min", "max"}
-                    else "max"
-                ),
-                paddle_use_doc_unwarping=(
-                    doc_unwarping_raw
-                    if isinstance(doc_unwarping_raw, bool)
-                    else False
-                ),
-                geometry_cache_fingerprint=str(
-                    request.get("geometry_cache_fingerprint", "")
-                ),
-            ), seq=seq)
+                seq=seq,
+            )
         elif cmd == "ocr":
             min_img_raw = request.get("min_image_size", 0)
-            min_img = (
-                int(min_img_raw)
-                if isinstance(min_img_raw, (int, float))
-                else 0
-            )
+            min_img = int(min_img_raw) if isinstance(min_img_raw, (int, float)) else 0
             unwarping_raw = request.get("use_doc_unwarping")
             use_doc_unwarping = (
                 unwarping_raw if isinstance(unwarping_raw, bool) else None
             )
             include_quality_evidence_raw = request.get(
-                "include_quality_evidence", False,
+                "include_quality_evidence",
+                False,
             )
             _send(
                 worker.handle_ocr(

@@ -1,16 +1,9 @@
-# Copyright 2026 @lyty1997
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 """访问日志脱敏：请求行 query string 里的 token 值打码，避免明文 token 落日志。
 
@@ -27,9 +20,9 @@ token 即配对密钥（手机/前端凭它访问本机服务），落日志等�
 与 ``uvicorn.error`` 两个 logger 上各挂 :class:`logging.Filter`，在 record 进 formatter
 前就地把 token 值换成占位符；token 鉴权链路（query param 仍照常解析）完全不受影响。
 
-已知限制：只识别 **字面** key 拼写（``token`` / ``api_token`` / ``access_token``）。
-百分号编码的 key（如 ``%74oken=``）虽能被 ``parse_qsl`` 解码后过鉴权，但不被此处脱敏；
-正常前端恒发字面 ``?token=``，且构造此类请求只泄露攻击者自己已持有的 token，风险低。
+覆盖字面 key 与 key 中任意 ASCII 字节的单层百分号编码（例如 ``%74oken``、
+``%61pi_token``、完整编码的 ``api_token``）。刻意不递归解码双重编码（如
+``%2574oken``）：服务端 query parser 同样只解码一层，不会把它识别为 token 参数。
 """
 
 from __future__ import annotations
@@ -41,11 +34,26 @@ import re
 #: 常见同义命名，避免日后新增同类参数再漏一次。
 _REDACT_QS_KEYS = ("token", "api_token", "access_token")
 
+
+def _encoded_query_key_pattern(key: str) -> str:
+    """生成兼容字面字符与单层百分号编码的 ASCII query key 模式。"""
+    parts: list[str] = []
+    for char in key:
+        encoded = {f"%{ord(char):02x}"}
+        if char.isascii() and char.isalpha():
+            encoded.add(f"%{ord(char.upper()):02x}")
+        parts.append(
+            "(?:" + "|".join((re.escape(char), *sorted(encoded))) + ")",
+        )
+    return "".join(parts)
+
 #: 匹配 ``?token=<value>`` / ``&token=<value>``；value 取到下一个 ``&`` / 空白 / 引号
 #: 为止（token_urlsafe 值由 ``[A-Za-z0-9_-]`` 组成不含这些分隔符，故能精确截断）。
 #: 前置 ``[?&]`` 锚点确保只动 query 参数，不会误伤自由文本里出现的 "token=" 子串。
 _TOKEN_QS_RE = re.compile(
-    r"([?&](?:" + "|".join(_REDACT_QS_KEYS) + r")=)[^&\s\"']+",
+    r"([?&](?:"
+    + "|".join(_encoded_query_key_pattern(key) for key in _REDACT_QS_KEYS)
+    + r")=)[^&\s\"']+",
     re.IGNORECASE,
 )
 
@@ -80,9 +88,9 @@ class AccessLogTokenRedactor(logging.Filter):
         if isinstance(args, tuple) and args:
             new_args: list[object] | None = None
             for i, item in enumerate(args):
-                # 仅对含 "token=" 的字符串项脱敏（跳过 client_addr/method 等）。
-                # 直接 .lower() 后判子串：大小写不敏感，覆盖非常规大小写的 query。
-                if isinstance(item, str) and "token=" in item.lower():
+                # 不能先用字面 ``token=`` 做快路径：key 的任意字符都可能被
+                # 百分号编码，而 query parser 解码后仍会把它当作有效 token。
+                if isinstance(item, str):
                     redacted = redact_token_in_text(item)
                     if redacted != item:
                         if new_args is None:
@@ -91,11 +99,7 @@ class AccessLogTokenRedactor(logging.Filter):
             if new_args is not None:
                 record.args = tuple(new_args)
                 redacted_any = True
-        if (
-            not redacted_any
-            and isinstance(record.msg, str)
-            and "token=" in record.msg.lower()
-        ):
+        if not redacted_any and isinstance(record.msg, str):
             # 兜底：args 里没有可脱敏项（为空/None/无 token 串）时，扫已成品的 msg
             record.msg = redact_token_in_text(record.msg)
         return True

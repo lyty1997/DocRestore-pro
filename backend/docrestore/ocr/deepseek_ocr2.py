@@ -157,6 +157,11 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
             "gpu_memory_safety_margin_mib": (
                 self._config.gpu_memory_safety_margin_mib
             ),
+            "vendor_code_dir": self._config.deepseek_vendor_path,
+            "control_package_path": (
+                self._config.deepseek_control_package_path
+            ),
+            "production_runtime": self._config.production_runtime,
         }
         return cmd
 
@@ -204,7 +209,7 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
         ocr_dir = output_dir / f"{image_path.stem}_OCR"
         result_mmd = ocr_dir / OCR_RESULT_FILENAME
         if result_mmd.exists():
-            logger.info("跳过已有OCR结果: %s", image_path.name)
+            logger.info("跳过已有OCR结果: %s", self._log_value(image_path.name))
             return await self._load_existing_ocr(image_path, ocr_dir)
 
         resp = await self._send_command({
@@ -218,8 +223,16 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
         if not resp.get("ok"):
             error = str(resp.get("error", "未知错误"))
             if self._is_oom_error(error):
-                raise _OOMError(error)
-            msg = f"DeepSeek-OCR-2 处理失败: {error}"
+                raise _OOMError(self._worker_failure(
+                    "OCR_WORKER_OOM",
+                    error,
+                    development_prefix="DeepSeek-OCR-2 显存不足",
+                ))
+            msg = self._worker_failure(
+                "OCR_WORKER_REQUEST_FAILED",
+                error,
+                development_prefix="DeepSeek-OCR-2 处理失败",
+            )
             raise RuntimeError(msg)
 
         return self._parse_single_result(resp, image_path, ocr_dir)
@@ -252,7 +265,7 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
         for path in image_paths:
             ocr_dir = output_dir / f"{path.stem}_OCR"
             if (ocr_dir / OCR_RESULT_FILENAME).exists():
-                logger.info("跳过已有OCR结果: %s", path.name)
+                logger.info("跳过已有OCR结果: %s", self._log_value(path.name))
                 results[path] = await self._load_existing_ocr(path, ocr_dir)
                 completed += 1
                 if on_progress is not None:
@@ -272,8 +285,12 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
         missing = [p for p in image_paths if p not in results]
         if missing:
             names = ", ".join(p.name for p in missing[:5])
-            msg = (
-                f"{self.engine_name} 批量 OCR 缺失 {len(missing)} 页（如 {names}）"
+            msg = self._worker_failure(
+                "OCR_WORKER_BATCH_INCOMPLETE",
+                f"missing_count={len(missing)}; names={names}",
+                development_prefix=(
+                    f"{self.engine_name} 批量 OCR 缺失 {len(missing)} 页"
+                ),
             )
             raise RuntimeError(msg)
         return [results[p] for p in image_paths]
@@ -300,7 +317,11 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
                 )
             except _OOMError as exc:
                 if current_size == 1:
-                    msg = f"DeepSeek-OCR-2 单图 OCR 显存不足: {exc}"
+                    msg = self._worker_failure(
+                        "OCR_WORKER_OOM",
+                        exc,
+                        development_prefix="DeepSeek-OCR-2 单图 OCR 显存不足",
+                    )
                     raise RuntimeError(msg) from exc
                 new_size = max(1, current_size // 2)
                 logger.warning(
@@ -335,8 +356,16 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
         if not resp.get("ok"):
             error = str(resp.get("error", "未知错误"))
             if self._is_oom_error(error):
-                raise _OOMError(error)
-            msg = f"DeepSeek-OCR-2 batch 处理失败: {error}"
+                raise _OOMError(self._worker_failure(
+                    "OCR_WORKER_OOM",
+                    error,
+                    development_prefix="DeepSeek-OCR-2 显存不足",
+                ))
+            msg = self._worker_failure(
+                "OCR_WORKER_BATCH_FAILED",
+                error,
+                development_prefix="DeepSeek-OCR-2 batch 处理失败",
+            )
             raise RuntimeError(msg)
 
         items_raw = resp.get("results", [])
@@ -356,9 +385,18 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
             if not item.get("ok"):
                 error = str(item.get("error", "未知错误"))
                 if self._is_oom_error(error):
-                    raise _OOMError(error)
-                msg = (
-                    f"DeepSeek-OCR-2 处理 {image_path.name} 失败: {error}"
+                    raise _OOMError(self._worker_failure(
+                        "OCR_WORKER_OOM",
+                        error,
+                        development_prefix="DeepSeek-OCR-2 显存不足",
+                    ))
+                detail = f"{image_path.name}\0{error}"
+                msg = self._worker_failure(
+                    "OCR_WORKER_BATCH_ITEM_FAILED",
+                    detail,
+                    development_prefix=(
+                        f"DeepSeek-OCR-2 处理 {image_path.name} 失败"
+                    ),
                 )
                 raise RuntimeError(msg)
 
@@ -371,9 +409,17 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
         # 时，缺失页若被悄悄省略，下游会按更短的页列错位索引。这里硬校验。
         if len(results) != len(chunk):
             missing = [p.name for p in chunk if p not in results]
-            msg = (
-                f"DeepSeek-OCR-2 batch 返回 {len(results)}/{len(chunk)} 页，"
-                f"缺失 {missing[:5]}：worker 响应与请求页数不一致"
+            detail = (
+                f"returned={len(results)}; requested={len(chunk)}; "
+                f"missing={missing[:5]}"
+            )
+            msg = self._worker_failure(
+                "OCR_WORKER_BATCH_INCOMPLETE",
+                detail,
+                development_prefix=(
+                    f"DeepSeek-OCR-2 batch 返回 {len(results)}/{len(chunk)} 页，"
+                    f"缺失 {missing[:5]}：worker 响应与请求页数不一致"
+                ),
             )
             raise RuntimeError(msg)
 
@@ -390,7 +436,11 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
 
         if not resp.get("ok"):
             error = resp.get("error", "未知错误")
-            msg = f"DeepSeek-OCR-2 reocr_page 失败: {error}"
+            msg = self._worker_failure(
+                "OCR_WORKER_REOCR_FAILED",
+                error,
+                development_prefix="DeepSeek-OCR-2 reocr_page 失败",
+            )
             raise RuntimeError(msg)
 
         return str(resp.get("raw_text", ""))

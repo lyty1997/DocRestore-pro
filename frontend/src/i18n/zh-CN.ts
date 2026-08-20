@@ -182,6 +182,8 @@ export const zhCN = {
   "taskForm.nerSetupFailed": "配置失败：{error}",
   "taskForm.nerSetupHint":
     "将向后端当前 Python 环境安装 spaCy 与中英文语言模型（约 150MB），仅需一次。",
+  "taskForm.nerSetupUnavailable":
+    "当前是不可变生产制品，无法在运行时安装依赖。请使用已预装本地 NER 的发行物。",
   "taskForm.nerBlockedSubmit":
     "请先完成本地 NER 环境配置，或在不需要人名 / 机构名脱敏时关闭隐私脱敏。",
   "taskForm.startProcessing": "开始处理",
@@ -501,6 +503,8 @@ export const zhCN = {
     "本地 NER 未就绪：已开启人名 / 机构名脱敏但 spaCy 或语言模型未安装。请在任务表单中一键配置本地 NER 环境，或关闭隐私脱敏。",
   "errors.api.ner_setup_in_progress": "本地 NER 环境安装进行中，请稍候。",
   "errors.api.ner_setup_invalid_model": "非法的模型名，已拒绝安装。",
+  "errors.api.ner_setup_unavailable":
+    "当前为不可变生产制品，本地 NER 需由发行物预装。",
   "errors.api.export_format_unsupported": "不支持的导出格式：{format}",
   "errors.api.json_not_available":
     "该结果不产出结构化 JSON（代码模式或缺 document.md）。",

@@ -31,7 +31,7 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
    - **本地上传**：`FileUploader` 拖拽/选择文件 → 分片上传会话 → `UploadPreviewPanel` 预览与删改 → 完成后获取临时 `image_dir`
    - **服务器浏览**：`DirectoryPicker` 浏览服务器目录，直接选中现有 `image_dir`
    - **服务器文件聚合**：多选服务器文件 → `POST /sources/server` → 符号链接临时目录
-2. `TaskForm` 填写 `output_dir` + 可选高级配置（LLM 模型 / OCR 引擎 / PII 设置）→ 创建任务；可选点击 **预加载引擎** 提前触发后端 OCR 引擎切换。“输入预处理”按模式展示：文档为“自动正文裁剪 + 手动裁剪”，PPT 为“自动透视矫正 + 手动裁剪”，代码仅显示手动裁剪；手动框三模式共用并保持最高优先级。代码栏裁剪增强后的二次 OCR 独立放在“代码识别高级设置”，不与输入裁剪混称。OCR 选择、状态匹配、预热和提交共用同一有效目标：文档可选 provider，代码明确锁定 Paddle basic，PPT 明确锁定 Paddle VL，不能让界面预热 DeepSeek 而正式任务静默改跑 Paddle
+2. `TaskForm` 填写 `output_dir` + 可选高级配置（LLM 模型 / OCR 引擎 / PII 设置）→ 创建任务；可选点击 **预加载引擎** 提前触发后端 OCR 引擎切换。“输入预处理”按模式展示：文档为“自动正文裁剪 + 手动裁剪”，PPT 为“自动透视矫正 + 手动裁剪”，代码仅显示手动裁剪；手动框三模式共用并保持最高优先级。代码栏裁剪增强后的二次 OCR 独立放在“代码识别高级设置”，不与输入裁剪混称。OCR 选择、状态匹配、预热和提交共用同一有效目标：选项由 `/ocr/status` 的 `default_model + available_providers` 能力事实源驱动，代码明确锁定可用的 Paddle basic，PPT 明确锁定可用的 Paddle VL，不能让界面预热不可用 provider 而正式任务改跑另一模型
 3. `TaskProgress` 展示实时进度（WebSocket 优先，轮询降级）；`SourceImagePanel` 同步展示当前处理的源图片
 4. `TaskDetail` 汇总：普通文档任务由 `TaskResult` 展示 Markdown（含图）+ 多子文档导航；代码模式任务由 `CodeViewer` 展示源文件、来源图片和诊断标注
 5. 下载（`/download` zip）/ 人工精修保存（`PUT /results/{index}` 或 `PUT /files/{path}`）/ 重试 / 删除
@@ -138,7 +138,8 @@ Markdown 中的图片引用需要重写为 assets API 路径，兼容多文档�
 | `error` | warmup 调用抛异常 | "预加载引擎" | "加载失败"（红色） |
 
 实现要点（`TaskForm.tsx`）：
-- 挂载时一次性查询 `/ocr/status`：当前模型/GPU 与表单选项匹配且 `is_ready` → 直接进入 `ready`
+- 挂载时查询 `/ocr/status`，先用 `default_model` 解析本部署的 canonical 默认模型，并按 `available_providers` 过滤 OCR 选项，再用同一目标判断当前模型/GPU 与 `is_ready`；production Paddle-only 制品只显示 profile 模型，不显示 DeepSeek 或历史 `ppocr-v4`
+- 开发入口返回两个 provider 时保留 PaddleOCR / DeepSeek 双引擎体验；能力字段缺失属于响应 schema 错误，不以硬编码选项伪装服务端能力
 - 用户切换 OCR 引擎或 GPU 下拉框 → `engineStatus` 重置回 `idle`
 - 进入 `warming` 后启动 3s 轮询 `/ocr/status`，命中目标且 `is_ready` 立即停止；最长 60s 自动放弃以释放定时器
 - `useRef<setInterval>` 在卸载时 `clearInterval`

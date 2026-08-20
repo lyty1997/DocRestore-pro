@@ -239,8 +239,9 @@ Windows 安装包、托管 WSL rootfs 和 OCI 镜像都遵守同一规则。容�
   许可集合，不能只登记顶层包许可证。
 - 前端运行图未发现 copyleft，但 `@arnog/colors@0.5.0` 缺可恢复的 MIT copyright notice，KaTeX
   webfonts/部分 glyph 还需 OFL-1.1，须在 `C0` 前解决。
-- DeepSeek/Paddle 代码和模型身份尚未锁定；NVIDIA runtime 只能按 EULA 明确的 redistributable 范围
-  交付，不能复制完整 CUDA/Conda 开发环境。
+- Paddle-only Linux 内部 staging 已建立 wheel/hash、聚合 profile 和逐模型 revision/tree digest
+  契约；这些工程身份仍不是再分发授权。DeepSeek 不在首个 #46 production profile 内；NVIDIA runtime
+  只能按 EULA 明确的 redistributable 范围交付，不能复制完整 CUDA/Conda 开发环境。
 - 书页/屏幕照片、OCR fixture、未使用的第三方社交图标和模型缓存排除发行。公开基线旧
   `logo_light.png` 带 Google Generative AI/C2PA/SynthID provenance；当前两张替换 Logo 已由精确
   路径和 SHA-256 纳入商业二进制门禁，且当前文件未携带该元数据，但元数据消失不等于权属完成。

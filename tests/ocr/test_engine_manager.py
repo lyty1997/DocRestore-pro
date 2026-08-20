@@ -37,6 +37,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
+import json
 import logging
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -46,7 +48,12 @@ import pytest
 from docrestore.ocr import engine_manager as em_mod
 from docrestore.ocr.engine_manager import EngineManager
 from docrestore.pipeline.config import OCRConfig
-from docrestore.supervisor.base import StaleProcess, StdioSpec
+from docrestore.supervisor.base import (
+    ProcessTerminationError,
+    StaleProcess,
+    StdioSpec,
+    SupervisedProcess,
+)
 from tests.ocr.conftest import SpySupervisor, make_supervised_process
 
 
@@ -66,7 +73,32 @@ def _make_mock_engine() -> MagicMock:
     engine = MagicMock()
     engine.initialize = AsyncMock(return_value=None)
     engine.shutdown = AsyncMock(return_value=None)
+    engine.is_ready = True
     return engine
+
+
+class _RecordingSwitchObserver:
+    """记录 EngineManager 同步切换通知的测试 observer。"""
+
+    def __init__(self) -> None:
+        self.events: list[object] = []
+
+    def on_switch_starting(self) -> None:
+        self.events.append("starting")
+
+    def on_switch_ready(self, runtime_versions: Mapping[str, str]) -> None:
+        self.events.append(("ready", dict(runtime_versions)))
+
+    def on_switch_failed(self) -> None:
+        self.events.append("failed")
+
+
+class _FailingFailureObserver(_RecordingSwitchObserver):
+    """模拟 failure observer 自身异常。"""
+
+    def on_switch_failed(self) -> None:
+        super().on_switch_failed()
+        raise RuntimeError("observer-sensitive-failure")
 
 
 def _install_ready_ppocr_server_state(
@@ -109,6 +141,300 @@ class TestEnsureIdempotent:
         assert mock_create.call_count == 1
         assert mock_engine.initialize.await_count == 1
         assert manager.current_model == "deepseek/ocr-2"
+
+
+class TestSwitchObserver:
+    """切换 observer 与 worker 拆除/握手使用同一同步边界。"""
+
+    @pytest.mark.asyncio
+    async def test_short_switch_notifies_before_shutdown_and_after_handshake(
+        self,
+    ) -> None:
+        """即使切换短于轮询周期，也完整发出 starting → ready。"""
+        observer = _RecordingSwitchObserver()
+        config = OCRConfig(
+            model="deepseek/ocr-2",
+            gpu_id="0",
+            production_runtime=True,
+        )
+        manager = EngineManager(
+            config,
+            asyncio.Lock(),
+            switch_observer=observer,
+        )
+        first = _make_mock_engine()
+        second = _make_mock_engine()
+        versions = {
+            "torch": "2.8.0",
+            "transformers": "4.55.0",
+            "vllm": "0.10.1",
+        }
+        second.runtime_versions = versions
+
+        async def assert_starting_before_shutdown() -> None:
+            assert observer.events == ["starting"]
+
+        first.shutdown = AsyncMock(side_effect=assert_starting_before_shutdown)
+        with patch(
+            "docrestore.ocr.engine_manager.create_engine",
+            side_effect=[first, second],
+        ):
+            await manager.ensure()
+            assert observer.events == []
+            await manager.ensure(
+                config.model_copy(update={"model": "deepseek/ocr-vl"}),
+            )
+
+        assert observer.events == ["starting", ("ready", versions)]
+
+    @pytest.mark.asyncio
+    async def test_dead_worker_fails_before_health_monitor_can_poll(
+        self,
+    ) -> None:
+        """ready worker 意外退出后，请求只能同步收口 unavailable。"""
+        observer = _RecordingSwitchObserver()
+        config = OCRConfig(
+            model="paddle-ocr/profile",
+            gpu_id="0",
+            paddle_pipeline="basic",
+            production_runtime=True,
+        )
+        manager = EngineManager(
+            config,
+            asyncio.Lock(),
+            switch_observer=observer,
+        )
+        worker = _make_mock_engine()
+
+        with patch(
+            "docrestore.ocr.engine_manager.create_engine",
+            return_value=worker,
+        ) as create_engine_mock:
+            await manager.ensure()
+            worker.is_ready = False
+            with pytest.raises(RuntimeError, match="OCR_RUNTIME_UNAVAILABLE"):
+                await manager.ensure()
+
+        assert observer.events == ["failed"]
+        assert create_engine_mock.call_count == 1
+        worker.shutdown.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_dead_vl_server_fails_before_health_monitor_can_poll(
+        self,
+    ) -> None:
+        """worker 尚存但受管 VL server 退出时也禁止原地重建。"""
+        observer = _RecordingSwitchObserver()
+        config = OCRConfig(
+            model="paddle-ocr/profile",
+            gpu_id="0",
+            paddle_pipeline="vl",
+            production_runtime=True,
+        )
+        manager = EngineManager(
+            config,
+            asyncio.Lock(),
+            switch_observer=observer,
+        )
+        worker = _make_mock_engine()
+        prepare_server = AsyncMock()
+
+        with (
+            patch.object(manager, "_prepare_ppocr_server", prepare_server),
+            patch.object(
+                manager,
+                "_ppocr_listener_owned_by_process_group",
+                return_value=True,
+            ),
+            patch(
+                "docrestore.ocr.engine_manager.create_engine",
+                return_value=worker,
+            ) as create_engine_mock,
+        ):
+            await manager.ensure()
+            server_proc = _install_ready_ppocr_server_state(manager, config)
+            assert manager.is_ready is True
+            server_proc.returncode = 1
+            with pytest.raises(RuntimeError, match="OCR_RUNTIME_UNAVAILABLE"):
+                await manager.ensure()
+
+        assert observer.events == ["failed"]
+        assert create_engine_mock.call_count == 1
+        assert prepare_server.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_exit_while_waiting_for_gpu_lock_fails_closed(
+        self,
+    ) -> None:
+        """锁内首次检查后发生的退出由拆旧前复检捕获。"""
+        observer = _RecordingSwitchObserver()
+        gpu_lock = asyncio.Lock()
+        config = OCRConfig(
+            model="paddle-ocr/profile",
+            gpu_id="0",
+            paddle_pipeline="basic",
+            production_runtime=True,
+        )
+        manager = EngineManager(
+            config,
+            gpu_lock,
+            switch_observer=observer,
+        )
+        worker = _make_mock_engine()
+
+        with patch(
+            "docrestore.ocr.engine_manager.create_engine",
+            return_value=worker,
+        ) as create_engine_mock:
+            await manager.ensure()
+            await gpu_lock.acquire()
+            switch = asyncio.create_task(
+                manager.ensure(config.model_copy(update={
+                    "paddle_pipeline": "structure",
+                })),
+            )
+            for _ in range(100):
+                if manager._switch_lock.locked():
+                    break
+                await asyncio.sleep(0)
+            assert manager._switch_lock.locked()
+            worker.is_ready = False
+            gpu_lock.release()
+            with pytest.raises(RuntimeError, match="OCR_RUNTIME_UNAVAILABLE"):
+                await switch
+
+        assert observer.events == ["failed"]
+        assert create_engine_mock.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_controlled_restart_recovers_while_ensure_waits(
+        self,
+    ) -> None:
+        """受控 restart 完成后复用新 worker，不误判死亡也不重复重建。"""
+        observer = _RecordingSwitchObserver()
+        gpu_lock = asyncio.Lock()
+        config = OCRConfig(
+            model="paddle-ocr/profile",
+            gpu_id="0",
+            paddle_pipeline="basic",
+            production_runtime=True,
+        )
+        manager = EngineManager(
+            config,
+            gpu_lock,
+            switch_observer=observer,
+        )
+        worker = _make_mock_engine()
+
+        with patch(
+            "docrestore.ocr.engine_manager.create_engine",
+            return_value=worker,
+        ) as create_engine_mock:
+            await manager.ensure()
+            await gpu_lock.acquire()
+            manager._worker_restart_active = True
+            worker.is_ready = False
+            waiting = asyncio.create_task(manager.ensure())
+            for _ in range(100):
+                if manager._switch_lock.locked():
+                    break
+                await asyncio.sleep(0)
+            assert manager._switch_lock.locked()
+            worker.is_ready = True
+            manager._worker_restart_active = False
+            gpu_lock.release()
+            assert await waiting is worker
+
+        assert observer.events == []
+        assert create_engine_mock.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_failed_switch_notifies_unavailable_after_cleanup(
+        self,
+    ) -> None:
+        """旧引擎已拆后初始化失败，同步发 starting → failed。"""
+        observer = _RecordingSwitchObserver()
+        config = OCRConfig(model="deepseek/ocr-2", gpu_id="0")
+        manager = EngineManager(
+            config,
+            asyncio.Lock(),
+            switch_observer=observer,
+        )
+        first = _make_mock_engine()
+        failed = _make_mock_engine()
+        failed.initialize = AsyncMock(side_effect=RuntimeError("init failed"))
+        with patch(
+            "docrestore.ocr.engine_manager.create_engine",
+            side_effect=[first, failed],
+        ):
+            await manager.ensure()
+            with pytest.raises(RuntimeError, match="init failed"):
+                await manager.ensure(
+                    OCRConfig(model="deepseek/ocr-vl", gpu_id="0"),
+                )
+
+        assert observer.events == ["starting", "failed"]
+        assert manager.engine is None
+
+    @pytest.mark.asyncio
+    async def test_switch_without_production_observer_remains_supported(
+        self,
+    ) -> None:
+        """开发/无 runtime context 路径无需 observer 也能正常切换。"""
+        config = OCRConfig(model="deepseek/ocr-2", gpu_id="0")
+        manager = EngineManager(config, asyncio.Lock())
+        first = _make_mock_engine()
+        second = _make_mock_engine()
+        with patch(
+            "docrestore.ocr.engine_manager.create_engine",
+            side_effect=[first, second],
+        ):
+            await manager.ensure()
+            result = await manager.ensure(
+                OCRConfig(model="deepseek/ocr-vl", gpu_id="0"),
+            )
+
+        assert result is second
+        first.shutdown.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_failure_observer_cannot_replace_cancelled_error_or_hold_lock(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """observer 自身失败不吞取消，且 ensure 离开时释放 switch lock。"""
+        observer = _FailingFailureObserver()
+        config = OCRConfig(
+            model="deepseek/ocr-2",
+            gpu_id="0",
+            production_runtime=True,
+        )
+        manager = EngineManager(
+            config,
+            asyncio.Lock(),
+            switch_observer=observer,
+        )
+        first = _make_mock_engine()
+        cancelled = _make_mock_engine()
+        cancelled.initialize = AsyncMock(side_effect=asyncio.CancelledError())
+        caplog.set_level(logging.ERROR, logger=em_mod.__name__)
+
+        with patch(
+            "docrestore.ocr.engine_manager.create_engine",
+            side_effect=[first, cancelled],
+        ):
+            await manager.ensure()
+            with pytest.raises(asyncio.CancelledError):
+                await manager.ensure(
+                    config.model_copy(update={"model": "deepseek/ocr-vl"}),
+                )
+
+        assert observer.events == ["starting", "failed"]
+        assert manager.is_switching is False
+        assert manager.engine is None
+        assert "code=OCR_SWITCH_FAILURE_NOTIFICATION_FAILED" in caplog.text
+        assert "observer-sensitive-failure" not in caplog.text
+        assert all(record.exc_info is None for record in caplog.records)
 
 
 class TestEnsureSwitching:
@@ -298,9 +624,12 @@ class TestEnsureSwitching:
             {"gpu_id": "1"},
             {"paddle_pipeline": "structure"},
             {"paddle_server_python": "/other/python"},
+            {"paddle_server_bootstrap_script": "/other/bootstrap.py"},
             {"paddle_server_port": 8120},
             {"paddle_server_model_name": "PaddleOCR-VL-test"},
+            {"paddle_server_model_dir": "/other/model"},
             {"paddle_server_backend_config": "/other/backend.yaml"},
+            {"paddle_profile_manifest_digest": "f" * 64},
         ],
     )
     def test_ready_server_not_reused_for_non_uvdoc_change(
@@ -469,7 +798,42 @@ class TestShutdown:
         assert manager.engine is None
 
     @pytest.mark.asyncio
-    async def test_shutdown_stops_ppocr_even_if_engine_shutdown_cancelled(
+    async def test_worker_termination_failure_propagates_and_blocks_rebuild(
+        self,
+    ) -> None:
+        """_shutdown_current 不吞稳定错误，旧句柄保留且 ensure 不再 create。"""
+        manager, config = _make_manager(model="deepseek/ocr-2")
+        engine = _make_mock_engine()
+        termination_error = ProcessTerminationError(4242)
+        engine.shutdown = AsyncMock(side_effect=termination_error)
+        manager._engine = engine  # noqa: SLF001
+        manager._current_model = config.model  # noqa: SLF001
+        manager._current_gpu = config.gpu_id or "0"  # noqa: SLF001
+        manager._current_pipeline = config.paddle_pipeline  # noqa: SLF001
+        manager._current_use_doc_unwarping = (  # noqa: SLF001
+            config.paddle_use_doc_unwarping
+        )
+
+        with (
+            patch.object(manager, "_stop_ppocr_server", new=AsyncMock()),
+            pytest.raises(ProcessTerminationError) as caught,
+        ):
+            await manager._shutdown_current()  # noqa: SLF001
+
+        assert caught.value is termination_error
+        assert manager.engine is engine
+
+        with (
+            patch("docrestore.ocr.engine_manager.create_engine") as create,
+            pytest.raises(ProcessTerminationError) as blocked,
+        ):
+            await manager.ensure(config)
+
+        assert blocked.value.process_id == 4242
+        create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_unknown_engine_is_retained_and_blocks_rebuild(
         self,
     ) -> None:
         """engine.shutdown 抛 CancelledError 时 _stop_ppocr_server 仍被调用。
@@ -495,11 +859,36 @@ class TestShutdown:
         ):
             await manager.shutdown()
 
-        # 关键断言：即便 engine.shutdown 抛 CancelledError，
-        # ppocr-server 清理也必须被调用（否则孤儿进程）
+        # 即便 engine.shutdown 被取消，独立 server 仍须收口；未知 engine
+        # 无法证明资源已释放，因此句柄与不可恢复 latch 都必须保留。
         stop_ppocr_mock.assert_awaited_once()
-        assert manager.engine is None
+        assert manager.engine is engine
         assert manager.current_model == ""
+        with pytest.raises(ProcessTerminationError) as blocked:
+            await manager.ensure()
+        assert blocked.value.process_id == 0
+
+    @pytest.mark.asyncio
+    async def test_runtime_rejection_shuts_down_and_permanently_blocks_ensure(
+        self,
+    ) -> None:
+        """首次顶层握手拒绝后不得继续复用或重建已初始化 worker。"""
+        manager, _ = _make_manager(model="deepseek/ocr-2")
+        engine = _make_mock_engine()
+        with patch(
+            "docrestore.ocr.engine_manager.create_engine",
+            return_value=engine,
+        ) as create:
+            await manager.ensure()
+            await manager.reject_runtime("MODEL_VERSION_MISMATCH")
+            await manager.reject_runtime("OCR_RUNTIME_UNAVAILABLE")
+
+            with pytest.raises(RuntimeError, match="^MODEL_VERSION_MISMATCH$"):
+                await manager.ensure()
+
+        engine.shutdown.assert_awaited_once()
+        assert manager.engine is None
+        assert create.call_count == 1
 
 
 class TestExtractStderrMessage:
@@ -655,6 +1044,228 @@ class TestStartPpocrServer:
         )
 
 
+async def _start_models_endpoint(
+    model_name: str,
+) -> tuple[asyncio.AbstractServer, int]:
+    """启动一个最小 OpenAI `/v1/models` loopback 测试端点。"""
+    body = json.dumps(
+        {
+            "object": "list",
+            "data": [{"id": model_name, "object": "model"}],
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    async def _handle(
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(
+            b"HTTP/1.1 200 OK\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode("ascii")
+            + b"Content-Type: application/json\r\n"
+            + b"Connection: close\r\n\r\n"
+            + body,
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(_handle, "127.0.0.1", 0)
+    sockets = server.sockets
+    assert sockets
+    return server, int(sockets[0].getsockname()[1])
+
+
+class TestPpocrServerIdentity:
+    """production 就绪必须绑定本轮端口与 profile 模型身份。"""
+
+    @pytest.mark.asyncio
+    async def test_preoccupied_port_is_rejected_before_spawn(self) -> None:
+        server, port = await _start_models_endpoint("expected-model")
+        try:
+            with pytest.raises(RuntimeError, match="OCR_SERVER_PORT_UNAVAILABLE"):
+                EngineManager._require_ppocr_server_port_available(
+                    port,
+                    production_runtime=True,
+                )
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    @pytest.mark.asyncio
+    async def test_models_endpoint_accepts_exact_profile_model(self) -> None:
+        server, port = await _start_models_endpoint("expected-model")
+        try:
+            assert await EngineManager._probe_ppocr_server_model(
+                port,
+                "expected-model",
+                request_timeout=1.0,
+                production_runtime=True,
+            )
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    @pytest.mark.asyncio
+    async def test_models_endpoint_rejects_wrong_model(self) -> None:
+        server, port = await _start_models_endpoint("other-model")
+        try:
+            with pytest.raises(
+                RuntimeError,
+                match="OCR_SERVER_IDENTITY_MISMATCH",
+            ):
+                await EngineManager._probe_ppocr_server_model(
+                    port,
+                    "expected-model",
+                    request_timeout=1.0,
+                    production_runtime=True,
+                )
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    @pytest.mark.asyncio
+    async def test_slow_trickle_response_cannot_refresh_probe_timeout(
+        self,
+    ) -> None:
+        """每次在旧 read timeout 前送一字节也必须受单次总 deadline 限制。"""
+        class SlowReader:
+            def __init__(self) -> None:
+                self.response = (
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+                b'{"object":"list","data":[{"id":"expected-model"}]}'
+                )
+                self.offset = 0
+
+            async def read(self, _size: int) -> bytes:
+                await asyncio.sleep(0.02)
+                if self.offset == len(self.response):
+                    return b""
+                value = self.response[self.offset : self.offset + 1]
+                self.offset += 1
+                return value
+
+        class Writer:
+            def write(self, _payload: bytes) -> None:
+                return None
+
+            async def drain(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+            async def wait_closed(self) -> None:
+                return None
+
+        started = asyncio.get_running_loop().time()
+        with patch(
+            "docrestore.ocr.engine_manager.asyncio.open_connection",
+            new=AsyncMock(return_value=(SlowReader(), Writer())),
+        ):
+            ready = await asyncio.wait_for(
+                EngineManager._probe_ppocr_server_model(
+                    18119,
+                    "expected-model",
+                    request_timeout=0.05,
+                    production_runtime=True,
+                ),
+                timeout=0.3,
+            )
+
+        assert ready is False
+        assert asyncio.get_running_loop().time() - started < 0.2
+
+    @pytest.mark.asyncio
+    async def test_wait_rejects_foreign_listener_with_expected_model(self) -> None:
+        """受管进程存活与外来正确回显不能拼成同一 server 实例。"""
+        raw = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import time; time.sleep(30)",
+            start_new_session=True,
+        )
+        managed = SupervisedProcess(raw=raw, isolate_group=True)
+        server, port = await _start_models_endpoint("expected-model")
+        try:
+            with pytest.raises(
+                RuntimeError,
+                match="OCR_SERVER_INSTANCE_MISMATCH",
+            ):
+                await EngineManager._wait_server_ready(
+                    port,
+                    2,
+                    managed,
+                    connect_timeout=1.0,
+                    poll_interval=0.01,
+                    production_runtime=True,
+                    expected_model_name="expected-model",
+                )
+        finally:
+            server.close()
+            await server.wait_closed()
+            raw.terminate()
+            await raw.wait()
+
+    @pytest.mark.asyncio
+    async def test_wait_accepts_listener_owned_by_managed_group(self) -> None:
+        """真实受管进程组持有 listener 且模型匹配时才能完成就绪。"""
+        server_script = """
+import http.server
+import json
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({
+            "object": "list",
+            "data": [{"id": "expected-model", "object": "model"}],
+        }, separators=(",", ":")).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_port, flush=True)
+server.serve_forever()
+"""
+        raw = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            server_script,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        assert raw.stdout is not None
+        port_line = await asyncio.wait_for(raw.stdout.readline(), timeout=5)
+        port = int(port_line)
+        managed = SupervisedProcess(raw=raw, isolate_group=True)
+        try:
+            await EngineManager._wait_server_ready(
+                port,
+                2,
+                managed,
+                connect_timeout=1.0,
+                poll_interval=0.01,
+                production_runtime=True,
+                expected_model_name="expected-model",
+            )
+            assert EngineManager._ppocr_listener_owned_by_process_group(
+                port,
+                managed,
+            )
+        finally:
+            raw.terminate()
+            await raw.wait()
+
+
 # ─────────────────────────────────────────────────────────────
 # ppocr-server 启停编排（进程管理语义本身见 tests/supervisor/）
 # ─────────────────────────────────────────────────────────────
@@ -663,12 +1274,17 @@ class TestStartPpocrServer:
 async def _start_with_spy(
     spy: SpySupervisor,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    production_runtime: bool = False,
 ) -> EngineManager:
     """用注入的 spy 走一遍 _start_ppocr_server（stub 掉就绪等待与 drain）。"""
     config = OCRConfig(
         model="paddle-ocr/ppocr-vl",
         gpu_id="0",
         paddle_server_python=sys.executable,
+        paddle_server_bootstrap_script=__file__,
+        paddle_server_model_dir="/release/models/vl-recognition",
+        production_runtime=production_runtime,
     )
     manager = EngineManager(config, asyncio.Lock(), spy)
 
@@ -683,7 +1299,8 @@ async def _start_with_spy(
 
     await manager._start_ppocr_server(config, on_progress=None)  # noqa: SLF001
     await asyncio.gather(
-        *manager._ppocr_drain_tasks, return_exceptions=True,  # noqa: SLF001
+        *manager._ppocr_drain_tasks,  # noqa: SLF001
+        return_exceptions=True,
     )
     return manager
 
@@ -712,7 +1329,88 @@ class TestPpocrServerSpawnParams:
         assert stdio.buffer_limit is None
         argv = call["argv"]
         assert isinstance(argv, list)
-        assert argv[1:4] == ["-m", "paddleocr", "genai_server"]
+        assert argv[1:3] == ["-m", "paddlex.inference.genai.server"]
+        assert argv[argv.index("--model_dir") + 1] == (
+            "/release/models/vl-recognition"
+        )
+
+    @pytest.mark.asyncio
+    async def test_production_spawn_uses_isolated_python(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """cache cwd 中的 paddle/ 目录不得遮蔽已安装 Paddle package。"""
+        spy = SpySupervisor(
+            make_supervised_process(stdout=object(), stderr=object()),
+        )
+        await _start_with_spy(
+            spy,
+            monkeypatch,
+            production_runtime=True,
+        )
+
+        argv = spy.spawn_calls[0]["argv"]
+        assert isinstance(argv, list)
+        assert argv[1:4] == [
+            "-B",
+            "-I",
+            __file__,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_production_server_environment_is_minimal(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """server 不继承 host token、代理、编译器或任意 PATH。"""
+        contaminated = {
+            "DOCRESTORE_API_TOKEN": "fixture-token",
+            "ANTHROPIC_API_KEY": "fixture-provider-key",
+            "HTTP_PROXY": "http://user:secret@proxy.invalid",
+            "HTTPS_PROXY": "http://user:secret@proxy.invalid",
+            "ALL_PROXY": "socks5://user:secret@proxy.invalid",
+            "CC": "/fixture/cc",
+            "CXX": "/fixture/cxx",
+            "PYTHONHOME": "/fixture/python",
+            "VIRTUAL_ENV": "/fixture/venv",
+            "LD_LIBRARY_PATH": "/fixture/libs",
+        }
+        for name, value in contaminated.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setenv("PATH", "/fixture/bin")
+        monkeypatch.setenv("no_proxy", "internal.customer.invalid")
+        monkeypatch.setenv("DOCRESTORE_CONFIG_ROOT", "/runtime/config")
+        monkeypatch.setenv("LC_ALL", "C.UTF-8")
+
+        async def run_in_place(
+            func: object,
+            *args: object,
+            **kwargs: object,
+        ) -> object:
+            assert callable(func)
+            return func(*args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "to_thread", run_in_place)
+        monkeypatch.setattr(
+            EngineManager,
+            "_require_ppocr_server_port_available",
+            lambda *_args, **_kwargs: None,
+        )
+        spy = SpySupervisor(
+            make_supervised_process(stdout=object(), stderr=object()),
+        )
+
+        await _start_with_spy(spy, monkeypatch, production_runtime=True)
+
+        environment = spy.spawn_calls[0]["env"]
+        assert isinstance(environment, dict)
+        assert not contaminated.keys() & environment.keys()
+        assert environment["PATH"] == "/usr/bin:/bin:/usr/sbin"
+        assert environment["NO_PROXY"] == "localhost,127.0.0.1,::1"
+        assert environment["no_proxy"] == "localhost,127.0.0.1,::1"
+        assert environment["DOCRESTORE_CONFIG_ROOT"] == "/runtime/config"
+        assert environment["LC_ALL"] == "C.UTF-8"
+        assert environment["CUDA_VISIBLE_DEVICES"] == "0"
+        assert environment["HF_HUB_DISABLE_TELEMETRY"] == "1"
 
     @pytest.mark.asyncio
     async def test_spawn_registers_emergency_cleanup(
@@ -724,7 +1422,13 @@ class TestPpocrServerSpawnParams:
         )
         manager = await _start_with_spy(spy, monkeypatch)
 
-        assert spy.tracked == [manager._ppocr_server_proc]  # noqa: SLF001
+        # spawn 后立即登记 leader，ready 后再登记一次以刷新
+        # vLLM EngineCore 等孙进程指纹。真实 supervisor 的内存
+        # track 幂等，第二次只更新持久化成员。
+        assert spy.tracked == [
+            manager._ppocr_server_proc,  # noqa: SLF001
+            manager._ppocr_server_proc,  # noqa: SLF001
+        ]
         # 顺序：先 spawn 再 track（拿到句柄才可能登记）
         assert spy.events.index("track") > spy.events.index("spawn")
 
@@ -776,10 +1480,36 @@ class TestStopPpocrOrchestration:
         assert [grace for _, grace in spy.terminated] == [17]
 
     @pytest.mark.asyncio
-    async def test_handles_cleared_even_when_terminate_cancelled(self) -> None:
-        """终止被取消时异常照常上抛，但句柄必须清空（否则下次拿到死进程句柄）。"""
+    async def test_cancelled_unconfirmed_termination_keeps_server_handle(
+        self,
+    ) -> None:
+        """两次终止确认都被取消时保留句柄并锁存，禁止叠加新 server。"""
         spy = SpySupervisor()
         spy.terminate_error = asyncio.CancelledError()
+        config = OCRConfig(model="paddle-ocr/ppocr-vl")
+        manager = EngineManager(
+            config, asyncio.Lock(), spy,
+        )
+        manager._ppocr_server_proc = spy.next_proc  # noqa: SLF001
+        manager._ppocr_server_config = config  # noqa: SLF001
+
+        with pytest.raises(asyncio.CancelledError):
+            await manager._stop_ppocr_server()  # noqa: SLF001
+
+        assert len(spy.terminated) == 2
+        assert manager._ppocr_server_proc is spy.next_proc  # noqa: SLF001
+        assert manager._ppocr_server_config is config  # noqa: SLF001
+        with pytest.raises(ProcessTerminationError):
+            await manager.ensure()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_termination_clears_handle_after_confirmation(
+        self,
+    ) -> None:
+        """首次 terminate 被取消、同句柄二次确认成功后才可清空。"""
+        spy = SpySupervisor()
+        terminate = AsyncMock(side_effect=[asyncio.CancelledError(), None])
+        spy.terminate_tree = terminate  # type: ignore[method-assign]
         manager = EngineManager(
             OCRConfig(model="paddle-ocr/ppocr-vl"), asyncio.Lock(), spy,
         )
@@ -788,8 +1518,9 @@ class TestStopPpocrOrchestration:
         with pytest.raises(asyncio.CancelledError):
             await manager._stop_ppocr_server()  # noqa: SLF001
 
+        assert terminate.await_count == 2
         assert manager._ppocr_server_proc is None  # noqa: SLF001
-        assert manager._ppocr_server_config is None  # noqa: SLF001
+        assert manager._termination_failure_process_id is None  # noqa: SLF001
 
     @pytest.mark.asyncio
     async def test_noop_without_process(self) -> None:
@@ -803,12 +1534,41 @@ class TestStopPpocrOrchestration:
 
         assert spy.terminated == []
 
+    @pytest.mark.asyncio
+    async def test_unconfirmed_server_keeps_handle_and_blocks_spawn(
+        self,
+    ) -> None:
+        """server KILL 未确认时保留句柄/登记，manager 本生命周期禁重建。"""
+        spy = SpySupervisor()
+        proc = spy.next_proc
+        spy.terminate_error = ProcessTerminationError(proc.pid)
+        config = OCRConfig(model="paddle-ocr/ppocr-vl")
+        manager = EngineManager(config, asyncio.Lock(), spy)
+        manager._ppocr_server_proc = proc  # noqa: SLF001
+        manager._ppocr_server_config = config  # noqa: SLF001
+
+        with pytest.raises(ProcessTerminationError) as caught:
+            await manager._stop_ppocr_server()  # noqa: SLF001
+
+        assert caught.value.process_id == proc.pid
+        assert manager._ppocr_server_proc is proc  # noqa: SLF001
+        assert manager._ppocr_server_config is config  # noqa: SLF001
+        assert spy.untracked == []
+
+        with pytest.raises(ProcessTerminationError):
+            await manager._spawn_ppocr_server_process(  # noqa: SLF001
+                ["fixture-server"],
+                {},
+                production_runtime=False,
+            )
+        assert spy.spawn_calls == []
+
 
 class TestCleanupStaleServers:
     """cleanup_stale_ppocr_servers：领域规则 + 按进程组去重。"""
 
     def test_rules_cover_ppocr_body_and_orphan_vllm(self) -> None:
-        """两条规则：ppocr 本体无条件命中，vLLM EngineCore 仅孤儿才算残留。"""
+        """生产/开发 server 均命中，EngineCore 仅孤儿命中。"""
         spy = SpySupervisor()
 
         em_mod.cleanup_stale_ppocr_servers(spy)
@@ -816,6 +1576,7 @@ class TestCleanupStaleServers:
         assert len(spy.scan_calls) == 1
         rules = spy.scan_calls[0]
         assert [(r.all_of, r.require_orphan) for r in rules] == [
+            (("paddlex.inference.genai.server",), False),
             (("paddleocr", "genai_server"), False),
             (("VLLM::EngineCore",), True),
         ]
@@ -824,9 +1585,9 @@ class TestCleanupStaleServers:
         """同一进程组命中多个进程 → 只清理一次该组。"""
         spy = SpySupervisor()
         spy.stale_found = [
-            StaleProcess(pid=11, group_token=5000, cmdline="paddleocr ..."),
+            StaleProcess(pid=11, group_token=5000, cmdline="paddlex ..."),
             StaleProcess(pid=12, group_token=5000, cmdline="VLLM::EngineCore"),
-            StaleProcess(pid=21, group_token=6000, cmdline="paddleocr ..."),
+            StaleProcess(pid=21, group_token=6000, cmdline="paddlex ..."),
         ]
 
         cleaned = em_mod.cleanup_stale_ppocr_servers(spy)

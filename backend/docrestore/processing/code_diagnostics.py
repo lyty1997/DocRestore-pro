@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """代码模式多语言轻量诊断。
 
 诊断目标是为 OCR/LLM 修复提供低成本定位信号，不追求项目级完整编译。
@@ -454,7 +461,7 @@ class CodeDiagnosticRunner:
         if builder.blocked:
             logger.warning(
                 "诊断中和 %d 处不安全 #include（疑似 LFI 注入）: %s",
-                builder.blocked, target.path,
+                builder.blocked, Path(target.path),
             )
         return CodeDiagnosticTarget(
             path=target.path,
@@ -786,7 +793,11 @@ def _mirror_one_file(src: Path, dest: Path, language: str) -> int:
     with contextlib.suppress(OSError):
         dest.parent.mkdir(parents=True, exist_ok=True)
     if size > _DIAG_MIRROR_MAX_FILE_BYTES:
-        logger.warning("诊断影子树跳过超大文件(%d B): %s", size, src.name)
+        logger.warning(
+            "诊断影子树跳过超大文件(%d B): %s",
+            size,
+            Path(src.name),
+        )
         return 0
     try:
         text = src.read_text(encoding="utf-8", errors="replace")
@@ -899,7 +910,9 @@ def _neutralize_into(
         # 大小上限。超大文件返回 None → 上层 fail-closed（指向未写出的占位影子文件，
         # 编译器报"打不开"），绝不 read_text+write_text 整个超大文件再喂编译器。
         logger.warning(
-            "诊断兜底中和跳过超大文件(%d B): %s", size, real_file.name,
+            "诊断兜底中和跳过超大文件(%d B): %s",
+            size,
+            Path(real_file.name),
         )
         return None
     try:

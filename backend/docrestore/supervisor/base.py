@@ -18,6 +18,16 @@ from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 
+class ProcessTerminationError(RuntimeError):
+    """强杀后仍无法证明受管进程树已经消失。"""
+
+    code = "PROCESS_TERMINATION_UNCONFIRMED"
+
+    def __init__(self, process_id: int) -> None:
+        self.process_id = process_id
+        super().__init__(self.code)
+
+
 @dataclass(frozen=True, slots=True)
 class StdioSpec:
     """子进程三条标准流是否走管道，以及 StreamReader 单行上限。
@@ -33,6 +43,18 @@ class StdioSpec:
     buffer_limit: int | None = None
 
 
+class ProcessCleanupHandle(Protocol):
+    """与某一个受管句柄绑定的平台清理资源。
+
+    POSIX production 用它持有 liveness-pipe writer。该资源必须跟
+    ``SupervisedProcess`` 实例同寿命，不得按裸 PID 放入另一份 map。
+    """
+
+    def close(self) -> None:
+        """幂等关闭清理资源。"""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class SupervisedProcess:
     """受管子进程句柄。
@@ -46,6 +68,7 @@ class SupervisedProcess:
 
     raw: asyncio.subprocess.Process
     isolate_group: bool
+    cleanup_handle: ProcessCleanupHandle | None = None
 
     @property
     def pid(self) -> int:
@@ -108,7 +131,7 @@ class StaleProcess:
 class ProcessSupervisor(Protocol):
     """子进程生命周期管理接口。
 
-    调用方只依赖本协议；POSIX 的进程组、PDEATHSIG、SIGHUP、``/proc`` 扫描
+    调用方只依赖本协议；POSIX 的进程组、liveness watchdog、SIGHUP、``/proc`` 扫描
     全部关在实现类内部。
     """
 
@@ -124,8 +147,9 @@ class ProcessSupervisor(Protocol):
         """启动子进程。
 
         - ``isolate_group=True``：子进程独占进程组/作业对象，便于整树终止。
-        - ``die_with_parent=True``：父进程死亡时由内核强杀子进程（覆盖父进程
-          被 ``kill -9`` 的场景）。平台不支持时静默降级，不阻止子进程启动。
+        - ``die_with_parent=True``：父进程死亡时整个受管树必须收口
+          （覆盖父进程被 ``kill -9`` 的场景）。该语义只能与
+          ``isolate_group=True`` 同时使用；平台无法完整提供时 fail-closed。
 
         **不**自动登记紧急兜底名单——由调用方显式
         ``track_for_emergency_cleanup``，保持"谁 spawn 谁负责"可读。
@@ -142,14 +166,14 @@ class ProcessSupervisor(Protocol):
     ) -> None:
         """终止进程（树）：优雅信号 → 最长 ``grace_seconds`` → 强杀。
 
-        ``proc.isolate_group`` 决定作用于整组还是单进程。返回前必定
-        ``untrack``——即"先杀后摘名单"，保证任何路径下进程要么已被强杀、要么
-        仍在兜底名单里等清理（#26）。
+        ``proc.isolate_group`` 决定作用于整组还是单进程。只有已经证明整个受管
+        树消失时才 ``untrack``；未确认路径保留兜底登记并 fail-loud（#26）。
 
         - 进程已退出：静默返回。
         - 被 cancel：先强杀兜底，再重抛 ``CancelledError``（否则不响应优雅
           信号的进程组会成孤儿，且已被摘出名单无人再杀）。
-        - 其余 ``OSError``：记 debug 日志后返回。
+        - KILL 后确认超时，或信号/确认 ``OSError`` 且无法证明已退出：保留
+          兜底登记并抛稳定 ``ProcessTerminationError``。
         """
         ...
 

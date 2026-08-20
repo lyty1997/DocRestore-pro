@@ -185,6 +185,10 @@ docrestore/
   是整次 Pipeline 输出工作区的 owner，API/upload 在受管对象边界访问同一实例。Pipeline/Renderer
   继续使用工作区 `Path`，外部 `image_dir`（NAS、stage 软链或上传完成目录）不强行映射成 outputs key；
   完整契约见 [Storage 专项设计](backend/storage.md) §8。
+- **Linux 生产运行时**：生产入口以绝对数据根和经 manifest 校验的只读 prefix 组装 FastAPI、OCR worker、
+  同源构建后 SPA 与单一 Storage 实例；运行时不依赖源码 checkout、`PYTHONPATH`、Conda 激活、Node、Vite
+  或 Nginx。固定根、readiness、生命周期和 staging 契约见
+  [Linux 生产运行时](linux-production-runtime.md)。
 
 ### 5.2 去重算法
 - 使用 `difflib.SequenceMatcher` 做模糊行匹配
@@ -229,6 +233,7 @@ docrestore/
 - [后端文档索引](backend/README.md)
 - [前端文档索引](frontend/README.md)
 - [部署指南](deployment.md)
+- [Linux 生产运行时与独立 staging 契约](linux-production-runtime.md)
 - [Pro 总体架构](pro-architecture.md)
 - [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md)
 - [开发进度](progress.md)

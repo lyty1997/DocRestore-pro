@@ -23,7 +23,12 @@ import {
   warmupOcrEngine,
 } from "../api/client";
 import { retryUntilSuccess } from "../lib/retry";
-import type { CropBox, GpuInfo, NerStatusResponse } from "../api/schemas";
+import type {
+  CropBox,
+  GpuInfo,
+  NerStatusResponse,
+  OcrProvider,
+} from "../api/schemas";
 import { fromUnknown, renderLocalized, useTranslation } from "../i18n";
 import { CropPanel } from "./CropPanel";
 import { DirectoryPicker } from "./DirectoryPicker";
@@ -146,32 +151,60 @@ export interface OCRConfig {
   exclude_images?: readonly string[] | undefined;
 }
 
-/** OCR 引擎值常量（label/desc 通过 i18n 获取） */
-const OCR_ENGINE_VALUES = ["paddle-ocr/ppocr-v4", "deepseek/ocr-2"] as const;
-type OcrEngineValue = (typeof OCR_ENGINE_VALUES)[number];
-const OCR_ENGINE_KEYS: Record<OcrEngineValue, { label: string; desc: string }> = {
-  "paddle-ocr/ppocr-v4": { label: "taskForm.paddleOcrName", desc: "taskForm.paddleOcrDesc" },
-  "deepseek/ocr-2": { label: "taskForm.deepseekOcrName", desc: "taskForm.deepseekOcrDesc" },
+/** provider 的开发环境 canonical 模型；部署默认 provider 以服务端精确值覆盖。 */
+const DEVELOPMENT_MODEL_BY_PROVIDER: Record<OcrProvider, string> = {
+  "paddle-ocr": "paddle-ocr/ppocr-v4",
+  deepseek: "deepseek/ocr-2",
 };
 
-function isOcrEngineValue(value: string): value is OcrEngineValue {
-  return OCR_ENGINE_VALUES.includes(value as OcrEngineValue);
+const OCR_PROVIDER_KEYS: Record<OcrProvider, { label: string; desc: string }> = {
+  "paddle-ocr": {
+    label: "taskForm.paddleOcrName",
+    desc: "taskForm.paddleOcrDesc",
+  },
+  deepseek: {
+    label: "taskForm.deepseekOcrName",
+    desc: "taskForm.deepseekOcrDesc",
+  },
+};
+
+interface OcrEngineOption {
+  provider: OcrProvider;
+  model: string;
+}
+
+function ocrProviderOf(model: string): string {
+  return model.split("/", 1)[0] ?? "";
+}
+
+function buildOcrEngineOptions(
+  defaultModel: string,
+  availableProviders: readonly OcrProvider[],
+): readonly OcrEngineOption[] {
+  const defaultProvider = ocrProviderOf(defaultModel);
+  return availableProviders.map((provider) => ({
+    provider,
+    model: provider === defaultProvider
+      ? defaultModel
+      : DEVELOPMENT_MODEL_BY_PROVIDER[provider],
+  }));
 }
 
 /** GPU 下拉 "自动" 选项的 value；与后端 OCRConfig.gpu_id=None 对应 */
 const GPU_AUTO_VALUE = "";
 
-const DEFAULT_OCR_MODEL = "paddle-ocr/ppocr-v4";
-
-const MODE_LOCKED_OCR = {
-  code: { model: DEFAULT_OCR_MODEL, pipeline: "basic" },
-  ppt: { model: DEFAULT_OCR_MODEL, pipeline: "vl" },
+const MODE_LOCKED_PADDLE_PIPELINE = {
+  code: "basic",
+  ppt: "vl",
 } as const;
-type LockedModeOcr = (typeof MODE_LOCKED_OCR)[keyof typeof MODE_LOCKED_OCR];
+type LockedPaddlePipeline =
+  (typeof MODE_LOCKED_PADDLE_PIPELINE)[keyof typeof MODE_LOCKED_PADDLE_PIPELINE];
 
-function getLockedModeOcr(mode: ProcessingMode): LockedModeOcr | undefined {
-  if (mode === "code") return MODE_LOCKED_OCR.code;
-  if (mode === "ppt") return MODE_LOCKED_OCR.ppt;
+function getLockedPaddlePipeline(
+  mode: ProcessingMode,
+): LockedPaddlePipeline | undefined {
+  if (mode === "code") return MODE_LOCKED_PADDLE_PIPELINE.code;
+  if (mode === "ppt") return MODE_LOCKED_PADDLE_PIPELINE.ppt;
   return undefined;
 }
 
@@ -232,7 +265,12 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   const [rememberLlm, setRememberLlm] = useState(stored !== undefined);
 
   /* OCR 引擎选择 + 预热状态 */
-  const [ocrModel, setOcrModel] = useState<string>(DEFAULT_OCR_MODEL);
+  const [ocrModel, setOcrModel] = useState("");
+  const [defaultOcrModel, setDefaultOcrModel] = useState("");
+  const [ocrEngineOptions, setOcrEngineOptions] = useState<
+    readonly OcrEngineOption[]
+  >([]);
+  const [ocrCapabilitiesReady, setOcrCapabilitiesReady] = useState(false);
   /** 曲面书页 UVDoc 矫正默认关；仅文档模式 + PaddleOCR 可开启。 */
   const [paddleUseDocUnwarping, setPaddleUseDocUnwarping] = useState(false);
   /** 服务端文档任务默认 pipeline；明确为 basic 时禁用 UVDoc 开关。 */
@@ -247,7 +285,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   const pollRef = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
   const pollTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const selectedWarmupTargetRef = useRef<OcrWarmupTarget>({
-    model: DEFAULT_OCR_MODEL,
+    model: "",
     gpuId: GPU_AUTO_VALUE,
     paddlePipeline: "",
     paddleUseDocUnwarping: false,
@@ -299,7 +337,14 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   const [cropBoxes, setCropBoxes] = useState<Record<string, CropBox>>({});
   /* 裁剪面板中删除（任务级排除）的图，相对 image_dir */
   const [cropExcluded, setCropExcluded] = useState<readonly string[]>([]);
-  const lockedModeOcr = getLockedModeOcr(mode);
+  const paddleOcrModel =
+    ocrEngineOptions.find((option) => option.provider === "paddle-ocr")
+      ?.model ?? "";
+  const lockedPaddlePipeline = getLockedPaddlePipeline(mode);
+  const lockedModeOcr =
+    lockedPaddlePipeline === undefined
+      ? undefined
+      : { model: paddleOcrModel, pipeline: lockedPaddlePipeline };
   /* 文档保留用户选择；代码/PPT 显示、预热、状态匹配、提交统一使用强制链路。 */
   const effectiveOcrModel = lockedModeOcr?.model ?? ocrModel;
   const effectivePaddlePipeline =
@@ -489,23 +534,36 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
     stopWarmupPolling,
   ]);
 
-  /* 挂载时查询默认引擎预热状态；后端未就绪时退避重试，就绪后自动恢复。
-     仅挂载时查询，闭包捕获初始 ocrModel/gpuId（默认引擎），符合原意。 */
+  /* 挂载时查询 OCR 能力与默认引擎状态。选项、预热和提交必须
+     共用后端 default_model + available_providers，能力未就绪时表单 fail closed。 */
   useEffect(
     () =>
       retryUntilSuccess(async (isCancelled) => {
         const s = await getOcrStatus();
         if (isCancelled()) return;
+        const options = buildOcrEngineOptions(
+          s.default_model,
+          s.available_providers,
+        );
+        if (!options.some((option) => option.model === s.default_model)) {
+          throw new Error("OCR default_model 未包含在 available_providers 中");
+        }
+        setDefaultOcrModel(s.default_model);
+        setOcrEngineOptions(options);
+        setOcrModel(s.default_model);
+        setOcrCapabilitiesReady(true);
         setDegradedReason(s.degraded_reason);  // #96：透出 VL 退本地等降级
         setPaddlePipeline(s.default_paddle_pipeline);
-        /* gpuId=""（自动）时，只要模型匹配就认为是已就绪 */
-        const gpuMatches = gpuId === GPU_AUTO_VALUE || s.current_gpu === gpuId;
-        const statusPipeline =
-          lockedModeOcr?.pipeline ?? s.default_paddle_pipeline;
+        selectedWarmupTargetRef.current = {
+          model: s.default_model,
+          gpuId: GPU_AUTO_VALUE,
+          paddlePipeline: s.default_paddle_pipeline,
+          paddleUseDocUnwarping: false,
+        };
         if (
-          s.current_model === effectiveOcrModel &&
-          gpuMatches &&
-          (statusPipeline === "" || s.paddle_pipeline === statusPipeline) &&
+          s.current_model === s.default_model &&
+          (s.default_paddle_pipeline === "" ||
+            s.paddle_pipeline === s.default_paddle_pipeline) &&
           !s.paddle_use_doc_unwarping
         ) {
           setEngineStatus(
@@ -513,7 +571,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
           );
         }
       }),
-    [], // eslint-disable-line react-hooks/exhaustive-deps -- 仅挂载时查询
+    [],
   );
 
   /* 清理轮询定时器 */
@@ -620,6 +678,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
   /** 预加载引擎：调 warmup API 并启动轮询 */
   const handleWarmup = useCallback((): void => {
+    if (!ocrCapabilitiesReady || effectiveOcrModel === "") return;
     const target: OcrWarmupTarget = {
       model: effectiveOcrModel,
       gpuId,
@@ -661,11 +720,13 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
     effectivePaddlePipeline,
     gpuId,
     isCurrentWarmupTarget,
+    ocrCapabilitiesReady,
     pollEngineReady,
   ]);
 
   const handleOcrModelChange = (value: string): void => {
     if (mode !== "doc") return;
+    if (!ocrEngineOptions.some((option) => option.model === value)) return;
     stopWarmupPolling();
     const nextUseDocUnwarping =
       isPaddleOcrModel(value) &&
@@ -695,13 +756,14 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   };
 
   const handleModeChange = (nextMode: ProcessingMode): void => {
+    if (nextMode !== "doc" && paddleOcrModel === "") return;
     stopWarmupPolling();
     if (nextMode !== "doc") setPaddleUseDocUnwarping(false);
-    const nextLockedOcr = getLockedModeOcr(nextMode);
+    const nextLockedPipeline = getLockedPaddlePipeline(nextMode);
     selectedWarmupTargetRef.current = {
-      model: nextLockedOcr?.model ?? ocrModel,
+      model: nextLockedPipeline === undefined ? ocrModel : paddleOcrModel,
       gpuId,
-      paddlePipeline: nextLockedOcr?.pipeline ?? paddlePipeline,
+      paddlePipeline: nextLockedPipeline ?? paddlePipeline,
       paddleUseDocUnwarping:
         nextMode === "doc" ? effectivePaddleUseDocUnwarping : false,
     };
@@ -727,7 +789,11 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
   const handleSubmit = (): void => {
     const trimmed = imageDir.trim();
-    if (trimmed === "") return;
+    if (
+      trimmed === "" ||
+      !ocrCapabilitiesReady ||
+      effectiveOcrModel === ""
+    ) return;
 
     /* 构建 LLM 配置，全部为空时不传 */
     const model = llmModel.trim();
@@ -770,7 +836,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
     const excludeActive =
       manualCropEnabled && cropExcluded.length > 0;
     const hasOcrOverride =
-      effectiveOcrModel !== DEFAULT_OCR_MODEL ||
+      effectiveOcrModel !== defaultOcrModel ||
       gpuId !== GPU_AUTO_VALUE ||
       lockedModeOcr !== undefined ||
       excludeActive ||
@@ -817,7 +883,12 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
      探测中（nerStatus===undefined）不拦，由后端 400 兜底。 */
   const nerBlocksSubmit =
     piiEnabled && nerStatus !== undefined && !nerStatus.available;
-  const canSubmit = !disabled && imageDir.trim() !== "" && !nerBlocksSubmit;
+  const canSubmit =
+    !disabled &&
+    ocrCapabilitiesReady &&
+    effectiveOcrModel !== "" &&
+    imageDir.trim() !== "" &&
+    !nerBlocksSubmit;
   let cropSectionTitle = t("crop.manualSectionTitle");
   if (mode === "doc") {
     cropSectionTitle = t("crop.title");
@@ -825,10 +896,12 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
     cropSectionTitle = t("pptPreprocess.title");
   }
   let lockedOcrName: string | undefined;
-  let ocrEngineHint =
-    isOcrEngineValue(effectiveOcrModel)
-      ? t(OCR_ENGINE_KEYS[effectiveOcrModel].desc)
-      : "";
+  const selectedOcrProvider = ocrEngineOptions.find(
+    (option) => option.model === effectiveOcrModel,
+  )?.provider;
+  let ocrEngineHint = selectedOcrProvider === undefined
+    ? ""
+    : t(OCR_PROVIDER_KEYS[selectedOcrProvider].desc);
   if (mode === "code") {
     lockedOcrName = t("taskForm.codeOcrLockedName");
     ocrEngineHint = t("taskForm.codeOcrLockedHint");
@@ -881,7 +954,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
               onChange={() => {
                 handleModeChange("code");
               }}
-              disabled={disabled}
+              disabled={disabled || paddleOcrModel === ""}
             />
             <span>{t("taskForm.mode_code")}</span>
           </label>
@@ -901,7 +974,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
               onChange={() => {
                 handleModeChange("ppt");
               }}
-              disabled={disabled}
+              disabled={disabled || paddleOcrModel === ""}
             />
             <span>{t("taskForm.mode_ppt")}</span>
           </label>
@@ -1189,14 +1262,22 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
               onChange={(e) => {
                 handleOcrModelChange(e.target.value);
               }}
-              disabled={disabled || lockedModeOcr !== undefined}
+              disabled={
+                disabled ||
+                !ocrCapabilitiesReady ||
+                lockedModeOcr !== undefined
+              }
             >
               {lockedOcrName === undefined ? (
-                OCR_ENGINE_VALUES.map((value) => (
-                  <option key={value} value={value}>
-                    {t(OCR_ENGINE_KEYS[value].label)}
-                  </option>
-                ))
+                ocrEngineOptions.length === 0 ? (
+                  <option value="">{t("common.loading")}</option>
+                ) : (
+                  ocrEngineOptions.map((option) => (
+                    <option key={option.provider} value={option.model}>
+                      {t(OCR_PROVIDER_KEYS[option.provider].label)}
+                    </option>
+                  ))
+                )
               ) : (
                 <option value={effectiveOcrModel}>
                   {lockedOcrName}
@@ -1238,7 +1319,13 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
               type="button"
               className="btn-warmup"
               onClick={handleWarmup}
-              disabled={disabled || engineStatus === "warming" || engineStatus === "ready"}
+              disabled={
+                disabled ||
+                !ocrCapabilitiesReady ||
+                effectiveOcrModel === "" ||
+                engineStatus === "warming" ||
+                engineStatus === "ready"
+              }
             >
               {engineStatus === "warming"
                 ? t("taskForm.engineWarming")
@@ -1450,7 +1537,12 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
                 })}
               </p>
             )}
-            {nerSetupState === "running" ? (
+            {nerStatus.setup_available ? undefined : (
+              <p className="ner-setup-hint">
+                {t("taskForm.nerSetupUnavailable")}
+              </p>
+            )}
+            {nerStatus.setup_available && nerSetupState === "running" && (
               <div className="ner-setup-progress">
                 <span className="ner-spinner" aria-hidden="true" />
                 <span className="ner-setup-running">
@@ -1460,7 +1552,8 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
                   <pre className="ner-setup-log">{nerSetupLog.at(-1)}</pre>
                 )}
               </div>
-            ) : (
+            )}
+            {nerStatus.setup_available && nerSetupState !== "running" && (
               <div className="ner-setup-actions">
                 <button
                   type="button"
@@ -1479,7 +1572,9 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
                 )}
               </div>
             )}
-            <p className="ner-setup-hint">{t("taskForm.nerSetupHint")}</p>
+            {nerStatus.setup_available && (
+              <p className="ner-setup-hint">{t("taskForm.nerSetupHint")}</p>
+            )}
           </div>
         )}
 

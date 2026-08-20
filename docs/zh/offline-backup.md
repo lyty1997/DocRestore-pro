@@ -62,6 +62,9 @@ allowlist 精确模型 payload，单独加密、单独记录 tree hash，并限�
    `git --version`、`openssl version` 确认当前受控主机/WSL 已提供。OpenSSL 只是本人的离线备份运维
    前置条件，没有加入 Python 产品运行依赖，也不因本工具存在而获准随安装包分发；若未来内嵌或随包
    交付，必须锁定实际版本并纳入 SBOM、notice 与许可复核。
+5. 创建前确认所有 evidence allowlist 已停止写入，尤其是 benchmark GPU sampler 和 OCR 输出进程。
+   若创建后的流式解密复验报告文件数、总字节数或 tree hash 不一致，必须先定位仍持有证据文件的写者，
+   按其正常生命周期契约停止并确认树稳定后重建；不得保留 partial、排除变化文件或放宽摘要来换取成功。
 
 备份不应因代码门禁失败而被阻止，但失败的快照必须标记为不可用于 benchmark/发行验收。三条命令必须
 串行执行，避免多个 pre-commit 进程同时操作工作区。

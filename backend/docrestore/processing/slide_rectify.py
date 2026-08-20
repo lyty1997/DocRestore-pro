@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """幻灯片透视矫正（S2 / AGE-86）
 
 屏摄 PPT 照片 → 检测幻灯片屏幕四边形 → warpPerspective 矫正为正视图。
@@ -216,13 +223,13 @@ def _rectify_sync(
         return image_path
     quad = detect_slide_quad(image)
     if quad is None:
-        logger.info("未检测到幻灯片四边形，回退原图：%s", image_path.name)
+        logger.info("未检测到幻灯片四边形，回退原图：%s", Path(image_path.name))
         return image_path
     try:
         warped = rectify(image, quad, top_extend_ratio=top_extend_ratio)
     except cv2.error:
         logger.warning(
-            "透视矫正异常，回退原图：%s", image_path.name, exc_info=True,
+            "透视矫正异常，回退原图：%s", Path(image_path.name), exc_info=True,
         )
         return image_path
 
@@ -236,14 +243,14 @@ def _rectify_sync(
     try:
         rectified_dir.mkdir(parents=True, exist_ok=True)
         if not cv2.imwrite(str(after_path), warped):
-            logger.warning("矫正图写盘失败，回退原图：%s", image_path.name)
+            logger.warning("矫正图写盘失败，回退原图：%s", Path(image_path.name))
             return image_path
         if save_debug:
             # before 对照：原图副本，便于与 after 目视对比验收
             cv2.imwrite(str(rectified_dir / f"{stem}_before{suffix}"), image)
     except (OSError, cv2.error):
         logger.warning(
-            "矫正图落盘异常，回退原图：%s", image_path.name, exc_info=True,
+            "矫正图落盘异常，回退原图：%s", Path(image_path.name), exc_info=True,
         )
         return image_path
     return after_path

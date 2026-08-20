@@ -174,6 +174,8 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskForm.nerSetupFailed": "設定失敗：{error}",
   "taskForm.nerSetupHint":
     "將向後端目前 Python 環境安裝 spaCy 與中英文語言模型（約 150MB），僅需一次。",
+  "taskForm.nerSetupUnavailable":
+    "當前是不可變生產製品，無法在執行時安裝依賴。請使用已預裝本地 NER 的發行物。",
   "taskForm.nerBlockedSubmit":
     "請先完成本地 NER 環境設定，或在不需要人名 / 機構名脫敏時關閉隱私脫敏。",
   "taskForm.startProcessing": "開始處理",
@@ -505,6 +507,8 @@ export const zhTW: Record<TranslationKey, string> = {
     "本地 NER 未就緒：已開啟人名 / 機構名脫敏但 spaCy 或語言模型未安裝。請在任務表單中一鍵設定本地 NER 環境，或關閉隱私脫敏。",
   "errors.api.ner_setup_in_progress": "本地 NER 環境安裝進行中，請稍候。",
   "errors.api.ner_setup_invalid_model": "非法的模型名，已拒絕安裝。",
+  "errors.api.ner_setup_unavailable":
+    "當前為不可變生產製品，本地 NER 需由發行物預裝。",
   "errors.api.export_format_unsupported": "不支援的匯出格式：{format}",
   "errors.api.json_not_available":
     "此結果不產出結構化 JSON（程式碼模式或缺 document.md）。",

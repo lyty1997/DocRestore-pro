@@ -31,7 +31,7 @@ import traceback
 import uuid
 from collections.abc import Coroutine
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -45,11 +45,16 @@ from docrestore.pipeline.config import (
     CodeRestoreConfig,
     LLMConfig,
     OCRConfig,
+    OCR_REUSABLE_TASK_FIELDS,
     PIIConfig,
     PowerPointRestoreConfig,
 )
 from docrestore.pipeline.pipeline import Pipeline
 from docrestore.pipeline.scheduler import PipelineScheduler
+from docrestore.privacy.sanitization import (
+    opaque_text_metadata,
+    stable_failure_summary,
+)
 from docrestore.storage.base import (
     StorageArea,
     StorageError,
@@ -74,6 +79,10 @@ _MAX_TASK_ID_ATTEMPTS = 8
 #: CancelledError handler 里经 publish_progress→spawn_background 可能派生一轮新的
 #: 广播 task；正常一轮即收敛，多轮是防御性上界，超过则告警而非无限循环。
 _MAX_SHUTDOWN_DRAIN_ROUNDS = 5
+
+# 取消属于用户主动状态转换，不包含第三方异常、路径或正文，可保持现有 UX；
+# 其它 production task.error 一律转稳定码 + 不可逆摘要。
+_PUBLIC_TASK_ERRORS = frozenset({"任务取消", "用户取消"})
 
 
 class TaskStatus(Enum):
@@ -150,21 +159,30 @@ async def _read_text_or_empty(
     storage: LocalFileSystemStorage,
     path: Path,
     output_prefix: str,
+    *,
+    production_runtime: bool = False,
 ) -> str:
     """经 Storage 读取当前任务 prefix 内的 UTF-8 文本；失败返回空串。"""
+    log_path = (
+        opaque_text_metadata(str(path))
+        if production_runtime
+        else str(path)
+    )
     try:
         key = storage.key_for_path(StorageArea.OUTPUTS, path)
         if not key.startswith(f"{output_prefix}/"):
             logger.warning(
                 "load_persisted_tasks: 拒绝读取其它任务 prefix 的 markdown (%s)",
-                path,
+                log_path,
             )
             return ""
         return (await storage.get_bytes(key)).decode("utf-8")
     except StorageKeyNotFoundError:
         return ""
     except (OSError, StorageError, UnicodeError):
-        logger.warning("load_persisted_tasks: 读取 markdown 失败 (%s)", path)
+        logger.warning(
+            "load_persisted_tasks: 读取 markdown 失败 (%s)", log_path,
+        )
         return ""
 
 
@@ -172,6 +190,8 @@ async def _read_hydration_markdown(
     storage: LocalFileSystemStorage,
     output_path: Path,
     output_prefix: str,
+    *,
+    production_runtime: bool = False,
 ) -> str:
     """水合任务结果时读取 markdown：优先带 marker 的预览版 sidecar。
 
@@ -180,10 +200,20 @@ async def _read_hydration_markdown(
     ``.document.anchored.md``（含 marker），缺失/空时回退 ``document.md``。
     """
     sidecar = output_path.with_name(ANCHORED_DOCUMENT_FILENAME)
-    text = await _read_text_or_empty(storage, sidecar, output_prefix)
+    text = await _read_text_or_empty(
+        storage,
+        sidecar,
+        output_prefix,
+        production_runtime=production_runtime,
+    )
     if text:
         return text
-    return await _read_text_or_empty(storage, output_path, output_prefix)
+    return await _read_text_or_empty(
+        storage,
+        output_path,
+        output_prefix,
+        production_runtime=production_runtime,
+    )
 
 
 class TaskManager:
@@ -225,6 +255,65 @@ class TaskManager:
         """任务输出使用的应用级 Storage 实例。"""
         return self._storage
 
+    @property
+    def _production_runtime(self) -> bool:
+        """是否启用 production 的稳定错误暴露边界。"""
+        config = getattr(self._pipeline, "config", None)
+        ocr = getattr(config, "ocr", None)
+        return isinstance(ocr, OCRConfig) and ocr.production_runtime
+
+    def _log_value(self, value: object) -> str:
+        """开发入口保留原值；production 日志只记录进程内 HMAC。"""
+        text = str(value)
+        return opaque_text_metadata(text) if self._production_runtime else text
+
+    def _error_for_exposure(
+        self,
+        error: str | None,
+        *,
+        code: str,
+    ) -> str | None:
+        """开发入口保留原错误，production 只暴露稳定码与摘要。"""
+        if not error or not self._production_runtime:
+            return error
+        if error in _PUBLIC_TASK_ERRORS:
+            return error
+        return stable_failure_summary(code, error)
+
+    def _results_for_exposure(
+        self,
+        results: list[PipelineResult],
+    ) -> list[PipelineResult]:
+        """复制并净化子文档错误，不改写成功结果和业务产物。"""
+        if not self._production_runtime:
+            return results
+        return [
+            replace(
+                result,
+                error=(
+                    self._error_for_exposure(
+                        result.error,
+                        code="TASK_DOCUMENT_FAILED",
+                    )
+                    or ""
+                ),
+            )
+            if result.error
+            else result
+            for result in results
+        ]
+
+    def _sanitize_task_errors(self, task: Task) -> Task:
+        """保证任何 TaskManager 读取路径都不会绕过 production 边界。"""
+        if not self._production_runtime:
+            return task
+        task.error = self._error_for_exposure(
+            task.error,
+            code="TASK_FAILED",
+        )
+        task.results = self._results_for_exposure(task.results)
+        return task
+
     def _output_prefix(self, output_dir: str) -> str:
         """把 SQLite/Task 中的绝对 output_dir 映射为 outputs key 前缀。"""
         return self._storage.key_for_path(
@@ -258,8 +347,14 @@ class TaskManager:
                 listing = await self._db.list_tasks(
                     page=page, page_size=page_size,
                 )
-            except Exception:
-                logger.exception("load_persisted_tasks: list_tasks 失败")
+            except Exception as exc:
+                if self._production_runtime:
+                    logger.error(
+                        "load_persisted_tasks: list_tasks 失败: %s",
+                        stable_failure_summary("TASK_LIST_LOAD_FAILED", exc),
+                    )
+                else:
+                    logger.exception("load_persisted_tasks: list_tasks 失败")
                 break
             for item in listing.tasks:
                 if item.task_id in self._tasks:
@@ -279,30 +374,51 @@ class TaskManager:
                             if row.llm is not None
                             else None
                         ),
-                        ocr=row.ocr,
+                        ocr=self.rebind_ocr_for_runtime(row.ocr),
                         pii=row.pii,
                         code=row.code,
                         ppt=row.ppt,
-                        error=row.error,
+                        error=self._error_for_exposure(
+                            row.error,
+                            code="TASK_FAILED",
+                        ),
                         created_at=datetime.fromisoformat(row.created_at),
                     )
-                except Exception:
+                except Exception as exc:
                     # 单条行损坏（status 不在枚举 / config JSON 损坏 / 时间格式
                     # 异常）只跳过该任务，不能让它中断整个分页加载、使后续任务
                     # 重启后全部从 UI 消失。
-                    logger.exception(
-                        "load_persisted_tasks: 跳过损坏任务行 (%s)",
-                        item.task_id,
-                    )
+                    if self._production_runtime:
+                        logger.error(
+                            "load_persisted_tasks: 跳过损坏任务行 (%s): %s",
+                            item.task_id,
+                            stable_failure_summary(
+                                "TASK_ROW_HYDRATE_FAILED", exc,
+                            ),
+                        )
+                    else:
+                        logger.exception(
+                            "load_persisted_tasks: 跳过损坏任务行 (%s)",
+                            item.task_id,
+                        )
                     continue
                 # 加载结果元信息 + 从磁盘 fallback markdown
                 try:
                     rows = await self._db.get_results(item.task_id)
-                except Exception:
-                    logger.exception(
-                        "load_persisted_tasks: get_results 失败 (%s)",
-                        item.task_id,
-                    )
+                except Exception as exc:
+                    if self._production_runtime:
+                        logger.error(
+                            "load_persisted_tasks: get_results 失败 (%s): %s",
+                            item.task_id,
+                            stable_failure_summary(
+                                "TASK_RESULTS_LOAD_FAILED", exc,
+                            ),
+                        )
+                    else:
+                        logger.exception(
+                            "load_persisted_tasks: get_results 失败 (%s)",
+                            item.task_id,
+                        )
                     rows = []
                 for r in rows:
                     output_path = Path(r.output_path)
@@ -312,6 +428,7 @@ class TaskManager:
                             self._storage,
                             output_path,
                             output_prefix,
+                            production_runtime=self._production_runtime,
                         )
                         if output_prefix is not None
                         else ""
@@ -321,7 +438,13 @@ class TaskManager:
                         markdown=markdown,
                         doc_title=r.doc_title or "",
                         doc_dir=r.doc_dir or "",
-                        error=r.error or "",
+                        error=(
+                            self._error_for_exposure(
+                                r.error,
+                                code="TASK_DOCUMENT_FAILED",
+                            )
+                            or ""
+                        ),
                         warnings=list(r.warnings),
                     ))
                 self._tasks[task.task_id] = task
@@ -385,6 +508,29 @@ class TaskManager:
         )
         return fallback
 
+    def rebind_ocr_for_runtime(
+        self,
+        snapshot: OCRConfig | None,
+    ) -> OCRConfig | None:
+        """用当前 production 基础设施重建历史 OCR 快照。
+
+        开发入口 ``allowed_providers=None`` 保持既有完整快照语义。
+        production 只延续显式登记的业务字段；解释器、worker、
+        server/model 路径与 provider allowlist 全部取当前 host 默认值。
+        """
+        default_ocr = getattr(self._pipeline.config, "ocr", None)
+        if (
+            snapshot is None
+            or not isinstance(default_ocr, OCRConfig)
+            or default_ocr.allowed_providers is None
+        ):
+            return snapshot
+        reusable = snapshot.model_dump(
+            include=set(OCR_REUSABLE_TASK_FIELDS),
+            mode="python",
+        )
+        return default_ocr.model_copy(update=reusable, deep=True)
+
     def create_task(
         self,
         image_dir: str,
@@ -410,6 +556,7 @@ class TaskManager:
                 raise OutputDirectoryBusyError(output_dir, "继续")
             if output_prefix in self._active_output_prefixes:
                 raise OutputDirectoryBusyError(output_dir, "处理")
+        ocr = self.rebind_ocr_for_runtime(ocr)
         task = Task(
             task_id=task_id,
             status=TaskStatus.PENDING,
@@ -455,11 +602,23 @@ class TaskManager:
             # "API 报成功、任务在 DB/列表里凭空消失"（#25）。不改 status：run_task 与
             # 本协程并发，避免抢改状态；后续 update/complete 的 UPDATE 会因缺行
             # rowcount=0 再留痕（同 #25）。
-            logger.exception(
-                "持久化新任务失败: %s（该任务不会出现在 DB 支撑的任务列表中，"
-                "重启后丢失）", task.task_id,
-            )
-            task.error = f"任务持久化失败（创建时 DB 写入异常）：{exc}"
+            if self._production_runtime:
+                error = stable_failure_summary(
+                    "TASK_PERSISTENCE_FAILED", exc,
+                )
+                logger.error(
+                    "持久化新任务失败: %s（该任务不会出现在 DB 支撑的任务列表中，"
+                    "重启后丢失）: %s",
+                    task.task_id,
+                    error,
+                )
+                task.error = error
+            else:
+                logger.exception(
+                    "持久化新任务失败: %s（该任务不会出现在 DB 支撑的任务列表中，"
+                    "重启后丢失）", task.task_id,
+                )
+                task.error = f"任务持久化失败（创建时 DB 写入异常）：{exc}"
 
     async def subscribe_progress(
         self, task_id: str
@@ -543,6 +702,15 @@ class TaskManager:
         已是终态返回 ``False``（本次未生效，调用方应跳过对应持久化/广播）；
         否则在锁内原子应用 status/results/error 并返回 ``True``。
         """
+        safe_results = (
+            self._results_for_exposure(results)
+            if results is not None
+            else None
+        )
+        safe_error = self._error_for_exposure(
+            error,
+            code="TASK_PROCESSING_FAILED",
+        )
         async with self._lock:
             task = self._tasks.get(task_id)
             if task is None:
@@ -550,9 +718,9 @@ class TaskManager:
             if task.status in _TERMINAL_STATUSES:
                 return False
             task.status = new_status
-            if results is not None:
-                task.results = results
-            task.error = error
+            if safe_results is not None:
+                task.results = safe_results
+            task.error = safe_error
             return True
 
     async def run_task(  # noqa: C901
@@ -584,6 +752,7 @@ class TaskManager:
                 task,
                 output_prefix,
             )
+            results = self._results_for_exposure(results)
 
             # process_tree 在 2026-04-21 之后不再对子目录异常 raise，而是把失败
             # 转成 PipelineResult(error=...) 占位。这里按 error 聚合：
@@ -664,8 +833,16 @@ class TaskManager:
                             message_key="progress.cancelled",
                         ),
                     )
-            except Exception:  # noqa: BLE001 — 关闭阶段不阻断
-                logger.debug("取消后清理未完成", exc_info=True)
+            except Exception as cleanup_exc:  # noqa: BLE001 — 关闭阶段不阻断
+                if self._production_runtime:
+                    logger.debug(
+                        "取消后清理未完成: %s",
+                        stable_failure_summary(
+                            "TASK_CANCEL_CLEANUP_FAILED", cleanup_exc,
+                        ),
+                    )
+                else:
+                    logger.debug("取消后清理未完成", exc_info=True)
         except OutputDirectoryBusyError as exc:
             if task is not None:
                 # 目录正被另一个生命周期操作占用时不能再向该目录补写 debug 文件。
@@ -679,7 +856,16 @@ class TaskManager:
             if task is not None:
                 await self._handle_unexpected_failure(task_id, task, exc)
             else:
-                logger.exception("任务 %s 启动前失败", task_id)
+                if self._production_runtime:
+                    logger.error(
+                        "任务 %s 启动前失败: %s",
+                        task_id,
+                        stable_failure_summary(
+                            "TASK_START_FAILED", exc,
+                        ),
+                    )
+                else:
+                    logger.exception("任务 %s 启动前失败", task_id)
         finally:
             self._running_tasks.pop(task_id, None)
             if output_claimed and output_prefix is not None:
@@ -721,11 +907,20 @@ class TaskManager:
                 )
                 try:
                     await asyncio.shield(absorb_task)
-                except BaseException:
-                    logger.warning(
-                        "任务异常后收回部分产物失败: task=%s prefix=%s",
-                        task_id, output_prefix, exc_info=True,
-                    )
+                except BaseException as absorb_exc:
+                    if self._production_runtime:
+                        logger.warning(
+                            "任务异常后收回部分产物失败: task=%s: %s",
+                            task_id,
+                            stable_failure_summary(
+                                "TASK_OUTPUT_ABSORB_FAILED", absorb_exc,
+                            ),
+                        )
+                    else:
+                        logger.warning(
+                            "任务异常后收回部分产物失败: task=%s prefix=%s",
+                            task_id, output_prefix, exc_info=True,
+                        )
                 raise
             await self._storage.absorb(output_workspace, output_prefix)
             return results
@@ -741,19 +936,32 @@ class TaskManager:
         """run_task 未预期异常收尾：串行化置 FAILED + 持久化 + 广播（issue #12）。
 
         从 run_task 抽出以降低其圈复杂度；通过 ``_finalize`` 保证并发 cancel
-        已置终态时不覆盖。debug traceback 始终落盘（诊断价值），状态/广播仅在
-        本次抢到终态时执行。
+        已置终态时不覆盖。开发入口的 debug traceback 可落盘；production 只保留
+        稳定错误码与不可逆摘要。状态/广播仅在本次抢到终态时执行。
         """
-        # 错误摘要（客户端可见）：类型名 + 截断消息，不含路径/堆栈
-        error_summary = f"{type(exc).__name__}: {str(exc)[:200]}"
-        # 服务端日志始终完整记录
-        logger.exception("任务 %s 处理失败", task_id)
+        if self._production_runtime:
+            error_summary = stable_failure_summary(
+                "TASK_PROCESSING_FAILED", exc,
+            )
+            logger.error(
+                "任务 %s 处理失败: %s",
+                task_id,
+                error_summary,
+            )
+        else:
+            # 开发入口保留类型 + 截断消息和完整 traceback，便于本地诊断。
+            error_summary = f"{type(exc).__name__}: {str(exc)[:200]}"
+            logger.exception("任务 %s 处理失败", task_id)
 
         finalized = await self._finalize(
             task_id, TaskStatus.FAILED, error=error_summary,
         )
         # debug 模式：完整 traceback 落盘到 output_dir/debug/error.txt
-        if write_debug and self._pipeline.config.debug:
+        if (
+            write_debug
+            and self._pipeline.config.debug
+            and not self._production_runtime
+        ):
             full_tb = traceback.format_exc()
             try:
                 debug_key = self._storage.key_for_path(
@@ -790,10 +998,24 @@ class TaskManager:
         """将状态变更写入 DB。"""
         if self._db is None:
             return
+        safe_error = self._error_for_exposure(
+            error,
+            code="TASK_PROCESSING_FAILED",
+        )
         try:
-            await self._db.update_status(task_id, status, error=error)
-        except Exception:
-            logger.exception("持久化状态变更失败: %s → %s", task_id, status)
+            await self._db.update_status(task_id, status, error=safe_error)
+        except Exception as exc:
+            if self._production_runtime:
+                logger.error(
+                    "持久化状态变更失败: %s → %s: %s",
+                    task_id,
+                    status,
+                    stable_failure_summary("TASK_STATUS_PERSIST_FAILED", exc),
+                )
+            else:
+                logger.exception(
+                    "持久化状态变更失败: %s → %s", task_id, status,
+                )
 
     async def _persist_results(
         self,
@@ -811,6 +1033,11 @@ class TaskManager:
         """
         if self._db is None:
             return
+        safe_results = self._results_for_exposure(results)
+        safe_error = self._error_for_exposure(
+            error,
+            code="TASK_PROCESSING_FAILED",
+        )
         try:
             rows = [
                 (
@@ -819,14 +1046,14 @@ class TaskManager:
                         [w.to_dict() for w in r.warnings], ensure_ascii=False,
                     ),
                 )
-                for r in results
+                for r in safe_results
             ]
             # 单事务原子写：状态 + 结果一次 commit，避免两次独立 commit 之间崩溃
             # 留下"completed/failed 但 task_results 为空"的不可恢复终态。
             await self._db.complete_task_with_results(
-                task_id, status, rows, error=error,
+                task_id, status, rows, error=safe_error,
             )
-        except Exception:
+        except Exception as exc:
             # 落库失败：DB 层 _write_txn 已回滚半开事务（#41 修复），共享连接上不
             # 残留半截事务、不会被后续无关写者的 commit 连带提交（不再跨任务污染）。
             # 此处刻意不上抛也不改写终态——终态已由 _finalize 定稿、results 仍在内存
@@ -834,20 +1061,34 @@ class TaskManager:
             # （processing），重启时 _recover_interrupted 会安全地标记为 failed（可重跑
             # 恢复）。注意：绝不能在这里退化成「只写 failed 状态、不写 results」——那正是
             # complete_task_with_results 要消灭的"终态但零结果"不可恢复态。降级留痕：
-            logger.exception(
-                "结果落库失败，本会话结果仅存内存/磁盘、DB 未更新"
-                "（重启后该任务将恢复为失败需重跑）: %s (status=%s)",
-                task_id,
-                status,
-            )
+            if self._production_runtime:
+                logger.error(
+                    "结果落库失败，本会话结果仅存内存/磁盘、DB 未更新"
+                    "（重启后该任务将恢复为失败需重跑）: %s (status=%s): %s",
+                    task_id,
+                    status,
+                    stable_failure_summary("TASK_RESULT_PERSIST_FAILED", exc),
+                )
+            else:
+                logger.exception(
+                    "结果落库失败，本会话结果仅存内存/磁盘、DB 未更新"
+                    "（重启后该任务将恢复为失败需重跑）: %s (status=%s)",
+                    task_id,
+                    status,
+                )
 
-    @staticmethod
     def _summarize_failed_docs(
+        self,
         failed: list[PipelineResult],
         *,
         total: int,
     ) -> str:
         """生成 task.error 摘要：'3/5 子文档失败: docA (err1); docB (...)'"""
+        if self._production_runtime:
+            return stable_failure_summary(
+                "TASK_PARTIAL_FAILURE",
+                f"failed={len(failed)}; total={total}",
+            )
         parts: list[str] = []
         # 只展示前 3 条避免 error 字段过长
         for r in failed[:3]:
@@ -864,21 +1105,29 @@ class TaskManager:
 
     def get_task(self, task_id: str) -> Task | None:
         """查询任务状态（仅内存，同步接口保持兼容）。"""
-        return self._tasks.get(task_id)
+        task = self._tasks.get(task_id)
+        return None if task is None else self._sanitize_task_errors(task)
 
     async def get_task_async(self, task_id: str) -> Task | None:
         """查询任务状态：内存优先，fallback DB。"""
         task = self._tasks.get(task_id)
         if task is not None:
-            return task
+            return self._sanitize_task_errors(task)
 
         if self._db is None:
             return None
 
         try:
             row = await self._db.get_task(task_id)
-        except Exception:
-            logger.exception("从 DB 查询任务失败: %s", task_id)
+        except Exception as exc:
+            if self._production_runtime:
+                logger.error(
+                    "从 DB 查询任务失败: %s: %s",
+                    task_id,
+                    stable_failure_summary("TASK_QUERY_FAILED", exc),
+                )
+            else:
+                logger.exception("从 DB 查询任务失败: %s", task_id)
             return None
 
         if row is None:
@@ -896,11 +1145,14 @@ class TaskManager:
                 if row.llm is not None
                 else None
             ),
-            ocr=row.ocr,
+            ocr=self.rebind_ocr_for_runtime(row.ocr),
             pii=row.pii,
             code=row.code,
             ppt=row.ppt,
-            error=row.error,
+            error=self._error_for_exposure(
+                row.error,
+                code="TASK_FAILED",
+            ),
             created_at=datetime.fromisoformat(row.created_at),
         )
 
@@ -912,8 +1164,25 @@ class TaskManager:
     ) -> TaskListResult:
         """分页查询任务列表。无 DB 时只返回内存中的任务。"""
         if self._db is not None:
-            return await self._db.list_tasks(
+            listing = await self._db.list_tasks(
                 status=status, page=page, page_size=page_size,
+            )
+            if not self._production_runtime:
+                return listing
+            return TaskListResult(
+                tasks=[
+                    replace(
+                        item,
+                        error=self._error_for_exposure(
+                            item.error,
+                            code="TASK_FAILED",
+                        ),
+                    )
+                    for item in listing.tasks
+                ],
+                total=listing.total,
+                page=listing.page,
+                page_size=listing.page_size,
             )
 
         all_tasks = sorted(
@@ -931,7 +1200,10 @@ class TaskManager:
                 status=t.status.value,
                 image_dir=t.image_dir,
                 output_dir=t.output_dir,
-                error=t.error,
+                error=self._error_for_exposure(
+                    t.error,
+                    code="TASK_FAILED",
+                ),
                 created_at=t.created_at.isoformat(),
                 result_count=len(t.results),
             )
@@ -979,7 +1251,7 @@ class TaskManager:
             logger.warning(
                 "拒绝写入越界 result.output_path（不在 Storage 根内）: "
                 "task=%s path=%s",
-                task_id, result.output_path,
+                task_id, self._log_value(result.output_path),
             )
             return "输出路径越界（不在受信工作根下），拒绝写入"
         prefix_marker = f"{output_prefix}/"
@@ -990,7 +1262,7 @@ class TaskManager:
             logger.warning(
                 "拒绝写入其它任务 prefix 下的 result: task=%s path=%s",
                 task_id,
-                result.output_path,
+                self._log_value(result.output_path),
             )
             return "输出路径越界（不在当前任务目录下），拒绝写入"
 
@@ -1014,6 +1286,25 @@ class TaskManager:
     ) -> None:
         """注册后台运行的 asyncio.Task 引用（供取消使用）。"""
         self._running_tasks[task_id] = bg
+
+    def _log_shutdown_failure(
+        self,
+        bg: asyncio.Task[None],
+        failure: BaseException,
+    ) -> None:
+        """记录 shutdown 子任务异常，并遵守 production 脱敏边界。"""
+        if self._production_runtime:
+            logger.warning(
+                "shutdown 期间任务 %s 抛出非预期异常: %s",
+                bg.get_name(),
+                stable_failure_summary("TASK_SHUTDOWN_FAILED", failure),
+            )
+        else:
+            logger.warning(
+                "shutdown 期间任务 %s 抛出非预期异常",
+                bg.get_name(),
+                exc_info=failure,
+            )
 
     async def shutdown(self) -> None:
         """服务关闭时调用：cancel 所有运行中任务和后台协程并等待退出。
@@ -1060,11 +1351,7 @@ class TaskManager:
                 if isinstance(result, BaseException) and not isinstance(
                     result, asyncio.CancelledError,
                 ):
-                    logger.warning(
-                        "shutdown 期间任务 %s 抛出非预期异常",
-                        bg.get_name(),
-                        exc_info=result,
-                    )
+                    self._log_shutdown_failure(bg, result)
             # await 期间（cancel handler 内）可能又 spawn 了新的后台 task
             pending = list(self._background_tasks)
         else:
@@ -1157,7 +1444,7 @@ class TaskManager:
             logger.warning(
                 "拒绝删除越界 output_dir（不在 Storage 根下，疑似历史/篡改任务）: "
                 "task=%s dir=%s",
-                task_id, task.output_dir,
+                task_id, self._log_value(task.output_dir),
             )
             return (
                 "输出目录在受信工作根之外，已拒绝删除以防误删；请检查 "
@@ -1183,7 +1470,7 @@ class TaskManager:
                 logger.info(
                     "output_dir 仍被其它任务引用（resume 复用），"
                     "跳过 Storage 删除仅删记录: task=%s dir=%s",
-                    task_id, task.output_dir,
+                    task_id, self._log_value(task.output_dir),
                 )
             else:
                 # Storage 先删；失败原样上抛，DB/内存记录保持不变。
@@ -1207,15 +1494,37 @@ class TaskManager:
                     if not delete_operation.cancelled():
                         try:
                             delete_operation.result()
-                        except Exception:  # noqa: BLE001
-                            logger.warning(
-                                "删除任务取消后等待 Storage 收尾失败: "
-                                "task=%s prefix=%s",
-                                task_id,
-                                output_prefix,
-                                exc_info=True,
-                            )
+                        except Exception as exc:  # noqa: BLE001
+                            if self._production_runtime:
+                                logger.warning(
+                                    "删除任务取消后等待 Storage 收尾失败: "
+                                    "task=%s: %s",
+                                    task_id,
+                                    stable_failure_summary(
+                                        "TASK_DELETE_CLEANUP_FAILED", exc,
+                                    ),
+                                )
+                            else:
+                                logger.warning(
+                                    "删除任务取消后等待 Storage 收尾失败: "
+                                    "task=%s prefix=%s",
+                                    task_id,
+                                    output_prefix,
+                                    exc_info=True,
+                                )
                     raise cancel_exc
+                except Exception as exc:
+                    if not self._production_runtime:
+                        raise
+                    error = stable_failure_summary(
+                        "TASK_DELETE_STORAGE_FAILED", exc,
+                    )
+                    logger.error(
+                        "从 Storage 删除任务失败: task=%s: %s",
+                        task_id,
+                        error,
+                    )
+                    raise RuntimeError(error) from None
 
             # DB 后删；若失败则内存记录保留。产物可能已删，但重试时幂等
             # delete_prefix 会收敛，不产生重启后复活的幽灵任务。
@@ -1223,6 +1532,16 @@ class TaskManager:
                 try:
                     await self._db.delete_task(task_id)
                 except Exception as exc:  # noqa: BLE001
+                    if self._production_runtime:
+                        error = stable_failure_summary(
+                            "TASK_DELETE_PERSIST_FAILED", exc,
+                        )
+                        logger.error(
+                            "从 DB 删除任务失败: %s: %s",
+                            task_id,
+                            error,
+                        )
+                        return error
                     logger.exception("从 DB 删除任务失败: %s", task_id)
                     return f"任务记录删除失败，可能在重启后重现: {exc}"
 
@@ -1280,7 +1599,7 @@ class TaskManager:
                         logger.warning(
                             "校验 output_dir 引用时 DB 查询失败，按 fail-safe 保守"
                             "跳过删除 prefix（保留目录）: dir=%s status=%s",
-                            output_dir, status,
+                            self._log_value(output_dir), status,
                         )
                         return True
                     if any(
@@ -1391,7 +1710,12 @@ class TaskManager:
             try:
                 err = await self.delete_task(tid)
             except Exception as exc:  # noqa: BLE001
-                errors.append((tid, str(exc)))
+                error = (
+                    stable_failure_summary("TASK_DELETE_FAILED", exc)
+                    if self._production_runtime
+                    else str(exc)
+                )
+                errors.append((tid, error))
                 continue
             if err is None:
                 errors.append((tid, "任务不存在"))
@@ -1537,7 +1861,7 @@ class TaskManager:
             logger.warning(
                 "旧任务 output_dir 不在 Storage 根内，跳过模式产物推断: "
                 "task=%s dir=%s",
-                task.task_id, task.output_dir,
+                task.task_id, self._log_value(task.output_dir),
             )
             return None, None
 

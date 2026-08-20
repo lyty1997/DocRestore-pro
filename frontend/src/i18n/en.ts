@@ -183,6 +183,8 @@ export const en: Record<TranslationKey, string> = {
   "taskForm.nerSetupFailed": "Setup failed: {error}",
   "taskForm.nerSetupHint":
     "Installs spaCy and the Chinese/English language models (~150MB) into the backend's current Python environment. One time only.",
+  "taskForm.nerSetupUnavailable":
+    "This production runtime is immutable and cannot install dependencies at runtime. Use a release that includes local NER.",
   "taskForm.nerBlockedSubmit":
     "Finish setting up the local NER environment first, or turn off privacy redaction if you don't need person / organization redaction.",
   "taskForm.startProcessing": "Start Processing",
@@ -528,6 +530,8 @@ export const en: Record<TranslationKey, string> = {
     "Local NER environment installation is in progress, please wait.",
   "errors.api.ner_setup_invalid_model":
     "Invalid model name; installation rejected.",
+  "errors.api.ner_setup_unavailable":
+    "This production runtime is immutable; local NER must be included at build time.",
   "errors.api.export_format_unsupported": "Unsupported export format: {format}",
   "errors.api.json_not_available":
     "Structured JSON is not available for this result (code mode or missing document.md).",

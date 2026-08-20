@@ -28,12 +28,15 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
 from typing import cast
 
 import pytest
 
 from docrestore.supervisor.base import SupervisedProcess
+from docrestore.supervisor.ownership import ManagedProcessGroup, ProcessIdentity
+from docrestore.supervisor import posix as posix_module
 from docrestore.supervisor.posix import PosixProcessSupervisor
 
 # 假进程 wait() 里模拟"迟迟不退"用的睡眠时长（远大于测试给的 grace）
@@ -105,3 +108,32 @@ def fake_process(
 def supervisor() -> PosixProcessSupervisor:
     """全新实例：兜底名单是实例状态，测试之间天然隔离。"""
     return PosixProcessSupervisor()
+
+
+def fake_managed_group(pid: int, *, start_time_ticks: int = 1) -> ManagedProcessGroup:
+    """构造符合独占 session 不变式的假身份快照。"""
+    leader = ProcessIdentity(
+        pid=pid,
+        start_time_ticks=start_time_ticks,
+        process_group=pid,
+        session=pid,
+        uid=os.geteuid(),
+    )
+    return ManagedProcessGroup(leader=leader, members=(leader,))
+
+
+@pytest.fixture
+def fake_managed_group_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """让纯 mock 信号测试拥有固定身份，不读取宿主机真实 ``/proc``。"""
+    monkeypatch.setattr(
+        posix_module,
+        "snapshot_managed_process_group",
+        fake_managed_group,
+    )
+    monkeypatch.setattr(
+        posix_module,
+        "managed_process_group_has_live_identity",
+        lambda _group: True,
+    )

@@ -9,6 +9,450 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-20 · runtime 关停、身份握手、隐私与 staging 评审缺口收口
+
+**结论**：复核代码评审提出的 11 项缺陷后，确认均可在当前实现中触发，已按既有生产契约全部修复。
+本轮只修改内部 Linux runtime、后端与测试/设计文档；没有构建、发布或分发新的 `.wsl`/安装包，没有
+触碰客户数据、远端 issue、Git 历史或外部服务，`C0` 发行门状态不变。
+
+**进程所有权与 runtime 状态**：
+
+- worker graceful command 或 worker/server `terminate_tree()` 被取消后，仍以原受管句柄执行零宽限强杀
+  和确认；只有确认整组消失才清句柄，否则保留 worker/server owner 并永久锁存 termination failure，
+  `ensure()` 不得叠加第二套 GPU 进程。未知 engine 的取消结果也保守保留句柄并阻断重建。
+- 首次 OCR warmup 已完成、但顶层 `mark_ready()` 因模型/profile 身份拒绝时，先同步锁存 manager 的
+  runtime rejection，再在 GPU/switch 锁内关闭 worker/server；即使清理失败，后续状态与业务请求也不能
+  复用或重建被拒绝身份。server `/v1/models` 的连接、写入、完整响应读取和关闭改为共享单一绝对
+  deadline，并受剩余 startup deadline 限制，慢速逐字节响应不能刷新预算。
+- production lifespan 单资源超时不再使用会等待取消收口完成的 `wait_for`；达到绝对 deadline 后取消并
+  强引用跟踪未完成 task、回收其最终结果，同时立即继续 TaskManager、Pipeline 和 DB 等后续步骤。
+
+**隐私与鉴权**：
+
+- `slide_rectify` 与 `content_crop` 的明确客户 basename 统一作为 `PathLike` 交给 production 日志边界，
+  含空格、无扩展名或未知扩展名的名称不再依赖有限正则猜测。中央稳定异常摘要捕获第三方 `__str__`
+  乃至类型身份渲染抛出的任意 `BaseException`，回退为安全类型身份 HMAC，确保 TaskManager 仍持久化
+  `FAILED`。
+- production 在默认 device token 无法创建/持久化时以稳定 `TOKEN_PERSIST_FAILED` 拒绝启动；只有开发
+  入口可保留临时认证 token，且来源标为 `unknown`，不伪装成可读取和轮换的 `device_file`。
+
+**构建原子性与供应链门禁**：
+
+- controlled base 的两个入口在 `resolve()` 前验证 `source_root` 的词法绝对性并逐级 `lstat` 拒绝
+  symlink；已有空 target 由 `os.replace()` 直接原子替换，不再先删目录制造空窗或在发布失败时丢失目标。
+- runtime prefix 的私有 wheel 快照须在 target 发布前删除并确认消失；清理失败保持 target 未发布。
+  frontend `.js`/`.mjs`/`.css` 从同一个 `O_NOFOLLOW` descriptor 读取、扫描内联 source map 并复制，
+  消除扫描与二次按路径打开之间的原子替换窗口。
+
+**验证证据**：新增 21 项精确回归全部通过；受影响的 9 个测试文件合并回归为 `443 passed`。完整
+`scripts/check_quality.sh` 各功能门完成：strict mypy 检查 358 个 source、Ruff、typos、TypeScript
+typecheck、secret scan、文档链接和前端 42 个文件/347 tests 均通过；完整 Python 为
+`2723 passed / 27 skipped / 3 warnings`，其中 19 条仍是既有 OCR fixture 缺失基线，未扩大零覆盖面。
+首次完整门禁发现 `slide_rectify.py` 的公开基线混合许可声明缺失；补齐 Apache-2.0 与商业后继 SPDX
+标记后，license boundary 独立复跑通过 358 条路径变化；纳入本条进度与已知问题文档后，完整统一门禁
+再次运行并以 exit 0 结束。
+
+## 2026-08-20 · issue #50：第二位置加密备份与外部恢复演练闭环
+
+**结论与边界**：schema v2 加密备份已写入本人受控局域网 NAS 的专用目录，并直接从该第二存储位置完成
+独立恢复复验；这次演练闭合 #50 的 Linux 侧第二位置验收。NAS 只保存备份文件，没有在 NAS 上安装程序、
+修改服务配置或运行 DocRestore；Windows/WSL 设备就绪后的再次传输与复验仍是条件项，移交 #12/#13
+跟踪，不作为 #50 的 Linux/运维收口门槛，也不用本次 Linux 演练替代 W0/Windows 真机验收。
+
+**外部物料与访问边界**：
+
+- 备份运行名为 `docrestore-pro-20260819T231712Z-eb9b86213cda`。源仓创建时工作树干净，记录
+  `dev` HEAD `eb9b86213cda4adb32034667feb94dfcdaa18bc8`、8 个 refs、1 个 symbolic ref 和 537 个
+  commits；manifest SHA-256 为
+  `21a1930741213f6b4f49a39f3c0b943211bd0b44905ac62092b7be76b922cee3`。
+- 口令由开发机仓库外的 `0600` 普通文件单独保存，没有写入仓库、NAS、日志或对话内容。NAS 通过开发机
+  临时 CIFS 挂载映射为当前用户，专用目录为 `0700`、密文为 `0600`；记录中不保存 NAS 地址、share、
+  挂载点或口令绝对路径。
+- 复制先写同目录隐藏 partial，逐文件 SHA-256 与本机 staging 完全一致并 `sync`，再原子改名为最终
+  run。外部复验通过后已删除本机加密 staging、明文 bundle 临时目录和摘要临时文件；NAS 最终副本与
+  分离保存的口令是保留物料。
+
+**恢复证据**：
+
+- 直接以 NAS 最终目录运行 `scripts/offline_backup.py verify`，在全新的本机临时恢复根中完成 bundle
+  解密、`git bundle verify`、bare fetch、HEAD/symbolic refs/refs 摘要/commit 数量比对与
+  `git fsck --full`，恢复结果为上述 `dev` HEAD、8 refs、1 symbolic ref、537 commits。
+- `source.bundle.enc` 为 42,966,992 bytes，SHA-256
+  `e501c8e7f63dc7618f5aec88a5f7a4c0d9abfdacb2dd9c91a80d87bf04129a46`；结构化 snapshot 为 1 份。
+  `benchmark-evidence.tar.gz.enc` 为 23,468,848 bytes，SHA-256
+  `1575b97e21b81db23453b6e21c27016c62fefe5364f530f6768d04868eead4ca`；解密流复核覆盖 181 个文件、
+  192,565,511 bytes，证据树 SHA-256 为
+  `9df2529aca8bff842e7643c06c2afd031945497f8822f48c73e79e629b1706f4`。
+- manifest、verification 及各自认证 sidecar 均通过；最终 verification 明确记录
+  `bundle_restore_verified=true`、`git_fsck_verified=true`、`evidence_tree_verified=true` 和
+  `remote_ci_verified=false`。全过程未向公开仓、公开 registry 或第三方网盘上传私有材料，也未备份
+  模型。
+
+**异常处置与门禁**：
+
+- 首次创建按设计 fail-loud：2026-07-31 遗留、已被 PID 1 收养的 `gpu_sampler.py` 与 `nvidia-smi`
+  仍在向后来改名的 aborted benchmark CSV 追加数据，导致解密复验发现证据总字节数不一致；partial
+  自动清理，没有生成假成功备份。按进程身份、打开文件和父子关系确认后发送正常 `SIGTERM`，两进程
+  均退出；证据树连续复核稳定后重建成功。该强杀父 benchmark 可遗留独立 session sampler 的问题已
+  登记到 `known-issues.md`，不在 #50 中用宽松快照绕过。
+- 沙箱内完整 pytest 再次停在已登记的 `test_code_mode_e2e.py` event-loop 唤醒问题；沙箱外完整串行运行
+  `PYTHONPATH=backend bash scripts/check_quality.sh`、`bash scripts/check_diagrams.sh` 和
+  `pre-commit run --all-files` 全部通过。Python 为 `2706 passed / 27 skipped`，其中 19 条是既有 OCR
+  fixture 缺失基线；前端为 42 个文件、347 tests passed，lint 仅 2 条既有 Fast Refresh warning、无
+  error。mypy strict 358 个 source、Ruff、typos、secret scan、文档链接、许可边界和全部 PlantUML 均
+  通过；本地结果没有冒充远端 CI。
+
+## 2026-08-14 · #48 Linux internal-only rootfs 技术闭环
+
+**状态与边界**：#46 的 Paddle-only 自包含 OCR / 模型供应链已经在 Linux 真实 GPU/Office 环境闭合。
+#48 本轮只收口 Linux technical artifact：代码、聚焦回归、静态门禁、受控 base、独立 A/B prefix 与
+最终 `.wsl` 的确定性证据，以及 clean-rootfs GPU/Office 动态验收均已完成。本制品始终为
+`internal-only`、`c0-approved=false`，不包含 Windows 导入、launcher、注册表、WebView2、升级/卸载
+或真机生命周期，也不代表 #47 `C0` 已批准，不得发布或对外交付。
+
+**受控 base 与 provenance**：
+
+- base 从固定 Ubuntu 24.04 `linux/amd64` OCI manifest digest 出发，安全处理 OCI layer/whiteout，随后在
+  `--network none` 下只消费同一离线闭包。package lock 精确登记 361 个包（354 个 `.deb`、7 个由固定
+  OCI layer 继承），覆盖 CPython 3.12/venv/headers、glibc、GCC/binutils、LibreOffice 24.2.7、
+  pandoc 3.1.3 与受控 fonts；361 份 notice、dpkg ownership、installed-tree digest 和九项 capability
+  证据形成闭环。独立 A/B base 的规范 tar 字节一致，SHA-256 均为
+  `fa8467d78026f228a174009418f172023d36e3ed6f6fd3bf23819ebb87f92b62`；package lock SHA-256 为
+  `9c7704d334a4cf3536cf63bdd47ccf470648ae02b10323e7f2822fb371c17384`，base build lock 与合并后
+  provenance SHA-256 分别同为 `847843d88854e37ee689dca4edfebda1516ecef5142fb92db7e0ceb4610a213f` 与
+  `b08816b1efd797b43a79ed1a21837b84687b6095794bcac3ff89586854c29228`。
+- materializer 先复核完整上游 dpkg payload，再只清理名称精确为 `ubuntu` 且 UID/GID 精确为 1000 的
+  预置账户、同名组、shadow/gshadow、附加组成员和 subordinate ID；其他身份占用 1000 或交叉文件不一致
+  一律 fail-closed。改写后的账户文件重新进入 owner、逐文件 SHA-256、installed-tree、base tar 与
+  build lock，不能用清理前的上游 md5 冒充最终内容。
+- 固定 `libllvm20:amd64@1:20.1.2-0ubuntu1~24.04.3` 的
+  `/usr/lib/x86_64-linux-gnu/libLLVM.so.20.1` 带有指向不存在 guest 目录的上游
+  `DT_RUNPATH=$ORIGIN/../lib`。materializer 只在 package/version/architecture、`.deb` SHA-256、owner、
+  原始文件 SHA-256 与原 search path 全部精确匹配时原位删除该 tag 并覆盖旧 dynstr；变更后的文件、
+  installed-tree、base tar、provenance 与 SBOM 全部重新计算，未创建虚假的 `/usr/lib/lib`，也未放宽
+  rootfs native 结构、RPATH/RUNPATH 与 control Python 直接依赖门。
+- 构建入口只接受严格 provenance schema v2。base fragment 绑定 OCI digest/diffID、package lock、清理
+  路径、package→file owner、notice 与 capability；合并器先执行完整 #46 release verifier，再按唯一
+  `.dist-info/RECORD`、模型 profile 和 manifest role 给 prefix 的每个非目录成员建立精确归属。未知来源、
+  占位许可证、未登记文件或 hash/size 漂移都不能生成技术 SBOM。
+- rootfs verifier 扫描 base 与 prefix 的全部 ELF，校验格式、machine、`PT_INTERP`、`DT_NEEDED` 字符串
+  结构及 RPATH/RUNPATH；interpreter 与每个 search directory 都按 guest 语义解析，不借用目标文件父目录、
+  构建 cwd、宿主 `LD_LIBRARY_PATH` 或 `ldd`。control Python 的 interpreter 与 direct `DT_NEEDED` 继续按
+  冻结 terminal path/hash/size/mode 精确闭合；Paddle/torch/vLLM 的可选 native 对象则由最终 clean-rootfs
+  production import、GPU 与 Office 动态验收覆盖。只有显式 WSL external-driver allowlist 可由平台注入，
+  宿主 GPU driver 不进入 artifact。
+- PEM 内容门禁只对
+  `usr/lib/x86_64-linux-gnu/libgnutls.so.30.37.1` 的上游 GnuTLS FIPS/KAT 公开向量设置整文件身份例外；
+  路径、文件 SHA-256、dpkg owner/source/version、`.deb` 输入、installed-tree、SBOM component 与上述
+  package lock 必须全部精确匹配，且 leak marker/source-map 扫描仍执行。该例外不得泛化到 ELF、包或目录。
+
+**staging 与 A/B prefix 确定性**：
+
+- wheel 在安装前进入不可变快照；NumPy、Ray、pandas、LiteLLM、模型 `.gitattributes` 和 PyCryptodome
+  `Crypto/SelfTest/**` 只按确认过的精确路径处理。PyCryptodome 裁剪仅允许 Paddle client/server，要求整树
+  普通文件全部由直接 `pycryptodome-*.dist-info/RECORD` 唯一拥有且 hash/size 匹配，固定执行“原子更新
+  RECORD → 删除整树 → 复核”；control/其他角色、symlink、特殊文件、未登记或多 owner 均拒绝。
+- pure-Python wheel 中 ELF 的 RPATH/RUNPATH 只保留有效 guest 相对搜索项，并同步更新唯一 RECORD 的
+  hash/size；绝对、空、越界或不存在项不会随 prefix 交付。rootfs 复制阶段不再用二次静默删除掩盖
+  staging 缺口。
+- clean-rootfs 容器中的 `runtime-host` 合法作为 PID namespace 的 PID 1。watchdog 旧参数门误拒
+  `expected_parent_pid=1`，导致监督器在 target 启动前固定返回 125；现只拒绝小于 1 的 PID，PPID 精确
+  匹配与 liveness pipe EOF fail-closed 语义不变，并由真实 watchdog/target/session/pipe 回归覆盖。
+- 两个不同绝对 source root 使用相同冻结输入独立构建，最终各含 62,310 个普通文件；DocRestore wheel
+  SHA-256 为 `f33c2ea011fe7a7bc6eb877c5f629ea7117744fec969274cdd09ea348cbdd0e0`，逻辑 source
+  inventory SHA-256 均为 `5333581c07fbcce339cda91d0ade54bd52a6fda74f55c424fe6ea740e3a1b886`，source
+  revision 为 `worktree-5333581c07fbcce339cda91d0ade54bd52a6fda7`。A/B prefix
+  `diff -qr --no-dereference` 无差异，manifest、runtime dependencies 与 Paddle profile SHA-256 分别同为
+  `022fe560aa66e10e79c41f42bb3229691f04c06d59afb1314668bed13e2b03e2`、
+  `ab4a736e373562ff901a038594cc828cf62e0b9ddde0d4d7e396e3078e3e11c1` 与
+  `c2b2cd0aaebc1093da793d0a6e343950963a7713a482b3caf2509deac5c141d6`；prefix 内容与元数据
+  inventory SHA-256 分别同为 `858df84be58fc57e8e6415e8262c39d20817a98452c25dae3b0ddcc16cb80e4e`
+  与 `6f09e0321ef54c16f21ee2b0d3c0958a1fce606c67c4c0b75dba7692de1c141e`，A/B regular file
+  不共享 inode。
+
+**最终制品与动态证据**：
+
+- 独立 A/B `.wsl` 均为 11,701,539,554 bytes、88,914 个 rootfs member，SHA-256 均为
+  `0926e767e2ba7f73765cf922b4f0d5e90be3ea337ab2ae6d2a621f110b231be7`；`cmp` 逐字节一致，
+  且 A/B regular file 的 device/inode 交集为空。
+- A/B `artifact-inventory.json`、`sbom.cdx.json`、`notices-input.json` 与 `INTERNAL-ONLY.txt`
+  逐字节一致，SHA-256 分别为 `6c783305012344a3425e788c2a3558305ee991384133a56d566293fe22c966d5`、
+  `9da44c0ecf3f57a35f9f5d100c33ad08b2490ffb7ced6069f93106d401dc7d0a`、
+  `8d0ab6ccbb3f62afb8be334fe164fd6e793bc49fdc2ab68fc5623fe6068661c7` 与
+  `228659ad372f132fbf785e970e136712d825ba07740482ef159fda9933535c0a`。notices tree 的内容与
+  元数据 inventory SHA-256 分别同为 `1fc0fdedcf3e991b0de5ed80a3dab278c410423f9741854480710b4c9f30685b`
+  与 `e79f2c047803d84e6b15861987d2e69c715a371b3b181a1554e82a97e2eec944`；完整 artifact tree
+  对应摘要分别为 `ed3886300447289802568220f9112749697e8212528af4326fd9234fb5f551f9` 与
+  `463010c97bfcc2d8d4c0aacdad3f5720092b030f7c15b6f1ecaf2f1759d31442`。
+- 直接导入 `.wsl` 后，在无 checkout、宿主 prefix/Python/stdlib/headers/system library/pandoc bind，
+  `--network none`、rootfs 只读、UID/GID 1000 和最小可写根条件下的 install verify、profile readiness、
+  malformed 隔离、document-VL+DOCX、code-basic+ZIP、PPT-VL+PPTX、`503 starting → 200 ready`、日志/环境
+  sentinel、GPU active、SIGTERM exit 0、进程/端口/GPU/registry/lease 清理均通过。证据目录为
+  `/tmp/docrestore48-clean-rootfs-final.pid1-v6.AL9YkW`；`final.json` 与 `artifacts/final.json` 字节一致，
+  SHA-256 为 `7122873cc5c2036cd353ad445eb6af6d01b159c4660c1bbff6282838ec96b2ee`，状态为
+  `passed`；`evidence-digests.json` 覆盖其余 34 个 artifact 文件且逐项摘要通过。
+- NVIDIA Container Toolkit 为 `--gpus device=0` 向 guest 注入 103 个新增和 18 个元数据变更路径；精确
+  policy 只允许受控 NVIDIA `/etc`、`/run`、`/usr` A/C 项，并继续拒绝删除、应用路径和未知库。
+  `HostConfig.ReadonlyRootfs=true` 与 guest `/` 为只读同时成立。首次 finalizer 的“diff 必须为空”误判后
+  未重跑业务链；image identity/layer 与 ports-clear 只由已存在的 import 和 sanitized container inspect
+  离线推导，`image-derivation.json` 明确不声称新增 raw image-inspect 采样。
+- 运行前后 `.wsl` SHA-256 均为
+  `0926e767e2ba7f73765cf922b4f0d5e90be3ea337ab2ae6d2a621f110b231be7`，verify before/after 均通过；
+  最终进程、18080/18119 端口、GPU compute、registry、临时 registry、lease、容器、镜像与挂载均无残留。
+
+**最终门禁**：staging、base materializer、provenance merge、rootfs artifact 与 watchdog 聚焦组合为
+`221 passed`。显式绑定本仓 `backend` 后，全仓 `scripts/check_quality.sh` 通过：strict mypy 检查 358 个
+source file，完整 Python 回归为 `2706 passed, 27 skipped, 3 warnings`（19 条既有 OCR fixture 缺失零执行
+基线未扩大），前端 Vitest 为 `347 passed`；Ruff、typos、TypeScript typecheck、secret scan、文档链接、
+license boundary 与 `git diff --check` 均通过。首次在受限 sandbox 运行 pytest 时因异步 I/O 停在
+`ep_poll`，宿主同命令已越过对应测试并完整通过，不把被中止的 sandbox 运行计作门禁证据。
+
+## 2026-08-13 · #46 Paddle-only 自包含 OCR / 模型供应链 Linux 闭环
+
+**结论**：#46 在本机 Linux Paddle-only 边界内已完成代码与真实 GPU/Office 验收。这不包含
+DeepSeek，也不代表 #47 C0 对外发行生效、#48 clean-rootfs/WSL artifact 完成或任何 Windows
+实现。本轮没有修改远端 issue 状态。
+
+**自包含与供应链**：
+
+- staging 从三套离线 wheel 闭包构建固定 `/usr/bin/python3.12` control、Paddle client 和
+  Paddle vLLM server；所有 wheel 在 pip 前进入私有不可变快照，安装后复核 distribution、
+  RECORD、hash/size、许可材料、native 边界与 `-B -I` import/probe。server 闭包锁定
+  PaddleX 3.7.2、torch 2.8.0+cu128、vLLM 0.10.2、xformers 0.0.32.post1 与本机从源码重建的
+  flash-attn 2.8.2 wheel（SHA-256 `af7512e38e41c2c4a05fe1ebf6121925fe18f2b34bc15b79bdb097ff8af55bd7`）。
+- aggregate profile 固定为 `docrestore-paddle-suite@paddleocr-3.7.0-v1`；六个模型的逻辑槽位、
+  model ID、40 位 revision、必需文件、YAML/JSON/PIR/safetensors 身份与整树摘要均 fail-closed，
+  并拒绝未水合 Git LFS pointer。host 只从已验 manifest/profile 派生固定解释器、worker、
+  server bootstrap、backend config 与 model dirs；worker 在构造 Paddle pipeline 前独立复核同一套身份。
+- production 只暴露 canonical Paddle provider/model。子进程使用最小环境，拒绝 token、代理、
+  compiler、Python/Conda 与 loader 注入。固定 `server-bootstrap` 在任何第三方 import 前清除
+  `LD_AUDIT` / `LD_LIBRARY_PATH` / `LD_PRELOAD`，并阻止 OpenCV 后续写回泄漏到 vLLM 孙进程。
+- readiness 按切换、受控 worker restart、非预期进程死亡与模型握手迁移，不再伪报旧
+  `ready`。production worker/server 由 watchdog + 持久 ownership registry 绑定，TERM/KILL 每阶段
+  复核 PID/starttime/PGID/SID/UID；未确认清理时 fail-loud。Uvicorn 0.52 的 graceful signal replay
+  在 host 清理边界内消费，SIGINT/SIGTERM 可正常 exit 0 并完成 registry/lease 收口；
+  `force_exit` 仍映射为 `RUNTIME_SHUTDOWN_FAILED`，SIGKILL 语义不变。
+
+**可重现构建证据**：
+
+- 最终 DocRestore wheel SHA-256 为
+  `8c30b5a254f86738d9071537526425a00d088abd74a1432d11a1d4d83f2feb53`；两个不同绝对 source root 和
+  target 顺序构建出 `/tmp/docrestore-paddle-prefix-closed-a.6OvlpI` 与
+  `/tmp/docrestore-paddle-prefix-closed-b.0VwHV0`，共同 source revision 为
+  `worktree-a03f15800bf697a700dc9469ceaf925d5145c757`。
+- 两份 prefix 各含 62,659 个普通文件，从空 cwd 执行 `runtime-host --verify-install --json`
+  均返回 `RUNTIME_INSTALL_VALID`，且验证前后未改写 prefix。manifest/profile/dependencies SHA-256
+  分别为 `a7856a0776833b2316fb42e4d5a0346d78b947b2a84785d0820b6a524708aa47`、
+  `218968b323a066822a35ca38ca7e2dc3cb82e9bff2874c777368fee08f8a83c5`、
+  `72b313e551ea26ef35247c95a398876f4e4bb2dc99a4bd65f4648b6b162815a0`；两树逐文件字节/元数据
+  fingerprint 均为
+  `fc0b815134878b7f70de68905d5fd22a1cbd30cfa03fa091243829d48c48a374:ade6f0a8c16b122abb29b173b1badea028a5daaf63748865a952704db10abac3`。
+- 提交前已清理失败构建、重复 B prefix、私有 source-root、probe、编译解包目录与失败 evidence；本机仅保留
+  可复核的最终 A prefix、最终 DocRestore/flash-attn wheel 和成功 evidence，历史双构建摘要仍由上述
+  manifest/profile/dependencies 与逐树 fingerprint 固定。
+
+**真实 Linux GPU/Office 验收**：
+
+- 在固定 Paddle 镜像 digest `sha256:7f5ddd587a2deffd7adf8fbba0627e30740c907afb85a3a1b8cfb30939acb5f0`
+  中使用 RTX 4070 SUPER，容器 `--network none`、prefix 只读、production UID 65534 运行。最终
+  evidence 为 `/tmp/docrestore-paddle46-final-evidence.I6J9Q7`，
+  `artifacts/final.json` 记录 `status=passed`，prefix 验收前后 tree SHA-256 同为
+  `ed961bdedbcd89adb82e1e368b578444edda0ef5721d6c0867469317f7e47089`，前后 install verify 一致。
+- 故意 malformed 图片任务失败后 runtime 仍回到 exact `ready`；真实 document-VL 完成 Markdown +
+  DOCX，code-basic 完成 `app.py`/files index/ZIP，ppt-VL 完成 Markdown + PPTX。basic↔VL 两次
+  切换都观察到 HTTP 503 `starting` 后回到 HTTP 200 `ready`；source image、result schema、ZIP/OOXML
+  成员与字节摘要均经证。
+- Phase A 的两个进程组、4 个直接进程及 6 个登记进程通过环境审计，未发现
+  token、代理、compiler、Python/Conda 或 LD 注入；query/log sentinel 无泄漏。优雅 SIGTERM
+  exit 0 后端口、进程、GPU、registry 全清，lease 为 0 bytes。Phase B 在 exact ready/GPU active
+  后 SIGKILL host，watchdog 清理两组且端口/GPU 回基线；同 roots 重启后再次 exact ready，
+  7 个旧 PID/starttime/PGID 身份全部消失，最终优雅关闭再次完整收口。caller cwd 保持空、
+  验收容器/GPU compute app/18080/18119 监听均无残留。
+
+**门禁与剩余边界**：供应链、host/OCR/readiness、supervisor/watchdog、API/UI 的聚焦回归，
+Ruff、strict mypy、TypeScript typecheck/lint、Vitest、文档链接、PlantUML、license boundary、secret scan 与
+`git diff --check` 均已通过；最后的 loader bootstrap 回归为 52 passed，host signal 回归为
+27 passed。提交前完整 Python 回归为 `2607 passed, 27 skipped`（19 条既有 OCR fixture 缺失零执行，
+基线未扩大），前端 Vitest 为 `347 passed`，`pre-commit run --all-files` 全部通过。C0 仍因正式 EULA、
+第三方/模型再分发结论、最终 SBOM/签名/真实发行包复核
+而关闭；本 prefix 只是 internal-only Linux 验收制品。当时 #48 的完整 base provenance、全量 ELF
+结构/guest search path、control Python direct-needed terminal 门与 clean-rootfs/WSL 动态验收仍是独立
+后续，不用本次 GPU 容器证据替代。
+
+## 2026-08-13 · #46 Paddle aggregate profile 固定身份收口
+
+Paddle-only aggregate profile 的首版身份固定为
+`docrestore-paddle-suite@paddleocr-3.7.0-v1`。control schema、stager 与 builder CLI 共享同一组常量，
+CLI 为兼容既有自动化保留两个必填参数，但只接受唯一固定值；stager 在创建 target 前再次 fail-closed。
+host 独立核对顶层 runtime manifest 的 aggregate model，worker 不导入 control package，在脚本内复制固定
+常量并同时核对调用参数和 profile 内容，因而顶层 manifest、profile 与 worker 参数即使对任意 label
+保持彼此自洽，也不能伪装成 canonical 供应链身份。本轮没有触碰 Windows 支持或 supervisor/watchdog。
+
+回归覆盖 schema、stager、CLI、host 及 worker 两侧身份漂移：profile/worker/CLI 完整测试组
+`75 passed`，host/stager 相关回归 `25 passed`；相关 10 个 Python 文件 strict mypy 与 Ruff check 通过。
+
+## 2026-08-13 · #46 受管进程终止 fail-loud 与 PGID 复用防护
+
+`ProcessSupervisor` 新增稳定 `ProcessTerminationError`（`PROCESS_TERMINATION_UNCONFIRMED`）：
+SIGKILL 后确认超时或 `/proc`/信号异常时保留内存与持久登记并向调用方传播，不再正常返回。
+独占组终止全程固定 `ManagedProcessGroup` 身份快照，TERM 与 KILL 前分别复核；宽限窗口内保存身份已
+消失时不向可能复用的同数字 PGID 发 KILL。同步恢复在 KILL 后有界确认并返回 bool，未确认时拒绝新
+host 启动。
+
+production track 顺序收口为 registry 原子提交 → atexit 注册 → 内存发布；callback 注册失败不回滚
+registry，重复 track 的既有 callback 读取 ready 后刷新 snapshot。Paddle worker/server 在终止未确认时
+保留受管句柄并锁存 manager failure，后续 `ensure`/spawn 一律重抛稳定错误，只有完整 host 重启恢复后
+才能重建。本轮未重建 prefix，也未实现 Windows 支持。
+
+验证：supervisor 完整聚焦 `63 passed`，OCR manager + Paddle worker `124 passed`；本轮相关 strict
+mypy 13 个源文件、Ruff 与 `git diff --check` 通过。
+
+## 2026-08-13 · OCR canonical capability 与显式 model 拒绝
+
+OCR 请求语义收口为“仅省略时继承服务端默认”：任务与 warmup 显式传入历史或错误
+`paddle-ocr/*` 时原样进入 production profile 守卫并返回结构化 400，不再静默改写。
+warmup `model` 改为可省略，后端从 `EngineManager.default_config` 落地 canonical model。
+`GET /ocr/status` 新增稳定 `default_model` 与 `available_providers`，同源前端以此统一驱动
+选择、预热、状态匹配和任务提交；Paddle-only production 只展示 profile model，不展示
+DeepSeek 或历史 `ppocr-v4`。能力未加载时表单 fail closed，不用前端硬编码伪装服务端能力。
+
+定向验证：后端 OCR API/请求守卫 `45 passed`；前端 TaskForm/NER/API client `42 passed`；
+TypeScript typecheck 通过，ESLint 无错误（仅两条既有 Fast Refresh warning）。用 production
+Paddle-only mock capability 完成 1440×1800 真实 Chrome 截图复核，选择器只显示 PaddleOCR，没有
+DeepSeek 选项，布局无溢出。本轮没有触碰 Windows 路径。
+
+## 2026-08-13 · Paddle VL profile/version 固定映射收口
+
+production Paddle profile 新增必填 `server.pipeline_version`，并把 VL 身份冻结为三项固定映射：模型
+artifact ID `PaddleOCR-VL-1.6`、PaddleX server registry 名 `PaddleOCR-VL-1.6-0.9B`、client
+pipeline version `v1.6`。staging spec/CLI 在复制前拒绝三项漂移，host 只从已验证 profile 注入
+pipeline version；production init 显式传入 worker，worker 再独立校验 profile、调用参数和
+`vl-recognition` artifact，校验通过后才构造 Paddle pipeline。开发模式不带 production profile 的既有
+版本选择保持不变。本轮没有触碰或声称完成 Windows 路径。
+
+定向回归覆盖 server 名误用 artifact ID、artifact ID 误用 server 名、profile/调用参数 version 漂移，
+并断言 worker 的 `PaddleOCRVL(**kwargs)` 构造调用收到固定 server 名与 `v1.6`。相关五个测试文件
+合并运行结果为 `179 passed, 5 skipped`；worker profile 专项为 `24 passed`，Linux loopback server
+编排为 `49 passed`。相关六个源文件 strict mypy、Ruff、Markdown 文档检查与 `git diff --check` 均通过。
+
+## 2026-08-12 · issues #46/#48：发行门禁复核缺陷收口
+
+对 Linux-only runtime 与内部 rootfs 制品做完整构建链复核后，确认并修复九类不能作为取舍接受的缺陷。
+rootfs builder 不再把连续的默认敏感内容签名打进自身 wheel，完整 prefix 扫描无需设置源码例外；base tar
+的 hardlink 在物化为普通文件后按每个最终路径重新计入逻辑展开上限。source map 门禁统一识别大小写、
+`=` 两侧空白、跨扫描 chunk 的内联 `data:`，并拒绝 `.js.map.gz` / `.css.map.br` 等复合 suffix，不能靠
+压缩外层或格式差异绕过。
+
+staging 对 wheel 安装前后的 control Python 绑定 descriptor、inode、mode、size 与 SHA-256，并在再次
+执行该解释器前拒绝任何 distribution 声明固定 venv `bin`；console script 删除会先核验唯一 RECORD
+owner 与 hash/size、原子同步 RECORD，再删除物理文件，最终所有 RECORD 目标与 site-packages 普通文件
+都必须形成一对一闭环。PEP 610 清理只处理直接 `*.dist-info/direct_url.json`，包内同名资源保留；
+`licenses/`、`license_files/` 及直接 `LICENSE` / `LICENCE` / `NOTICE` / `COPYING*` 材料在任何 bytecode
+或开发子树裁剪前先验唯一 owner 与非空 hash/size，许可证目录中的合法 `examples/tests` 保留，其余
+`.git` / `__pycache__` 等仍 fail-closed。
+
+production 日志脱敏移到 `Logger.makeRecord` 的 post-`extra` 边界：异常正文、traceback、`exc_text`、
+`stack_info` 与预格式化 traceback 全部收敛为稳定码和进程随机密钥 HMAC 引用，同时保持真实 Uvicorn
+`AccessFormatter` 五元组及 TTY `DefaultFormatter.color_message` 契约。明确的客户代码文件名调用点改传
+`PathLike`，`.cc` / `.py` / `BUILD` / `Makefile` 均不再落盘。host 强制 `lifespan=on`，除 startup 状态外
+还检查 Uvicorn 的 `shutdown_failed` 与 `error_occurred`，资源关闭失败以
+`RUNTIME_SHUTDOWN_FAILED` 非零退出。
+
+项目 Python 3.12 下 staging + rootfs 聚焦回归为 `81 passed`，完整 runtime 为 `168 passed`；全量后端
+为 `2390 passed, 27 skipped`，其中 19 项仍是既有 OCR fixture 缺失零执行，基线没有扩大。全仓 strict
+mypy 检查 338 个文件、Ruff、typos、前端 typecheck/lint/Vitest `345 passed`、密钥扫描、文档链接、
+license boundary 与 `git diff --check` 全部通过。质量脚本最后的裸 `pytest` 仍会命中机器上指向另一
+checkout 的旧 editable 安装；以项目 Python 3.12 和显式 `PYTHONPATH=backend` 跑上述全量回归通过，
+没有用修改 staging 或测试 fallback 掩盖环境污染。此次仍未实现或声称 Windows 导入、launcher、注册表、
+WebView2 或真机生命周期；真实 GPU/Office、完整模型供应链与 C0 继续保持 Open。
+
+首次 push 触发的 CI run `31588974409` 中 Diagram 成功，Quality 在后端测试阶段失败：runner 仍用
+Python 3.11 重打出 `cp311` native wheel，却把它交给固定 `/usr/bin/python3.12` 的 control；另一个
+runner 差异是 `python-is-python3` 提供 `/usr/bin/python` alias，使 `sys._base_executable` 偏离固定
+`python3` symlink。修复不放宽 production
+ABI：Quality lane 改用 3.12，新增全量 3.11 backend compatibility lane；其中只有五项需要从当前
+解释器重打 `cp312` native wheel 的完整 staging 用例按 `cache_tag` 明确 skip，其余 runtime 测试照常
+执行。两个 lane 均先移除该兼容 alias 并断言固定 `python3 -> python3.12`；base probe 仍只接受
+`/usr/bin/python3`，没有新增 production allowlist。后续 CI run `31590919063`（head `6a0186e`）最终为
+`success`：Quality gates（4m44s）、Python 3.11 compatibility（1m46s）和 Diagram compile check（45s）
+三个 job 全部通过。
+
+## 2026-08-12 · issues #46/#48：Linux-only production runtime 与内部 rootfs 制品
+
+按 `#10/#8 → #46 → #48` 的依赖链推进，但明确不实现 Windows 导入、launcher、注册表、WebView2、
+卸载或真机生命周期代码。#46 先冻结 Linux runtime 契约并落地 `runtime-host`：release prefix 与八个可写根
+显式分离，生产装配禁止源码树/Conda 自动探测，Storage、数据库、临时目录、模型、配置和日志全部由绝对
+路径注入；启动前校验 manifest、Python/stdlib/ELF 依赖、worker/config 精确路径与前端摘要，提供鉴权
+readiness、稳定错误码、SPA fallback、进程 lease、有界启动/关闭和生产日志脱敏。持久化任务在
+create/hydrate/retry/resume 时只复用业务字段，并以当前 runtime 的 provider allowlist、解释器、worker、
+server 与模型路径重建 OCR 配置，不能借旧快照重新启用源码树或未声明 provider。
+
+staging builder 以离线 wheelhouse 和已构建前端生成唯一上游 prefix，严格 allowlist，移除测试/benchmark/
+example 子树并同步校验 wheel `RECORD`，拒绝 symlink、特殊文件、路径逃逸和 loader/Python/Conda/PIP 环境
+注入；wrapper 固定 `/usr/bin/python3.12`、`-B -I`，从自身位置解析 prefix。内部 #48 builder 只在 Linux
+生成确定性 gzip rootfs artifact，绑定 base provenance、Python stdlib 投影、ELF 身份、逐文件 inventory、
+CycloneDX 技术骨架与 notices，并在复制和最终归档后重新核验；没有调用 `wsl.exe` 或生成 PowerShell。
+
+真实 staging 使用 66 个本地依赖 wheel 与前端 production build，生成含 7,950 个文件的 prefix；从空
+工作目录清除 Python/Conda/loader 注入后，`runtime-host --verify-install --json` 返回
+`RUNTIME_INSTALL_VALID`，build id 为 `w1-linux-20260812-final`。真实 host 在 loopback 上验证了 healthz
+200、readiness 未鉴权 401、鉴权后因 OCR 初始化失败返回 503、SPA deep-link 200；Uvicorn access/default
+log 均正常格式化且没有内部 traceback，错误日志只含稳定码和 HMAC 引用。SIGINT 后应用完整 shutdown，host/OCR
+端口均释放且没有残留进程；退出后同一 prefix 再次完整 verify 通过。项目 Python 3.12 的完整 runtime
+套件为 `114 passed`，全仓 Python 回归为 `2340 passed, 27 skipped`；27 项均为既有条件跳过，其中 19 项
+因未入库 OCR fixture 零执行，基线没有扩大。全仓 strict mypy 检查 338 个文件通过。
+
+这不是 OCR 成功验收：production server interpreter 在 `-I` 下能导入 PaddleOCR/PaddleX/vLLM，却缺少
+PaddlePaddle，说明现有外部环境依赖 user site、并非自包含制品；runtime 因此正确 fail-closed。stager
+目前仍声明 `models=[]`，worker 也未形成 required/optional engine profile 与精确
+`model_revision/model_manifest_digest` 供应链，不能满足模型版本验收。完整 OCR/Office/models 外部运行时
+尚未全部受 manifest 约束，递归 ELF closure、未知第三方绕过 XDG/专用变量写入 passwd HOME、host
+`SIGKILL` 后孙进程处理、完整 base clean-rootfs 动态 smoke、真实 GPU/Office、Windows 实机和 C0 均未
+闭合。因此 #46/#48 保持 Open，只把 Linux 可独立完成且已有证据的阶段交付落地。
+
+## 2026-08-12 · issue #46：Linux production runtime 安全与生命周期收口
+
+在不实现 Windows/WSL 实机路径的边界内，补齐 Linux host 的剩余 fail-closed 契约。lease 在任何
+`chmod` / truncate 前以及 release 时复核 owner 与 hardlink 数，拒绝外部 inode 且不修改目标；八个
+可写根除字面路径互斥外，还按 `(st_dev, st_ino)` 拒绝实体别名，并逐根执行不跟随 symlink 的
+write/file-fsync/unlink/directory-fsync 探针。manifest/host 不再按 basename 搜索 worker/config：worker
+绑定固定 `libexec/docrestore/` 路径，config 只允许固定目录的直接 JSON/YAML 文件，serve 在创建 roots
+前完成所需 artifact 解析。
+
+Uvicorn 运行函数返回后若从未进入 `started`，host 现在以 `RUNTIME_START_FAILED` 非零退出。production
+lifespan 使用独立的 15 秒逐资源关闭上限，某步超时或异常仍继续释放后续资源；production startup
+rollback / shutdown 日志与向上异常只携带稳定码和固定步骤名，开发入口仍保留 traceback。该上限与
+Uvicorn 的 HTTP graceful shutdown CLI 契约相互独立，没有新增或复用第二份 Uvicorn 配置。
+
+验证包括 runtime hardening 聚焦 `43 passed`，其余 runtime 非 staging 组合通过；API lifecycle 在项目
+Python 3.12 环境为 `12 passed`，并通过对应 Ruff、format check 与 strict mypy。当前 shell 的测试进程是
+Python 3.13，staging fixture 会从已安装 distribution 生成 `cp313` 的 `pydantic-core` wheel，而 builder
+按产品契约固定 `/usr/bin/python3.12`，因此该环境下 staging 为 `12 passed / 4 failed`，四项都在 pip
+兼容性检查处终止、尚未运行到本轮 manifest 逻辑；未通过修改 staging 或加入 fallback 掩盖解释器错误。
+
+本轮没有修改 HOME，也没有触碰 rootfs、Windows/WSL、安装器或发行逻辑。启动时 inode 身份快照不能
+替代 mount namespace；有权在进程运行中重新挂载目录的主体仍需后续 sandbox/mount 隔离。C0、真实
+Linux GPU/Office、Windows 实机与完整发行验收继续保持关闭。
+
+## 2026-08-12 · issue #10/#8：Storage 依赖链验收闭环
+
+补齐 #10 代码合入后缺失的验收证据。以直接父提交 `70a0364` 与实现提交 `0c227ad` 运行同一确定性
+三模式 API harness，文档/代码/PPT 均完成上传、处理、预览和下载；两边 24 个完整输出文件未经规范化的
+集合、大小与 SHA-256 全同。下载 ZIP 仅 entry mtime 不同，解压后的逐文件摘要全同，未把容器元数据
+差异误报成字节相等。
+
+实测确认 issue 原验收文字存在矛盾：父提交三个 FileResponse 端点没有 HEAD route，`curl -I` 为 405；
+实现提交新增 HEAD 后为 200。验收据此修正为 GET/Range 状态、响应头与内容前后等价，HEAD 405→200 是
+明确兼容增强。当前实现再用真实 Linux GPU 完成三模式：书页照片走 PaddleOCR-VL；临时连续行号 IDE 页
+走 Paddle basic 并生成源文件；屏摄照片走 PaddleOCR-VL 并成功导出 PPTX。task asset、processed image、
+upload file 均取得 HEAD 200 与 Range 206，ZIP/PPTX 完整性通过；结束后端口、worker 与 GPU 进程无残留。
+脱敏后的详细证据见 [issue #10 验收报告](issue-10-storage-acceptance.md)。
+
+验证：PR #51 的 Quality/Diagram CI 全绿；当前提交聚焦 Storage/API/TaskManager 为 `134 passed`。
+真实运行同时复现了 shell 仅有 `http_proxy`、缺 `NO_PROXY` 时 OCR worker 把 localhost 请求送进代理的
+问题，已把处理经验补回唯一 known-issues 台账。#10 与 P0 Epic #8 具备关闭条件；下一依赖项为 #46
+Linux production runtime，本轮边界明确不实现任何 Windows/WSL 实机代码。
+
 ## 2026-07-23 11:46 CST · issue #40/#41 验收阻塞项闭环
 
 为 #40 补齐可重复执行的内容级回归：验收工具从 CPU A6 候选与 GPU VL 参考 Markdown 产物规范化生成

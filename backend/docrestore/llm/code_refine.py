@@ -1,16 +1,9 @@
-# Copyright 2026 @lyty1997
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 """IDE 代码字符级 LLM 修正（AGE-8 Phase 3.1）
 
@@ -41,6 +34,10 @@ from docrestore.llm.json_extract import extract_json
 from docrestore.llm.prompts import (
     build_code_refine_prompt,
     build_code_rewrite_prompt,
+)
+from docrestore.privacy.sanitization import (
+    opaque_text_metadata,
+    stable_failure_summary,
 )
 
 if TYPE_CHECKING:
@@ -200,7 +197,8 @@ class CodeLLMRefiner:
             response = await self._base._call_llm(kwargs)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "CodeLLMRefiner 调用失败，回退原文: %s", exc,
+                "CodeLLMRefiner 调用失败，回退原文: %s",
+                stable_failure_summary("CODE_REFINE_LLM_FAILED", exc),
             )
             return CodeRefineResult(
                 refined_text=merged,
@@ -243,9 +241,9 @@ class CodeLLMRefiner:
         if finish_reason == "length":
             logger.warning(
                 "CodeLLMRefiner 输出被 token 上限截断（finish_reason=length, "
-                "raw_len=%d, 末尾 80 字: %r），回退原文。"
+                "response=%s），回退原文。"
                 "可能需要调大 max_tokens 或拆分 SourceFile。",
-                len(raw), raw[-80:] if len(raw) > 80 else raw,
+                opaque_text_metadata(raw),
             )
             return CodeRefineResult(
                 refined_text=original,
@@ -259,8 +257,8 @@ class CodeLLMRefiner:
         except json.JSONDecodeError as exc:
             logger.warning(
                 "CodeLLMRefiner JSON 解析失败，回退原文 "
-                "(finish_reason=%s, raw_len=%d, 解析错误=%s, 前 200 字: %s)",
-                finish_reason, len(raw), exc, raw[:200],
+                "(finish_reason=%s, response=%s, error_pos=%d)",
+                finish_reason, opaque_text_metadata(raw), exc.pos,
             )
             return CodeRefineResult(
                 refined_text=original,
@@ -304,13 +302,12 @@ class CodeLLMRefiner:
         refined_lines = refined.count("\n") + 1
         if refined_lines != original_lines:
             delta = refined_lines - original_lines
-            # 末尾 60 字符通常能区分"末尾多/少 \n"vs"中间硬换行"两种偏差
-            tail_in = original[-60:].replace("\n", "⏎")
-            tail_out = refined[-60:].replace("\n", "⏎")
             logger.warning(
                 "CodeLLMRefiner 行数变化（input=%d, output=%d, delta=%+d），"
-                "回退原文。input 末尾=%r，output 末尾=%r",
-                original_lines, refined_lines, delta, tail_in, tail_out,
+                "回退原文。input=%s, output=%s",
+                original_lines, refined_lines, delta,
+                opaque_text_metadata(original),
+                opaque_text_metadata(refined),
             )
             return CodeRefineResult(
                 refined_text=original,

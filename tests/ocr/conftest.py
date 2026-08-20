@@ -101,11 +101,11 @@ class SpySupervisor:
         """记录终止调用；``terminate_error`` 非空时抛出它（含 untrack 语义）。"""
         self.terminated.append((proc, grace_seconds))
         self.events.append("terminate_tree")
-        # 真实实现在 finally 里 untrack，替身保持同一可观察语义
-        self.untracked.append(proc)
-        self.events.append("untrack")
         if self.terminate_error is not None:
             raise self.terminate_error
+        # 真实实现仅在确认清理成功后 untrack；稳定终止失败必须保留登记。
+        self.untracked.append(proc)
+        self.events.append("untrack")
 
     def track_for_emergency_cleanup(self, proc: SupervisedProcess) -> None:
         """记录登记兜底。"""

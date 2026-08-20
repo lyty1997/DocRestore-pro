@@ -228,8 +228,15 @@ export const UploadCompleteResponseSchema = z.object({
 export type UploadCompleteResponse = z.infer<typeof UploadCompleteResponseSchema>;
 
 /** OCR 引擎状态响应 */
+export const OcrProviderSchema = z.enum(["paddle-ocr", "deepseek"]);
+export type OcrProvider = z.infer<typeof OcrProviderSchema>;
+
 export const OcrStatusResponseSchema = z.object({
   current_model: z.string(),
+  /** 当前部署的 canonical 默认模型，不随引擎切换漂移。 */
+  default_model: z.string().min(1),
+  /** 当前 runtime 制品实际可用的 canonical provider。 */
+  available_providers: z.array(OcrProviderSchema).min(1),
   current_gpu: z.string(),
   /** 后端 2026-04-21 起新增字段；旧后端缺字段时 z.string().default 回退为 "" */
   current_gpu_name: z.string().default(""),
@@ -283,6 +290,7 @@ export type OcrWarmupResponse = z.infer<typeof OcrWarmupResponseSchema>;
  * 时弹「一键配置本地 NER 环境」入口并在配好前禁止提交。 */
 export const NerStatusResponseSchema = z.object({
   available: z.boolean(),
+  setup_available: z.boolean(),
   spacy_installed: z.boolean(),
   configured_models: z.array(z.string()),
   installed_models: z.array(z.string()),

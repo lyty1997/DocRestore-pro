@@ -44,6 +44,10 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 | `scripts/deepseek_ocr_worker.py` | DeepSeek-OCR-2 worker 进程（vLLM 推理，独立 conda 环境） |
 | `scripts/paddle_ocr_worker.py` | PaddleOCR worker 进程（布局分析 + server 调用，独立 conda 环境） |
 
+Linux production 的 Paddle-only 发行形态不使用开发 Conda 自动探测，详见
+[Paddle runtime 与模型供应链契约](../paddle-runtime-supply-chain.md)：client/server 两套固定 Python 3.12
+离线环境、basic/structure/VL 全部显式模型目录，以及聚合 profile 的精确 readiness 握手。
+
 ## 3. 对外接口
 
 ### 3.1 OCREngine Protocol（ocr/base.py）
@@ -159,12 +163,18 @@ class EngineManager:
 - PaddleOCR 需要先启动 ppocr genai_server。EngineManager 在切换到 PaddleOCR 时自动以子进程启动 server，切走时自动关闭。
 - worker 与 server 使用不同复用边界：仅切换 `paddle_use_doc_unwarping` 时只重建 worker，并复用同一
   模型、GPU 和 server 配置下已就绪的 ppocr-server；不得为客户端预处理开关重复冷启动 vLLM。
-- 启动后通过 TCP 端口轮询健康检查，探测超时 `paddle_server_connect_timeout`（默认 `2.0s`），轮询间隔 `paddle_server_poll_interval`（默认 `2.0s`）；总超时 `paddle_server_startup_timeout`。
+- 启动后通过 TCP 端口轮询健康检查，探测超时 `paddle_server_connect_timeout`（默认 `2.0s`），轮询间隔 `paddle_server_poll_interval`（默认 `2.0s`）；总超时 `paddle_server_startup_timeout`。单次身份探测的 connect、request drain、完整受限响应读取与连接关闭共享一个绝对 deadline，且该 deadline 不得晚于剩余 startup deadline；逐字节慢速响应不能刷新超时预算。
 - 关闭策略：SIGTERM → wait(`paddle_server_shutdown_timeout`，默认 `10.0s`) → SIGKILL。
 
 **配置语义**：`ensure()` 直接接收完整 `OCRConfig`（或 `None`）。请求级字段合成由 API 路由层一次性完成，下游各层（TaskManager / Pipeline / EngineManager）只认完整快照，不再做字段级合并。
 
-**GPU 选择**：`OCRConfig.gpu_id` 默认 `None`，表示"自动"。`EngineManager.ensure()` 入口会调 `docrestore.ocr.gpu_detect.pick_best_gpu()` 落地成具体物理索引，再通过 `CUDA_VISIBLE_DEVICES` 传给 ppocr-server 和 DeepSeek worker。自动推荐优先更高 CUDA compute capability，其次空闲显存、总显存和物理索引；前端任务表单调用 `GET /api/v1/gpus`（返回 `gpus + recommended`）渲染下拉；"自动（推荐）"项传空字符串，后端再次调 `pick_best_gpu` 保持权威。
+**GPU 选择**：`OCRConfig.gpu_id` 默认 `None`，表示"自动"。显式值只接受规范的非负十进制物理索引
+（`0` 或无前导零的至多三位数字）；拒绝空白、换行、逗号分隔多卡、UUID 和其它可注入
+`CUDA_VISIBLE_DEVICES`/日志的字符串。`EngineManager.ensure()` 入口会调
+`docrestore.ocr.gpu_detect.pick_best_gpu()` 落地成具体物理索引，再通过 `CUDA_VISIBLE_DEVICES` 传给
+ppocr-server 和 DeepSeek worker。自动推荐优先更高 CUDA compute capability，其次空闲显存、总显存和
+物理索引；前端任务表单调用 `GET /api/v1/gpus`（返回 `gpus + recommended`）渲染下拉；"自动（推荐）"
+项不提交字段，后端再次调 `pick_best_gpu` 保持权威。
 
 ### 5.1.1 硬件感知 OCR 加速 Profile
 

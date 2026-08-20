@@ -50,6 +50,7 @@ from pydantic import (
 
 from docrestore.models import LayoutRegion, PageOCR, Region, TextLine
 from docrestore.ocr.base import (
+    OCRLifecycleObserver,
     OCR_DEBUG_COORDS_FILENAME,
     OCR_RESULT_FILENAME,
     ProgressFn,
@@ -61,6 +62,9 @@ from docrestore.ocr.region_color import (
     sample_region_color,
 )
 from docrestore.pipeline.config import OCRConfig
+from docrestore.runtime.subprocess_environment import (
+    build_production_ocr_subprocess_environment,
+)
 from docrestore.supervisor.base import ProcessSupervisor
 
 logger = logging.getLogger(__name__)
@@ -272,6 +276,7 @@ def _attach_region_colors(
     image_path: Path,
     image_size: tuple[int, int],
     regions: list[LayoutRegion],
+    production_runtime: bool = False,
 ) -> list[LayoutRegion]:
     """给文字类版面区域采样前景 / 背景色（§11）；fail-safe：失败原样返回。
 
@@ -305,7 +310,12 @@ def _attach_region_colors(
         if region.image_ref:  # 图片区域不采色
             out.append(region)
             continue
-        sampled = sample_region_color(arr, region.bbox, white_balance)
+        sampled = sample_region_color(
+            arr,
+            region.bbox,
+            white_balance,
+            opaque_diagnostics=production_runtime,
+        )
         if sampled is None:
             out.append(region)
             continue
@@ -324,8 +334,14 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         self,
         config: OCRConfig,
         supervisor: ProcessSupervisor | None = None,
+        *,
+        lifecycle_observer: OCRLifecycleObserver | None = None,
     ) -> None:
-        super().__init__(config, supervisor)
+        super().__init__(
+            config,
+            supervisor,
+            lifecycle_observer=lifecycle_observer,
+        )
         self._ocr_count = 0  # 已处理图片计数（重启阈值依据）
         # 配置指纹由主进程生成；最终指纹还要由 worker 混入真实运行时版本。
         # 两者分开保存，worker 重启时始终发送配置指纹，避免重复哈希。
@@ -333,6 +349,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         self._column_filter = ColumnFilter(
             min_sidebar_count=config.column_filter_min_sidebar,
             thresholds=config.column_filter_thresholds,
+            production_runtime=config.production_runtime,
         ) if config.enable_column_filter else None
 
     # ── 基类钩子实现 ──────────────────────────────────────
@@ -350,28 +367,31 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         )
 
     def _build_subprocess_env(self) -> dict[str, str]:
+        # 与 ppocr-server 使用同一块 GPU；CPU profile（含 cpu_structure）隐藏 CUDA。
+        if self._config.resolved_ocr_acceleration_profile in {
+            "cpu", "cpu_structure",
+        }:
+            cuda_visible_devices = ""
+        else:
+            # gpu_id=None 兜底：pipeline 直接调 create_engine 时没走 engine_manager
+            from docrestore.ocr.gpu_detect import pick_best_gpu
+            cuda_visible_devices = (
+                self._config.gpu_id or pick_best_gpu() or "0"
+            )
+        if self._production_runtime:
+            return build_production_ocr_subprocess_environment(
+                cuda_visible_devices=cuda_visible_devices,
+            )
         env = {**os.environ}
-
-        # 确保 worker 子进程的 localhost 请求不经过代理
+        # 确保开发 worker 的 localhost 请求不经过代理。
         no_proxy = env.get("no_proxy", "")
         for host in ("localhost", "127.0.0.1"):
             if host not in no_proxy:
                 no_proxy = f"{host},{no_proxy}" if no_proxy else host
         env["no_proxy"] = no_proxy
         env["NO_PROXY"] = no_proxy
-
-        # 与 ppocr-server 使用同一块 GPU；CPU profile（含 cpu_structure）隐藏 CUDA。
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        if self._config.resolved_ocr_acceleration_profile in {
-            "cpu", "cpu_structure",
-        }:
-            env["CUDA_VISIBLE_DEVICES"] = ""
-        else:
-            # gpu_id=None 兜底：pipeline 直接调 create_engine 时没走 engine_manager
-            from docrestore.ocr.gpu_detect import pick_best_gpu
-            env["CUDA_VISIBLE_DEVICES"] = (
-                self._config.gpu_id or pick_best_gpu() or "0"
-            )
+        env["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices
         return env
 
     def _build_init_cmd(self) -> dict[str, object]:
@@ -382,6 +402,59 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 self._config.paddle_use_doc_unwarping
             ),
         }
+        if self._config.production_runtime:
+            init_cmd.update(
+                {
+                    "profile_path": self._config.paddle_profile_path,
+                    "profile_id": self._config.paddle_profile_id,
+                    "profile_revision": (
+                        self._config.paddle_profile_revision
+                    ),
+                    "profile_manifest_digest": (
+                        self._config.paddle_profile_manifest_digest
+                    ),
+                    "server_model_name": (
+                        self._config.paddle_server_model_name
+                    ),
+                    "server_model_dir": (
+                        self._config.paddle_server_model_dir
+                    ),
+                    "pipeline_version": (
+                        self._config.paddle_pipeline_version
+                    ),
+                    "basic_text_det_model": (
+                        self._config.paddle_basic_text_det_model
+                    ),
+                    "basic_text_det_model_dir": (
+                        self._config.paddle_basic_text_det_model_dir
+                    ),
+                    "basic_text_rec_model": (
+                        self._config.paddle_basic_text_rec_model
+                    ),
+                    "basic_text_rec_model_dir": (
+                        self._config.paddle_basic_text_rec_model_dir
+                    ),
+                    "structure_layout_model_dir": (
+                        self._config.paddle_structure_layout_model_dir
+                    ),
+                    "structure_text_det_model_dir": (
+                        self._config.paddle_structure_text_det_model_dir
+                    ),
+                    "structure_text_rec_model_dir": (
+                        self._config.paddle_structure_text_rec_model_dir
+                    ),
+                    "vl_layout_model": self._config.paddle_vl_layout_model,
+                    "vl_layout_model_dir": (
+                        self._config.paddle_vl_layout_model_dir
+                    ),
+                    "doc_unwarping_model": (
+                        self._config.paddle_doc_unwarping_model
+                    ),
+                    "doc_unwarping_model_dir": (
+                        self._config.paddle_doc_unwarping_model_dir
+                    ),
+                },
+            )
         # vl 模式透传 pipeline_version（v1.6 等）；server_url 仅 server 模式需要
         if self._config.resolved_ocr_acceleration_profile in {
             "cpu", "cpu_structure",
@@ -488,6 +561,28 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         """structure/VL 的 bbox 属于处理图坐标；basic 仍使用原图坐标。"""
         return self._config.paddle_pipeline != "basic"
 
+    async def _sample_layout_colors(
+        self,
+        image_path: Path,
+        image_size: tuple[int, int],
+        regions: list[LayoutRegion],
+    ) -> list[LayoutRegion]:
+        """在线程中采样版面颜色，并保持开发入口既有三参数调用契约。"""
+        if self._production_runtime:
+            return await asyncio.to_thread(
+                _attach_region_colors,
+                image_path,
+                image_size,
+                regions,
+                True,
+            )
+        return await asyncio.to_thread(
+            _attach_region_colors,
+            image_path,
+            image_size,
+            regions,
+        )
+
     def _geometry_config_fingerprint(self) -> str:
         """主进程 OCR 缓存配置指纹；worker 再混入运行时版本。"""
         payload: dict[str, object] = {
@@ -499,6 +594,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             "pipeline": self._config.paddle_pipeline,
             "pipeline_version": self._config.paddle_pipeline_version,
             "server_model": self._config.paddle_server_model_name,
+            "server_model_dir": self._config.paddle_server_model_dir,
             "structure_layout_model": (
                 self._config.paddle_structure_layout_model
             ),
@@ -508,6 +604,45 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             "structure_text_rec_model": (
                 self._config.paddle_structure_text_rec_model
             ),
+            "model_profile": {
+                "path": self._config.paddle_profile_path,
+                "id": self._config.paddle_profile_id,
+                "revision": self._config.paddle_profile_revision,
+                "manifest_digest": (
+                    self._config.paddle_profile_manifest_digest
+                ),
+                "basic_text_det_model": (
+                    self._config.paddle_basic_text_det_model
+                ),
+                "basic_text_det_model_dir": (
+                    self._config.paddle_basic_text_det_model_dir
+                ),
+                "basic_text_rec_model": (
+                    self._config.paddle_basic_text_rec_model
+                ),
+                "basic_text_rec_model_dir": (
+                    self._config.paddle_basic_text_rec_model_dir
+                ),
+                "structure_layout_model_dir": (
+                    self._config.paddle_structure_layout_model_dir
+                ),
+                "structure_text_det_model_dir": (
+                    self._config.paddle_structure_text_det_model_dir
+                ),
+                "structure_text_rec_model_dir": (
+                    self._config.paddle_structure_text_rec_model_dir
+                ),
+                "vl_layout_model": self._config.paddle_vl_layout_model,
+                "vl_layout_model_dir": (
+                    self._config.paddle_vl_layout_model_dir
+                ),
+                "doc_unwarping_model": (
+                    self._config.paddle_doc_unwarping_model
+                ),
+                "doc_unwarping_model_dir": (
+                    self._config.paddle_doc_unwarping_model_dir
+                ),
+            },
             "structure_detector_profile": _STRUCTURE_DETECTOR_PROFILE,
             "min_image_size": self._config.paddle_min_image_size,
             "doc_preprocessing": {
@@ -824,8 +959,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         page.layout_regions = _build_layout_regions(
             cached_geometry.coordinates, page.raw_text, image_labels,
         )
-        page.layout_regions = await asyncio.to_thread(
-            _attach_region_colors,
+        page.layout_regions = await self._sample_layout_colors(
             cached_geometry.geometry_path,
             cached_geometry.image_size,
             page.layout_regions,
@@ -847,7 +981,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         if text_lines_path.is_symlink():
             logger.warning(
                 "OCR 行级缓存是符号链接，不读取并重新识别: %s",
-                image_path.name,
+                self._log_value(image_path.name),
             )
             return None
         coordinates_path = ocr_dir / PADDLE_COORDINATES_FILENAME
@@ -855,7 +989,10 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         if self._uses_geometry_cache() and (
             coordinates_path.is_symlink() or not coordinates_path.is_file()
         ):
-            logger.info("OCR 几何缓存不完整，将重新识别: %s", image_path.name)
+            logger.info(
+                "OCR 几何缓存不完整，将重新识别: %s",
+                self._log_value(image_path.name),
+            )
             return None
         if not self._uses_geometry_cache() and (
             (ocr_dir / PADDLE_COORDINATES_FILENAME).exists()
@@ -864,20 +1001,23 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             logger.info(
                 "basic 发现上一个 structure/VL 几何缓存，"
                 "将重新识别: %s",
-                image_path.name,
+                self._log_value(image_path.name),
             )
             return None
         if self._config.paddle_pipeline == "basic" and (
             basic_cache_path.is_symlink() or not basic_cache_path.is_file()
         ):
-            logger.info("OCR basic 缓存清单不完整，将重新识别: %s", image_path.name)
+            logger.info(
+                "OCR basic 缓存清单不完整，将重新识别: %s",
+                self._log_value(image_path.name),
+            )
             return None
         if self._uses_geometry_cache() and (
             basic_cache_path.exists() or basic_cache_path.is_symlink()
         ):
             logger.info(
                 "structure/VL 发现上一个 basic 缓存清单，将重新识别: %s",
-                image_path.name,
+                self._log_value(image_path.name),
             )
             return None
         try:
@@ -892,13 +1032,13 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         except _GeometryCacheMissError:
             logger.warning(
                 "已有 OCR 权威缓存损坏，不读取正文、重新 OCR: %s",
-                image_path.name,
+                self._log_value(image_path.name),
             )
             return None
         if not cached.raw_text.strip():
             logger.warning(
                 "已有 OCR 结果为空，不复用空缓存、重新 OCR: %s",
-                image_path.name,
+                self._log_value(image_path.name),
             )
             return None
         if self._uses_geometry_cache() and (
@@ -908,7 +1048,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         ):
             logger.warning(
                 "已有 OCR 几何缓存损坏，不复用错位 bbox、重新 OCR: %s",
-                image_path.name,
+                self._log_value(image_path.name),
             )
             return None
         return cached
@@ -1074,18 +1214,18 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                     if cropped_cached is not None:
                         logger.info(
                             "跳过已有OCR结果(cropped): %s",
-                            image_path.name,
+                            self._log_value(image_path.name),
                         )
                         return cropped_cached
                 elif crop_box_norm is not None:
                     logger.info(
                         "裁剪输入与当前首遍决策不一致，将重新生成并识别: %s",
-                        image_path.name,
+                        self._log_value(image_path.name),
                     )
             else:
                 logger.info(
                     "裁剪 OCR 缓存缺少绑定当前原图的首遍缓存，将重新识别: %s",
-                    image_path.name,
+                    self._log_value(image_path.name),
                 )
         if result_mmd.exists():
             cached = (
@@ -1100,11 +1240,14 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                     output_dir,
                 )
                 if final is cached:
-                    logger.info("跳过已有OCR结果: %s", image_path.name)
+                    logger.info(
+                        "跳过已有OCR结果: %s",
+                        self._log_value(image_path.name),
+                    )
                 else:
                     logger.info(
                         "首遍缓存仍需侧栏裁剪，已补跑第二遍 OCR: %s",
-                        image_path.name,
+                        self._log_value(image_path.name),
                     )
                 return final
 
@@ -1123,7 +1266,8 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         except RuntimeError as e:
             if "响应超时" in str(e):
                 logger.warning(
-                    "OCR 超时，重启 worker 并重试: %s", image_path.name,
+                    "OCR 超时，重启 worker 并重试: %s",
+                    self._log_value(image_path.name),
                 )
                 await self._restart_worker()
                 resp = await self._send_ocr_cmd(
@@ -1138,7 +1282,11 @@ class PaddleOCREngine(WorkerBackedOCREngine):
 
         if not resp.get("ok"):
             error = resp.get("error", "未知错误")
-            msg = f"PaddleOCR 处理失败: {error}"
+            msg = self._worker_failure(
+                "OCR_WORKER_REQUEST_FAILED",
+                error,
+                development_prefix="PaddleOCR 处理失败",
+            )
             raise RuntimeError(msg)
 
         self._ocr_count += 1
@@ -1148,7 +1296,8 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             # 整页 OCR 空结果（模糊/过暗）不静默：留痕告警。此页缓存虽落空 result.mmd，
             # 但缓存命中处已改为不复用空结果（重新 OCR），不会永久固化空页（#25）。
             logger.warning(
-                "OCR 结果为空（整页无文本，可能模糊/过暗）: %s", image_path.name,
+                "OCR 结果为空（整页无文本，可能模糊/过暗）: %s",
+                self._log_value(image_path.name),
             )
         image_size = self._parse_image_size(resp.get("image_size", [0, 0]))
         text_lines = self._parse_text_lines(resp.get("text_lines", []))
@@ -1168,7 +1317,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                     logger.warning(
                         "worker 返回了 bbox 但 geometry manifest 不可信，"
                         "已丢弃 layout: %s",
-                        image_path.name,
+                        self._log_value(image_path.name),
                     )
                 coordinates_raw = []
             else:
@@ -1223,8 +1372,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             coordinates_raw, raw_text, image_labels,
         )
         # 文字区域捕获期采样前景 / 背景色（§11），纯 CPU numpy 走 to_thread。
-        layout_regions = await asyncio.to_thread(
-            _attach_region_colors,
+        layout_regions = await self._sample_layout_colors(
             geometry_image_path or image_path,
             image_size,
             layout_regions,
@@ -1309,8 +1457,8 @@ class PaddleOCREngine(WorkerBackedOCREngine):
 
     # ── 侧栏检测与裁剪重跑 ──────────────────────────────
 
-    @staticmethod
     def _dump_coordinates(
+        self,
         ocr_dir: Path,
         image_name: str,
         normalized: list[dict[str, object]],
@@ -1323,10 +1471,12 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 for c in normalized:
                     f.write(json.dumps(c, ensure_ascii=False) + "\n")
             logger.debug(
-                "坐标已保存: %s (%d 个)", dump_path, len(normalized),
+                "坐标已保存: %s (%d 个)",
+                self._log_value(dump_path),
+                len(normalized),
             )
         except OSError:
-            logger.debug("保存坐标失败: %s", image_name)
+            logger.debug("保存坐标失败: %s", self._log_value(image_name))
 
     def _normalize_coordinates(
         self,
@@ -1401,14 +1551,21 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         # debug: 输出归一化坐标，方便排查侧栏检测
         logger.debug(
             "%s: %d 个区域的归一化坐标:",
-            image_name, len(regions),
+            self._log_value(image_name), len(regions),
         )
         for r in regions:
-            logger.debug(
-                "  [%s] x1=%d y1=%d x2=%d y2=%d w=%d | %.20s",
-                r.label, r.x1, r.y1, r.x2, r.y2,
-                r.x2 - r.x1, r.text,
-            )
+            if self._production_runtime:
+                logger.debug(
+                    "  region x1=%d y1=%d x2=%d y2=%d w=%d | %s",
+                    r.x1, r.y1, r.x2, r.y2,
+                    r.x2 - r.x1, self._log_value(r.text),
+                )
+            else:
+                logger.debug(
+                    "  [%s] x1=%d y1=%d x2=%d y2=%d w=%d | %.20s",
+                    r.label, r.x1, r.y1, r.x2, r.y2,
+                    r.x2 - r.x1, r.text,
+                )
 
         boundaries = self._column_filter.detect_boundaries(regions)
         coord_range = self._config.column_filter_thresholds.coord_range
@@ -1422,7 +1579,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             if main_left > 0 or main_right < coord_range:
                 logger.warning(
                     "%s: 检测到侧栏 (左边界=%d, 右边界=%d)，将裁剪重跑",
-                    image_name, main_left, main_right,
+                    self._log_value(image_name), main_left, main_right,
                 )
                 crop_box = (main_left, 0, main_right, coord_range)
                 return (True, crop_box)
@@ -1466,7 +1623,9 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         await asyncio.to_thread(_crop_to_file)
 
         logger.info(
-            "裁剪图片: %s → %s", image_path.name, cropped_path.name,
+            "裁剪图片: %s → %s",
+            self._log_value(image_path.name),
+            self._log_value(cropped_path.name),
         )
 
         resp = await self._send_ocr_cmd(
@@ -1477,7 +1636,11 @@ class PaddleOCREngine(WorkerBackedOCREngine):
 
         if not resp.get("ok"):
             error = resp.get("error", "未知错误")
-            msg = f"PaddleOCR 裁剪重跑失败: {error}"
+            msg = self._worker_failure(
+                "OCR_WORKER_RECROP_FAILED",
+                error,
+                development_prefix="PaddleOCR 裁剪重跑失败",
+            )
             raise RuntimeError(msg)
 
         self._ocr_count += 1
@@ -1521,8 +1684,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         layout_regions = _build_layout_regions(
             coordinates_raw, raw_text, image_labels,
         )
-        layout_regions = await asyncio.to_thread(
-            _attach_region_colors,
+        layout_regions = await self._sample_layout_colors(
             geometry_image_path or cropped_path,
             cropped_image_size,
             layout_regions,

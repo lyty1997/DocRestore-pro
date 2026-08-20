@@ -25,9 +25,10 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from docrestore.api.auth import TokenSource
+from docrestore.pipeline.config import validate_gpu_device_index
 
 
 class LLMConfigRequest(BaseModel):
@@ -66,6 +67,11 @@ class OCRConfigRequest(BaseModel):
 
     model: str | None = None
     gpu_id: str | None = None  # GPU 选择（CUDA_VISIBLE_DEVICES）
+
+    @field_validator("gpu_id")
+    @classmethod
+    def _validate_gpu_id(cls, value: str | None) -> str | None:
+        return validate_gpu_device_index(value)
     #: 任务级排除的输入图（相对 image_dir，与 crop_boxes key 同空间）
     exclude_images: list[str] | None = None
     #: 文档模式 OCR 前自动正文裁剪；None=沿用服务端默认。
@@ -567,8 +573,13 @@ class OCRWarmupRequest(BaseModel):
     gpu_id 为 None 时由后端自动探测（`gpu_detect.pick_best_gpu`）。
     """
 
-    model: str = "paddle-ocr/ppocr-v4"
+    model: str | None = None
     gpu_id: str | None = None
+
+    @field_validator("gpu_id")
+    @classmethod
+    def _validate_gpu_id(cls, value: str | None) -> str | None:
+        return validate_gpu_device_index(value)
     paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
     paddle_use_doc_unwarping: bool | None = None
 
@@ -577,6 +588,10 @@ class OCRStatusResponse(BaseModel):
     """OCR 引擎状态响应"""
 
     current_model: str
+    #: 服务端当前部署的 canonical 默认模型，不随上一笔任务漂移。
+    default_model: str
+    #: 当前 runtime 实际可用的 canonical OCR provider。
+    available_providers: list[str]
     current_gpu: str
     current_gpu_name: str = ""  # 人类可读型号，便于 UI 区分同机多卡
     is_ready: bool
@@ -613,6 +628,7 @@ class NERStatusResponse(BaseModel):
     """
 
     available: bool  # spaCy 已装 且 ≥1 个配置模型就绪
+    setup_available: bool  # 不可变 production 制品中固定为 False
     spacy_installed: bool
     configured_models: list[str]
     installed_models: list[str]

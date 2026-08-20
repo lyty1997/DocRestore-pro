@@ -17,6 +17,7 @@ import {
   listGpus,
   warmupOcrEngine,
 } from "../../src/api/client";
+import type { OcrStatusResponse } from "../../src/api/schemas";
 import { TaskForm } from "../../src/components/TaskForm";
 import { LanguageProvider } from "../../src/i18n";
 
@@ -66,6 +67,20 @@ const listGpusMock = vi.mocked(listGpus);
 const getOcrStatusMock = vi.mocked(getOcrStatus);
 const warmupOcrEngineMock = vi.mocked(warmupOcrEngine);
 const detectCropBoxesMock = vi.mocked(detectCropBoxes);
+
+const DEVELOPMENT_OCR_STATUS: OcrStatusResponse = {
+  current_model: "paddle-ocr/ppocr-v4",
+  default_model: "paddle-ocr/ppocr-v4",
+  available_providers: ["paddle-ocr", "deepseek"],
+  current_gpu: "0",
+  current_gpu_name: "",
+  is_ready: false,
+  is_switching: false,
+  degraded_reason: "",
+  paddle_pipeline: "vl",
+  default_paddle_pipeline: "vl",
+  paddle_use_doc_unwarping: false,
+};
 
 function getDocUnwarpingToggle(): HTMLInputElement {
   const toggle = document.querySelector<HTMLInputElement>(
@@ -119,7 +134,7 @@ describe("TaskForm", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     listGpusMock.mockResolvedValue({ gpus: [], recommended: undefined });
-    getOcrStatusMock.mockRejectedValue(new Error("offline"));
+    getOcrStatusMock.mockResolvedValue(DEVELOPMENT_OCR_STATUS);
     warmupOcrEngineMock.mockResolvedValue({ status: "ready", message: "" });
     detectCropBoxesMock.mockResolvedValue({ images: [] });
     localStorage.clear();
@@ -481,7 +496,7 @@ describe("TaskForm", () => {
       </LanguageProvider>,
     );
 
-    const unwarpingTitle = screen.getByText("曲面书页畸变矫正");
+    const unwarpingTitle = await screen.findByText("曲面书页畸变矫正");
     const unwarpingDesc = screen.getByText(
       "仅卷曲书页开启；屏幕/PDF/扫描/平整页请关闭，页边缺字时关闭重试。",
     );
@@ -532,6 +547,7 @@ describe("TaskForm", () => {
       </LanguageProvider>,
     );
 
+    await screen.findByText("曲面书页畸变矫正");
     await user.click(getDocUnwarpingToggle());
     expect(getDocUnwarpingToggle().checked).toBe(true);
 
@@ -540,7 +556,7 @@ describe("TaskForm", () => {
       "paddle-ocr/ppocr-v4",
       "",
       true,
-      "",
+      "vl",
     );
 
     await user.click(screen.getByRole("button", { name: "mock source" }));
@@ -558,6 +574,8 @@ describe("TaskForm", () => {
   it("文档默认 pipeline 为 basic 时禁用曲面矫正并提示可用档位", async () => {
     getOcrStatusMock.mockResolvedValue({
       current_model: "paddle-ocr/ppocr-v4",
+      default_model: "paddle-ocr/ppocr-v4",
+      available_providers: ["paddle-ocr", "deepseek"],
       current_gpu: "0",
       current_gpu_name: "",
       is_ready: false,
@@ -588,6 +606,8 @@ describe("TaskForm", () => {
     const user = userEvent.setup();
     getOcrStatusMock.mockResolvedValue({
       current_model: "paddle-ocr/ppocr-v4",
+      default_model: "paddle-ocr/ppocr-v4",
+      available_providers: ["paddle-ocr", "deepseek"],
       current_gpu: "0",
       current_gpu_name: "",
       is_ready: false,
@@ -621,6 +641,8 @@ describe("TaskForm", () => {
   it("上一笔代码任务为 basic 时仍按文档默认 structure 提供曲面矫正", async () => {
     getOcrStatusMock.mockResolvedValue({
       current_model: "paddle-ocr/ppocr-v4",
+      default_model: "paddle-ocr/ppocr-v4",
+      available_providers: ["paddle-ocr", "deepseek"],
       current_gpu: "0",
       current_gpu_name: "",
       is_ready: true,
@@ -645,6 +667,53 @@ describe("TaskForm", () => {
         "当前 OCR 档位不支持曲面矫正，请使用 GPU VL 或 cpu_structure。",
       ),
     ).toBeNull();
+  });
+
+  it("production 只展示后端 canonical Paddle model", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    const canonicalModel = "paddle-ocr/docrestore-paddle-suite";
+    getOcrStatusMock.mockResolvedValue({
+      current_model: canonicalModel,
+      default_model: canonicalModel,
+      available_providers: ["paddle-ocr"],
+      current_gpu: "0",
+      current_gpu_name: "",
+      is_ready: false,
+      is_switching: false,
+      degraded_reason: "",
+      paddle_pipeline: "vl",
+      default_paddle_pipeline: "vl",
+      paddle_use_doc_unwarping: false,
+    });
+    render(
+      <LanguageProvider>
+        <TaskForm onSubmit={onSubmit} disabled={false} />
+      </LanguageProvider>,
+    );
+
+    const ocrSelect = getOcrEngineSelect();
+    await waitFor(() => {
+      expect(ocrSelect.value).toBe(canonicalModel);
+    });
+    expect(Array.from(ocrSelect.options, (option) => option.value)).toEqual([
+      canonicalModel,
+    ]);
+    expect(screen.queryByText("DeepSeek-OCR-2")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "预加载引擎" }));
+    expect(warmupOcrEngineMock).toHaveBeenCalledWith(
+      canonicalModel,
+      "",
+      false,
+      "vl",
+    );
+
+    await user.click(screen.getByRole("button", { name: "mock source" }));
+    await user.click(screen.getByRole("button", { name: "开始处理" }));
+    expect(onSubmit.mock.calls[0]?.[4]).toMatchObject({
+      model: canonicalModel,
+    });
   });
 
   it("文档选择 DeepSeek 后，代码/PPT 仍以锁定的 Paddle 档位预热和提交", async () => {
@@ -707,6 +776,8 @@ describe("TaskForm", () => {
     const onSubmit = vi.fn();
     getOcrStatusMock.mockResolvedValue({
       current_model: "paddle-ocr/ppocr-v4",
+      default_model: "paddle-ocr/ppocr-v4",
+      available_providers: ["paddle-ocr", "deepseek"],
       current_gpu: "0",
       current_gpu_name: "",
       is_ready: true,
