@@ -25,9 +25,20 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # DocRestore Documentation / DocRestore 文档
 
-DocRestore converts consecutively photographed document images into formatted Markdown documents (with illustrations).
+The current DocRestore engine converts consecutively photographed document images into formatted Markdown documents
+(with illustrations). Its confirmed product direction is a mobile-first personal library: each shutter saves to the
+device photo library and queues the photo to a paired service on the same LAN; after capture, the user previews the
+continuous document and explicitly decides whether to add it to the knowledge base. The first mobile release does
+not provide public discovery, NAT traversal, or relays; queued captures resume after the paired LAN becomes reachable.
+DocRestore will not operate a relay service; any later remote access uses infrastructure managed by the user. The
+first mobile implementation targets Android only. HarmonyOS requires a later demand-gated feasibility study, and iOS
+is outside the current roadmap.
 
-DocRestore 将连续拍摄的文档照片还原为格式化的 Markdown 文档（含插图）。
+DocRestore 当前引擎将连续拍摄的文档照片还原为格式化的 Markdown 文档（含插图）；已确认的目标产品是
+移动优先的个人图书馆：每次快门同时保存系统相册并在同一局域网内后台送往已配对本地服务，结束拍摄
+后出文，由用户决定是否录入知识库。首版不提供公网发现、NAT 穿透或中继；离网时保留加密待传队列。
+DocRestore 不运营中继，后续远程接入只使用用户自管基础设施。首个移动实现只做 Android；HarmonyOS
+待真实需求成立后另做可行性评估，当前不开发 iOS。
 
 ## Documentation / 文档
 
@@ -39,10 +50,15 @@ DocRestore 将连续拍摄的文档照片还原为格式化的 Markdown 文档�
 ## Current Source Of Truth / 当前事实源
 
 - Current implementation docs live under `docs/zh/` and are the primary source for active development.
+- `docs/zh/personal-library-product.md` defines the confirmed target product and roadmap; it does not claim those
+  capabilities already exist.
+- `docs/zh/mobile-connectivity.md` defines LAN pairing/security and the boundary for future user-managed remote access.
 - `docs/zh/progress.md` is the iteration log, not a design contract. Before coding, prefer `architecture.md` and the relevant module docs.
 - AGE documents and `references/` are historical design notes unless the Chinese index explicitly links them as current.
 
 - 当前实现文档以 `docs/zh/` 为主；开发前优先查看 `architecture.md` 和对应模块文档。
+- `docs/zh/personal-library-product.md` 定义已确认的目标产品与路线，不代表其中能力已经实现。
+- `docs/zh/mobile-connectivity.md` 定义局域网配对/传输安全及未来用户自管远程接入边界。
 - `docs/zh/progress.md` 是迭代流水，不是接口契约。旧进度条目可能已被后续实现覆盖。
 - AGE 文档和 `references/` 目录默认视为历史设计记录；只有中文索引明确列为当前事实源时才按当前实现使用。
 
@@ -77,6 +93,8 @@ docs/
 └── zh/                # 中文文档
     ├── README.md
     ├── architecture.md
+    ├── personal-library-product.md
+    ├── mobile-connectivity.md
     ├── deployment.md
     ├── commercial-boundary.md
     ├── pro-architecture.md

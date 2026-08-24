@@ -3,9 +3,14 @@ SPDX-FileCopyrightText: 2026 lyty1997
 SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 -->
 
-# DocRestore Pro 版架构草案
+# DocRestore Pro 基础设施与多端架构
 
-> 状态：**已确认（2026-07-11，决策记录见 §11），可立项拆解**（按 issue-workflow 规范逐子 issue 推进，P0 先行）。
+> 状态：**基础设施决策已确认（2026-07-11），旧产品阶段顺序已被 2026-08-24 产品转型覆盖**。
+> 当前产品定位、领域边界与 R0–R5 优先路线以
+> [个人移动图书馆产品设计](personal-library-product.md) 为准；本文保留 Windows、自部署移动接入、
+> 可选 SaaS 与开放接口的支撑设计，不代表规划能力已经实现。移动连接、服务身份和未来用户自托管远程
+> 接入以 [移动连接设计](mobile-connectivity.md) 为专项事实源。
+>
 > 前置阅读：[pro-blockers-review.md](pro-blockers-review.md)（现状阻碍点评审，本文编号 W-*/M-*/S-*/O-* 均引用该报告）。
 >
 > 商业许可边界已于 2026-07-30 重新确认：本仓库采用“历史开源版冻结 + 全闭源商业后继”，不再按
@@ -18,22 +23,28 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
 ## 1. 背景与目标
 
-公版（当前 `dev`）是完整的单机全栈文档还原工具。Pro 版在其上叠加四大能力：
+当前 `dev` 是完整的单机全栈文档还原工具。目标产品把它下沉为高保真处理 Core，并在其上建立个人移动
+图书馆。本文关注五类支撑能力：
 
 | # | 能力 | 一句话目标 |
 |---|---|---|
+| G0 | 暂存与个人图书馆产品域 | 持久捕获会话、结束后出文、显式知识库准入、来源与修订、搜索和引用式问答 |
 | G1 | Windows 部署 | 以 Windows 桌面体验交付托管 WSL2 Linux Core/OCR；完整功能按认证硬件矩阵支持，其他环境走显式兼容档或远程 Linux |
-| G2 | 移动 App | Android/iOS App 配对连接 Linux/Windows 自部署服务，实时拍照 → 远程处理 → 移动端渲染 |
-| G3 | SaaS 服务 | 多租户，7×24 高并发稳定运行 |
-| G4 | 开放接口 | 对接知识库、图书馆系统等外部系统 |
+| G2 | 移动 App | Android 每次快门保存相册并在同一局域网后台同步已配对服务；结束拍摄后出文，由用户决定是否入库 |
+| G3 | 可选 SaaS | 只有云同步/托管需求验证后，才演进到多租户 7×24 服务 |
+| G4 | 专业接入 | 对接扫描、实验室和图书系统，发挥批量电子化优势 |
 
 ## 2. 设计原则
 
-1. **换底盘不换引擎**：pipeline 三模式、OCR 子进程协议、LLM 精修、PII 治理、导出矩阵、硬件 profile 是平台无关资产，Pro 版一行不重写，只替换其脚下的基础设施。
-2. **两根柱子先立**：评审结论指出所有目标的公共前置只有两个抽象——`Storage`（S-4）与 `ProcessSupervisor`（W-1）。先把这两个接口切出来（行为不变、回归全绿），四个目标即可**并行独立推进**。
+1. **复用引擎，不复用旧交互边界**：pipeline 三模式、OCR 子进程协议、LLM 精修、PII 治理、导出矩阵
+   和硬件 profile 继续作为平台无关资产；`/uploads → /tasks → 下载` 只是当前工具的交互，不再是目标
+   产品的领域契约。
+2. **已有两根柱子继续承重**：`Storage`（S-4）与 `ProcessSupervisor`（W-1）已经为多端运行和内容保存
+   提供基础，但它们不能代替 G0 的 `LiveIngest / Staging / Library / Revision / Index` 产品域。
 3. **形态装配而非分支**：同一份 core，通过"装配层"按部署形态选择基础设施实现（本地 FS vs 对象存储、SQLite vs PostgreSQL、进程内执行 vs 队列 worker）。禁止为某形态 fork 代码分支。
-4. **抽象按需引入**：`TaskQueue`/`EventBus`/`Repository` 三个抽象**推迟到 P3（SaaS 队列化）再切**，P0 不做——单机形态用不上，提前抽象是死代码（过度工程红线）。
-5. **每阶段独立可交付**：演进路线（§8）的每个阶段有独立验收证据，不允许多个半成品并行堆积。
+4. **按真实领域引入持久化**：R1 只为可恢复捕获会话增加最小 Repository 与 revision event；大规模
+   `TaskQueue/EventBus` 仍等到托管并发需求成立再抽象，不能把 SaaS 基础设施提前塞进个人 MVP。
+5. **每阶段独立可交付**：演进路线（§9）的每个阶段有独立验收证据，不允许多个半成品并行堆积。
 
 ## 3. 总体架构
 
@@ -42,23 +53,30 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 skinparam componentStyle rectangle
 
 package "接入层" {
-  [Web SPA] as Web
-  [移动 App\nAndroid + iOS] as App
-  [外部系统\n知识库 + 图书馆系统] as Ext
+  [电脑工作台\n批量 + 校对 + 导出] as Web
+  [移动 App\n相机 + 相册 + 加密队列] as App
+  [外部系统\n扫描 + 实验室 + 图书系统] as Ext
 }
 
 package "服务层" {
-  [接入网关\nTLS 终结 + 鉴权 + 限流 + 计量] as GW
+  [局域网接入网关\n服务身份 pinning + mTLS] as GW
   [FastAPI 应用\nREST + WebSocket] as API
 }
 
-package "平台抽象层（Pro 新增接口）" {
-  [Storage\nP0 引入] as Storage
-  [ProcessSupervisor\nP0 引入] as PS
-  [Repository + TaskQueue + EventBus\nP3 引入] as Infra
+package "暂存与个人图书馆产品域（目标新增）" {
+  [LiveIngest\n捕获会话 + 双路状态 + finalize] as Live
+  [Staging\n暂存文档 + 保留/清理] as Staging
+  [Library + Revision\n来源 + 版本 + EvidenceAnchor] as Library
+  [Index + Answer\n全文检索 + 引用式问答] as QA
 }
 
-package "Core（现有资产，不动）" {
+package "平台与运行时" {
+  [Storage\n已落地 LocalFS] as Storage
+  [ProcessSupervisor\n已落地 POSIX] as PS
+  [Repository + Queue + EventBus\n按真实并发需求引入] as Infra
+}
+
+package "高保真处理 Core（现有资产演进）" {
   [Pipeline 编排\n文档 + 代码 + PPT 三模式] as Pipeline
   [OCR 引擎管理\nworker 子进程 JSON Lines] as OCR
   [LLM 精修\ncloud + local，缓存与熔断] as LLM
@@ -68,11 +86,19 @@ package "Core（现有资产，不动）" {
 }
 
 Web --> GW
-App --> GW
+App --> GW : 仅同一 LAN
 Ext --> GW
 GW --> API
-API --> Storage
-API --> Infra
+API --> Live
+API --> QA
+Live --> Staging
+Live --> Pipeline : 页面预处理或 finalize
+Pipeline --> Staging : 发布完整暂存文档
+Staging --> Library : 仅用户显式录入
+Library --> QA : revision 建索引
+Library --> Storage
+Staging --> Storage
+Live --> Infra
 Pipeline --> OCR
 Pipeline --> LLM
 Pipeline --> PII
@@ -80,13 +106,15 @@ Pipeline --> Output
 Pipeline --> Storage
 OCR --> PS
 OCR --> HW
-Infra --> Pipeline : worker 领取任务执行
+Infra --> Pipeline : 需要时异步调度
 @enduml
 ```
 
 说明：
-- **接入网关**在桌面/家庭服务器形态退化为 FastAPI 内建中间件（现有 Bearer 鉴权 + 新增 TLS）；SaaS 形态是独立组件（负载均衡 + API key + 限流 + 计量）。
-- **平台抽象层**是本草案唯一的"新架构元素"。P0 只引入 `Storage` 与 `ProcessSupervisor` 两个接口，接口切点见 §5.1、§7.2。
+- **接入网关**在桌面/家庭服务器形态退化为 FastAPI 内建中间件（现有 Bearer 鉴权 + 新增 TLS）；SaaS 形态才是独立组件（负载均衡 + API key + 限流 + 计量）。
+- `LiveIngest / Staging / Library / Index / Answer` 是产品转型新增的稳定职责；当前代码尚不存在这些模块，不能把
+  `TaskManager` 或输出目录改名后冒充已经完成资料库领域建模。
+- Storage 与 ProcessSupervisor 已落地的事实以各自专项文档为准；平台队列和多租户仍是远期选项。
 
 ## 4. 部署形态矩阵
 
@@ -97,7 +125,7 @@ Infra --> Pipeline : worker 领取任务执行
 | 任务执行 | API 进程内 | WSL 内 API 进程执行 | API 进程内 | 队列 + worker 池 |
 | 进度推送 | 进程内 WS | Windows UI ↔ WSL loopback WS | 进程内 WS | Redis pub/sub → WS |
 | OCR 推理 | 本机 GPU（vl/basic） | WSL2 本机 CUDA 为主；远程 Linux/显式 basic 为兼容档 | 本机 GPU | GPU 节点池 |
-| 鉴权 | device token | loopback token + 一次性 UI bootstrap | device token + 配对 QR + TLS | 租户 API key |
+| 鉴权 | device token | loopback token + 一次性 UI bootstrap | 一次性配对 + 服务身份 pinning + 逐设备 mTLS | 租户 API key |
 | 进程管理 | POSIX（killpg 等四层兜底） | WSL 内 POSIX Supervisor + Windows 发行版生命周期管理 | 按宿主平台 | 容器编排托管 |
 | 多租户 | 无（单用户） | 无 | 无 | tenant_id 贯穿 |
 | 桌面语义端点（/filesystem 等） | 开 | **禁用服务端文件浏览**，统一上传/下载 | 开 | **禁用** |
@@ -146,64 +174,169 @@ Linux 的 90%，热机单页 P95 不高于原生 Linux 的 1.15 倍；详细矩�
 
 ### 6.1 原则
 
-服务端 API 面已基本齐全（评审 §2.3）：鉴权、分片上传会话、WS 进度、结构化结果与资产端点都能直接复用。移动端设计只补三块：**配对发现（M-1）、传输安全（M-2）、App 本体**。服务端改动刻意最小化。
+移动端的核心目标已经从“手机操作现有批量任务”调整为“快门双路保存、同一局域网后台同步已配对服务、
+结束后出文并显式决定是否入库”。鉴权、资产读取和现有 Pipeline 可以复用，但当前必须先上传完整批次、
+再建立 Task，且 upload session 位于进程内存，无法满足重启恢复、离线续传和 finalize 意图。G2 因此
+需要四块：
+**配对发现（M-1）、传输安全（M-2）、系统相册 + App 持久队列、持久 Live Ingest/Staging 契约**；
+手机端不新增 OCR/LLM，不能再表述为只开发 App、本端 API 几乎不改。R0/R1 只覆盖同一局域网，不建设
+公网协调面、NAT 穿透、自动端口映射或中继。连接专项契约见
+[移动连接与用户自托管远程接入设计](mobile-connectivity.md)。
+R0/R1 的唯一移动平台是 Android；HarmonyOS 仅在后续需求成立后另做技术 spike，iOS 当前不开发。
 
-### 6.2 配对协议（解 M-1）
+### 6.2 配对与局域网发现（解 M-1）
 
-复用现有 device token（`api/auth.py` 注释已预留"手机配对即用此 token"语义），补一条发现通道：
+配对把稳定服务身份、易变局域网地址和逐设备授权分开。现有全局 device token 继续服务当前 Web/API，
+但不得作为长期移动凭据直接写入二维码：
 
-- 新增 `GET /pair/qr`（仅桌面前端可见、需已有鉴权）：服务端生成配对二维码，内容为
-  `docrestore://pair?url=https://<host>:<port>&token=<device-token>&fp=<TLS 证书 SHA-256 指纹>`。
-- App 扫码 → 校验证书指纹（pinning）→ 用 token 调 `GET /auth/info` 验证连通 → 持久化配对档案（多服务档案可共存：家里 Linux 一台、办公 Windows 一台）。
-- token 轮换（已有 `POST /auth/token`）后旧配对失效，重新扫码即可；不做复杂的设备管理（单用户自部署场景，过度工程）。
-- 局域网 mDNS 广播发现列为可选增强（P2 不做，二维码已闭环）。
+- 后端首次启动生成持久服务身份密钥和本地 TLS 根/服务证书；`server_id` 取服务身份公钥 SPKI 的
+  SHA-256。App pin 稳定身份公钥而不是易轮换的叶证书；身份私钥丢失或服务重装后必须重新扫码配对。
+- 桌面本机受鉴权界面调用 `POST /pair/sessions`，生成至少 128 bit 随机、五分钟过期且单次使用的
+  `pairing_secret`。二维码只携带协议版本、`server_id`、初始局域网 origin、`pairing_id`、secret、
+  身份公钥指纹和过期时间，不携带长期 device token；secret 只经请求体提交且不得进入访问日志。
+- App 在系统安全存储中生成不可导出的设备密钥，按二维码指纹建立首次 TLS 连接并提交设备公钥；桌面
+  显示设备名和短校验码，由用户确认后为该设备签发独立客户端证书。配对会话立即失效，服务端可单独
+  查看和撤销设备，不以轮换一个共享 token 让所有手机同时失效。
+- R0 必须广播 `_docrestore._tcp.local` mDNS 服务，TXT 只包含协议版本、`server_id` 和端口，不包含凭据。
+  二维码给出首次地址，mDNS 负责 DHCP 换址后的重发现；App 只接受 `server_id` 与 pinned identity 均
+  匹配的候选，不能信任服务名、IP 或广播本身。
+- 多个配对档案可共存；每个 CaptureSession 绑定一个 `server_id`，不是某个 host/IP。会话期间可以在
+  同一局域网内重发现该服务的新地址，但不得自动换到另一台服务。
 
 ### 6.3 传输安全（解 M-2）
 
-- 后端首次启动生成自签名证书（落 `_config_dir()`，与 device token 同级），uvicorn 直接挂 TLS；证书指纹进配对二维码，App 端 pinning 校验——**指纹即信任根**，不依赖公共 CA，符合本项目隐私优先定位。
-- Web 浏览器场景自签证书会告警：桌面本机访问保留 HTTP 环回（现状），仅对外/移动访问走 HTTPS。绑定非环回 + 无 TLS + 有 token 的现状组合保留但文档标注为"局域网过渡模式"。
-- 反向代理（caddy/nginx）作为文档化替代路径，不内置。
+- 移动 API 只开放 HTTPS，首版要求 TLS 1.3 并用逐设备客户端证书完成 mTLS；桌面本机可继续使用 HTTP
+  loopback。非环回明文 HTTP 不再作为移动局域网过渡模式，服务身份或客户端证书校验失败均 fail-closed。
+- App 配对档案持久化 `server_id`、身份公钥指纹、客户端证书安全存储引用、mDNS 服务名和最近一次局域网
+  候选地址。客户端私钥不得导出；服务端只保存设备公钥/证书、权限、撤销状态和审计时间，不记录二维码
+  secret 或请求 URL 中的凭据。
+- 原图、临时 ID、顺序、相册状态和 finalize 意图先进入 App 加密队列；每个上传单元使用幂等键、内容
+  SHA-256 和可恢复确认。TLS 提供传输机密性与完整性，内容哈希用于断点恢复和重复检测，不能替代身份
+  验证。
+- R0/R1 只尝试当前局域网接口上的已配对候选；不访问公网注册中心，不使用 STUN/TURN，不请求路由器
+  自动端口映射，也不连接任何中继。服务不在当前局域网、Wi-Fi 客户端隔离、鉴权失败或不可达时保留
+  队列并显示“等待连接本地服务所在网络”，禁止选择其他服务或云端。
+- 移动捕获会话在服务端默认 `local_only`，`lab_report` 强制锁定；外部 OCR/LLM/embedding endpoint
+  必须在处理前 fail-closed。反向代理不进入 R0 必需部署面；未来若支持公网网关或自建中继，也必须位于
+  用户控制的基础设施并保留端到端服务身份与逐设备鉴权，不能由 DocRestore 官方代管。
 
 ### 6.4 App 本体
 
-- **技术选型（已确认 2026-07-11）**：**React Native + Expo**——团队 TS 技术栈，API client 类型与 markdown 渲染逻辑可与 Web 前端共享；相机（expo-camera）、后台上传队列、二维码扫描均有成熟库。
-- 核心流程：连拍模式（逐张即拍即传，匹配现有 per-file POST 模型）→ 建任务 → WS 进度 → 结果渲染（原生 markdown 组件 + `/tasks/{id}/assets` 图片；代码模式复用 files-index 列表视图）。
-- 弱网策略：单张上传失败退避重试（同名幂等覆盖，服务端语义已支持）；WS 断线降级为轮询 `GET /tasks/{id}`；App 退后台不做推送（隐私定位不引入第三方推送），回前台刷新终态。
+- **技术选型（已确认 2026-07-11）**：**React Native + Expo development build**——团队 TS 技术栈，
+  API client 类型与 markdown 渲染逻辑可与 Web 前端共享；相机、相册和二维码 UI 复用 Expo 能力，
+  mDNS、服务身份 pinning、mTLS、系统安全存储和可靠后台上传通过受控原生模块实现，不以 Expo Go 作为
+  生产运行时。首个工程只生成 Android artifact 和 Android 真机证据，不创建 iOS target；HarmonyOS
+  不能仅凭 React Native 选型推定兼容。
+- 核心流程：首张快门建立本地 `CaptureSession` → 每次快门同时保存系统相册并写入 App 加密队列 →
+  同一局域网内后台同步到本会话绑定的 `server_id` → 服务端可逐页预处理 → 用户结束本组后全局连续
+  归并 → 返回 `StagedDocument` 预览 → 用户选择录入知识库、仅导出或丢弃服务端副本。界面不出现独立
+  上传页，也不把 task ID 当用户对象。
+- 弱网策略：原图、临时 ID、顺序、相册状态和 finalize 意图先持久化到设备；按单元幂等键退避重传，
+  服务重启和 App 重启都可续传。离开配对服务所在局域网时暂停网络尝试，回网并重新验证身份后续传。
+  WS 只负责低延迟事件，可靠恢复以递增 event ID 补拉为准；不把轮询一个内部 Task 当长期协议。
+- 阅读面：配对服务在同一局域网内可达时，移动端浏览 Library/Collection/Source，支持全文搜索、来源
+  回看和带引用问答；离网首版不承诺完整资料库副本，复杂版面校对留给电脑工作台。
 
 ```plantuml
 @startuml
-participant "移动 App" as App
-participant "自部署服务\nLinux 或 Windows" as Srv
+actor "用户" as User
+participant "移动 App\n相机 + 加密队列" as App
+collections "系统相册" as Album
+collections "局域网 mDNS\n只发现候选地址" as MDNS
+participant "同一局域网内已配对服务\nLive Ingest + Staging" as Srv
+participant "本地高保真 Core" as Core
+database "个人资料库" as Library
 
 == 配对（一次性） ==
-Srv -> Srv : 桌面端生成配对二维码\nURL + token + 证书指纹
-App -> Srv : 扫码后 GET /auth/info\n校验证书指纹 + token
-Srv --> App : 鉴权通过 + 服务信息
-App -> App : 持久化配对档案
+Srv -> Srv : 生成服务身份与短期单次 pairing session
+Srv --> User : 显示 server_id + 初始 LAN 地址\n一次性 secret + 身份公钥指纹二维码
+User -> App : 扫描二维码
+App -> App : 在系统安全存储生成设备密钥
+App -> Srv : pinned TLS 提交设备公钥与 pairing secret
+Srv --> User : 显示设备名与短校验码
+User -> Srv : 确认配对
+Srv --> App : 签发逐设备客户端证书
+Srv -> MDNS : 广播版本 + server_id + 端口\n不含任何凭据
+App -> MDNS : DHCP 换址后查询原 server_id
+MDNS --> App : 返回局域网候选地址
+App -> App : 复核 pinned identity 后更新地址
 
-== 实时拍照与远程处理 ==
-App -> Srv : POST /uploads 建上传会话
-Srv --> App : session_id
+== 快门双路与后台本地处理 ==
+User -> App : 按下首个快门
+App -> App : 建立本地 CaptureSession
 loop 连续拍照
-  App -> Srv : POST 单张照片入会话
-  Srv --> App : 文件回执
+  User -> App : 按下快门
+  App -> App : 持久化 CaptureUnit 和双路状态
+  par 保存系统相册
+    App -> Album : 写入原始照片
+    Album --> App : album asset 回执或失败
+  else 局域网后台同步
+    alt 同一局域网内服务身份匹配
+      App -> Srv : mTLS 后幂等上传原图
+      Srv -> Core : 可选页面级预处理
+      Core --> Srv : 页面中间结果
+      Srv --> App : unit.accepted 或稳定错误
+    else 异网、隔离或服务不可达
+      App -> App : 保留加密队列\n不尝试公网、打洞或中继
+    end
+  end
+  App --> User : 显示相册/本地同步状态
 end
-App -> Srv : POST /tasks 引用上传会话
-Srv --> App : task_id
-App -> Srv : WebSocket 订阅任务进度
-Srv --> App : 进度帧（OCR、精修、输出）
-Srv --> App : 终态帧 completed
-App -> Srv : GET result.json 与 assets
-App -> App : 移动端渲染结果
+User -> App : 结束本组
+App -> App : 持久化 finalize 意图
+App -> Srv : 回到同一局域网后幂等提交 finalize
+Srv -> Srv : 收齐全部有效单元
+Srv -> Core : 全局保序、去重、结构恢复和精修
+Core --> Srv : StagedDocument + 证据
+Srv --> App : draft.ready
+App --> User : 预览完整连续文档
+
+alt 录入个人知识库
+  User -> App : 选择资料库并确认
+  App -> Srv : commit staged document
+  Srv -> Library : 原子创建 Source + revision + 索引
+else 仅导出
+  User -> App : 选择导出格式
+  App -> Srv : 生成下载产物，不入库
+else 丢弃服务端副本
+  User -> App : 确认丢弃
+  App -> Srv : 删除暂存输入与派生物
+  Srv --> App : 删除完成，相册不受影响
+end
 @enduml
 ```
 
-### 6.5 验收口径
+### 6.5 未来用户自管远程边界
 
-- Android + iOS 真机：扫码配对（含指纹校验失败的负路径）→ 连拍 10+ 张 → 远程处理 → 渲染含图片/表格/公式的结果；弱网（飞行模式切换）下上传重试与断线恢复可用。
-- 服务端新增面（/pair/qr、TLS）有单测 + 与 App 的契约测试（mock 服务端跑 App 集成测试）。
+DocRestore 不运营公网中继，也不承担用户数据和远程流量。R0/R1 通过后，远程兼容按以下顺序单独验证：
+
+1. 用户自有 overlay VPN 的手动 endpoint；不嵌入或代管第三方 VPN 控制面。
+2. 用户有公网 IP/域名时，只暴露独立移动 Access Gateway，核心 FastAPI 与 OCR/LLM 仍保持 loopback。
+3. 两端均在 CGNAT 且需求成立时，再提供用户 VPS 上的 Relay 与本地 Connector 签名制品。Relay 按不可信
+   基础设施处理，不持有内容密钥，首版只在线转发、不暂存密文。
+
+所谓“一键部署”只负责在用户已准备公网资源后完成确定性安装、最小权限配置、证书/身份关联、自检和
+卸载；公网 IP、域名、VPS、VPN 账户、主机维护和带宽费用仍由用户负责。上述未来路径必须复用既有
+`server_id`、逐设备凭据、CaptureSession 和幂等上传契约，不能为远程另造一套弱鉴权 API。
+
+### 6.6 验收口径
+
+- R0 先在 Android 真机实测相册写入、加密队列、mDNS、扫码配对、mTLS 后台传输、权限/空间失败
+  和连续快门延迟，再冻结快门响应、相册落盘与同一局域网最终送达的 P50/P95/SLO；手机端 OCR 不在
+  spike 范围。
+- 真机闭环：无互联网的同一局域网扫码配对 → 连拍 10+ 张，每页分别看到相册与本地同步状态 → 切换到
+  蜂窝/另一 Wi-Fi 后保持待传 → 回到原局域网续传 → App/服务重启与 DHCP 换址后仍能重发现同一服务 →
+  finalize → 预览连续文档 → 分别验证录入、仅导出和丢弃。
+- 负路径覆盖：过期/重放二维码、错误服务指纹、伪造同名 mDNS、已撤销设备证书、Wi-Fi 客户端隔离和
+  非局域网地址均不得送出原图；录入前资料库与索引零新增，丢弃不删除相册。
+- 配对 session、服务身份 pinning、mTLS、持久 capture session、单元幂等、finalize、staging 与 library
+  commit 均需单测和契约测试；失败时保留相册和待传/暂存证据，不得让用户重新选择全部照片，也不得
+  改投公网或云端。
 
 ## 7. G3：SaaS 架构设计
+
+> 2026-08-24 产品路线将多租户 SaaS 后移：以下设计只在移动采集、个人资料库与专业批量需求得到真实
+> 验证后启用，不再是当前主线。个人 MVP 不为未来 SaaS 预先引入 PostgreSQL/Redis/S3 全家桶。
 
 ### 7.1 目标形态
 
@@ -280,12 +413,21 @@ PW --> GPUSVC : HTTP OCR 调用
 
 ## 8. G4：开放接口设计
 
-面向"知识库/图书馆系统批量转档"这类机器对机器集成，在 `/api/v1` 基础上补四件事（自部署形态即可交付前三件，不依赖 SaaS）：
+面向实验室、扫描和图书系统的机器对机器集成，开放接口改为“先暂存出文、再显式处置”，而不是孤立的
+“一步式转换”或默认自动入库产品：
 
-1. **Webhook 回调（解 O-1）**：任务建立时可带 `callback_url`；终态（completed/failed）POST 回调，HMAC-SHA256 签名（配对时约定 secret），指数退避重试 ≤5 次，投递失败落任务 warnings 可查。
-2. **一步式提交**：新增 `POST /convert`——单请求 multipart 提交多文件（或 `source_url` 由服务端拉取）+ 任务配置，内部展开为"会话+任务"；支持 `Idempotency-Key` 头防重复提交。现有三步交互式流程不动。
-3. **Schema 版本化**：`result.json` 顶层加 `schema_version`（当前定 `"1"`），JSON Schema 文件入库 `docs/schemas/`，破坏性变更递增版本并保留上一版兼容期。
-4. **API key 体系与计费（计费已确认入范围）**：自部署轻量版——多 token（命名、创建、吊销，替代单一 device token 共享给外部系统），不计费；SaaS 版并入租户模型（§7.2），开放 API 按用量计费——计量事件（页数/任务数/导出次数）落表 + 计费网关（对接支付渠道），均入 P4 范围。同时显式划分 public/internal 端点：public 子集进对外 OpenAPI 文档（`/docs` 保留全量供自部署调试）。
+1. **批次暂存**：围绕 `CaptureSession / IngestUnit / StagedDocument` 提交批次，强制幂等键，返回部分
+   失败与可重试单元；调用方随后显式选择目标 Library 或 export-only。具体路径以
+   [个人移动图书馆产品设计](personal-library-product.md) §9 的专项冻结为准。
+2. **Webhook 回调（解 O-1）**：对 `draft.ready/needs_review`、`library_import.completed/failed` 和批次
+   终态做 HMAC-SHA256 签名、有界重试与可查投递记录。回调失败不改变处理或录入终态。
+3. **Schema 版本化**：来源、修订、证据、质量报告与事件均有稳定 `schema_version` 和 JSON Schema；
+   破坏性变更递增版本并保留上一版兼容期。
+4. **凭据与商业化**：自部署专业版提供命名、吊销和限额的多 token；计量与支付网关推迟到 R5 真实付费
+   试点成立后，不因 2026-07-11 的技术可行性决策提前建设。
+
+旧候选 `POST /convert` 尚未实现，现撤回为产品级事实源；若后续保留，只能作为创建 StagedDocument 的
+便捷封装，不能绕过显式知识库准入，也不能产生第二套结果生命周期。
 
 ## 9. 演进路线
 
@@ -294,56 +436,74 @@ PW --> GPUSVC : HTTP OCR 调用
 left to right direction
 skinparam componentStyle rectangle
 
-[P0 平台抽象双柱\nStorage + ProcessSupervisor] as P0
-[P1 Windows + WSL2 单机\n依赖 Storage 收口] as P1
-[P2 移动配对 + App MVP\n依赖 TLS / QR] as P2
-[P2.5 开放 API 自部署版\nwebhook + convert + schema] as P25
-[P3 队列化 + Repository\n依赖 Storage] as P3
-[P4 SaaS 多租户\n计量 + 计费 + 门户] as P4
+[F0 已有基础\nLinux Core + Storage + ProcessSupervisor] as F0
+[R0 双路拍摄技术 spike\n系统相册 + 加密队列 + 局域网配对] as R0
+[R1 本地出文闭环\nLive Ingest + Staging + 显式入库] as R1
+[R2 个人资料库\n多源 + 全文检索] as R2
+[R3 引用式问答] as R3
+[R4 课堂 + 实验模板] as R4
+[R5 纸书批量 + 专业 API] as R5
+[Windows + WSL2\n个人计算节点] as Win
+[可选 SaaS\n多租户 + 计量] as SaaS
 
-P0 --> P1
-P0 --> P2
-P0 --> P25
-P0 --> P3
-P3 --> P4
+F0 --> R0
+R0 --> R1
+R1 --> R2
+R2 --> R3
+R2 --> R4
+R4 --> R5
+F0 --> Win
+Win ..> R1 : 可作为 Quality lane
+R5 --> SaaS : 托管需求成立后
 @enduml
 ```
 
-| 阶段 | 内容 | 关键验收 | 量级 |
-|---|---|---|---|
-| P0 | Storage + ProcessSupervisor 接口化，行为不变 | ProcessSupervisor、Storage 接口/LocalFS 与生产调用点 #10 已完成 | 中 |
-| P1 | Windows：WSL GPU/性能 spike + 生产运行时 + 托管 `.wsl` + Windows 外壳 + 更新/回滚/卸载 + 认证 | [Windows/WSL2 专项设计](windows-wsl2-product-architecture.md) §11–§14 | 大 |
-| P2 | 移动：TLS + 配对 QR + RN App MVP | §6.5 | 大（App 从零） |
-| P2.5 | 开放 API：webhook + /convert + schema_version + 多 token | 外部系统集成 e2e demo（mock 知识库收 webhook） | 小 |
-| P3 | 队列化 + PostgreSQL + Redis + S3 实现 + EventBus | §7.3 压测 | 大 |
-| P4 | 多租户 + API key + 配额计量 + **计费网关** + 桌面端点禁用 + 运维面 | 多租户隔离测试 + 计量计费对账 | 大 |
+本节只显示基础设施与产品阶段的依赖关系；每阶段完整范围和验收以
+[个人移动图书馆产品设计](personal-library-product.md) §14 为准。
 
-P1/P2/P2.5 三条线在 P0 之后可按优先级任意排序或穿插；P3→P4 严格串行。每阶段立项时按 issue-workflow 规范拆子 issue、先对齐 API 签名、mock 自测拿证据再联调。
+| 阶段 | 内容 | 本文中的基础设施作用 |
+|---|---|---|
+| F0（已有） | Linux Core、Storage、ProcessSupervisor、批量 Pipeline | 作为 Quality lane 与本地内容存储基础 |
+| R0 | Android 系统相册、加密队列、局域网 mDNS、一次性扫码配对、mTLS 和失败恢复 spike | 只验证同一局域网链路，不引入 iOS、HarmonyOS、手机 OCR、NAT 穿透、中继或 SaaS 设施 |
+| R1 | Android 持久 CaptureSession、同一局域网后台同步、finalize、StagedDocument 与显式入库 | 复用现有 Pipeline；新增最小 session/staging repository；异网时只保留队列 |
+| R2/R3 | 资料库、全文检索和引用式问答 | Windows/Linux 成为个人计算节点；Storage 承载长期内容 |
+| R4/R5 | 课堂/实验模板、纸书批量与专业 API | 才验证 webhook、多 token、批次队列和商业计量需求 |
+| 可选 SaaS | 多租户、PG/Redis/S3、计量和门户 | 只有 R5 后真实托管需求成立才启动 |
+
+每阶段立项时按 issue workflow 拆分，先冻结用户旅程、领域/API 与失败语义，再做 mock 契约和真实联调。
 
 ## 10. 工程度自评
 
-- **刚刚好**：平台抽象仍只保留已有真实调用方的 Storage 与 ProcessSupervisor；Windows 首版把整个
-  Linux Core 放进 WSL，避免再造 Windows 原生后端和远程 OCR 传输层。
-- **过度工程风险与规避**：① 不上 K8s/微服务化 core；② 不做设备管理/推送服务/mDNS；③ 不移植
-  vLLM 到 Windows 原生；④ 不强制 Docker Desktop；⑤ 不同时维护两套完整桌面后端。
-- **欠工程风险与规避**：① WSL 不是一页安装说明，必须交付签名安装、健康检查、更新回滚、备份卸载和
-  企业失败形态；② Storage 调用点与 WSL ext4 数据根未收口前不得封装发行物；③ 移动端跳过 TLS 直接
-  上架会被 iOS ATS 卡住——P2 内置自签 + pinning 不可砍。
+- **刚刚好**：保留已验证的批量 Core 和运行时，只新增用户明确要求的快门双路、本地暂存、显式入库和
+  引用式问答边界；R1 先整体复用现有 Pipeline，不在手机复制 OCR，也不立即改写分布式 worker。
+- **过度工程风险与规避**：① SaaS/K8s/多租户后移；② 不先做全格式和全连接器；③ 不做推送平台、社交
+  或通用编辑器；④ Windows 继续是计算节点，不与移动端分别造两套资料库；⑤ R0/R1 不自研或部署公网
+  协调、NAT 穿透和中继面；⑥ 远程只保留 endpoint/身份接缝，不与局域网闭环并行开发。
+- **欠工程风险与规避**：① 相册与队列两路必须独立回执；② 捕获会话/finalize 意图必须可恢复，不能继续
+  依赖内存 upload session；③ 暂存文档未经同意不得索引；④ 移动只连接 TLS-pinned 本地服务，保密任务
+  禁止云端回退；⑤ mDNS 只发现地址，必须再次校验固定 `server_id`；⑥ 问答必须引用来源。
 
-## 11. 决策记录（2026-07-11 用户确认）
+## 11. 决策记录
 
 | # | 问题 | 决策 |
 |---|---|---|
 | Q1 | 移动 App 技术栈 | **React Native + Expo**（接受推荐） |
-| Q2 | SaaS 规模与节奏 | **本机 docker-compose 自测先行**，后期迁更高算力云服务；架构按云就绪设计（§7.2 演进节奏） |
+| Q2 | SaaS 规模与节奏 | **历史基础设施决策**：若未来启动 SaaS，先本机 docker-compose 验证再迁云；2026-08-24 已将启动时点后移到 R5 需求验证之后 |
 | Q3 | Windows 加速 | **历史决策，已由 Q6 覆盖主路径**：仍不接受无提示 basic 降级；原生候选保留为后续兼容研究，不阻塞 WSL 商业首版 |
-| Q4 | 开放 API 计费 | **含计费**：计量事件 + 计费网关入 P4（§8.4） |
+| Q4 | 开放 API 计费 | **历史范围决策，启动时点已覆盖**：技术范围可含计量/计费，但 2026-08-24 决定先验证专业付费，不提前建设支付网关 |
 | Q5 | 仓库策略 | **2026-07-30 决策覆盖原同步方案**：本仓库是私有商业后继；公版冻结在 `19ca6b1` 历史基线，不自动回流 feature/修复；任何主动公开须经 `OSS_EXPORT` 审批 |
 | Q6 | Windows 首版形态 | **Windows 外壳 + 托管 WSL2 Linux Core/OCR**：RTX 30/40 先认证；Windows 原生档和其他 GPU 后端不进入首版关键路径 |
+| Q7 | 产品定位与优先级（2026-08-24） | **个人移动图书馆**：移动拍摄、多源摄取、个人资料库与引用式问答为主线；批量连续处理保留为差异化；Windows 作为本地计算节点，SaaS/计费后移 |
+| Q8 | 移动拍摄与知识库准入（2026-08-24 二次确认） | **快门双路 + 本地处理 + 显式入库**：照片保存相册并在同一局域网后台同步已配对服务；结束拍摄后出文；用户决定是否录入知识库；手机端不先做 OCR，保密任务不外流 |
+| Q9 | 移动连接范围（2026-08-24 三次确认） | **R0/R1 仅同一局域网**：用 mDNS 重发现地址、固定 `server_id` 和 mTLS 保证身份与传输；不提供公网发现、CGNAT/NAT 穿透、自动端口映射或中继，异网时保留加密队列等待回网 |
+| Q10 | 远程责任边界（2026-08-24 四次确认） | **官方不运营中继，未来 BYOI**：用户自备 VPN、公网 IP/域名或 VPS；DocRestore 只提供安全接入、签名部署制品和自检，用户承担基础设施、流量与运维 |
+| Q11 | 移动平台范围（2026-08-25 五次确认） | **Android only for R0/R1**：HarmonyOS 由后续真实需求触发独立技术 spike；当前不开发 iOS，也不维护其工程、签名或 CI |
 
 ## 12. 相关文档
 
 - [阻碍点评审报告](pro-blockers-review.md)
+- [个人移动图书馆产品设计](personal-library-product.md)
+- [移动连接与用户自托管远程接入设计](mobile-connectivity.md)
 - [Windows 外壳与 WSL2 运行时详细设计](windows-wsl2-product-architecture.md)
 - [开源基线与商业闭源边界](commercial-boundary.md)
 - [现有系统架构](architecture.md)

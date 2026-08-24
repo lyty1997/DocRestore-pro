@@ -28,7 +28,9 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 > 本文描述当前 Linux 源码/开发部署。Windows 商业安装包尚未实现；其已确认目标架构、支持矩阵和
 > 安装/更新/卸载契约见
 > [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md)。本文中的 bash、Conda
-> 和 Vite 命令不能作为 Windows 产品安装说明。
+> 和 Vite 命令不能作为 Windows 产品安装说明。目标移动端的局域网网关、一次性配对、mTLS 和未来
+> 用户自管远程部署也尚未实现，以 [移动连接设计](mobile-connectivity.md) 为准，不能把本页开发服务器
+> 暴露方式当成移动产品安全方案。
 
 ## 1. 环境要求
 
@@ -195,7 +197,7 @@ FRONTEND_HOST=0.0.0.0 bash scripts/start.sh all   # → http://<实机IP>:5173/
 > 前端 `/api` 请求由 vite dev server 在实机本机 proxy 转发到后端（`127.0.0.1:8000`），所以
 > **后端无需改绑定**（`BACKEND_HOST` 保持 `127.0.0.1`，不直接暴露到局域网）。注意：开了
 > `FRONTEND_HOST=0.0.0.0` 后，**同网段任何设备都能经前端使用后端 API**（dev 代理不校验 token），
-> 仅建议在可信局域网内使用。
+> 仅建议在可信局域网内使用，且不满足目标移动端的 TLS/mTLS 安全门。
 
 OCR 引擎由 EngineManager 按需管理：首次提交任务时自动启动对应引擎（包括 PaddleOCR 的 ppocr-server），无需手动启动。前端切换引擎后，后端自动释放旧引擎 GPU 并启动新引擎。
 
@@ -221,7 +223,7 @@ bash scripts/start.sh frontend  # 前端页面：http://localhost:5173
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `BACKEND_HOST` | `127.0.0.1` | 后端监听地址。默认仅本机；要让手机/局域网设备访问改 `0.0.0.0`，此时务必配 token（见 §3.5） |
+| `BACKEND_HOST` | `127.0.0.1` | 当前后端监听地址。非环回只供受控开发/迁移并需 token（见 §3.5）；目标手机端改走独立 HTTPS/mTLS 网关 |
 | `BACKEND_PORT` | `8000` | 后端监听端口 |
 | `FRONTEND_HOST` | `127.0.0.1` | Vite 监听地址。默认仅本机；局域网/手机访问改 `0.0.0.0`，用实机 IP 打开（`http://<实机IP>:5173`） |
 | `FRONTEND_PORT` | `5173` | 前端开发服务器端口 |
@@ -292,7 +294,9 @@ OPENAI_API_BASE=https://your-proxy.com/v1
 
 ### 3.5 鉴权与网络暴露（安全）
 
-> 安全基线：**服务永不以「未鉴权」状态对外可达**（fail-closed）。这是面向「桌面服务 + 手机配对」形态设计的——手机需从局域网/远程够到桌面，所以不能用「仅绑 loopback」来兜底，改为「默认即自动生成 token，始终强制校验」。
+> 当前实现安全基线：**服务永不以「未鉴权」状态对外可达**（fail-closed）。bearer token 解决当前
+> HTTP/API 的匿名访问问题，但不能提供传输机密性、逐设备撤销或服务身份 pinning，因此不是目标移动
+> 配对方案。移动产品非环回访问要求见 [移动连接设计](mobile-connectivity.md)。
 
 #### Token 三种来源（按优先级）
 
@@ -300,7 +304,7 @@ OPENAI_API_BASE=https://your-proxy.com/v1
 |--------|----------|------|
 | 1 | 设置了 `DOCRESTORE_API_TOKEN`（非空） | 用该 token 校验所有 HTTP/WS 请求 |
 | 2 | 未设 token，但 `DOCRESTORE_ALLOW_INSECURE=1` | **无鉴权逃生口**：仅供本机调试，且只允许绑定 loopback（见下方 bind 守卫），否则拒绝启动 |
-| 3 | 默认（未设 token，未开 insecure） | **自动生成**强随机 device token，持久化到本地配置目录并打印；重启复用，配对的手机不失效 |
+| 3 | 默认（未设 token，未开 insecure） | **自动生成**强随机 device token，持久化到本地配置目录并打印；重启复用，当前 Web/API 客户端不失效 |
 
 device token 持久化路径（跨平台）：
 
@@ -308,7 +312,8 @@ device token 持久化路径（跨平台）：
 - Windows：`%APPDATA%\docrestore\device_token`
 - 文件权限 POSIX 下 `0600`（仅 owner 读写）；落地失败则本次用内存临时 token（重启后需重新配对，会打 warning）
 
-这个自动生成的 token 即将来**手机配对二维码**里的 pairing secret——`{服务地址, token}` 扫码即配对，传输层（mesh/中继）后续叠加，鉴权模型不变。
+这个自动生成的 token 只服务当前 Web/API 兼容面。目标移动配对会另行创建短期、单次使用的 pairing
+session，并在用户确认后签发逐设备客户端证书；二维码不得携带该长期共享 token。
 
 #### 请求携带 token
 
@@ -324,7 +329,9 @@ device token 持久化路径（跨平台）：
 - 非环回（`0.0.0.0` / 局域网 IP 等）→ **拒绝启动**，提示「要对外暴露请配置 `DOCRESTORE_API_TOKEN`」
 - `DOCRESTORE_BIND_HOST` 未设（如直接 `uvicorn` 起、无法判定）→ 放行但打 warning，提醒 insecure 仅应用于 loopback
 
-有 token（模式 1 或 3）时，绑任意地址都安全（每个请求都校验），手机/局域网访问直接配 `BACKEND_HOST=0.0.0.0` 即可。
+有 token（模式 1 或 3）时，当前 bind 守卫允许绑定非环回地址并校验每个请求，但明文 HTTP 仍可能泄露
+token 与内容，不能称为“任意地址都安全”。`BACKEND_HOST=0.0.0.0` 只供受控开发/迁移场景；目标移动
+发布必须通过独立 HTTPS/mTLS 接入网关，核心后端继续保持 loopback。
 
 #### CORS
 
@@ -332,7 +339,10 @@ API 默认**不挂** CORS 中间件（最严格：浏览器跨源请求被拦）
 
 #### 与安全审查 issue #35 的偏离说明
 
-issue #35 原修复方案写的是「未配 token 时仅绑 loopback 或拒启」。因产品方向（桌面服务 + 手机配对需 LAN/远程可达），纯 loopback 会挡掉手机端，故改为**等价或更强**的「默认自动生成 token + 始终 fail-closed」：任何路径都不会出现「未鉴权且对外可达」，loopback-only 仅保留为 insecure 逃生口的约束。
+issue #35 原修复方案写的是「未配 token 时仅绑 loopback 或拒启」。当时为保留桌面服务被其他客户端访问
+的能力，改为“默认自动生成 token + 始终 fail-closed”，解决未鉴权暴露；该历史修复不等于移动传输
+安全已经完成。2026-08-24 的目标设计进一步收口为“核心 loopback + 独立移动 HTTPS/mTLS 网关”，R0/R1
+仅同一局域网，未来远程由用户自管基础设施承载。
 
 ### 3.6 请求级配置覆盖安全（防 RCE / SSRF）
 

@@ -25,6 +25,10 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # DocRestore 系统架构
 
+> 本文描述**当前已实现的文档还原引擎**，不把规划能力写成现状。已确认的个人移动图书馆目标、相册与
+> 本地后台双路、暂存/显式入库、资料库领域和引用式问答边界见
+> [个人移动图书馆产品设计](personal-library-product.md)。后续实现先更新本文及对应模块文档，再修改代码。
+
 ## 1. 项目概述
 
 DocRestore 将连续拍摄的文档照片还原为格式化的 Markdown 文档（含插图）。
@@ -222,6 +226,14 @@ docrestore/
   而不是静默跳过页面或退化为文档模式。
 
 ### 6.3 当前边界与未来扩展
+- **目标产品已调整（2026-08-24，尚未实现）**：现有 Task/Pipeline 将下沉为高保真处理 Core，其上新增
+  持久捕获会话、Staging、Library/Source/Revision、搜索索引和引用式问答。每次移动快门保存系统相册
+  并在同一局域网内后台同步已配对本地服务；离网时保留加密队列，R0/R1 不做公网发现、NAT 穿透或
+  中继。结束拍摄后先生成暂存文档，用户明确同意后才录入知识库。移动端不得继续暴露“先上传完整批次、
+  再创建任务”，也不得在录入前建立索引；详细分层、领域对象和路线见
+  [personal-library-product.md](personal-library-product.md)。DocRestore 不运营公网中继；未来异地接入只
+  兼容用户自有 VPN、公网网关或用户自建中继，并以
+  [mobile-connectivity.md](mobile-connectivity.md) 为专项设计事实源。
 - 代码模式已支持 IDE 代码照片 → 源文件、来源图片联动、轻量诊断和单文件编辑保存；仍可继续增强函数级切块、项目级依赖图和成熟代码编辑器组件
 - **PPT 还原模式（S0–S6 已落地）**：屏摄幻灯片 → 保序 `document.md`（文字 + 公式 LaTeX + 化学结构裁图），第三消费者分支 `_ppt_pipeline` 与文档/代码模式互斥三选一；设计见 [ppt-mode.md](ppt-mode.md)，子任务树 AGE-83
 - **PDF 输入支持（Epic A）**：PDF 逐页渲染（pypdfium2）→ 复用现有 OCR→去重→精修链路，一个 PDF = 一篇文档；摄取入口渲染、单 PDF 落根命中快路、多 PDF 分子目录；设计见 [pdf-mode.md](pdf-mode.md)。
@@ -235,5 +247,7 @@ docrestore/
 - [部署指南](deployment.md)
 - [Linux 生产运行时与独立 staging 契约](linux-production-runtime.md)
 - [Pro 总体架构](pro-architecture.md)
+- [个人移动图书馆产品设计](personal-library-product.md)
+- [移动连接与用户自托管远程接入设计](mobile-connectivity.md)
 - [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md)
 - [开发进度](progress.md)

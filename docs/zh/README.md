@@ -27,9 +27,16 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 ## 项目概述
 
-DocRestore 将连续拍摄的文档照片还原为格式化的 Markdown 文档（含插图）。
+DocRestore 当前将连续拍摄的文档照片还原为格式化的 Markdown 文档（含插图）。目标产品已经调整为
+**移动优先的个人图书馆**：每次快门同时保存系统相册，并在同一局域网内后台送往用户已配对的本地
+服务端；结束拍摄后生成多页连续的高保真文档，由用户决定是否录入知识库。首版不提供公网发现、NAT
+穿透或中继；离网时保留加密待传队列。DocRestore 不运营中继，后续异地访问只使用用户自管基础设施。
+首个移动实现只做 Android；HarmonyOS 待真实需求成立后另做可行性评估，当前不开发 iOS。
+录入后的资料支持全文检索和带来源引用的智能问答。目标产品与连接边界分别见
+[个人移动图书馆产品设计](personal-library-product.md) 和
+[移动连接设计](mobile-connectivity.md)。
 
-核心能力：
+当前核心能力：
 - OCR 识别（PaddleOCR / DeepSeek-OCR-2）
 - 相邻页去重合并
 - LLM 精修（云端/本地）
@@ -41,9 +48,11 @@ DocRestore 将连续拍摄的文档照片还原为格式化的 Markdown 文档�
 
 为避免历史方案影响代码开发，按下面优先级读取文档：
 
-1. 当前实现事实源：`architecture.md`、`backend/*.md`、`frontend/*.md`、`deployment.md`。
-2. 迭代状态与经验沉淀：`progress.md`、`known-issues.md`。
-3. 历史设计与评估：`backend/references/*.md`。这些文件可解释设计来源，但其中的“待实施”“后续”不一定仍成立，开发前必须回到当前模块文档和代码确认。
+1. 目标产品与路线：`personal-library-product.md`；移动连接专项：`mobile-connectivity.md`。其中明确标记的
+   目标能力不代表当前已实现。
+2. 当前实现事实源：`architecture.md`、`backend/*.md`、`frontend/*.md`、`deployment.md`。
+3. 迭代状态与经验沉淀：`progress.md`、`known-issues.md`。
+4. 历史设计与评估：`backend/references/*.md`。这些文件可解释设计来源，但其中的“待实施”“后续”不一定仍成立，开发前必须回到当前模块文档和代码确认。
 
 当前代码模式实现以 `backend/processing.md`、`backend/api.md`、`frontend/features.md` 和代码本身为准；代码模式布局识别的设计决策由来（v1→v2→v3 反转、行号锚点、多数据集鲁棒性结论）已凝练进 `backend/processing.md` §3.6，更早的逐数据集统计可从 git 历史检索。
 
@@ -53,6 +62,8 @@ DocRestore 将连续拍摄的文档照片还原为格式化的 Markdown 文档�
 docs/zh/
 ├── README.md                    # 本文件（文档索引）
 ├── architecture.md              # 系统架构总览
+├── personal-library-product.md  # 个人移动图书馆目标产品、领域边界与路线
+├── mobile-connectivity.md       # 局域网连接与用户自托管远程接入边界
 ├── deployment.md                # 部署与环境配置
 ├── linux-production-runtime.md  # Linux 生产 runtime 与独立 staging 契约（#46）
 ├── paddle-runtime-supply-chain.md # Paddle-only OCR runtime 与模型供应链（#46）
@@ -106,6 +117,16 @@ docs/zh/
 
 ## 快速导航
 
+### 产品与路线
+
+- [个人移动图书馆产品设计](personal-library-product.md) - 新产品定位、相册/同一局域网后台双路、暂存与
+  显式入库、资料库与问答契约、场景 Profile、商业假设和 R0–R5 路线
+- [移动连接与用户自托管远程接入设计](mobile-connectivity.md) - 局域网发现/配对/mTLS、`local_only`
+  出云边界，以及未来用户自有 VPN、公网网关和自建中继的责任划分
+- [当前系统架构](architecture.md) - 已实现的照片/PDF/PPTX 还原引擎
+- [Pro 基础设施与多端架构](pro-architecture.md) - Windows、移动接入、SaaS 与开放 API 的支撑能力；
+  旧产品阶段顺序已由个人图书馆路线覆盖
+
 ### 新手入门
 1. [系统架构总览](architecture.md) - 了解整体设计
 2. [部署指南](deployment.md) - 环境配置与启动
@@ -152,6 +173,9 @@ docs/zh/
 - [PPT 版面位置导出](ppt-layout-export.md) - Epic D Phase-2b · 关联 #74
 
 ### Pro 版规划
+- [个人移动图书馆产品设计](personal-library-product.md) - 2026-08-24 确认的产品方向与优先路线；目标能力
+  不等于当前实现
+- [移动连接与用户自托管远程接入设计](mobile-connectivity.md) - 首版局域网闭环和未来 BYOI 远程交付契约
 - [开源基线与商业闭源边界](commercial-boundary.md) - 公开 SHA、仓库级许可证迁移、商业资产范围与
   外部发行 C0 生效门
 - [私有仓离线备份与无 Actions 同步](offline-backup.md) - `git bundle`、加密 benchmark 证据、恢复演练
@@ -159,7 +183,8 @@ docs/zh/
 - [第三方许可审计](third-party-license-audit.md) - Python/npm、OCR 模型、GPU/外部工具和素材的
   开发期商用与再分发核对
 - [Pro 版能力阻碍点评审](pro-blockers-review.md) - Windows/移动/SaaS/开放 API 四大目标的现状 block 点
-- [Pro 版架构草案](pro-architecture.md) - 部署形态矩阵、平台抽象层与演进路线（已确认 2026-07-11）
+- [Pro 版架构草案](pro-architecture.md) - 部署形态矩阵与平台抽象；2026-07-11 基础设施决策仍有效，
+  旧阶段顺序由 2026-08-24 产品路线覆盖
 - [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md) - Windows 首版运行边界、
   GPU 认证、安装更新、数据路径和性能门禁（设计已确认，尚未实现）
 

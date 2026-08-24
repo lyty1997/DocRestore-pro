@@ -9,6 +9,262 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-25 · Android-only 移动主线与 GitHub Issue 拆解
+
+**结论**：移动 R0/R1 平台范围收窄为 Android。沿用 React Native + Expo development build，但
+MediaStore、Keystore、NSD/mDNS、网络绑定、mTLS 与可靠后台执行由最小 Kotlin 原生模块承担；不创建
+iOS target、签名、CI 或空壳任务。HarmonyOS 只在 Android 使用需求得到验证且出现明确用户后另立技术
+spike，不预先承诺源码、原生模块或安装包兼容。
+
+**GitHub 排期调整**：
+
+- 新建 `priority:p0`、`priority:p1`、`priority:backlog`、`area:mobile`、`area:server`、
+  `platform:android`、`type:epic` 与 `gate:release` 八个标签，把优先级从易漂移的标题约定变为可查询
+  元数据；标题仍保留阶段前缀便于列表扫描。
+- 除被重构为 Android 父 Epic 的 [#14](https://github.com/lyty1997/DocRestore-pro/issues/14) 外，原开放
+  事项 [#12](https://github.com/lyty1997/DocRestore-pro/issues/12)、
+  [#13](https://github.com/lyty1997/DocRestore-pro/issues/13)、
+  [#15](https://github.com/lyty1997/DocRestore-pro/issues/15)、
+  [#16](https://github.com/lyty1997/DocRestore-pro/issues/16)、
+  [#17](https://github.com/lyty1997/DocRestore-pro/issues/17)、
+  [#47](https://github.com/lyty1997/DocRestore-pro/issues/47) 与
+  [#49](https://github.com/lyty1997/DocRestore-pro/issues/49) 均进入 `priority:backlog`，并逐项留下排期
+  说明。#47 同时保留 `gate:release`：它不占当前 Android 功能排期，但任何 Pro 对外发行前仍不可绕过。
+- #14 已从旧“Android/iOS + token/TLS + React Native MVP”占位重写为
+  **“Android 局域网采集与本地出文闭环” P0 Epic**，正文固定快门双路、同 LAN、服务身份 pinning、
+  逐设备 mTLS、结束后出文、显式处置、无官方中继以及 Android/HarmonyOS/iOS 平台边界。
+
+**R0 子任务（全部 P0）**：
+
+- [#54 Android 工程基线与真机能力矩阵](https://github.com/lyty1997/DocRestore-pro/issues/54)；
+- [#55 移动接入网关、服务身份与 mDNS](https://github.com/lyty1997/DocRestore-pro/issues/55)；
+- [#56 快门双路保存与加密持久队列](https://github.com/lyty1997/DocRestore-pro/issues/56)；
+- [#57 一次性配对、身份 pinning 与逐设备 mTLS](https://github.com/lyty1997/DocRestore-pro/issues/57)；
+- [#58 LAN-only 后台续传与 unit.accepted 幂等回执](https://github.com/lyty1997/DocRestore-pro/issues/58)；
+- [#59 Android 真机局域网故障矩阵与 R0 验收](https://github.com/lyty1997/DocRestore-pro/issues/59)。
+
+依赖固定为：#54/#55 可并行，#56 依赖 #54，#57 依赖 #54/#55，#58 依赖 #55/#56/#57，#59
+验收全部 R0 工作；模拟器、mock 或单次 happy path 不能替代 #59 的至少两台 Android 真机证据。
+
+**R1 子任务（全部 P1）**：
+
+- [#60 持久 CaptureSession、finalize 与 Staging API](https://github.com/lyty1997/DocRestore-pro/issues/60)；
+- [#61 相机优先会话 UI、页序编辑与连续出文进度](https://github.com/lyty1997/DocRestore-pro/issues/61)；
+- [#62 StagedDocument 预览与录入/导出/丢弃](https://github.com/lyty1997/DocRestore-pro/issues/62)。
+
+#60 依赖 #59，#61 依赖 #56/#58/#60，#62 依赖 #60/#61。R1 只实现最小默认 Library 准入边界；完整
+Collection、多源浏览、全文检索和 embedding 仍属于 R2。
+
+**设计同步与遗留门**：根工作流、README、中英文文档入口、个人图书馆产品设计、移动连接专项、Pro
+架构和历史阻碍评审均已明确 Android-only 首发范围。`lab_report` 的系统相册与 Google Photos/厂商
+相册/MDM 自动同步冲突继续保留为场景上线前安全门；通用 R0/R1 可先推进，但不能借局域网或
+`local_only` 宣称实验照片全链零外流。
+
+**验证与边界**：GitHub 开放事项复核显示 #14/#54–#59 是唯一 `priority:p0` 集合，#60–#62 为
+`priority:p1`，上述七个原开放事项均有 `priority:backlog`，#47 另有 `gate:release`。完整
+`pre-commit run --all-files` 通过 strict mypy、Ruff、typos、前端 typecheck/lint/Vitest、密钥扫描、文档
+链接与商业许可边界；`bash scripts/check_diagrams.sh` 复核全仓 19 张 PlantUML 全部通过，另有
+`git diff --check` 通过。当前设计文档已无
+`Android + iOS`、`Android/iOS`、`iOS/Android` 或 `iOS Photos` 的现行双端表述。未修改产品代码，未创建
+移动工程、安装包、Release/tag、commit 或 push；外部状态改动仅为私有仓库标签、Issue 标题/正文/评论
+与新增任务，未读取、上传或修改用户/客户内容。
+
+## 2026-08-24 · 移动连接四次确认：官方不运营中继，远程采用用户自管基础设施
+
+**结论**：用户确认当前只交付手机与本地服务端的局域网基础闭环。DocRestore 不建设或运营公网协调面、
+中继和临时对象存储，不经手用户远程内容与流量，也不承担带宽费用；未来异地访问只兼容用户自有
+overlay VPN、公网 IP/域名接入网关或用户 VPS 上的自建中继。DocRestore 提供的是满足明确前置条件后的
+安全接入、签名安装制品和自检工具，不把它宣传成无需公网资源与运维的“零配置穿透”。
+
+**设计落地**：
+
+- 新增 `mobile-connectivity.md` 作为移动发现、配对、传输、服务身份和未来远程责任边界的专项事实源；
+  用组件图固定用户手机、用户处理设备、用户自管远程基础设施与“官方公网数据面不存在”的所有权边界。
+- R0/R1 固定 `lan_only`：mDNS 只发现 endpoint 候选，`server_id` 与身份公钥 pin 才是服务身份；二维码
+  使用五分钟、单次高熵 pairing session，用户确认后签发逐设备 mTLS 证书。当前全局 device token 只属
+  Web/API 兼容面，不再作为未来手机长期凭据。
+- 将网络路径 `route_policy=lan_only` 与处理出云 `processing_policy=local_only` 分开。移动会话尤其
+  `lab_report` 在进入 Pipeline 前拒绝 cloud OCR/LLM/embedding，能力不足时 fail-closed，不能因为手机
+  连的是局域网就默认服务端不会出云。
+- 快门上传继续以 App 加密持久队列、单元幂等键、内容哈希和服务端落盘回执为可靠性事实；只有
+  `unit.accepted` 后才能推进 finalize 或清理对应队列，HTTP 成功和 WS 在线均不能冒充服务端已接收。
+- 未来远程分为用户自有 overlay VPN、公网 Access Gateway 和用户自建 Relay/Connector。三者复用同一
+  `server_id`、逐设备凭据、CaptureSession 与上传协议；自建 Relay 按不可信处理、不持有内容密钥，
+  首版只在线转发、不暂存密文。R1 通过后先验证用户 VPN 手动 endpoint，不与局域网主链并行建设。
+- “一键部署”定义为签名 CLI/安装器在用户已具备 VPS/公网 IP、域名和 443 等前置后完成最小权限安装、
+  配置、doctor、资源限制、更新与卸载；相关发行物仍受商业 `C0`、依赖/SBOM 和真实安装包复核阻塞。
+- 同步修正 README、文档索引、当前架构、Pro 架构、部署指南、历史阻碍评审、已知问题和 PII 专项中的
+  旧“长期 token 入码”“任意地址都安全”“官方云中继哑管道”表述；历史实现事实保留并增加目标设计覆盖
+  说明。
+
+**新识别的实施门**：系统相册可能由 iCloud Photos、Google Photos 或厂商服务自动同步，DocRestore
+无法跨平台可靠证明其已关闭。这与 `lab_report` 严格不出云和“每次快门必存系统相册”存在冲突。当前
+保留用户已经确认的通用双路行为，同时把实验 profile 的相册策略列为编码前待确认项；推荐实验照片先存
+App 私有加密资料夹、系统相册显式可选。在该取舍确认前，不把实验报告 profile 标记为可安全交付。
+
+**实施门**：本轮只写设计，不修改移动端、后端、网关或安装器代码，不启动公网服务，也不创建中继。
+下一步仍是 R0 真机 spike；远程专项必须等局域网可靠性与隐私门通过，并另做威胁模型和部署复现。
+
+**验证**：按 PlantUML 技能完成修改前编译、专项图提取/编译/写回和最终全量编译；新连接设计 1 张、
+个人产品设计 2 张、Pro 架构 4 张图在 PlantUML 1.2026.1 下均 exit 0 且 PNG 非空；全仓
+`bash scripts/check_diagrams.sh` 复核的 19 张图也全部通过。全仓 `typos`、
+`python3 scripts/check_docs_links.py`、`python3 scripts/check_secrets.py`、
+`python3 scripts/check_license_boundary.py` 与 `git diff --check` 均 exit 0。许可证门首次发现公开基线派生的
+`pii-local-ner.md` 缺混合 SPDX 标记，已补齐 Apache 来源与 Pro 修改声明后复验通过。
+未读取、上传或修改任何用户/客户资料，未调用 OCR/LLM，也未触发任何外部网络或账户状态。
+
+## 2026-08-24 · 移动连接范围三次确认：局域网优先，不建设中继
+
+**结论**：用户确认 R0/R1 先完成手机与本地服务处于同一局域网时的连接。公网协调、CGNAT/NAT 穿透、
+路由器自动端口映射和中继不进入首版；当前无法提供足够简单、可审计的一次性自助中继部署，不以
+复杂运维前置条件阻塞移动采集验证。手机离开配对服务所在局域网时，原图和 finalize 意图继续保存在 App
+加密队列，回到该局域网并重新验证同一服务身份后续传，禁止改投公网或云端。
+
+**设计落地**：
+
+- 配对档案和 CaptureSession 固定 `server_id`，不固定易受 DHCP 影响的 host/IP。R0 将 mDNS 纳入必做
+  发现能力，但广播只提供协议版本、`server_id` 和端口；候选地址必须再次通过 pinned identity 校验，
+  不能信任服务名或广播本身。
+- 撤回“二维码直接携带长期共享 device token”的候选。桌面端改为生成至少 128 bit 随机、五分钟过期、
+  单次使用的 pairing session；二维码携带服务身份指纹、初始 LAN 地址和一次性 secret。App 在系统安全
+  存储生成设备密钥，用户在桌面确认后由本地服务签发可独立撤销的逐设备客户端证书。
+- 移动 API 首版只开放 HTTPS/TLS 1.3，并以服务身份 pinning + mTLS 双向认证；非环回明文 HTTP、错误
+  指纹、过期/重放二维码、伪造同名 mDNS 和撤销设备证书都必须 fail-closed。内容哈希只用于幂等、断点
+  恢复和重复检测，不能代替 TLS 身份验证。
+- React Native 继续采用 Expo development build，不把 Expo Go 当生产运行时；mDNS、pinning、mTLS、
+  系统安全存储和可靠后台上传由受控原生模块承载。移动端资料库、搜索与问答在首版同样要求配对服务处于
+  同一局域网，离网不承诺完整资料库副本。
+- R0 验收新增无互联网局域网、DHCP 换址、Wi-Fi/蜂窝切换、客户端隔离、App/服务重启和错误身份负路径；
+  流量必须只到身份匹配的同一局域网服务。路线和决策记录新增 D9/Q9，入口文档不再暗示首版支持异地
+  访问。
+
+**实施门**：本轮只更新设计，不修改移动端或后端代码。下一步 R0 应先做真机技术 spike，验证 iOS/
+Android 的局域网权限、mDNS、逐设备证书、系统后台传输和加密队列，再冻结移动配对 API 与证书生命周期；
+不为未来中继预留会改变当前安全边界的暗通道。
+
+**验证**：个人产品文档 2 张图和 Pro 架构 4 张图均按 PlantUML 技能完成修改前编译、临时源修改编译、
+写回和全量再编译，固定 PlantUML 1.2026.1 下全部 exit 0 且 PNG 非空；`typos`、
+`python3 scripts/check_docs_links.py`、`python3 scripts/check_secrets.py` 与 `git diff --check` 均 exit 0。
+未读取、上传或修改任何用户/客户资料，未启动公网服务、NAT 穿透或中继，也未触发外部状态。
+
+## 2026-08-24 · 产品转型与移动链路二次确认：本地出文、显式入库
+
+**结论**：根据本轮用户调研与二次产品确认，目标产品从“一次性照片转 Markdown 工具”调整为移动优先
+的个人图书馆，但拍摄不直接产生手机端暂定文字，也不自动进入知识库。每次快门同时保存系统相册，并把
+同一拍摄单元持久化到 App 加密队列，后台只上传到本会话绑定的已配对本地服务端；用户结束拍摄且全部
+页面送达后，本地 Core 生成连续文档。用户预览后再明确选择录入个人知识库、仅导出或丢弃服务端副本。
+实验报告等保密内容全链本地处理，服务不可用或本地模型缺失时 fail-closed，禁止云端自动回退。
+
+**设计落地**：
+
+- 新增并修正 `personal-library-product.md` 作为目标产品事实源，明确“快门双路”“后台上传不等于上传页”
+  “先出暂存文档、再决定是否入库”“移动主链只连接本地服务”和“万能输入是适配器契约而非首版全格式
+  承诺”等原则。
+- 将拍摄暂存域与个人知识库域分开：`CaptureSession / CaptureUnit / StagedDocument /
+  AdmissionDecision` 先承接连拍、双路回执、后台续传和出文；只有显式 `library-import` 成功后才创建
+  `Library / Source / SourceUnit / ArtifactRevision / EvidenceAnchor / KnowledgeChunk`。录入前不得
+  建全文索引、embedding 或问答上下文。
+- 候选 API 改为无 Library 前缀的 capture session → unit → finalize → staged document，并单列录入、
+  仅导出和删除端点；当前 `/uploads → /tasks` 只允许作为 R1 内部适配且必须落 staging，不再是移动用户
+  旅程或长期产品契约。
+- 把课堂 PPT、实验报告、纸书/图书系统电子化收敛为共享摄取 Core 上的 `CaptureProfile`。实验数值、
+  单位和样品编号必须回到原图区域，禁止 LLM 静默猜测；`lab_report` 强制 `local_only`，问答无来源
+  证据时必须拒答。
+- 路线调整为 R0 真机相册/加密队列/本地配对与失败恢复 spike → R1 本地出文、staging 和三种用户处置
+  闭环 → R2 显式资料库录入/多源/全文检索 → R3 引用式问答 → R4 课堂与实验模板 → R5 纸书批量和
+  专业 API。Windows/WSL2 是本地计算节点；多租户 SaaS 和计费网关继续后移。
+- 同步更新根工作流、README、中英文文档入口、当前系统架构、Pro 多端架构、历史阻碍点评审和
+  Windows/WSL2 专项设计，持续区分“当前已实现”和“目标能力”，避免产品文案制造假交付。
+
+**实施门**：本轮只更新设计，不修改产品代码。移动本地处理、快门双路和显式入库已经确认；编码前仍需
+冻结暂存保留期、多台本地服务的会话绑定、首个场景顺序、收费假设与 SaaS 优先级。R0 只实测相册、队列、
+后台传输、配对/TLS、断网与重启恢复，不再调研手机 OCR provider。
+
+**验证**：个人产品文档 2 张图和 Pro 架构 4 张图均按 PlantUML 技能完成“修改前编译 → 提取修改 →
+写回 → 全量再编译”闭环，固定 PlantUML 1.2026.1 下全部 exit 0 且 PNG 非空；`typos`、
+`python3 scripts/check_docs_links.py`、`python3 scripts/check_secrets.py` 与 `git diff --check` 均 exit 0。
+未读取、上传或修改任何用户/客户资料，未运行 OCR、调用外部 LLM、创建发行物或触发外部状态。
+
+## 2026-08-24 · 全量功能回归与 W0 Linux VM 性能漂移复测
+
+**结论**：当前 `dev` 未发现功能回归；PaddleOCR-VL 20 页输出契约保持稳定，少量文本差异经原图复核是
+链接下划线格式与标点/空格识别更准确，不是内容丢失。热路径相对 2026-07-31 同机初始基线小幅变慢约
+3%～4%，两轮耗时区间仍重叠。冷初始化首个单样本慢 22.64%，后续同机提交级 A/B、阶段计时和页缓存
+干预已排除产品初始化代码回归：差异由未控制的首次进程文件页缓存、2 秒 readiness 轮询量化及其余不可复现
+的宿主 I/O/调度抖动叠加。仓库尚未定义同机 Linux 回归阈值，本轮不把 Windows/WSL 的 90% 吞吐、
+1.15 倍 P95 门禁挪作不同口径的正式判定，也不把这次 Linux VM 复测冒充 W0 发布认证。
+
+**环境与可比口径**：
+
+- 测试起点为干净 `dev`，HEAD `cdc90647ed1aaab8e5704cb24a30fafc0df7b645`；Ubuntu 24.04.3、
+  Linux 6.14.0-36、RTX 4070 SUPER 12 GB、驱动 580.95.05，与基线环境一致，启动前 GPU 为
+  15 MiB / 0%。
+- 20 张输入逐文件 SHA-256、`scripts/bench_ocr.py` SHA-256
+  `98c0c10e0fa763645f194142a2ccce461ba3fbc53b233c5113eb0b47f52ef456` 和 low-memory backend
+  YAML SHA-256 `ee87914e16c81c86fcade6734cdd605bfd9ca17bf744d8c248791a3bef71e571` 均与结构化基线
+  完全一致。PaddleOCR 3.7.0、PaddleX 3.7.2、PaddlePaddle 3.3.0、vLLM 0.10.2、torch 2.8.0、
+  transformers 4.57.6 等运行依赖版本也未变化。
+- 原基线命令首次启动在 production watchdog 处 fail-loud：本机 `docrestore` conda 环境的旧 editable
+  安装不含当前 `docrestore.supervisor`，而 watchdog 的 `python -I` 会忽略父进程 `PYTHONPATH`。确认
+  GPU、端口和进程均已清理后，复用测试认可的方式创建一次性 control venv，将当前
+  `backend/docrestore` 投影到其隔离 site-packages，再用该解释器完成测量；未改写全局 conda 环境。
+
+**功能回归**：
+
+- 沙箱外运行 `PYTHONPATH=backend bash scripts/check_quality.sh`，统一门禁 exit 0：strict mypy
+  360 个 source、Ruff、typos、前端 typecheck/lint、secret scan、文档链接和许可边界均通过；前端
+  `347 passed`，Python `2756 passed / 27 skipped / 3 warnings`。19 条 OCR fixture 缺失仍为
+  `19/19` 基线，未扩大零执行范围；两条 Fast Refresh warning 和三条第三方 deprecation warning 均为
+  既有告警。
+- 两轮各 20 页均产出非空 `result.mmd`，40/40 `coordinates.json` 可解析且 schema 完整，坐标空间均为
+  `input`，总版面项仍为 554。当前两轮 17/20 页字节完全一致，优于旧基线 15/20；其余三页的最低字符
+  相似度为 0.999221。
+- 当前 40 份 OCR 文本中，37 份字节命中旧基线两轮中的既有变体；三份新变体来自两张屏拍。逐原图核对：
+  一张把蓝色下划线的 `litellm` 恢复成下划线 LaTeX，另一张把 `api_base=` 空格及 `DedupConfig —` 的
+  破折号识别得更准确，未发现正文缺失或语义退化。
+
+**性能结果**（20 页、warmup 1、串行 batch=1、2 runs）：
+
+| 指标 | 2026-07-31 基线 | 2026-08-24 当前 | 相对变化 |
+|---|---:|---:|---:|
+| 冷初始化 | 58.702 s | 71.990 s | +22.64% |
+| 1 页 warmup | 11.017 s | 12.022 s | +9.12% |
+| 20 页平均耗时 | 73.078 s | 75.158 s | +2.85% |
+| 热吞吐 | 0.273679 页/s | 0.266108 页/s | -2.77% |
+| 单页 P95 | 6.7566 s | 7.0275 s | +4.01% |
+| GPU 峰值显存 | 8803 MiB | 8803 MiB | 0% |
+
+当前两轮分别为 77.732 / 72.583 秒，旧基线为 75.458 / 70.699 秒；P50 为 2.976 秒、屏拍 P95
+4.484 秒、PDF 页 P95 10.762 秒。GPU trace 共 483 个 500 ms 样本，利用率 mean/P95/max 为
+16.1% / 67% / 100%，峰值温度 77°C、峰值功耗 173.17 W。正常关闭后无 Python/OCR/vLLM/benchmark
+遗留进程，8119 端口未监听，GPU 回到 15 MiB / 0%。原始 OCR 与 trace 只保存在 Git ignore 的本机
+`output/bench/w0_linux_vm_regression_20260824_control/`，未提交、上传或触碰客户数据。
+
+**冷启动归因补测**：
+
+- `init_elapsed` 只包住 `EngineManager.ensure()`，不含首张 OCR。使用同一个 Python 3.12.13 control
+  interpreter，交替运行当前 HEAD 与原基线提交 `9b4ba2b26bb5fc3d0f2e8896cc4a618be544e35a` 各三次；
+  每次均从 15 MiB / 0% GPU、8119
+  未监听且无 OCR 进程开始。当前为 `63.291 / 63.261 / 61.191 s`（均值 `62.581 s`），原提交为
+  `60.865 / 60.996 / 60.720 s`（均值 `60.860 s`）。当前 Paddle worker/layout 阶段均值约
+  `6.16 s`，原提交约 `6.06 s`，没有出现十几秒的新 worker 初始化开销；差异集中在 server readiness。
+- 原提交只以 TCP 端口可连接作为 server ready；当前必须读取 `/v1/models` 并确认唯一模型身份。两者默认
+  都按 2 秒间隔轮询，完成时刻跨过一个轮询窗时会多记约 2 秒。仅在一次性配置中把轮询间隔缩到 0.1 秒，
+  当前为 `59.313 s`，原提交为 `59.688 s`；去除采样量化后当前没有变慢。模型身份校验是正确性/供应链
+  边界，不能为追求冷启动数字退回 TCP-only；若后续优化，应缩短或事件化等待并保留身份校验。
+- 对当前 0.1 秒轮询路径做只读 cache 干预：向内核提示回收两份模型共 `2,062,460,651` bytes 的干净
+  文件页后，初始化从 `59.313 s` 增至 `61.474 s`（`+2.161 s`）；再回收两个 OCR conda 环境中实际
+  相关的 vLLM/torch/Paddle/PaddleX 等包与模型共 `13,426,557,487` bytes 的干净文件页后，增至
+  `64.553 s`（`+5.240 s`）。文件内容未修改，实验后正常运行已重新填充所需页缓存。
+- 首个 `71.990 s` 样本的 GPU trace 相对随后稳定样本，首次达到 200 MiB 从 `21.019 s` 推迟到
+  `23.521 s`，首次达到 8 GiB 从 `47.536 s` 推迟到 `54.043 s`；延迟在 GPU 高负载前及模型/原生库
+  装载期间逐步累积，启动前后均无其它 GPU 进程。已直接证明其中至少 `5.240 s` 来自文件页缓存冷暖；
+  剩余一次性差异未能稳定复现，现有证据只能归到更广的宿主 I/O/调度状态，不能进一步编造单一代码根因。
+- 因此 2026-07-31 的 `58.702 s` 单样本和本轮首个 `71.990 s` 单样本不具备冷启动回归判定力：二者
+  readiness 契约不同，也都没有记录文件页缓存状态。后续 cold-start 基准至少要固定同一 readiness 契约，
+  分开报告 warm-page/cold-page 口径，记录 server/worker 阶段，并采用不少于三次独立进程启动的
+  median/range。全部诊断结束后 GPU 回到 15 MiB / 0%，8119 未监听且无 OCR/vLLM/benchmark 残留。
+
 ## 2026-08-24 · runtime review 六项补漏与二次减熵
 
 **结论**：首轮 review 的 6 项均为真实 gap；二次交叉审计没有停在“测试能过”，又清除了首版修复中的

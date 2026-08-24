@@ -16,6 +16,22 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 > 本文保留立项时的阻碍证据和备选路线。Windows 首发路线现已确定为“Windows 外壳 + 托管 WSL2
 > 运行时”；当前产品边界和验收条件以
 > [windows-wsl2-product-architecture.md](windows-wsl2-product-architecture.md) 为准。
+>
+> **2026-08-24 状态补充**：个人移动图书馆转型把移动目标从“远程操作现有任务”提升为“系统相册与
+> 本地待传队列双路 + 持久捕获/暂存 + 结束后出文 + 显式知识库准入”。因此本文“移动改造最小、只缺
+> 配对与 TLS”的结论只保留为历史评审
+> 证据，不再作为实现范围；当前事实源见
+> [personal-library-product.md](personal-library-product.md) 与更新后的
+> [pro-architecture.md](pro-architecture.md)。
+>
+> **2026-08-24 局域网范围补充**：R0/R1 只实现手机与本地服务处于同一局域网时的发现、配对和加密
+> 同步；不做公网发现、NAT 穿透、路由器自动端口映射或中继。本文旧段落中的“远程处理”、长期 token
+> 入码和
+> mDNS 后移均为历史候选，不是当前实现契约。DocRestore 不运营中继；未来异地访问仅提供用户自管
+> VPN、公网网关或自建中继的接入/部署工具，见 [移动连接设计](mobile-connectivity.md)。
+>
+> **2026-08-24 平台范围补充**：R0/R1 只实现 Android。本文标题和历史证据中的 Android/iOS 双端目标
+> 不再是当前排期；HarmonyOS 仅在后续需求成立后另立技术 spike，iOS 当前不开发。
 
 ## 0. 总览
 

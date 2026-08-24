@@ -27,7 +27,17 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 ## Project Overview
 
-DocRestore restores consecutively captured document photos into formatted Markdown documents (with illustrations).
+The current DocRestore engine restores consecutively captured document photos into formatted Markdown documents
+(with illustrations). The confirmed target product is a mobile-first personal library: each shutter saves to the
+device photo library and queues the photo to a paired service on the same LAN. After capture, the local service
+produces the continuous document, and the user explicitly chooses whether to add it to the knowledge base. The first
+mobile release does not provide public discovery, NAT traversal, or relays; captures remain encrypted and queued until
+the paired LAN is reachable. The current target-product source of truth is the Chinese
+[Personal Mobile Library Product Design](../zh/personal-library-product.md); planned capabilities are not yet
+implemented unless the current architecture docs say otherwise. DocRestore will not operate a relay service; the
+Chinese [Mobile Connectivity Design](../zh/mobile-connectivity.md) defines later remote access as user-managed
+infrastructure. The first mobile implementation targets Android only. HarmonyOS requires a later demand-gated
+feasibility study, and iOS is outside the current roadmap.
 
 Core capabilities:
 - OCR recognition (PaddleOCR / DeepSeek-OCR-2)
