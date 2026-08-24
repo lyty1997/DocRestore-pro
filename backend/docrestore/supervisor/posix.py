@@ -522,7 +522,18 @@ class PosixProcessSupervisor:
         except RuntimeOwnershipError:
             clean = False
         if clean:
+            self._untrack_after_cancel(proc)
+
+    def _untrack_after_cancel(self, proc: SupervisedProcess) -> None:
+        """取消收口只尽力摘管，持久化失败不得覆盖原取消。"""
+        try:
             self.untrack(proc)
+        except (OSError, RuntimeOwnershipError):
+            logger.error(
+                "取消后的受管进程所有权摘管失败: code=%s pid=%s",
+                ProcessTerminationError.code,
+                proc.pid,
+            )
 
     async def _terminate_isolated_tree(
         self,
@@ -596,7 +607,7 @@ class PosixProcessSupervisor:
             with contextlib.suppress(ProcessLookupError, OSError):
                 self._send_signal(proc, signal.SIGKILL)
             if proc.returncode is not None:
-                self.untrack(proc)
+                self._untrack_after_cancel(proc)
             raise
 
     @staticmethod
@@ -604,7 +615,7 @@ class PosixProcessSupervisor:
         process_id: int,
     ) -> ProcessTerminationError:
         logger.error(
-            "受管进程树终止确认失败: code=%s pid=%s",
+            "受管进程树或所有权收口确认失败: code=%s pid=%s",
             ProcessTerminationError.code,
             process_id,
         )
@@ -628,14 +639,15 @@ class PosixProcessSupervisor:
                     proc,
                     grace_seconds=grace_seconds,
                 )
+            # 进程树消失但持久登记摘除失败仍是所有权收口失败；必须与
+            # 信号/确认失败走同一稳定错误路径，让调用方保留句柄并锁存。
+            self.untrack(proc)
         except asyncio.CancelledError:
             raise
         except ProcessTerminationError:
             raise
         except (OSError, RuntimeOwnershipError, TimeoutError) as exc:
             raise self._termination_error(proc.pid) from exc
-        # 先证实、后摘名单。任何异常路径都保留内存与持久化登记。
-        self.untrack(proc)
 
     # ── 紧急兜底名单 ──────────────────────────────────────
 

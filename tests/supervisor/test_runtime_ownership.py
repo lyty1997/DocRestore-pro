@@ -112,6 +112,7 @@ async def test_normal_shutdown_removes_atomic_registry(tmp_path: Path) -> None:
     """正常 TERM/wait 后先移除组登记，再删 registry/清空 lease。"""
     tasks_root = tmp_path / "tasks"
     tasks_root.mkdir()
+    control_python = _install_isolated_test_package(tmp_path / "control")
     supervisor = PosixProcessSupervisor()
     lease = RuntimeHostLease(
         tasks_root,
@@ -120,12 +121,13 @@ async def test_normal_shutdown_removes_atomic_registry(tmp_path: Path) -> None:
         supervisor=supervisor,
     )
     lease.acquire()
-    proc = await supervisor.spawn(
-        [sys.executable, "-c", "import time; time.sleep(60)"],
-        stdio=StdioSpec(),
-        isolate_group=True,
-        die_with_parent=True,
-    )
+    with patch("docrestore.supervisor.posix.sys.executable", str(control_python)):
+        proc = await supervisor.spawn(
+            [str(control_python), "-I", "-c", "import time; time.sleep(60)"],
+            stdio=StdioSpec(),
+            isolate_group=True,
+            die_with_parent=True,
+        )
     try:
         supervisor.track_for_emergency_cleanup(proc)
         payload = json.loads(

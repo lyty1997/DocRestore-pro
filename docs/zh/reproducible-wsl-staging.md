@@ -63,6 +63,17 @@ OCI layer 必须按 whiteout 语义安全物化，随后先完成输入审计，
 排序路径、numeric owner、固定 mode/mtime；不得把容器创建时间带入 tar。base lock 必须把 package→file
 集合、包树摘要与 notice 绑定，不能只在 provenance 中自报 source/version/license。
 
+materializer 只在 target 同目录的私有 `.tmp-*` 目录中写入 base tar、notice、build lock 与 provenance，
+全部完成后才原子发布。从创建私有目录开始，任何离开构建体的路径——包括 `KeyboardInterrupt`、
+`SystemExit` 等 `BaseException`——都统一进入覆盖 acquisition 与 body 的 outer `finally`，尽力删除本轮目录并
+原样保留中断，不能让部分多 GB base tar 变成下一轮构建不可见的长期残留。cleanup 自身被再次异步中断属于
+不可消除的确认边界，不以盲目重试承担路径复用误删风险。若清理本身再失败，
+原始控制流 `BaseException` 保持不变，并在异常自身允许时尽力附固定无路径 note；普通失败则以稳定
+`ControlledBaseError` 显式上报二次清理失败，并保留 cleanup 与 primary cause 链。package lock 与 materializer
+scratch 使用先确定 UUID 路径、再进入显式清理边界的生命周期，不依赖可在 `__exit__` 中改写原异常的隐式清理。
+发布前得到的 base SHA-256、计数与返回结果均在提交前组装；成功发布后不得重读大文件或再对已消失的外层临时名执行
+`rmtree`，避免显式 post-commit 工作制造“产物已提交、调用方却收到失败”的歧义状态。
+
 固定 Ubuntu 24.04 base 还预置了 `ubuntu` 用户/同名组（UID/GID 1000）、多个附加组成员、shadow/gshadow
 身份以及 subuid/subgid 范围；而 fixed overlay 必须把 1000 留给 `docrestore`。materializer 必须在完整校验
 上游 dpkg payload 后、生成最终 owner/provenance 前，按以下固定账户清理规则改写 base，rootfs builder 的
@@ -236,6 +247,23 @@ venv 的 `site-packages` 文件只能由唯一顶层 `.dist-info/RECORD` 拥有�
 合并结果仍只是 `internal-only`、`c0-approved=false` 的技术 provenance/SBOM 输入，不替代 #47 的正式
 许可证兼容性、notice 义务或再分发审查。合并器不得用 `unknown`、`NOASSERTION` 或按角色生成的宽泛
 第三方许可证占位值越过缺口。
+
+package lock 与 combined provenance 共用 Linux no-replace 文件发布原语：在 target 同目录创建私有临时
+普通文件，完成写入、mode/mtime 设置与 `fsync` 后，通过
+`renameat2(RENAME_NOREPLACE)` 一次性移动到 target。成功时临时名称同时消失，不再存在“target 已发布、
+随后临时 hardlink 清理失败”的尾部状态；target 已存在时必须保留既有 inode 和字节并失败，不能用
+`os.replace()` 覆盖耗时构建期间出现的并发产物。运行平台缺少该 Linux 原语时失败关闭，不退回
+`exists + rename`、`lstat + unlink` 或其他带 TOCTOU 的组合。两条路径的 payload 摘要、计数与结果对象都在
+rename 前闭合，成功后只返回已组装结果。发布前普通失败与临时文件清理再失败时，清理失败显式上报并保留
+原失败为 cause。发布文件用底层 descriptor 完整写入并显式 close，不使用会在 `__exit__` 中改写 body 异常的
+文件上下文；创建前先记录不可猜的 UUID 临时名，因此 open 已创建但 FD 尚未登记的中断仍可删除目录项。close 前先从
+可重试资源表移交 descriptor owner，抛错后按终态未知处理，绝不依据 fd number/inode 重试，以免误关并发复用的
+FD。极窄异步中断可能令已 unlink 的 inode/FD 只能由进程退出回收，这是避免扩大为并发
+误关或线程 signal mask 污染的保守边界。多项清理同时失败时，控制流 `BaseException` 优先，其次才是会留下目录项的 unlink 失败。原始控制流对象
+始终保留，note 只做 best-effort 运维补充。rename 前同样先移交临时路径 owner，只有 syscall 明确返回失败才
+重新接管并清理；控制流中断使发布终态未知时允许留下可识别 `.tmp-*`，不能按可能已被复用的路径猜测删除。
+这些约束消除了已知的显式提交后
+cleanup/readback，但不把 syscall 已提交与进程被异步强杀之间不可消除的确认歧义冒充为跨进程事务。
 
 ## 4. Base tar 安全读取
 

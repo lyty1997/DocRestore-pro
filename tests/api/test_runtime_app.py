@@ -108,9 +108,9 @@ class _FakeEngineManager:
         self.is_ready = True
         self.is_switching = False
         self.runtime_versions = {
-            "paddleocr": "3.2.0",
-            "paddlex": "3.2.1",
-            "paddlepaddle": "3.1.0",
+            "paddleocr": "3.7.0",
+            "paddlex": "3.7.2",
+            "paddlepaddle": "3.3.0",
         }
 
     async def ensure(self) -> object:

@@ -360,6 +360,60 @@ def test_rejects_record_hash_tampering_without_output(
     assert not target.exists()
 
 
+def test_exclusive_provenance_write_preserves_concurrent_target(
+    tmp_path: Path,
+) -> None:
+    """耗时构建期间出现的 target 不得被 provenance 发布覆盖。"""
+    target = tmp_path / "combined.json"
+    target.write_bytes(b"concurrent winner\n")
+
+    with pytest.raises(ProvenanceBuildError, match="构建期间已存在"):
+        provenance_module._write_exclusive(target, b"candidate\n")
+
+    assert target.read_bytes() == b"concurrent winner\n"
+    assert not tuple(tmp_path.glob(f".{target.name}.tmp-*"))
+
+
+def test_combined_provenance_computes_result_digest_before_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """combined provenance 发布后不得再计算大 payload 摘要。"""
+    source = tmp_path / "source"
+    source.mkdir()
+    fragment, _payload = _base_fragment(source)
+    verified = _verified_prefix(tmp_path / "prefix")
+    target = source / "combined.json"
+    original_sha256 = hashlib.sha256
+
+    def reject_postpublish_hash(
+        payload: bytes = b"",
+        *,
+        usedforsecurity: bool = True,
+    ) -> object:
+        if target.exists():
+            raise OSError("postpublish provenance hash must not run")
+        return original_sha256(payload, usedforsecurity=usedforsecurity)
+
+    monkeypatch.setattr(
+        provenance_module,
+        "_verify_prefix_contract",
+        lambda _prefix: verified,
+    )
+    monkeypatch.setattr(
+        staging_module,
+        "_paddle_server_runtime_subtrees",
+        lambda _root: frozenset(),
+    )
+    monkeypatch.setattr(hashlib, "sha256", reject_postpublish_hash)
+
+    result = build_combined_provenance(
+        ProvenanceBuildSpec(fragment, verified.prefix, target),
+    )
+
+    assert result.sha256 == original_sha256(target.read_bytes()).hexdigest()
+
+
 def test_rejects_unresolved_distribution_and_model_license() -> None:
     unresolved = Parser().parsestr(
         "Metadata-Version: 2.4\nName: opaque\nVersion: 1\nLicense: UNKNOWN\n",

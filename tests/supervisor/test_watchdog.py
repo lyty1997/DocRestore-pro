@@ -31,6 +31,14 @@ pytestmark = pytest.mark.skipif(
 
 _WAIT_STEP_SECONDS = 0.02
 _PROCESS_TIMEOUT_SECONDS = 8.0
+_LIBC_RESERVED_SIGNAL = next(
+    (
+        signum
+        for signum in range(1, signal.NSIG)
+        if signum not in signal.valid_signals()
+    ),
+    32,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,6 +390,38 @@ async def test_target_signal_is_mirrored_by_watchdog(
     finally:
         supervisor.untrack(proc)
         await _force_cleanup(proc)
+
+
+@pytest.mark.parametrize(
+    "signum",
+    [
+        pytest.param(signal.SIGKILL, id="sigkill"),
+        pytest.param(_LIBC_RESERVED_SIGNAL, id="libc-reserved"),
+    ],
+)
+def test_unconfigurable_signal_mirror_skips_handler_reset(
+    isolated_control_python: Path,
+    signum: int,
+) -> None:
+    """不可由 Python 配置的信号应跳过 handler/mask 并直接转发。"""
+    completed = subprocess.run(  # noqa: S603 - 固定隔离解释器与常量脚本
+        [
+            str(isolated_control_python),
+            "-I",
+            "-c",
+            "from docrestore.supervisor.watchdog import _mirror_returncode; "
+            f"_mirror_returncode(-{signum})",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={"PATH": os.defpath},
+        timeout=_PROCESS_TIMEOUT_SECONDS,
+    )
+
+    assert completed.returncode == -signum
+    assert completed.stdout == ""
+    assert completed.stderr == ""
 
 
 async def test_two_spawns_have_independent_liveness_writers(

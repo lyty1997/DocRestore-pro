@@ -188,7 +188,8 @@ control runtime 不携带 pip/setuptools，Paddle OCR venv 仅按已锁定依赖
 
 ## 4. Manifest 与安装校验
 
-`runtime-manifest.json` 使用整数 `schema_version`。首版至少包含：
+`runtime-manifest.json` 使用整数 `schema_version`。以下为核心字段结构示例；`files` 仅节选与 Paddle
+profile 直接相关的记录，真实制品必须按后文要求穷举 prefix 全部普通文件：
 
 ```json
 {
@@ -196,8 +197,8 @@ control runtime 不携带 pip/setuptools，Paddle OCR venv 仅按已锁定依赖
   "build": {
     "runtime_version": "1.0.0",
     "core_version": "1.0.0",
-    "source_revision": "40-hex-or-dirty-build-id",
-    "build_id": "immutable-id"
+    "source_revision": "0123456789abcdef0123456789abcdef01234567",
+    "build_id": "example-build"
   },
   "protocols": {
     "api": "v1",
@@ -206,12 +207,34 @@ control runtime 不携带 pip/setuptools，Paddle OCR venv 仅按已锁定依赖
   "frontend": {
     "path": "share/docrestore/frontend",
     "version": "1.0.0",
-    "digest": "sha256-tree-digest"
+    "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "digest_algorithm": "sha256-tree-v1"
   },
   "files": [
-    {"path": "libexec/docrestore/paddle_ocr_worker.py", "sha256": "...", "role": "worker"}
+    {
+      "path": "libexec/docrestore/paddle_ocr_worker.py",
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "size": 12345,
+      "mode": "0755",
+      "role": "worker"
+    },
+    {
+      "path": "share/docrestore/paddle-runtime.json",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size": 6789,
+      "mode": "0644",
+      "role": "paddle-profile"
+    }
   ],
-  "models": []
+  "models": [
+    {
+      "engine": "paddle",
+      "id": "docrestore-paddle-suite",
+      "revision": "paddleocr-3.7.0-v1",
+      "manifest_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "required": true
+    }
+  ]
 }
 ```
 
@@ -296,15 +319,38 @@ JSON/YAML；host 必须按该精确路径解析，不得在 release tree 中按�
   "build": {
     "runtime_version": "1.0.0",
     "core_version": "1.0.0",
-    "source_revision": "...",
-    "build_id": "..."
+    "source_revision": "0123456789abcdef0123456789abcdef01234567",
+    "build_id": "example-build"
   },
   "protocols": {"api": "v1", "workers": {"paddle": "jsonl-v1"}},
-  "frontend": {"version": "1.0.0", "digest": "..."},
+  "frontend": {
+    "version": "1.0.0",
+    "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
   "components": [
-    {"name": "paddle", "status": "ready", "runtime_versions": {"paddleocr": "..."}}
+    {
+      "name": "paddle",
+      "status": "ready",
+      "runtime_versions": {
+        "paddleocr": "3.7.0",
+        "paddlex": "3.7.2",
+        "paddlepaddle": "3.3.0",
+        "model_id": "docrestore-paddle-suite",
+        "model_revision": "paddleocr-3.7.0-v1",
+        "model_manifest_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
   ],
-  "models": []
+  "models": [
+    {
+      "engine": "paddle",
+      "id": "docrestore-paddle-suite",
+      "revision": "paddleocr-3.7.0-v1",
+      "manifest_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "required": true,
+      "status": "ready"
+    }
+  ]
 }
 ```
 
@@ -344,9 +390,10 @@ Paddle worker 的计划重启、请求超时重启、响应协议超限和 resyn
 因其他 model 或顶层已 ready 而被带成 ready。已精确握手的 model 在另一个 required
 组件失败时仍保留自身 `ready` 事实，顶层独立报告 `failed`。
 
-`models=[]` 仅是当前 Paddle 默认包的兼容模式：Paddle worker 完成必备运行时版本握手后
-可令顶层 ready，但这个模式没有声明或核对精确模型物料，**不满足精确模型验收**，
-不得作为 #46 模型供应链已闭合的证据。
+`RuntimeState` 仍保留 `models=[]` 的历史 schema 兼容分支，但当前 Paddle-only production host 会在
+warmup 前由 `_required_paddle_manifest_model()` 拒绝它，因而该 payload 不可能成为 production
+readiness。现行制品必须声明上例唯一 required aggregate profile，并完成三项 package version 与三项
+profile identity 握手；`models=[]` 只能用于隔离的历史兼容测试，不得写入部署示例或作为 #46 证据。
 
 ## 6. 同源 SPA
 

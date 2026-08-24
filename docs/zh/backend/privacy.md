@@ -292,7 +292,8 @@ production host 在导入应用前安装进程级 `Logger.makeRecord` 后置边�
   `%s` 参数时也应用同一规则，`stack_info` 必须清除。Starlette/Uvicorn 把 lifespan traceback
   已格式化为普通 message 的情形也必须识别并整条不可逆化，不能因 `exc_info=None` 绕过边界。
   中央稳定摘要必须捕获异常 `__str__`、类型身份读取或编码期间抛出的任意 `BaseException`，渲染失败时只用
-  安全的类型身份生成引用，不能让摘要过程覆盖原始业务失败或阻断任务终态持久化。
+  安全的类型身份生成引用，不能让摘要过程覆盖原始业务失败或阻断任务终态持久化。调用方必须把异常对象
+  原样交给摘要器，不能在参数求值阶段先执行 `str(exc)`，否则恶意或故障的 `__str__` 会绕过中央边界。
 - Uvicorn `AccessFormatter` 的五元组与 `DefaultFormatter` 的 `color_message` 仍保留逐项
   脱敏后的位置参数；异常 access record 使用固定安全五元组，异常 `color_message` 必须与正文使用同一
   不可逆引用。日志隐私不得以破坏 formatter 契约或输出字面 `%s` / `%d` 为代价。

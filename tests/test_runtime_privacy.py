@@ -440,6 +440,19 @@ async def test_production_ocr_exceptions_are_stable_and_dev_keeps_detail(
     assert _STABLE_ERROR_RE.fullmatch(str(init_error.value))
     _assert_sentinels_absent(init_error.value)
 
+    class UnrenderableInitializeError(Exception):
+        def __str__(self) -> str:
+            raise KeyboardInterrupt
+
+    production = DeepSeekOCR2Engine(OCRConfig(production_runtime=True))
+    production._start_worker_process = AsyncMock(  # type: ignore[method-assign]
+        side_effect=UnrenderableInitializeError(),
+    )
+    with pytest.raises((RuntimeError, KeyboardInterrupt)) as unrenderable_error:
+        await production.initialize()
+    assert type(unrenderable_error.value) is RuntimeError
+    assert _STABLE_ERROR_RE.fullmatch(str(unrenderable_error.value))
+
     production = DeepSeekOCR2Engine(OCRConfig(production_runtime=True))
     production._send_command = AsyncMock(  # type: ignore[method-assign]
         return_value={"ok": False, "error": _RAW_DETAIL},

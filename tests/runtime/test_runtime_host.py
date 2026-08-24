@@ -1032,9 +1032,9 @@ def test_production_assembly_binds_explicit_ocr_runtime(
     context.mark_ready(
         "paddle",
         {
-            "paddleocr": "3.3.2",
-            "paddlex": "3.3.11",
-            "paddlepaddle": "3.2.1",
+            "paddleocr": "3.7.0",
+            "paddlex": "3.7.2",
+            "paddlepaddle": "3.3.0",
             "model_id": "docrestore-paddle-suite",
             "model_revision": "paddleocr-3.7.0-v1",
             "model_manifest_digest": paddle_profile.digest,

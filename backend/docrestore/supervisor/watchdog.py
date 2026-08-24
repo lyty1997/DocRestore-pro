@@ -264,9 +264,14 @@ def _mirror_returncode(returncode: int) -> None:
     if returncode >= 0:
         os._exit(returncode)
     signum = -returncode
-    signal.signal(signum, signal.SIG_DFL)
-    if hasattr(signal, "pthread_sigmask"):
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
+    configurable = signum in signal.valid_signals() and signum not in {
+        signal.SIGKILL,
+        signal.SIGSTOP,
+    }
+    if configurable:
+        signal.signal(signum, signal.SIG_DFL)
+        if hasattr(signal, "pthread_sigmask"):
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
     os.kill(os.getpid(), signum)
     os._exit(128 + signum)
 

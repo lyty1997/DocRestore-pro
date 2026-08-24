@@ -9,9 +9,11 @@ import gzip
 import hashlib
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tarfile
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -19,6 +21,7 @@ from typing import Literal
 import pytest
 
 from docrestore.runtime import base_rootfs as base_rootfs_module
+from docrestore.runtime._atomic import write_bytes_noreplace
 from docrestore.runtime.base_rootfs import (
     BASE_BUILD_LOCK_FILENAME,
     BASE_PROVENANCE_FILENAME,
@@ -966,6 +969,73 @@ def test_generates_lock_and_classifies_increment_as_exact_deb(tmp_path: Path) ->
     assert build_result.base_rootfs_path.is_file()
 
 
+def test_lock_generator_does_not_overwrite_concurrent_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """物化期间出现的 package lock target 必须作为并发胜者保留。"""
+    root = tmp_path / "source"
+    root.mkdir()
+    spec = _lock_generation_spec(
+        root,
+        final_version="2.0-1",
+        deb_version="2.0-1",
+    )
+    winner = b"concurrent winner\n"
+
+    def publish_after_winner(
+        path: Path,
+        payload: bytes,
+        *,
+        mode: int = 0o644,
+        mtime: int | None = None,
+    ) -> None:
+        path.write_bytes(winner)
+        write_bytes_noreplace(path, payload, mode=mode, mtime=mtime)
+
+    monkeypatch.setattr(
+        base_rootfs_module,
+        "write_bytes_noreplace",
+        publish_after_winner,
+    )
+
+    with pytest.raises(ControlledBaseError, match="构建期间已存在"):
+        generate_controlled_base_package_lock(spec)
+
+    assert spec.target.read_bytes() == winner
+    assert not tuple(spec.target.parent.glob(f".{spec.target.name}.tmp-*"))
+
+
+def test_lock_generator_computes_result_digest_before_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """package lock 发布后不得再执行可前移的大 payload 摘要。"""
+    root = tmp_path / "source"
+    root.mkdir()
+    spec = _lock_generation_spec(
+        root,
+        final_version="2.0-1",
+        deb_version="2.0-1",
+    )
+    original_sha256_bytes = base_rootfs_module._sha256_bytes
+
+    def reject_postpublish_hash(payload: bytes) -> str:
+        if spec.target.exists():
+            raise OSError("postpublish package-lock hash must not run")
+        return original_sha256_bytes(payload)
+
+    monkeypatch.setattr(
+        base_rootfs_module,
+        "_sha256_bytes",
+        reject_postpublish_hash,
+    )
+
+    result = generate_controlled_base_package_lock(spec)
+
+    assert result.sha256 == _sha256(result.path.read_bytes())
+
+
 def test_lock_generator_rejects_increment_without_exact_deb(tmp_path: Path) -> None:
     root = tmp_path / "source"
     root.mkdir()
@@ -1135,6 +1205,397 @@ def test_failed_controlled_base_replace_preserves_existing_empty_target(
     assert target.is_dir()
     assert not tuple(target.iterdir())
     assert staging.is_dir()
+
+
+def test_controlled_base_interrupt_cleans_partial_temporary_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ctrl-C/SystemExit 都保留原中断，且不留下部分 base 临时目录。"""
+    fixture = _write_fixture(tmp_path / "source")
+
+    for index, interruption in enumerate((KeyboardInterrupt(), SystemExit(17))):
+        target = tmp_path / f"output-{index}"
+
+        def interrupt_materialisation(
+            _archive_path: Path,
+            scratch: Path,
+            *,
+            architecture: str,
+            expected_manifest_digest: str | None,
+            _interruption: BaseException = interruption,
+        ) -> None:
+            del architecture, expected_manifest_digest
+            (scratch.parent / "partial-base.tar").write_bytes(b"partial")
+            raise _interruption
+
+        monkeypatch.setattr(
+            base_rootfs_module,
+            "_materialise_oci",
+            interrupt_materialisation,
+        )
+        with pytest.raises((KeyboardInterrupt, SystemExit)) as raised:
+            build_controlled_base(fixture.spec(target))
+
+        assert raised.value is interruption
+        assert not target.exists()
+        assert not tuple(tmp_path.glob(f".{target.name}.tmp-*"))
+
+
+def test_controlled_base_interrupt_during_temp_creation_cleans_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """私有目录创建后立即中断也必须进入同一 cleanup 边界。"""
+    fixture = _write_fixture(tmp_path / "source")
+    target = tmp_path / "output"
+    interruption = KeyboardInterrupt()
+    original_mkdir = Path.mkdir
+
+    def mkdir_then_interrupt(
+        path: Path,
+        mode: int = 0o777,
+        parents: bool = False,
+        exist_ok: bool = False,
+    ) -> None:
+        original_mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+        if path.parent == tmp_path and path.name.startswith(f".{target.name}.tmp-"):
+            raise interruption
+
+    monkeypatch.setattr(Path, "mkdir", mkdir_then_interrupt)
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        build_controlled_base(fixture.spec(target))
+
+    assert caught.value is interruption
+    assert not target.exists()
+    assert not tuple(tmp_path.glob(f".{target.name}.tmp-*"))
+
+
+def test_controlled_base_interrupt_preserves_primary_when_cleanup_is_interrupted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """外层目录清理再中断时，保留原始 BaseException 与运维信号。"""
+    fixture = _write_fixture(tmp_path / "source")
+    target = tmp_path / "output"
+    interruption = KeyboardInterrupt()
+    original_rmtree: Callable[..., None] = shutil.rmtree
+
+    def interrupt_materialisation(
+        _archive_path: Path,
+        _scratch: Path,
+        *,
+        architecture: str,
+        expected_manifest_digest: str | None,
+    ) -> None:
+        del architecture, expected_manifest_digest
+        raise interruption
+
+    def interrupt_outer_cleanup(
+        path: str | Path,
+        *args: object,
+        **kwargs: object,
+    ) -> None:
+        candidate = Path(path)
+        if candidate.parent == tmp_path and candidate.name.startswith(
+            f".{target.name}.tmp-",
+        ):
+            raise SystemExit(23)
+        original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        base_rootfs_module,
+        "_materialise_oci",
+        interrupt_materialisation,
+    )
+    monkeypatch.setattr(
+        "docrestore.runtime.base_rootfs.shutil.rmtree",
+        interrupt_outer_cleanup,
+    )
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        build_controlled_base(fixture.spec(target))
+
+    assert caught.value is interruption
+    assert caught.value.__notes__ == [
+        "受控 base 中断后的临时目录清理未完全成功",
+    ]
+    residues = tuple(tmp_path.glob(f".{target.name}.tmp-*"))
+    assert len(residues) == 1
+    original_rmtree(residues[0])
+
+
+def test_controlled_base_inner_cleanup_preserves_primary_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """materializer scratch 清理失败不得改写 body 的原始中断。"""
+    fixture = _write_fixture(tmp_path / "source")
+    target = tmp_path / "output"
+    interruption = KeyboardInterrupt()
+    original_rmtree: Callable[..., None] = shutil.rmtree
+
+    def interrupt_materialisation(
+        _archive_path: Path,
+        _scratch: Path,
+        *,
+        architecture: str,
+        expected_manifest_digest: str | None,
+    ) -> None:
+        del architecture, expected_manifest_digest
+        raise interruption
+
+    def fail_inner_cleanup(
+        path: str | Path,
+        *args: object,
+        **kwargs: object,
+    ) -> None:
+        candidate = Path(path)
+        if candidate.name.startswith(".docrestore-base-materializer-"):
+            raise OSError("fixture inner cleanup failure")
+        original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        base_rootfs_module,
+        "_materialise_oci",
+        interrupt_materialisation,
+    )
+    monkeypatch.setattr(
+        "docrestore.runtime.base_rootfs.shutil.rmtree",
+        fail_inner_cleanup,
+    )
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        build_controlled_base(fixture.spec(target))
+
+    assert caught.value is interruption
+    assert caught.value.__notes__ == [
+        "受控 base 物化中断后的私有临时目录清理未完全成功",
+    ]
+    assert not tuple(tmp_path.glob(f".{target.name}.tmp-*"))
+
+
+def test_private_scratch_interrupt_after_mkdir_enters_cleanup_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """mkdir 返回与 yield 之间的中断也必须清理由本轮创建的 scratch。"""
+    interruption = KeyboardInterrupt()
+    original_mkdir = Path.mkdir
+    armed = False
+
+    def arm_after_mkdir(
+        path: Path,
+        mode: int = 0o777,
+        parents: bool = False,
+        exist_ok: bool = False,
+    ) -> None:
+        nonlocal armed
+        original_mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+        if path.parent == tmp_path and path.name.startswith(".gap-"):
+            armed = True
+
+    def interrupt_next_helper_line(
+        frame: object,
+        event: str,
+        argument: object,
+    ) -> object:
+        nonlocal armed
+        del argument
+        if (
+            armed
+            and event == "line"
+            and getattr(
+                getattr(frame, "f_code", None),
+                "co_name",
+                None,
+            ) == "_private_scratch_directory"
+        ):
+            armed = False
+            sys.settrace(None)
+            raise interruption
+        return interrupt_next_helper_line
+
+    monkeypatch.setattr(Path, "mkdir", arm_after_mkdir)
+    residues: tuple[Path, ...] = ()
+    try:
+        sys.settrace(interrupt_next_helper_line)  # type: ignore[arg-type]
+        with pytest.raises(KeyboardInterrupt) as caught:
+            with base_rootfs_module._private_scratch_directory(
+                tmp_path,
+                prefix="gap-",
+                label="fixture",
+            ):
+                pytest.fail("中断应发生在进入 body 前")
+        residues = tuple(tmp_path.glob(".gap-*"))
+    finally:
+        sys.settrace(None)
+        for residue in tmp_path.glob(".gap-*"):
+            shutil.rmtree(residue)
+
+    assert caught.value is interruption
+    assert not residues
+
+
+def test_private_scratch_cleanup_ignores_ambient_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """正常 body 不得把调用者正处理的外层异常当成 primary。"""
+    ambient = KeyboardInterrupt()
+    original_rmtree: Callable[..., None] = shutil.rmtree
+
+    def fail_cleanup(
+        path: str | Path,
+        *args: object,
+        **kwargs: object,
+    ) -> None:
+        candidate = Path(path)
+        if candidate.name.startswith(".ambient-"):
+            raise OSError("fixture cleanup failure")
+        original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "docrestore.runtime.base_rootfs.shutil.rmtree",
+        fail_cleanup,
+    )
+
+    try:
+        raise ambient
+    except KeyboardInterrupt:
+        with pytest.raises(
+            ControlledBaseError,
+            match="无法清理fixture私有临时目录",
+        ):
+            with base_rootfs_module._private_scratch_directory(
+                tmp_path,
+                prefix="ambient-",
+                label="fixture",
+            ):
+                pass
+
+    assert not hasattr(ambient, "__notes__")
+    residues = tuple(tmp_path.glob(".ambient-*"))
+    assert len(residues) == 1
+    original_rmtree(residues[0])
+
+
+def test_controlled_base_surfaces_cleanup_failure_after_ordinary_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """普通构建失败后的外层清理失败必须可观测。"""
+    fixture = _write_fixture(tmp_path / "source")
+    target = tmp_path / "output"
+    primary_failure = ControlledBaseError("fixture primary failure")
+    original_rmtree: Callable[..., None] = shutil.rmtree
+
+    def fail_materialisation(
+        _archive_path: Path,
+        _scratch: Path,
+        *,
+        architecture: str,
+        expected_manifest_digest: str | None,
+    ) -> None:
+        del architecture, expected_manifest_digest
+        raise primary_failure
+
+    def fail_outer_cleanup(
+        path: str | Path,
+        *args: object,
+        **kwargs: object,
+    ) -> None:
+        candidate = Path(path)
+        if candidate.parent == tmp_path and candidate.name.startswith(
+            f".{target.name}.tmp-",
+        ):
+            raise OSError("fixture cleanup failure")
+        original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        base_rootfs_module,
+        "_materialise_oci",
+        fail_materialisation,
+    )
+    monkeypatch.setattr(
+        "docrestore.runtime.base_rootfs.shutil.rmtree",
+        fail_outer_cleanup,
+    )
+
+    with pytest.raises(
+        ControlledBaseError,
+        match="无法清理受控 base 临时输出",
+    ) as caught:
+        build_controlled_base(fixture.spec(target))
+
+    cleanup_failure = caught.value.__cause__
+    assert isinstance(cleanup_failure, OSError)
+    assert cleanup_failure.__cause__ is primary_failure
+    assert str(tmp_path) not in str(caught.value)
+    residues = tuple(tmp_path.glob(f".{target.name}.tmp-*"))
+    assert len(residues) == 1
+    original_rmtree(residues[0])
+
+
+def test_controlled_base_reuses_prepublish_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """发布结果不得为组装返回值再次读取已提交的 base tar。"""
+    fixture = _write_fixture(tmp_path / "source")
+    original_sha256_file = base_rootfs_module._sha256_file
+    original_finalise_target = base_rootfs_module._finalise_target
+    published = False
+
+    def reject_postpublish_base_read(path: Path) -> str:
+        if published and path.name == BASE_ROOTFS_FILENAME:
+            raise OSError("postpublish base read must not run")
+        return original_sha256_file(path)
+
+    def mark_published(staging: Path, target: Path) -> None:
+        nonlocal published
+        original_finalise_target(staging, target)
+        published = True
+
+    monkeypatch.setattr(
+        base_rootfs_module,
+        "_sha256_file",
+        reject_postpublish_base_read,
+    )
+    monkeypatch.setattr(base_rootfs_module, "_finalise_target", mark_published)
+
+    result = build_controlled_base(fixture.spec(tmp_path / "output"))
+
+    assert result.base_rootfs_sha256 == _sha256(result.base_rootfs_path.read_bytes())
+
+
+def test_controlled_base_success_skips_outer_temporary_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """成功发布已消费外层临时名，不得再调用 rmtree。"""
+    fixture = _write_fixture(tmp_path / "source")
+    target = tmp_path / "output"
+    original_rmtree: Callable[..., None] = shutil.rmtree
+
+    def reject_outer_cleanup(path: str | Path, *args: object, **kwargs: object) -> None:
+        candidate = Path(path)
+        if candidate.parent == tmp_path and candidate.name.startswith(
+            f".{target.name}.tmp-",
+        ):
+            raise KeyboardInterrupt("postcommit rmtree must not run")
+        original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "docrestore.runtime.base_rootfs.shutil.rmtree",
+        reject_outer_cleanup,
+    )
+
+    result = build_controlled_base(fixture.spec(target))
+
+    assert result.target == target
+    assert result.base_rootfs_path.is_file()
 
 
 def test_cli_reports_stable_failure_without_host_paths(tmp_path: Path) -> None:

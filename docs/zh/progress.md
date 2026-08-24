@@ -9,6 +9,35 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-24 · runtime review 六项补漏与二次减熵
+
+**结论**：首轮 review 的 6 项均为真实 gap；二次交叉审计没有停在“测试能过”，又清除了首版修复中的
+TOCTOU、显式 post-commit cleanup/readback 和取消/信号分类窗口。实现、回归与设计事实源已同步。本轮没有构建或发布 `.wsl`/
+安装包，没有触碰客户数据、远端服务或 Git 历史，`C0` 发行门状态不变。
+
+- production OCR 初始化把异常对象直接交给 `stable_failure_summary()`；坏 `__str__` 不再越过中央边界。
+- controlled base 从私有目录创建开始统一清理 `BaseException`，发布前组装摘要/计数/结果，成功后不再
+  重读大 tar 或调用外层 `rmtree`。package/base scratch 不再依赖隐式 `TemporaryDirectory.__exit__`；清理再失败时
+  保留原控制流异常并尽力附固定 note，普通失败归一化为稳定 `ControlledBaseError`。
+- 新增共享 Linux no-replace 发布原语：package lock 与 combined provenance 都先写入、设置元数据并
+  `fsync` 私有临时文件，再以 `renameat2(RENAME_NOREPLACE)` 一步发布。原 hardlink + inode 回滚分支已删除，
+  `os.replace` 也不再覆盖耗时构建期间出现的并发 target；摘要、计数与返回结果在发布前闭合。descriptor
+  创建前先登记不可猜临时名，close 前移交可重试 owner；终态未知时只上报、不按 fd/inode 重试，也不引入会污染
+  调用线程的 signal mask。rename 前也移交路径 owner，仅在 syscall 明确失败时重新接管，避免终态未知时误删并发复用路径。
+- 正常终止后的 registry 摘管失败归一化为 `PROCESS_TERMINATION_UNCONFIRMED`；取消路径中的同类失败保留
+  owner/writer 但不改写原 `CancelledError`，调用方仍可二次确认并锁存。
+- watchdog 按 `signal.valid_signals()` 与可配置性分类：真实终止路径中的 `SIGKILL` 和 Linux libc 保留信号
+  跳过非法 handler reset 与无意义 unblock 并直接镜像，不再把真实负信号返回码误报为 125。
+- production manifest/readiness 示例使用唯一 required Paddle aggregate profile、当前 PaddleOCR 3.7.0、
+  PaddleX 3.7.2、PaddlePaddle 3.3.0 与完整模型身份，host/state/API 测试 fixture 同步 canonical 版本；
+  `models=[]` 明确为 host 不可达的历史兼容分支。
+
+**验证**：原子发布/base/provenance 精确回归 `63 passed`，OCR、runtime host/state/API、构建、ownership 与
+watchdog 的沙箱外受影响合集 `180 passed`。完整统一门禁为 Python
+`2752 passed / 27 skipped / 3 warnings`、frontend `347 passed`、strict mypy `360 source`；Ruff、typos、
+frontend typecheck/lint、secret scan、文档链接与 358 条路径变化的 license boundary 全部通过。19 条 OCR fixture
+缺失基线未扩大。
+
 ## 2026-08-20 · runtime 关停、身份握手、隐私与 staging 评审缺口收口
 
 **结论**：复核代码评审提出的 11 项缺陷后，确认均可在当前实现中触发，已按既有生产契约全部修复。

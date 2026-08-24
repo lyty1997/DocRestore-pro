@@ -12,6 +12,7 @@ TERM → grace → KILL、独占进程组走 killpg、取消路径先强杀再�
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import os
 import signal
 import sys
@@ -21,6 +22,7 @@ import pytest
 
 from docrestore.supervisor.base import ProcessSupervisor, StdioSpec
 from docrestore.supervisor.base import ProcessTerminationError
+from docrestore.supervisor.ownership import RuntimeOwnershipError
 from docrestore.supervisor.posix import (
     DEFAULT_STDIO_LIMIT,
     PosixProcessSupervisor,
@@ -350,6 +352,77 @@ async def test_untracks_on_normal_path(
 
     unregister.assert_called_once()
     assert supervisor.tracked_group_tokens == frozenset()
+
+
+async def test_cancelled_untrack_failure_preserves_original_cancellation(
+    supervisor: PosixProcessSupervisor,
+) -> None:
+    """取消后的持久摘管失败保留 owner，但不得改写原取消。"""
+    cancellation = asyncio.CancelledError()
+    proc, _ = fake_process(
+        pid=113,
+        isolate_group=True,
+        wait_error=cancellation,
+    )
+    cleanup = MagicMock()
+    proc = replace(proc, cleanup_handle=cleanup)
+    registry = MagicMock()
+    registry.track.return_value = fake_managed_group(proc.pid)
+    registry.untrack.side_effect = RuntimeOwnershipError("persist failed")
+    supervisor._runtime_registry = registry  # noqa: SLF001
+
+    with (
+        patch("docrestore.supervisor.posix.atexit.register"),
+        patch("docrestore.supervisor.posix.atexit.unregister"),
+        patch("docrestore.supervisor.posix._install_sighup_handler"),
+        patch("docrestore.supervisor.posix.os.killpg"),
+        patch.object(
+            supervisor,
+            "_isolated_group_is_gone",
+            return_value=True,
+        ),
+    ):
+        supervisor.track_for_emergency_cleanup(proc)
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await supervisor.terminate_tree(proc, grace_seconds=GRACE)
+
+    assert caught.value is cancellation
+    assert proc.pid in supervisor.tracked_group_tokens
+    cleanup.close.assert_not_called()
+
+
+async def test_registry_untrack_failure_is_stable_termination_failure(
+    supervisor: PosixProcessSupervisor,
+) -> None:
+    """整组已退出但持久摘管失败时保留 owner，并归一化为终止失败。"""
+    proc, _ = fake_process(pid=112, isolate_group=True)
+    cleanup = MagicMock()
+    proc = replace(proc, cleanup_handle=cleanup)
+    group = fake_managed_group(proc.pid)
+    registry = MagicMock()
+    registry.track.return_value = group
+    registry.untrack.side_effect = RuntimeOwnershipError("persist failed")
+    supervisor._runtime_registry = registry  # noqa: SLF001
+
+    with (
+        patch("docrestore.supervisor.posix.atexit.register"),
+        patch("docrestore.supervisor.posix.atexit.unregister"),
+        patch("docrestore.supervisor.posix._install_sighup_handler"),
+        patch("docrestore.supervisor.posix.os.killpg"),
+        patch.object(
+            supervisor,
+            "_isolated_group_is_gone",
+            return_value=True,
+        ),
+    ):
+        supervisor.track_for_emergency_cleanup(proc)
+        with pytest.raises(ProcessTerminationError) as caught:
+            await supervisor.terminate_tree(proc, grace_seconds=GRACE)
+
+    assert isinstance(caught.value.__cause__, RuntimeOwnershipError)
+    assert caught.value.process_id == proc.pid
+    assert proc.pid in supervisor.tracked_group_tokens
+    cleanup.close.assert_not_called()
 
 
 # ── spawn 参数映射 ────────────────────────────────────────
