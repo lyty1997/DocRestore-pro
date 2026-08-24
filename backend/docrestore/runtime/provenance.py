@@ -10,7 +10,6 @@ import json
 import os
 import re
 import stat
-import tempfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from email.message import Message
@@ -23,6 +22,7 @@ from pydantic import ValidationError
 
 from docrestore.runtime import rootfs as rootfs_module
 from docrestore.runtime import staging as staging_module
+from docrestore.runtime._atomic import write_bytes_noreplace
 from docrestore.runtime.base_rootfs import BASE_ROOTFS_FILENAME
 from docrestore.runtime.manifest import (
     DEFAULT_MANIFEST_RELATIVE_PATH,
@@ -884,35 +884,12 @@ def _canonical_json(payload: Mapping[str, object]) -> bytes:
 
 
 def _write_exclusive(path: Path, payload: bytes) -> None:
-    descriptor: int | None = None
-    temporary: Path | None = None
     try:
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{path.name}.tmp-",
-            dir=path.parent,
-        )
-        temporary = Path(temporary_name)
-        with os.fdopen(descriptor, "wb") as handle:
-            descriptor = None
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        temporary.chmod(0o644)
-        os.link(temporary, path)
+        write_bytes_noreplace(path, payload)
     except FileExistsError as exc:
         raise ProvenanceBuildError("target 在构建期间已存在") from exc
     except OSError as exc:
         raise ProvenanceBuildError("无法原子写出 combined provenance") from exc
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
-        if temporary is not None:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                raise ProvenanceBuildError("无法清理 provenance 临时文件") from exc
 
 
 def build_combined_provenance(
@@ -951,14 +928,15 @@ def build_combined_provenance(
     encoded = _canonical_json(payload)
     if len(encoded) > _MAX_JSON_BYTES:
         raise ProvenanceBuildError("combined provenance 超过大小上限")
-    _write_exclusive(target, encoded)
-    return ProvenanceBuildResult(
+    result = ProvenanceBuildResult(
         target=target,
         sha256=hashlib.sha256(encoded).hexdigest(),
         prefix_file_count=len(prefix_files),
         distribution_count=distribution_count,
         model_count=model_count,
     )
+    _write_exclusive(target, encoded)
+    return result
 
 
 __all__ = [

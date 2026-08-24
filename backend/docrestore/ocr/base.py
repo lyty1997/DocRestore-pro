@@ -515,7 +515,7 @@ class WorkerBackedOCREngine(ABC):
             if not self._production_runtime:
                 raise
             message = stable_failure_summary(
-                "OCR_WORKER_INITIALIZE_FAILED", str(exc),
+                "OCR_WORKER_INITIALIZE_FAILED", exc,
             )
             raise RuntimeError(message) from None
 

@@ -19,11 +19,11 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
-import tempfile
 import uuid
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, Self, cast
@@ -37,6 +37,7 @@ from pydantic import (
 )
 
 from docrestore.runtime import staging as _staging
+from docrestore.runtime._atomic import add_note_safely, write_bytes_noreplace
 from docrestore.runtime.rootfs import is_forbidden_rootfs_path
 
 
@@ -157,6 +158,91 @@ _PLAIN_LAYER_MEDIA_TYPES = frozenset(
 
 class ControlledBaseError(RuntimeError):
     """受控 base 的输入、物化树或审计输出不满足契约。"""
+
+
+def _handle_cleanup_failure(
+    cleanup_failure: BaseException,
+    active_failure: BaseException | None,
+    *,
+    message: str,
+    interrupt_note: str,
+) -> None:
+    """统一受控 base 清理失败的稳定边界与控制流优先级。"""
+    if active_failure is not None and not isinstance(active_failure, Exception):
+        add_note_safely(active_failure, interrupt_note)
+        return
+    if not isinstance(cleanup_failure, Exception):
+        if active_failure is None:
+            raise cleanup_failure
+        raise cleanup_failure from active_failure
+    if active_failure is not None:
+        cleanup_failure.__cause__ = active_failure
+        cleanup_failure.__suppress_context__ = True
+    raise ControlledBaseError(message) from cleanup_failure
+
+
+def _rmtree_owned_tree(root: Path) -> None:
+    """递归删除本轮目录；仅顶层确实缺失时接受 ``ENOENT``。"""
+    try:
+        shutil.rmtree(root)
+    except FileNotFoundError:
+        try:
+            root.lstat()
+        except FileNotFoundError:
+            return
+        raise
+
+
+def _cleanup_private_scratch(
+    scratch: Path,
+    active_failure: BaseException | None,
+    *,
+    label: str,
+) -> None:
+    try:
+        _rmtree_owned_tree(scratch)
+    except BaseException as cleanup_failure:
+        _handle_cleanup_failure(
+            cleanup_failure,
+            active_failure,
+            message=f"无法清理{label}私有临时目录",
+            interrupt_note=f"{label}中断后的私有临时目录清理未完全成功",
+        )
+
+
+@contextmanager
+def _private_scratch_directory(
+    parent: Path,
+    *,
+    prefix: str,
+    label: str,
+) -> Iterator[Path]:
+    """创建已知路径的私有 scratch，不让隐式 cleanup 改写中断。"""
+    scratch = parent / f".{prefix}{uuid.uuid4().hex}"
+    cleanup_scratch = True
+    active_failure: BaseException | None = None
+    try:
+        try:
+            scratch.mkdir(mode=0o700)
+        except FileExistsError as exc:
+            # UUID 冲突路径不属于本轮，不得清理。
+            cleanup_scratch = False
+            raise ControlledBaseError(
+                f"{label}私有临时目录已存在",
+            ) from exc
+        except OSError as exc:
+            raise ControlledBaseError(
+                f"无法创建{label}私有临时目录",
+            ) from exc
+        yield scratch
+    except BaseException as exc:
+        active_failure = exc
+        raise
+    finally:
+        # active_failure 只记录本 generator 作用域，不读取调用者 ambient
+        # exception；FileExists 路径不属于本轮，唯一跳过 cleanup。
+        if cleanup_scratch:
+            _cleanup_private_scratch(scratch, active_failure, label=label)
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -3039,11 +3125,11 @@ def generate_controlled_base_package_lock(
         manifest_prefix=spec.deb_manifest_prefix,
     )
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
+    with _private_scratch_directory(
+        target.parent,
         prefix="docrestore-base-lock-",
-        dir=target.parent,
-    ) as scratch_text:
-        scratch = Path(scratch_text)
+        label="package lock",
+    ) as scratch:
         custom_scratch = scratch / "custom"
         base_scratch = scratch / "base"
         custom_scratch.mkdir()
@@ -3070,25 +3156,29 @@ def generate_controlled_base_package_lock(
             architecture=spec.architecture,
         )
         encoded = _canonical_json(payload)
-    temporary = target.parent / f".{target.name}.tmp-{uuid.uuid4().hex}"
-    try:
-        temporary.write_bytes(encoded)
-        temporary.chmod(0o644)
-        os.utime(temporary, (spec.source_date_epoch, spec.source_date_epoch))
-        os.replace(temporary, target)
-    except OSError as exc:
-        temporary.unlink(missing_ok=True)
-        raise ControlledBaseError("无法原子写入 package lock") from exc
     packages_value = payload["packages"]
     if not isinstance(packages_value, list):
         raise ControlledBaseError("内部 package lock payload 无效")
-    return ControlledBaseLockResult(
+    result = ControlledBaseLockResult(
         path=target,
         sha256=_sha256_bytes(encoded),
         package_count=len(packages_value),
         deb_package_count=deb_count,
         oci_package_count=oci_count,
     )
+    try:
+        write_bytes_noreplace(
+            target,
+            encoded,
+            mtime=spec.source_date_epoch,
+        )
+    except FileExistsError as exc:
+        raise ControlledBaseError(
+            "package lock target 在构建期间已存在",
+        ) from exc
+    except OSError as exc:
+        raise ControlledBaseError("无法原子写入 package lock") from exc
+    return result
 
 
 def _finalise_target(temp_target: Path, target: Path) -> None:
@@ -3112,16 +3202,21 @@ def build_controlled_base(spec: ControlledBaseSpec) -> ControlledBaseResult:
     _verify_locked_sources(source_root, package_lock)
     target.parent.mkdir(parents=True, exist_ok=True)
     temp_target = target.parent / f".{target.name}.tmp-{uuid.uuid4().hex}"
+    cleanup_temp_target = True
     try:
-        temp_target.mkdir(mode=0o700)
-    except OSError as exc:
-        raise ControlledBaseError("无法创建私有临时输出目录") from exc
-    try:
-        with tempfile.TemporaryDirectory(
+        try:
+            temp_target.mkdir(mode=0o700)
+        except FileExistsError as exc:
+            # UUID 冲突路径不属于本轮，失败时不得把它当作临时产物删除。
+            cleanup_temp_target = False
+            raise ControlledBaseError("私有临时输出目录已存在") from exc
+        except OSError as exc:
+            raise ControlledBaseError("无法创建私有临时输出目录") from exc
+        with _private_scratch_directory(
+            temp_target,
             prefix="docrestore-base-materializer-",
-            dir=temp_target,
-        ) as scratch_text:
-            scratch = Path(scratch_text)
+            label="受控 base 物化",
+        ) as scratch:
             entries, identity = _materialise_oci(
                 oci_archive,
                 scratch,
@@ -3165,19 +3260,35 @@ def build_controlled_base(spec: ControlledBaseSpec) -> ControlledBaseResult:
                 _canonical_json(_build_lock_payload(fragment, package_lock)),
             )
         _normalise_output_tree(temp_target, spec.source_date_epoch)
+        result = ControlledBaseResult(
+            target=target,
+            base_rootfs_path=target / BASE_ROOTFS_FILENAME,
+            base_rootfs_sha256=base_sha256,
+            build_lock_path=target / BASE_BUILD_LOCK_FILENAME,
+            provenance_path=target / BASE_PROVENANCE_FILENAME,
+            member_count=len(entries),
+            package_count=len(package_lock.packages),
+        )
         _finalise_target(temp_target, target)
-    except Exception:
-        shutil.rmtree(temp_target, ignore_errors=True)
-        raise
-    return ControlledBaseResult(
-        target=target,
-        base_rootfs_path=target / BASE_ROOTFS_FILENAME,
-        base_rootfs_sha256=_sha256_file(target / BASE_ROOTFS_FILENAME),
-        build_lock_path=target / BASE_BUILD_LOCK_FILENAME,
-        provenance_path=target / BASE_PROVENANCE_FILENAME,
-        member_count=len(entries),
-        package_count=len(package_lock.packages),
-    )
+        # replace 已消费外层临时目录名；成功路径不再执行任何
+        # post-commit rmtree，避免清理中断把已发布产物报成失败。
+        cleanup_temp_target = False
+    finally:
+        # Ctrl-C/SystemExit 同样必须清理由本轮创建的多 GB 临时 base。
+        if cleanup_temp_target:
+            active_failure = sys.exception()
+            try:
+                _rmtree_owned_tree(temp_target)
+            except BaseException as cleanup_failure:
+                _handle_cleanup_failure(
+                    cleanup_failure,
+                    active_failure,
+                    message="无法清理受控 base 临时输出",
+                    interrupt_note=(
+                        "受控 base 中断后的临时目录清理未完全成功"
+                    ),
+                )
+    return result
 
 
 __all__ = [

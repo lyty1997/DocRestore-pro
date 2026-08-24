@@ -58,9 +58,9 @@ def _manifest(
 
 def _paddle_versions() -> dict[str, str]:
     return {
-        "paddleocr": "3.3.2",
-        "paddlex": "3.3.11",
-        "paddlepaddle": "3.2.1",
+        "paddleocr": "3.7.0",
+        "paddlex": "3.7.2",
+        "paddlepaddle": "3.3.0",
     }
 
 

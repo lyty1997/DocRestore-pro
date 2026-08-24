@@ -159,7 +159,7 @@ class StaleProcess:
 
 
 class ProcessTerminationError(RuntimeError):
-    """已发出强杀但无法证明受管进程树消失。"""
+    """受管进程树终止或持久所有权摘管未能完整确认。"""
 
     code = "PROCESS_TERMINATION_UNCONFIRMED"
 ```
@@ -196,7 +196,7 @@ class ProcessSupervisor(Protocol):
 | 方法 | 语义 | 失败形态 |
 |---|---|---|
 | `spawn` | 按 `stdio` 开管道启动 `argv`；`isolate_group=True` 时子进程独占进程组/作业；Linux `die_with_parent=True` 时强制同时开启 `isolate_group`，由常驻 watchdog 监视 host 持有的 liveness pipe，host 死亡便整组 KILL。**不**自动登记兜底名单（由调用方显式 `track_*`） | 透传 `OSError` / `FileNotFoundError`；`die_with_parent=True` 但未独占组、非 Linux 或 watchdog 契约无法建立时 fail-closed |
-| `terminate_tree` | TERM → 最长 `grace_seconds` → KILL；`isolate_group` 决定信号发给整组还是单进程。只有平台实现已经证明整个受管树消失时才 `untrack`，保证“先证实清理、后摘名单”不变式（#26） | 进程已退出 → 静默返回；被 cancel → 先 KILL 兜底再重抛 `CancelledError`；KILL 后确认超时、信号/确认 `OSError` 且无法证明已退出 → 抛稳定 `ProcessTerminationError(code=PROCESS_TERMINATION_UNCONFIRMED)` |
+| `terminate_tree` | TERM → 最长 `grace_seconds` → KILL；`isolate_group` 决定信号发给整组还是单进程。只有平台实现已经证明整个受管树消失且持久登记已经成功 `untrack` 时才算收口完成，保证“先证实清理、后摘名单”不变式（#26） | 进程已退出且 `untrack` 成功 → 静默返回；被 cancel → 先 KILL 兜底，摘管失败则保留句柄/登记，随后仍重抛原 `CancelledError`；非取消路径的 KILL 确认超时、信号/确认 `OSError`，或进程树已消失但持久 `untrack` 失败 → 保留句柄/兜底登记并抛稳定 `ProcessTerminationError(code=PROCESS_TERMINATION_UNCONFIRMED)` |
 | `track_for_emergency_cleanup` | 幂等登记到 atexit + SIGHUP 兜底名单；首次登记时安装 SIGHUP handler | 安装失败（Windows/非主线程）→ `logger.debug`，不阻断 |
 | `untrack` | 幂等移除；只有整组已确认消失的正常终止路径才关闭句柄中的 liveness writer | 持久登记移除失败则保留 writer 与内存兜底 |
 | `scan_stale` | 按规则扫描全系统残留进程，只查不杀 | 非 Linux 或 `/proc` 不可读 → 返回 `[]` |
@@ -217,7 +217,7 @@ class ProcessSupervisor(Protocol):
 |---|---|---|---|
 | ppocr-server TERM→grace→KILL | `_stop_ppocr_server` | `terminate_tree(grace=paddle_server_shutdown_timeout)` | 等价 |
 | ppocr-server 取消路径 KILL 后重抛 | 有（#26） | `terminate_tree` 统一实现 | 等价 |
-| ppocr-server 先杀后 untrack | `finally: _untrack_pgid` | `terminate_tree` 内 `finally: untrack` | 等价 |
+| ppocr-server 先杀后 untrack | `finally: _untrack_pgid` | `terminate_tree` 在确认树消失后的成功路径条件摘管 | **收紧**：持久摘管失败不再伪装完成 |
 | DeepSeek worker `killpg` | `except (TimeoutError, Exception)` 兜底 KILL | `terminate_tree(isolate_group=True)` | **收敛**：不再吞非预期异常（原写法会把编程错误伪装成"已处理"，违反不埋雷红线） |
 | Paddle worker `terminate()/kill()` | 单进程信号 | 开发模式保留；production 使用 `terminate_tree(isolate_group=True)` | **#46 收紧** |
 | worker 取消路径 | 无 KILL 兜底，`CancelledError` 直接穿出 | 统一获得 KILL 兜底后重抛 | **收敛**：与 ppocr-server 对齐，方向安全（原行为会留孤儿 worker） |
@@ -297,6 +297,11 @@ pipe EOF 或 watchdog 发现预期父 PID 已消失时，立即向自身进程�
 目标的退出码或恢复默认 handler 后向自身转发目标的终止信号。它不写 stdout，
 stderr 也不携带 argv、env、路径或异常正文。
 
+watchdog 只能为 `signal.valid_signals()` 中可由 Python 配置且非 `SIGKILL` / `SIGSTOP` 的信号恢复默认
+handler 并解除阻塞。`SIGKILL` 不可捕获或屏蔽，Linux 32/33 等 libc 保留信号也不能交给
+`signal.signal()`；这些信号必须跳过 handler/mask 操作并直接向自身转发。所有路径都必须让外层观察到
+目标的原始负信号返回码，不能把 OOM、外部强杀或保留信号终止改报成 watchdog 内部 125。
+
 host 只在 `terminate_tree` 已证明整组消失并完成持久化 untrack 后关闭 writer。spawn
 失败或被取消时 host 关闭管道两端；若 watchdog 已存在，writer 关闭会驱动它立即整组
 收口。registry 中的稳定 leader 因此是 watchdog，listener 与 ready 后孙进程仍按同一
@@ -304,10 +309,10 @@ PGID/SID 归属。
 
 `terminate_tree` 对独占组不以组长 `wait()` 作为整树完成：组长先退但忽略 TERM 的孙进程
 仍存活时，宽限到期后必须向整组 KILL，并等 `/proc` 证明无非 zombie 组成员后才能
-untrack。若信号失败、关停被取消或无法确认整组消失，内存兜底与持久化登记都必须保留。
-取消仍优先传播 `CancelledError`；其余“不能证明已清理”的路径必须 fail-loud 抛
-`ProcessTerminationError`，不能只写 debug 后正常返回。异常正文固定为稳定 code，不携带 argv、路径或
-第三方输出。
+untrack。若信号失败、无法确认整组消失或持久摘管失败，内存兜底与持久化登记都必须保留。取消路径中的
+摘管失败也不得改写原 `CancelledError`；调用方可用同一句柄继续确认并锁存所有权失败。其余“进程或
+所有权不能证明已收口”的路径必须 fail-loud 抛 `ProcessTerminationError`，不能只写 debug 后正常返回。
+异常正文固定为稳定 code，不携带 argv、路径或第三方输出。
 
 Paddle worker/server 调用链不得把该异常当作普通 shutdown warning：worker 与 server 的受管句柄必须
 保留，`EngineManager` 记录不可恢复的 termination failure latch，并在当前 manager 的后续 `ensure()`

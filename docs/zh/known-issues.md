@@ -1507,6 +1507,11 @@ PYTHONPATH=backend /home/lyty/work/ai/env/anaconda3/envs/docrestore/bin/python -
 （如 1741 passed / 47 skipped）才是权威信号，`scripts/check_quality.sh` 裸 `pytest` 在本机
 的失败可忽略，不代表改动有问题。
 
+**2026-08-24 测试隔离补强**：`PYTHONPATH` 会被 production watchdog 使用的 `python -I` 主动忽略，
+因此真实 watchdog/ownership 回归不能再假设父测试解释器的 editable 安装指向当前 checkout。相关测试
+统一把当前 `backend/docrestore` 投影到一次性 control venv，再以该解释器启动 watchdog/target；这样旧
+editable 既不会制造 `ModuleNotFoundError` 假失败，也不会让另一 checkout 的旧代码产生假通过。
+
 ## 持久层写路径零 rollback，半开事务被下一写者连带提交（#18，已修复 2026-07-13）
 
 现象：
@@ -1903,6 +1908,42 @@ deadline；lifespan 超时 task 取消后由强引用集合和回调继续跟踪
 `2723 passed / 27 skipped`，前端 347 tests、strict mypy 358 source、Ruff、typos、secret scan、文档
 链接和许可边界均通过。19 条 OCR fixture 缺失基线未扩大。本轮没有以 Linux 单元/集成证据替代真实
 Windows/WSL 或 `C0` 发行验收。
+
+**2026-08-24 后续 review 与二次减熵**：首轮 review 提出的 6 个 gap 均属实；再次交叉审计还发现首版
+修复中的相邻窗口并继续收口。OCR 初始化调用方直接把异常对象交给中央摘要器。受控 base 从私有目录创建
+开始覆盖全部 `BaseException` 清理，复用发布前摘要，并在成功发布后停止外层 `rmtree`。package lock 与
+combined provenance 删除 hardlink/回滚和 `os.replace` 两套分支，统一通过 Linux
+`renameat2(RENAME_NOREPLACE)` 排他发布；摘要、计数与结果在提交前闭合，成功后没有显式的临时目录项
+清理/readback 尾巴，并发胜者也不会被覆盖。普通发布失败遇到二次清理失败时上报清理失败并保留原 cause；
+控制流 `BaseException` 则保留原对象，并在其 `__notes__` 可用时尽力添加无路径 note。原生文件/
+`TemporaryDirectory` 上下文的 `__exit__` 同样可能在 close/rmtree 失败时改写 body 的控制流异常；本路径改用
+底层 descriptor 和已知 UUID scratch 路径的显式生命周期，普通 base cleanup 失败也归一化为无路径的
+`ControlledBaseError`。
+
+正常关停的 registry `untrack` 失败统一成为 `ProcessTerminationError`，取消路径则保留登记与 writer、继续
+传播原 `CancelledError`，供调用方二次确认和锁存。watchdog 只为 Python 可配置信号恢复 handler/mask；
+`SIGKILL` 与 Linux 32/33 等 libc 保留信号直接自转发。生产 manifest/readiness 示例固定为当前 required
+Paddle aggregate profile、真实三项 package version 与三项 model identity；`models=[]` 只保留为 host
+不可达的历史状态机分支。
+
+可复用约束：异常边界消费异常对象本身；资源终态同时要求物理进程和持久所有权收口；排他文件发布应优先
+使用一步 no-replace 原语消除显式“提交后再清理/回滚”状态，而不是用 `lstat + unlink` 伪造 inode 条件删除；
+可前移的摘要、计数与结果构造也必须在提交前闭合。该约束不能消除 syscall 提交与进程异步死亡间的确认歧义。
+对声称保留 `BaseException` 的路径，还必须审计所有隐式 `__exit__` 和多资源 cleanup 的优先级。watchdog 按平台
+可配置性分类信号；设计示例必须同时满足当前 schema、host 前置门和 canonical 物料事实。
+descriptor close 抛错后的 FD 终态同样不可由 fd number/inode 安全重查；应在 close 前移交可重试 owner、只调用
+一次 close，并接受极窄中断下 FD 由进程退出回收的保守边界，不能用条件重试换取误关并发复用 FD 或线程 mask 污染。
+创建侧应先登记不可猜临时名再排他 open，确保 syscall 返回与 FD owner 登记之间的中断至少能移除具名目录项。
+发布侧在 rename 前移交路径 owner，只在原语明确返回失败时重新接管；终态未知时保留可识别残留，也不能用路径
+重查换取并发误删。
+
+**2026-08-24 后续递归清理复核**：Python 3.11/3.12 的 `shutil.rmtree()` 可能在同 UID 并发清理者先删除
+已枚举子项时向外抛出该子项的 `FileNotFoundError`。旧边界把任意层级的该异常都当作顶层目录已消失，会让
+materializer 私有树进入后续规范化和发布，也会令 package-lock scratch 或外层临时输出静默残留。现在两条
+生命周期共用同一递归删除原语：异常后重新 `lstat` 顶层路径，只有顶层确实不存在才接受幂等成功；顶层仍存在
+则继续进入稳定清理失败边界并阻止发布。可复用约束是：递归删除中的子项 `ENOENT` 不能证明整个受管资源已经
+消失，清理成功必须由顶层物理终态确认。四条精确回归覆盖 base/package-lock 不发布、外层清理显式失败和顶层
+确实消失的幂等路径；Python 3.12 的 atomic/base/provenance 合集 `67 passed`，相关 Ruff 与 strict mypy 通过。
 
 ## benchmark 父进程被强杀后遗留独立 session GPU sampler（#50 演练发现，未修复 2026-08-20）
 

@@ -19,7 +19,7 @@ from typing import Protocol, runtime_checkable
 
 
 class ProcessTerminationError(RuntimeError):
-    """强杀后仍无法证明受管进程树已经消失。"""
+    """受管进程树终止或持久所有权摘管未能完整确认。"""
 
     code = "PROCESS_TERMINATION_UNCONFIRMED"
 
@@ -167,13 +167,14 @@ class ProcessSupervisor(Protocol):
         """终止进程（树）：优雅信号 → 最长 ``grace_seconds`` → 强杀。
 
         ``proc.isolate_group`` 决定作用于整组还是单进程。只有已经证明整个受管
-        树消失时才 ``untrack``；未确认路径保留兜底登记并 fail-loud（#26）。
+        树消失且持久摘管成功时才完成 ``untrack``；未确认路径保留兜底登记并
+        fail-loud（#26）。
 
-        - 进程已退出：静默返回。
-        - 被 cancel：先强杀兜底，再重抛 ``CancelledError``（否则不响应优雅
-          信号的进程组会成孤儿，且已被摘出名单无人再杀）。
-        - KILL 后确认超时，或信号/确认 ``OSError`` 且无法证明已退出：保留
-          兜底登记并抛稳定 ``ProcessTerminationError``。
+        - 进程已退出且持久摘管成功：静默返回。
+        - 被 cancel：先强杀兜底；摘管失败时保留登记，再重抛原
+          ``CancelledError``（否则取消语义会被清理错误覆盖）。
+        - KILL 后确认超时、信号/确认 ``OSError``，或非取消路径的持久摘管
+          失败：保留兜底登记并抛稳定 ``ProcessTerminationError``。
         """
         ...
 
