@@ -71,6 +71,8 @@ materializer 只在 target 同目录的私有 `.tmp-*` 目录中写入 base tar�
 原始控制流 `BaseException` 保持不变，并在异常自身允许时尽力附固定无路径 note；普通失败则以稳定
 `ControlledBaseError` 显式上报二次清理失败，并保留 cleanup 与 primary cause 链。package lock 与 materializer
 scratch 使用先确定 UUID 路径、再进入显式清理边界的生命周期，不依赖可在 `__exit__` 中改写原异常的隐式清理。
+递归删除抛出 `FileNotFoundError` 时，只有重新检查确认顶层私有目录已经不存在，才能视为幂等清理成功；子项被
+并发删除但顶层仍存在时必须按清理失败处理，不能继续发布或静默遗留物化树。
 发布前得到的 base SHA-256、计数与返回结果均在提交前组装；成功发布后不得重读大文件或再对已消失的外层临时名执行
 `rmtree`，避免显式 post-commit 工作制造“产物已提交、调用方却收到失败”的歧义状态。
 

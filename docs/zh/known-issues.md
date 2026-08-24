@@ -1937,6 +1937,14 @@ descriptor close 抛错后的 FD 终态同样不可由 fd number/inode 安全重
 发布侧在 rename 前移交路径 owner，只在原语明确返回失败时重新接管；终态未知时保留可识别残留，也不能用路径
 重查换取并发误删。
 
+**2026-08-24 后续递归清理复核**：Python 3.11/3.12 的 `shutil.rmtree()` 可能在同 UID 并发清理者先删除
+已枚举子项时向外抛出该子项的 `FileNotFoundError`。旧边界把任意层级的该异常都当作顶层目录已消失，会让
+materializer 私有树进入后续规范化和发布，也会令 package-lock scratch 或外层临时输出静默残留。现在两条
+生命周期共用同一递归删除原语：异常后重新 `lstat` 顶层路径，只有顶层确实不存在才接受幂等成功；顶层仍存在
+则继续进入稳定清理失败边界并阻止发布。可复用约束是：递归删除中的子项 `ENOENT` 不能证明整个受管资源已经
+消失，清理成功必须由顶层物理终态确认。四条精确回归覆盖 base/package-lock 不发布、外层清理显式失败和顶层
+确实消失的幂等路径；Python 3.12 的 atomic/base/provenance 合集 `67 passed`，相关 Ruff 与 strict mypy 通过。
+
 ## benchmark 父进程被强杀后遗留独立 session GPU sampler（#50 演练发现，未修复 2026-08-20）
 
 **现象与风险**：`bench_ocr.py` 以 `start_new_session=True` 启动 `gpu_sampler.py`，正常异常路径会在

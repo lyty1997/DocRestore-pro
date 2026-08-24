@@ -181,6 +181,18 @@ def _handle_cleanup_failure(
     raise ControlledBaseError(message) from cleanup_failure
 
 
+def _rmtree_owned_tree(root: Path) -> None:
+    """递归删除本轮目录；仅顶层确实缺失时接受 ``ENOENT``。"""
+    try:
+        shutil.rmtree(root)
+    except FileNotFoundError:
+        try:
+            root.lstat()
+        except FileNotFoundError:
+            return
+        raise
+
+
 def _cleanup_private_scratch(
     scratch: Path,
     active_failure: BaseException | None,
@@ -188,9 +200,7 @@ def _cleanup_private_scratch(
     label: str,
 ) -> None:
     try:
-        shutil.rmtree(scratch)
-    except FileNotFoundError:
-        pass
+        _rmtree_owned_tree(scratch)
     except BaseException as cleanup_failure:
         _handle_cleanup_failure(
             cleanup_failure,
@@ -3268,9 +3278,7 @@ def build_controlled_base(spec: ControlledBaseSpec) -> ControlledBaseResult:
         if cleanup_temp_target:
             active_failure = sys.exception()
             try:
-                shutil.rmtree(temp_target)
-            except FileNotFoundError:
-                pass
+                _rmtree_owned_tree(temp_target)
             except BaseException as cleanup_failure:
                 _handle_cleanup_failure(
                     cleanup_failure,

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import errno
 import gzip
 import hashlib
 import io
@@ -81,6 +82,37 @@ class _Fixture:
 
 def _sha256(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
+
+
+def _recursive_child_enoent(root: Path) -> FileNotFoundError:
+    return FileNotFoundError(
+        errno.ENOENT,
+        "fixture child disappeared during recursive cleanup",
+        str(root / "vanished-child"),
+    )
+
+
+def _patch_rmtree_child_enoent(
+    monkeypatch: pytest.MonkeyPatch,
+    matches: Callable[[Path], bool],
+) -> Callable[..., None]:
+    original_rmtree: Callable[..., None] = shutil.rmtree
+
+    def fail_matching_cleanup(
+        path: str | Path,
+        *args: object,
+        **kwargs: object,
+    ) -> None:
+        candidate = Path(path)
+        if matches(candidate):
+            raise _recursive_child_enoent(candidate)
+        original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "docrestore.runtime.base_rootfs.shutil.rmtree",
+        fail_matching_cleanup,
+    )
+    return original_rmtree
 
 
 def _json(payload: object) -> bytes:
@@ -1036,6 +1068,37 @@ def test_lock_generator_computes_result_digest_before_publish(
     assert result.sha256 == _sha256(result.path.read_bytes())
 
 
+def test_lock_generator_child_enoent_during_cleanup_prevents_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """package-lock scratch 子项 ENOENT 必须阻止 target 发布。"""
+    root = tmp_path / "source"
+    root.mkdir()
+    spec = _lock_generation_spec(
+        root,
+        final_version="2.0-1",
+        deb_version="2.0-1",
+    )
+    original_rmtree = _patch_rmtree_child_enoent(
+        monkeypatch,
+        lambda candidate: candidate.name.startswith(".docrestore-base-lock-"),
+    )
+
+    with pytest.raises(
+        ControlledBaseError,
+        match="无法清理package lock私有临时目录",
+    ) as caught:
+        generate_controlled_base_package_lock(spec)
+
+    cleanup_failure = caught.value.__cause__
+    assert isinstance(cleanup_failure, FileNotFoundError)
+    assert not spec.target.exists()
+    residues = tuple(root.glob(".docrestore-base-lock-*"))
+    assert len(residues) == 1
+    original_rmtree(residues[0])
+
+
 def test_lock_generator_rejects_increment_without_exact_deb(tmp_path: Path) -> None:
     root = tmp_path / "source"
     root.mkdir()
@@ -1376,6 +1439,65 @@ def test_controlled_base_inner_cleanup_preserves_primary_interrupt(
     assert not tuple(tmp_path.glob(f".{target.name}.tmp-*"))
 
 
+def test_controlled_base_child_enoent_during_inner_cleanup_prevents_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """子项 ENOENT 不能冒充整个 materializer scratch 已清理。"""
+    fixture = _write_fixture(tmp_path / "source")
+    target = tmp_path / "output"
+    _patch_rmtree_child_enoent(
+        monkeypatch,
+        lambda candidate: candidate.name.startswith(
+            ".docrestore-base-materializer-",
+        ),
+    )
+
+    with pytest.raises(
+        ControlledBaseError,
+        match="无法清理受控 base 物化私有临时目录",
+    ) as caught:
+        build_controlled_base(fixture.spec(target))
+
+    cleanup_failure = caught.value.__cause__
+    assert isinstance(cleanup_failure, FileNotFoundError)
+    assert not target.exists()
+    assert not tuple(tmp_path.glob(f".{target.name}.tmp-*"))
+
+
+def test_owned_tree_cleanup_ignores_enoent_only_after_root_disappears(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """递归清理报 ENOENT 后，顶层确实消失才可视为幂等成功。"""
+    root = tmp_path / "scratch"
+    root.mkdir()
+    (root / "payload").write_bytes(b"fixture")
+    original_rmtree: Callable[..., None] = shutil.rmtree
+
+    def remove_root_then_report_enoent(
+        path: str | Path,
+        *args: object,
+        **kwargs: object,
+    ) -> None:
+        candidate = Path(path)
+        original_rmtree(path, *args, **kwargs)
+        raise FileNotFoundError(
+            errno.ENOENT,
+            "fixture root disappeared during recursive cleanup",
+            str(candidate),
+        )
+
+    monkeypatch.setattr(
+        "docrestore.runtime.base_rootfs.shutil.rmtree",
+        remove_root_then_report_enoent,
+    )
+
+    base_rootfs_module._rmtree_owned_tree(root)
+
+    assert not root.exists()
+
+
 def test_private_scratch_interrupt_after_mkdir_enters_cleanup_boundary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1481,11 +1603,18 @@ def test_private_scratch_cleanup_ignores_ambient_exception(
     original_rmtree(residues[0])
 
 
+@pytest.mark.parametrize(
+    "child_enoent",
+    [False, True],
+    ids=["ordinary-oserror", "recursive-child-enoent"],
+)
 def test_controlled_base_surfaces_cleanup_failure_after_ordinary_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    child_enoent: bool,
 ) -> None:
-    """普通构建失败后的外层清理失败必须可观测。"""
+    """普通构建失败后的外层清理错误必须可观测。"""
     fixture = _write_fixture(tmp_path / "source")
     target = tmp_path / "output"
     primary_failure = ControlledBaseError("fixture primary failure")
@@ -1510,6 +1639,8 @@ def test_controlled_base_surfaces_cleanup_failure_after_ordinary_failure(
         if candidate.parent == tmp_path and candidate.name.startswith(
             f".{target.name}.tmp-",
         ):
+            if child_enoent:
+                raise _recursive_child_enoent(candidate)
             raise OSError("fixture cleanup failure")
         original_rmtree(path, *args, **kwargs)
 
@@ -1531,6 +1662,7 @@ def test_controlled_base_surfaces_cleanup_failure_after_ordinary_failure(
 
     cleanup_failure = caught.value.__cause__
     assert isinstance(cleanup_failure, OSError)
+    assert isinstance(cleanup_failure, FileNotFoundError) is child_enoent
     assert cleanup_failure.__cause__ is primary_failure
     assert str(tmp_path) not in str(caught.value)
     residues = tuple(tmp_path.glob(f".{target.name}.tmp-*"))

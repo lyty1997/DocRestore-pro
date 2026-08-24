@@ -38,6 +38,11 @@ watchdog 的沙箱外受影响合集 `180 passed`。完整统一门禁为 Python
 frontend typecheck/lint、secret scan、文档链接与 358 条路径变化的 license boundary 全部通过。19 条 OCR fixture
 缺失基线未扩大。
 
+**同日后续 P2 复核**：确认递归清理的 `FileNotFoundError` 还需区分顶层目录与已枚举子项。base、
+package-lock scratch 和外层临时输出现在统一在异常后复查顶层路径；只有顶层确实缺失才接受幂等成功，子项
+竞态则显式失败并阻止发布。新增四条精确回归；Python 3.12 的 atomic/base/provenance 合集 `67 passed`，相关
+Ruff 与 strict mypy 通过。
+
 ## 2026-08-20 · runtime 关停、身份握手、隐私与 staging 评审缺口收口
 
 **结论**：复核代码评审提出的 11 项缺陷后，确认均可在当前实现中触发，已按既有生产契约全部修复。
