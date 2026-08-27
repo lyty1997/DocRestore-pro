@@ -879,6 +879,16 @@ command-line tools 22 的 build `15859902`；随后仍由显式 `sdkmanager` 参
 Build Tools、NDK 与 CMake。setup action 只补工具入口，不取代仓库自己的版本清单，也不允许使用
 `latest` 隐式漂移。
 
+## Android 严格 lint 会因已固定依赖出现新 patch 而阻断（2026-08-27，已修复）
+
+**现象**：本地验证时 CameraX `1.6.1` 尚未触发错误；远端冷构建重新解析依赖元数据后，Android Lint
+发现 `camera-camera2` 与 `camera-lifecycle` 已有稳定版 `1.6.2`。由于模块启用 `warningsAsErrors`，两条
+`GradleDependency` 提示使 `:docrestore-platform:lintDebug` 正确失败。
+
+**处理原则**：严格 lint 是依赖漂移门禁，不为恢复 CI 添加 baseline、禁用 `GradleDependency` 或降低
+告警等级。先确认报告针对稳定 patch，再同步升级同一组件族、重跑原生单测、instrumentation APK 编译、
+lint 与应用 Debug 构建；若必须停留旧版，应记录明确兼容原因并只对精确坐标做有期限的抑制。
+
 ## 请求级覆盖基础设施字段：RCE（paddle_python）+ SSRF（api_base / paddle_server_url）（#32 / #33，已修复 2026-06-13）
 
 **现象**：创建任务的请求体里，OCR/LLM 配置覆盖经 `routes.py` 的 `model_copy(update=req.*.model_dump())`

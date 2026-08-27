@@ -9,6 +9,17 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-27 · Android CI CameraX 严格 lint 修复
+
+**结论**：补齐 Android command-line tools 后，远端 API 36 冷构建进入原生 lint，并确认
+`androidx.camera:camera-camera2` 与 `camera-lifecycle` 固定的 `1.6.1` 已落后于稳定版 `1.6.2`；项目
+启用 `warningsAsErrors`，因此 `GradleDependency` 提示按设计阻断构建。两个 CameraX 组件现同步升级到
+`1.6.2`，不通过 lint baseline 或关闭规则掩盖版本漂移。
+
+**验证与边界**：本地重新执行 API 36 原生单测、instrumentation APK 编译、Android Lint 与 Debug APK
+构建；远端结果见修复提交对应 CI。本次只做 CameraX patch 升级，不改变相机业务契约、权限、SDK 基线
+或真机验收结论。
+
 ## 2026-08-27 · Android CI command-line tools 入口修复
 
 **结论**：首次推送 Android 工程后，GitHub `ubuntu-24.04` runner 的 `mobile-android` job 在安装 SDK
