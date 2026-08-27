@@ -844,6 +844,30 @@ mypy --strict + ruff + typos 全绿，tests/api 132 passed。
 [移动连接设计](mobile-connectivity.md)。当前实现尚未具备这些能力，不能把本条“已修复”误读为移动
 传输安全已经交付。
 
+## 移动可靠上传的 issue 不能先于耐久事实源（2026-08-25，设计已纠正）
+
+**现象**：初版 Android issue 链要求 R0 的上传任务在服务端“落盘、哈希验证和会话归属提交”后返回
+`unit.accepted`，但持久 `CaptureSession/CaptureUnit` Repository 与幂等请求指纹被整体塞进 R1 的
+finalize/Staging 任务。照此实施只有两种结果：R0 先写一套必然废弃的临时持久化，或把 HTTP 2xx/文件
+落盘误当成耐久提交，都会在进入 R1 时返工。
+
+同一轮还暴露了配对信任阶段冲突：网关若笼统规定“所有非环回 API 必须 mTLS”，首次配对又不可能已经
+持有客户端证书，开发时就会被迫开一个未设计的宽松旁路。
+
+**处理原则**：
+
+- 按可证明提交边界拆任务：R0 先实现最小持久 CaptureSession/CaptureUnit Repository，再实现流式接收
+  和唯一 `unit.accepted`；R1 只增加页面修订、finalize、Pipeline、Staging、事件和三向处置。
+- 按信任阶段拆网关：mDNS 只发现；bootstrap 使用服务身份 pinning + 一次性 secret，不要求客户端证书；
+  operational API 才要求逐设备 mTLS；创建/确认/撤销只在 loopback 管理面。
+- 每个 issue 只拥有一个事实源或一种故障边界，并区分“可用 fixture 开始”与“关闭前必须真实联调”；
+  阶段末另设真机 gate，不能用模块单测拼出端到端结论。
+- 任务依赖必须从验收谓词反推：任何 issue 声称“耐久、唯一、可恢复”，其 Repository、幂等键、崩溃
+  恢复和故障注入资源必须已经存在，不能排在后续阶段。
+
+本次重构见 [移动连接设计](mobile-connectivity.md) 与 GitHub Epic #14；它只修正设计/实施顺序，不代表
+移动能力已经编码交付。
+
 ## 请求级覆盖基础设施字段：RCE（paddle_python）+ SSRF（api_base / paddle_server_url）（#32 / #33，已修复 2026-06-13）
 
 **现象**：创建任务的请求体里，OCR/LLM 配置覆盖经 `routes.py` 的 `model_copy(update=req.*.model_dump())`

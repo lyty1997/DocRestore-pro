@@ -38,7 +38,10 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 - DHCP 换址后重新找到同一个服务身份，而不是把 IP 地址当成身份。
 - 每台手机拥有独立、可撤销的凭据；二维码秘密短期、单次使用，不成为长期 bearer token。
 - 快门不等待相册或网络 I/O；原图、顺序、双路状态和 finalize 意图均可跨 App/服务重启恢复。
-- 非环回移动 API 只接受 TLS 1.3 + mTLS；错误身份、错误网络或策略冲突均 fail-closed。
+- R0 参考服务端固定为 native Linux，先消除 Windows/WSL2、容器网络和多种 mDNS 行为对真机证据的歧义；
+  其他宿主形态后续另做兼容验收。
+- 非环回 operational API 只接受 TLS 1.3 + mTLS；首次配对仅有受限、服务身份已 pin 的 TLS bootstrap
+  例外。错误身份、错误网络或策略冲突均 fail-closed。
 - `local_only` 会话在进入 Pipeline 前完成服务端策略验证，不能先处理到一半再发现云 provider。
 
 ### 2.2 非目标
@@ -120,9 +123,14 @@ DocRestore 官方不出现在照片、OCR 文本、知识库、问答或中继�
 
 ### 4.1 服务身份与一次性配对
 
-服务端首次初始化时生成持久服务身份密钥、本地 TLS 根和服务证书：
+服务端首次初始化时生成持久服务身份密钥、本地 TLS 根和服务证书。服务身份与证书签发体系职责分离，
+但必须有可验证绑定：
 
 - `server_id = SHA-256(SPKI(service_identity_public_key))`；TLS 叶证书可以轮换，`server_id` 不随之变化。
+- 本地 CA 只负责签发网关叶证书和逐设备客户端证书；服务身份密钥对包含 `server_id`、协议 epoch 与
+  `ca_spki_hash` 的 identity document 签名。App 以二维码中的身份指纹校验该文档，再验证当前 TLS 链
+  属于已绑定 CA，不能把“证书链有效”误当成“仍是原服务”。R0 不实现无感 CA 轮换；CA 丢失或更换按
+  服务身份恢复流程处理，无法证明原绑定时要求所有设备重新配对。
 - 身份私钥只保存在用户处理设备的受限配置目录；重装或身份密钥丢失视为新服务，所有手机必须重新配对。
 - 桌面本机受认证界面创建至少 128 bit 随机、五分钟过期、单次使用的 pairing session。
 - 二维码只包含协议版本、`server_id`、身份公钥指纹、初始局域网 endpoint、`pairing_id`、一次性 secret
@@ -131,6 +139,12 @@ DocRestore 官方不出现在照片、OCR 文本、知识库、问答或中继�
   客户端证书；配对 session 随即销毁。
 - 服务端可按设备查看最近使用时间、权限和证书状态，并可单独撤销。有效设备可在原 mTLS 通道内续期；
   已过期、被撤销或私钥丢失时必须重新配对。
+
+pairing session 的最小状态机固定为
+`created → claimed → awaiting_confirmation → issued → consumed`，并允许从未消费终态进入
+`expired/cancelled`。每次状态推进必须持久、单调且具备请求指纹；同一 secret 不能领取两台设备，签发
+结果只能被原设备公钥消费。R0 只收敛首次配对、单设备撤销与重新配对；自动续期和身份备份不进入关键
+路径。
 
 现有 Web/API 的全局 bearer token 只属于当前实现兼容面，不能直接进入上述二维码或替代逐设备证书。
 
@@ -151,9 +165,18 @@ R0 广播 `_docrestore._tcp.local`，TXT 记录只允许包含协议版本、`se
 
 ### 4.3 移动接入网关
 
-移动接入网关是本地网络唯一暴露面：
+移动接入网关是本地网络唯一暴露面，并按信任阶段分成四类表面：
 
-- 非环回只监听 HTTPS，要求 TLS 1.3、服务身份 pinning 和逐设备 mTLS。
+1. mDNS 只广播候选 endpoint，不承载业务请求，也不授予信任；
+2. 配对 bootstrap 路由只接受 TLS 1.3、服务身份 pinning、未过期的一次性 secret 与严格限流；首次
+   配对尚无客户端证书，因此该路由不要求 mTLS，且只能推进上节 pairing 状态机；
+3. CaptureSession、上传、finalize、暂存读取和处置属于 operational 路由，非环回必须同时通过服务身份
+   pinning 与逐设备 mTLS；
+4. pairing 创建/确认、设备列表、撤销和策略修改只在 loopback 或受控本机管理面开放，移动 bootstrap
+   无权调用。
+
+除上述受限 bootstrap 例外外，非环回业务 API 只监听 HTTPS 并要求 TLS 1.3 + mTLS：
+
 - 核心 FastAPI、OCR worker、LLM endpoint、文件浏览、管理接口继续监听 loopback 或受控内部接口。
 - 网关按设备、会话和单元授权，只暴露配对、CaptureSession、上传、finalize、暂存预览、显式入库、
   导出和撤销所需的最小 API。
@@ -170,6 +193,8 @@ R0 广播 `_docrestore._tcp.local`，TXT 记录只允许包含协议版本、`se
 - 系统后台上传必须从持久文件发起，不能依赖只存在于 JavaScript 内存中的图片字节或定时器。
 - 单元提交携带稳定 `unit_id`、ordinal、内容 SHA-256、大小、协议版本和 `Idempotency-Key`；断线重试
   不创建重复页面。
+- R0 服务端必须先落地最小持久 `CaptureSession/CaptureUnit` Repository，再开放单元接收。会话归属、
+  请求指纹、blob 引用和接受状态在同一提交边界内恢复；进程内 upload session 不能作为可靠性事实源。
 - `unit.accepted` 只在服务端完成落盘、哈希验证和会话归属提交后返回。HTTP 请求成功、网关已收字节或
   WS 在线都不能代替该回执。
 - 用户结束拍摄时先持久化 finalize 意图。仍有单元未取得 `unit.accepted` 时会话保持 `sync_pending`；
@@ -204,6 +229,14 @@ R0 广播 `_docrestore._tcp.local`，TXT 记录只允许包含协议版本、`se
   Android Keystore 保护。相册资产和队列密文分别记录终态，任何一侧成功都不能覆盖另一侧失败。
 - 局域网发现使用 Android NSD/mDNS；网络选择基于 `ConnectivityManager`、`NetworkCapabilities` 和
   明确的 Wi-Fi `Network`。上传 socket/HTTP client 必须绑定或证明使用该网络，不能只检查目标私网 IP。
+- R0/R1 的唯一业务 transport 使用指定 `Network.openConnection(URL)` 创建的加固
+  `HttpsURLConnection`；JS `fetch`、process-wide `bindProcessToNetwork` 和第二套 OkHttp 上传 client
+  均不得发送配对、原图、状态或处置请求。连接关闭自动重定向并只启用 TLS 1.3，重试由持久
+  WorkManager 按幂等状态决定；详细版本、取消和 JS/Kotlin 边界见
+  [Android 工程基线](android-platform-baseline.md)。
+- NSD 可能给出易变 host/IP，因此 TLS 校验不能把 IP 当成身份，也不能用 `HostnameVerifier { true }`
+  绕过不匹配。严格 verifier 必须同时验证已 pin 的 `server_id`、服务签名 identity document、绑定 CA
+  SPKI 与 serverAuth 叶证书；任一不一致均 fail-closed。
 - 可延迟重试使用持久 WorkManager 作业；需要持续上传时必须按目标 Android 版本验证 foreground service
   类型、通知与后台限制。所有 worker 都从磁盘队列恢复，不持有相机页面内存字节。
 - 设备私钥在 Android Keystore 内生成且不可导出；二维码、证书 pinning、mTLS 与客户端证书轮换需要在
@@ -356,8 +389,8 @@ R0 可以验证通用/课堂场景的双路链路，但在 `lab_report` 实现�
 
 | 时点 | 交付 | 关键验收 | 明确不做 |
 |---|---|---|---|
-| 产品 R0 | Android 真机相册 + 加密队列；mDNS；一次性扫码；服务身份 pinning；逐设备 mTLS | 无互联网同 LAN 连拍 10+ 页；DHCP 换址、重启、错误身份、撤销证书和客户端隔离负路径 | iOS、HarmonyOS、远程、自托管工具、P2P、云回退 |
-| 产品 R1 | Android 持久 CaptureSession；后台续传；finalize；本地 Staging；显式入库/导出/丢弃 | 相册/队列独立回执；异网保持；回网完整出文；`local_only` 任务零内容出云 | iOS、HarmonyOS、资料库问答、异地访问 |
+| 产品 R0 | Android 真机相册 + 加密队列；mDNS；一次性扫码；服务身份 pinning；逐设备 mTLS；最小持久 CaptureSession/CaptureUnit 收件内核 | 无互联网同 LAN 连拍 10+ 页；重启/响应丢失后仍只产生唯一 `unit.accepted`；DHCP 换址、错误身份、撤销证书和客户端隔离负路径 | finalize、Staging、Pipeline 出文、iOS、HarmonyOS、远程、自托管工具、P2P、云回退 |
+| 产品 R1 | finalize 状态协调；Pipeline 适配；本地 Staging；事件补拉；Android 会话/预览与显式录入/导出/丢弃 | 相册/队列独立回执；异网保持；回网完整出文；`local_only` 处理零内容出云；录入前零 Source/索引 | iOS、HarmonyOS、资料库问答、异地访问 |
 | R1 后兼容验证 | 用户自有 overlay VPN + 手动 endpoint | 身份不随 VPN 地址改变；断网不丢单；无第三方 SDK 嵌入 | 官方 VPN/控制面 |
 | 远程专项立项 | 公网 Access Gateway 或 Relay/Connector 二选一 spike | 独立威胁模型、安全审计、双 CGNAT 实测、移动后台传输、卸载与回滚 | 官方中继、密文暂存 |
 | 自托管交付 | 签名安装制品、doctor、资源上限、诊断和文档 | 全新 VPS/处理机可重复部署；核心 API 不暴露；Relay 无法解密；流量由用户账户承担 | “零前置”承诺 |

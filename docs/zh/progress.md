@@ -9,7 +9,113 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-25 · #54 Android 工程基线与平台 probe（工程部分完成）
+
+**结论**：已建立 Android-only 的 React Native + Expo development build 工程、最小 Kotlin 平台模块、
+API 36 主线与 API 37 隔离兼容 profile，并把两档原生编译纳入 CI。#54 目前不能关闭：本机没有 #63
+要求的两台 Android 真机和受控 LAN；仪器测试只完成 APK 编译，不能把它记作 Camera、MediaStore、
+Keystore、NSD、TLS、WorkManager 或前台服务的真机通过证据。
+
+**工程与安全边界**：
+
+- 新增 `mobile/` 私有工程，精确锁定 Expo SDK 57、React Native 0.86.2 与 React 19.2.3；只生成
+  Android，不创建 iOS/HarmonyOS target。主线固定 `minSdk=29 / compileSdk=36 / targetSdk=36`，
+  API 37 只作为独立 probe profile。
+- 新增 `docrestore-platform` Expo/Kotlin module 与脱敏 bridge contract，覆盖 CameraX、MediaStore、
+  no-backup 存储、Keystore AES/EC、NSD、ZXing、loopback TLS 1.3 mTLS、指定 Wi-Fi `Network`、通知、
+  WorkManager 和前台服务前置条件共 12 项 capability。probe 创建的文件、相册项、key alias 和 work
+  必须清理；清理失败不能被主体步骤成功掩盖。
+- 冻结业务网络为 Kotlin 平台 `Network.openConnection(URL)` + 加固 `HttpsURLConnection`；JS
+  `fetch`、第二套 OkHttp、进程级网络绑定、宽松 hostname verifier 和 transport 内隐藏重试均由契约测试
+  禁止。这里完成的是平台决策与 probe，生产配对/mTLS transport 仍归 #65。
+- Expo debug 包全局 `usesCleartextTraffic=false`，只允许 `localhost` 供 `adb reverse` 后的 Metro 使用；
+  prebuild 校验同时固定 `allowBackup=false`、禁用 Expo updates、拒绝旧共享存储权限，并核对 Gradle
+  wrapper URL、SHA-256 和超时。
+- CI 新增 Android job，固定 JDK 17、API 36/37.0、Build Tools 35/36/37、NDK 27.1.12297006 和
+  CMake 3.22.1；根质量门、商业许可证检查和第三方审计范围同步覆盖 `mobile/`。
+
+**验证证据**：
+
+- `npm --prefix mobile run quality`：typecheck、ESLint、Expo config 和 9 个 Vitest 用例通过；Kotlin
+  unit test 4/4 通过。
+- API 36 与 API 37 profile 均完成安全 prebuild、`testDebugUnitTest`、
+  `assembleDebugAndroidTest`、Android Lint 和 `:app:assembleDebug`；两档完整 Debug APK 均成功生成。
+- API 36 APK manifest 实测为 `minSdk=29 / targetSdk=36`，不声明 `ACCESS_LOCAL_NETWORK`；API 37
+  APK 为 `targetSdk=37` 且只在该 profile 声明此权限。两档均为 `allowBackup=false`、
+  `usesCleartextTraffic=false`，debug 网络配置只放行 `localhost`。
+- API 37 构建保留 Android Gradle Plugin 8.12.0 仅测试到 compile SDK 36 的上游告警，不将该 profile
+  冒充生产支持。其余源码弃用告警来自 Expo development build 依赖；自有 Kotlin module 的
+  warnings-as-errors Lint 已通过。
+- 根 `scripts/check_quality.sh` 已通过 strict mypy（360 个源码文件）、Ruff、typos、前端 347 个测试、
+  移动质量门、密钥扫描、文档链接和商业许可证边界；随后全量 pytest 收集 2780 项、skip 3 项，但在未被
+  本轮修改的 `tests/api/test_code_mode_e2e.py::TestCodeModeE2E::test_files_index_and_dir_emitted`
+  持续静默超过 6 分钟。隔离重跑并启用 60 秒 faulthandler 后仍在事件循环等待、执行器线程空闲，超过
+  90 秒未结束，已人工中止（exit 130）；因此本轮不宣称全量 Python suite 通过。
+
+**未完成门与边界**：设备 A/B 登记、真实 capability 执行、局域网权限授予/拒绝/撤销、OEM 后台行为、
+DHCP/客户端隔离/切网/响应丢失和真实网关 mTLS 均继续受 #63 阻塞，#54 保持开放。未读取或上传用户/客户
+内容，未使用 Expo 账号、发布签名密钥或云构建，未创建 Release/tag、commit 或 push。
+
+## 2026-08-25 · Android Issue 依赖重构与细粒度收敛门
+
+**结论**：复核 #14/#54–#62 后确认产品范围合理，但初版任务链无法顺滑收敛：#58 的耐久
+`unit.accepted` 依赖持久 CaptureSession/CaptureUnit，而该能力被整体放在 #59 之后的旧 #60；#55/#57
+又没有区分首次无客户端证书的 pairing bootstrap 与正式 mTLS API。现已按“先事实源、再集成、最后真机
+gate”重构，避免 R0 临时持久化、配对宽松旁路和 R1 大 issue 膨胀。
+
+**设计契约修正**：
+
+- R0 新增最小持久 CaptureSession/CaptureUnit 收件内核与幂等流式接收；只验收唯一
+  `unit.accepted`，不提前实现 finalize、Pipeline 或 Staging。R1 在同一 Repository 上增加页面 revision、
+  finalize、Pipeline 适配、事件日志和 StagedDocument。
+- 服务身份密钥与本地 CA 分工并用 identity document 绑定；网关明确分成 mDNS discovery、服务身份已
+  pin 的受限 TLS bootstrap、逐设备 mTLS operational API 和 loopback 管理面。pairing 状态固定为
+  `created → claimed → awaiting_confirmation → issued → consumed`，R0 不预做自动续期/身份备份。
+- R1 最小准入原子创建默认 Library 下的 `Source.admitted`、首个 ArtifactRevision 与 EvidenceAnchor；
+  KnowledgeChunk、全文/向量索引和 `Source.ready` 留到 R2，避免 #62 暗带一套索引系统。
+- R0 参考验收环境固定 native Linux + 至少两台 Android 真机 + 可注入 DHCP/客户端隔离/换网/响应丢失
+  的受控 LAN；Windows/WSL2 不替代首轮证据。
+
+**GitHub Issue 重构**：
+
+- 重写父 Epic [#14](https://github.com/lyty1997/DocRestore-pro/issues/14) 与原任务
+  [#54](https://github.com/lyty1997/DocRestore-pro/issues/54)–
+  [#62](https://github.com/lyty1997/DocRestore-pro/issues/62)：#54/#55 分别成为 Android 平台决策与
+  服务身份/PKI 网关骨架；#56 只做加密 CaptureJournal；#57 只做服务端配对状态机；#58 只做 Android
+  Worker；#59 只验收 R0 耐久收件；#60 只做 finalize/Pipeline；#61/#62 去掉页序编辑和服务端处置膨胀。
+- 新增 R0 Gate/子任务：[#63 参考环境](https://github.com/lyty1997/DocRestore-pro/issues/63)、
+  [#64 mDNS/LAN endpoint](https://github.com/lyty1997/DocRestore-pro/issues/64)、
+  [#65 Android 注册/mTLS transport](https://github.com/lyty1997/DocRestore-pro/issues/65)、
+  [#66 MediaStore 双路协调](https://github.com/lyty1997/DocRestore-pro/issues/66)、
+  [#67 Capture Repository](https://github.com/lyty1997/DocRestore-pro/issues/67) 与
+  [#68 幂等流式收件](https://github.com/lyty1997/DocRestore-pro/issues/68)。
+- 新增 R1 子任务与关闭门：[#69 Staging Repository](https://github.com/lyty1997/DocRestore-pro/issues/69)、
+  [#70 事件补拉](https://github.com/lyty1997/DocRestore-pro/issues/70)、
+  [#71 服务端页面 revision](https://github.com/lyty1997/DocRestore-pro/issues/71)、
+  [#72 Android 页序编辑](https://github.com/lyty1997/DocRestore-pro/issues/72)、
+  [#73 最小知识库准入](https://github.com/lyty1997/DocRestore-pro/issues/73)、
+  [#74 导出/丢弃状态机](https://github.com/lyty1997/DocRestore-pro/issues/74) 与
+  [#75 R1 真机闭环验收](https://github.com/lyty1997/DocRestore-pro/issues/75)。
+- #61/#62 正文区分“可用冻结 fixture 开始”与“关闭前必须真实联调”，保留 Android/服务端并行窗口；
+  #59/#75 分别成为 R0/R1 硬门。批量创建超时后补建产生的重复 #76 已明确指向 #74 并以
+  `not planned` 关闭，不承载独立范围。
+
+**依赖主链**：Gate 0 `#63 → (#54 || #55)`；R0 在 Android 的 `#54 → #56 → #66`、服务端的
+`#55 → (#64 || #67) → (#57/#68)` 收敛后，经 #65/#58 汇合到 #59；R1 由 #69/#71 提供 Staging 与
+revision 事实源，#60/#70 生成出文/事件，#61/#72/#62 完成 Android 体验，#73/#74 完成处置，最后由
+#75 关闭 Epic。完整依赖与验收谓词以 #14 正文为准。
+
+**验证**：`typos`、`python3 scripts/check_docs_links.py`、`python3 scripts/check_secrets.py`、
+`python3 scripts/check_license_boundary.py` 与 `git diff --check` 均 exit 0。线上自动复核 #54–#75 共 22 个
+子 issue：12 个 P0、10 个 P1，全部开放、均被 #14 task list 覆盖且正文引用父 Epic；预期依赖节点 22 个、
+无环、无缺失引用或开放标题重复，误建 #76 状态为 closed。
+
+**边界**：本轮只修改设计文档、进度/已知问题和私有 GitHub Issue 元数据；没有实现移动/服务端代码，
+没有创建安装包、Release/tag、commit 或 push，也没有读取、上传或修改用户/客户内容。
+
 ## 2026-08-25 · Android-only 移动主线与 GitHub Issue 拆解
+
+> 本节记录首次拆解；其依赖关系已由上节同日重构覆盖，执行时以 #14 当前正文为准。
 
 **结论**：移动 R0/R1 平台范围收窄为 Android。沿用 React Native + Expo development build，但
 MediaStore、Keystore、NSD/mDNS、网络绑定、mTLS 与可靠后台执行由最小 Kotlin 原生模块承担；不创建

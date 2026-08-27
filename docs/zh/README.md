@@ -64,6 +64,7 @@ docs/zh/
 ├── architecture.md              # 系统架构总览
 ├── personal-library-product.md  # 个人移动图书馆目标产品、领域边界与路线
 ├── mobile-connectivity.md       # 局域网连接与用户自托管远程接入边界
+├── android-platform-baseline.md # Android 工程、JS/Kotlin 边界、transport 与真机 probe 门
 ├── deployment.md                # 部署与环境配置
 ├── linux-production-runtime.md  # Linux 生产 runtime 与独立 staging 契约（#46）
 ├── paddle-runtime-supply-chain.md # Paddle-only OCR runtime 与模型供应链（#46）
@@ -123,6 +124,8 @@ docs/zh/
   显式入库、资料库与问答契约、场景 Profile、商业假设和 R0–R5 路线
 - [移动连接与用户自托管远程接入设计](mobile-connectivity.md) - 局域网发现/配对/mTLS、`local_only`
   出云边界，以及未来用户自有 VPN、公网网关和自建中继的责任划分
+- [Android 工程基线与平台能力门](android-platform-baseline.md) - Android-only 版本、JS/Kotlin 所有权、
+  唯一 transport、API 37 兼容 probe 与 #63/#54 共享真机矩阵
 - [当前系统架构](architecture.md) - 已实现的照片/PDF/PPTX 还原引擎
 - [Pro 基础设施与多端架构](pro-architecture.md) - Windows、移动接入、SaaS 与开放 API 的支撑能力；
   旧产品阶段顺序已由个人图书馆路线覆盖
@@ -176,6 +179,8 @@ docs/zh/
 - [个人移动图书馆产品设计](personal-library-product.md) - 2026-08-24 确认的产品方向与优先路线；目标能力
   不等于当前实现
 - [移动连接与用户自托管远程接入设计](mobile-connectivity.md) - 首版局域网闭环和未来 BYOI 远程交付契约
+- [Android 工程基线与平台能力门](android-platform-baseline.md) - #54 工程版本、原生边界、平台 probe
+  与真机完成门
 - [开源基线与商业闭源边界](commercial-boundary.md) - 公开 SHA、仓库级许可证迁移、商业资产范围与
   外部发行 C0 生效门
 - [私有仓离线备份与无 Actions 同步](offline-backup.md) - `git bundle`、加密 benchmark 证据、恢复演练

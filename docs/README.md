@@ -53,6 +53,7 @@ DocRestore 不运营中继，后续远程接入只使用用户自管基础设施
 - `docs/zh/personal-library-product.md` defines the confirmed target product and roadmap; it does not claim those
   capabilities already exist.
 - `docs/zh/mobile-connectivity.md` defines LAN pairing/security and the boundary for future user-managed remote access.
+- `docs/zh/android-platform-baseline.md` defines the Android-only toolchain, native boundary, transport, and device-probe gate.
 - `docs/zh/progress.md` is the iteration log, not a design contract. Before coding, prefer `architecture.md` and the relevant module docs.
 - AGE documents and `references/` are historical design notes unless the Chinese index explicitly links them as current.
 

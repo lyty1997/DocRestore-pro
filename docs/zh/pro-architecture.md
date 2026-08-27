@@ -464,8 +464,8 @@ R5 --> SaaS : 托管需求成立后
 | 阶段 | 内容 | 本文中的基础设施作用 |
 |---|---|---|
 | F0（已有） | Linux Core、Storage、ProcessSupervisor、批量 Pipeline | 作为 Quality lane 与本地内容存储基础 |
-| R0 | Android 系统相册、加密队列、局域网 mDNS、一次性扫码配对、mTLS 和失败恢复 spike | 只验证同一局域网链路，不引入 iOS、HarmonyOS、手机 OCR、NAT 穿透、中继或 SaaS 设施 |
-| R1 | Android 持久 CaptureSession、同一局域网后台同步、finalize、StagedDocument 与显式入库 | 复用现有 Pipeline；新增最小 session/staging repository；异网时只保留队列 |
+| R0 | Android 系统相册、加密队列、局域网 mDNS、一次性扫码配对、mTLS、最小持久 CaptureSession/CaptureUnit 收件内核与失败恢复 | 只验证同一局域网耐久收件，不引入 finalize、Staging、iOS、HarmonyOS、手机 OCR、NAT 穿透、中继或 SaaS 设施 |
+| R1 | Android 会话/页序编辑、同一局域网后台同步、finalize、事件补拉、StagedDocument 与显式处置 | 复用现有 Pipeline；新增 staging repository 与最小 `Source.admitted` 准入事务；异网时只保留队列，不建立全文/向量索引 |
 | R2/R3 | 资料库、全文检索和引用式问答 | Windows/Linux 成为个人计算节点；Storage 承载长期内容 |
 | R4/R5 | 课堂/实验模板、纸书批量与专业 API | 才验证 webhook、多 token、批次队列和商业计量需求 |
 | 可选 SaaS | 多租户、PG/Redis/S3、计量和门户 | 只有 R5 后真实托管需求成立才启动 |

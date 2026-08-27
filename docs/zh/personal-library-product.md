@@ -377,6 +377,8 @@ Desktop --> Answer
 - `StagedDocument.pending_decision`：文档可预览，尚未选择录入、导出或丢弃；
 - `StagedDocument.exported`：已导出但仍在可见保留期内，不代表已入库；
 - `StagedDocument.discarding/deleted`：正在清理或服务端暂存已清除；系统相册不受影响；
+- `Source.admitted`：R1 已完成最小准入并持久保存 Source、首个 ArtifactRevision 与 EvidenceAnchor，尚未
+  建立全文/向量索引；
 - `Source.ready`：用户已明确录入，当前 revision 已完成保存和索引；
 - `Source.needs_review`：已录入结果可用，但存在低置信、缺页、数值或结构告警；
 - `CaptureSession.failed`：当前处理未产出可用暂存文档，服务端原始输入与系统相册仍保留；
@@ -396,7 +398,7 @@ Desktop --> Answer
 | 结束本组 | `POST /api/v1/capture-sessions/{id}/finalize` | 记录 finalize 意图；收齐全部单元后幂等触发全局处理 |
 | 订阅变化 | `WS /api/v1/capture-sessions/{id}/events` | 发送接收、待同步、处理、draft 和稳定错误事件 |
 | 读取暂存文档 | `GET /api/v1/staged-documents/{id}` | 返回成品、来源证据、质量告警和保留期限，不返回索引状态 |
-| 录入知识库 | `POST /api/v1/staged-documents/{id}/library-import` | 显式 library/collection；原子创建 Source、revision 和索引 |
+| 录入知识库 | `POST /api/v1/staged-documents/{id}/library-import` | R1 原子创建默认 Library 下的 Source、首个 revision 与证据，进入 `Source.admitted`；R2 才建立 KnowledgeChunk、全文/向量索引 |
 | 仅导出 | `POST /api/v1/staged-documents/{id}/exports` | 生成下载产物，不创建 Source |
 | 丢弃服务端副本 | `DELETE /api/v1/staged-documents/{id}` | 清理服务端暂存与已确认队列缓存，不删除系统相册 |
 | 读取来源 | `GET /api/v1/sources/{id}` | 只读取已录入资料库的来源、修订、证据和索引状态 |
@@ -509,9 +511,9 @@ Source。
 
 | 阶段 | 交付 | 验收门 | 明确不做 |
 |---|---|---|---|
-| R0 双路拍摄 spike | 可点击 Android 相机原型；MediaStore 相册写入、加密队列、局域网 mDNS、扫码配对、mTLS 和失败恢复实测；冻结 staging/API 草案 | 10+ 页连续拍摄不被相册 I/O/网络阻塞；相册与队列逐张有独立回执；无互联网仍可完成；流量只到身份匹配的同一局域网服务 | 手机端 OCR、iOS、HarmonyOS、云中转、NAT 穿透、中继 |
-| R1 本地出文闭环 | React Native Android 相机；持久 CaptureSession；同一局域网后台同步；页级预处理；finalize 后复用 Pipeline；StagedDocument 预览；录入/导出/丢弃 | 异网、飞行模式和 App/服务重启后保持待传；回到原局域网可续传并完整出文；未经确认零 Source/索引；丢弃不删除相册 | 智能问答、云同步、异地访问、iOS、HarmonyOS |
-| R2 个人资料库 | 显式 Library import；Library/Collection/Source/Revision；电脑与移动资料列表；图片/PDF/PPTX/文本接入；全文搜索 | 同一局域网跨端看到同一已录入来源；staging 与 library 隔离；修改/删除/重建索引一致 | 多租户 SaaS、离线全库同步 |
+| R0 双路拍摄与耐久收件 | Android 工程/真机能力决策；MediaStore 相册写入、加密队列、局域网 mDNS、扫码配对、mTLS；最小持久 CaptureSession/CaptureUnit Repository 与 `unit.accepted` | 10+ 页连续拍摄不被相册 I/O/网络阻塞；相册与队列逐张独立回执；无互联网仍可完成；响应丢失和两端重启后服务端仍只接受唯一页面；流量只到身份匹配的同一局域网服务 | finalize、Pipeline 出文、Staging、手机端 OCR、iOS、HarmonyOS、云中转、NAT 穿透、中继 |
+| R1 本地出文闭环 | React Native Android 相机会话；同一局域网后台同步；页序修订；finalize 后复用 Pipeline；事件补拉；StagedDocument 预览；最小准入/导出/丢弃 | 异网、飞行模式和 App/服务重启后保持待传；回到原局域网可续传并完整出文；未经确认零 Source/索引；准入只创建 `Source.admitted` 且零索引；丢弃不删除相册 | 智能问答、全文/向量索引、云同步、异地访问、iOS、HarmonyOS |
+| R2 个人资料库 | Library/Collection 管理；已准入 Source/Revision 的电脑与移动资料列表；图片/PDF/PPTX/文本接入；KnowledgeChunk 与全文搜索，可选向量索引 | 同一局域网跨端看到同一已录入来源；staging 与 library 隔离；`Source.admitted → Source.ready` 与修改/删除/重建索引一致 | 多租户 SaaS、离线全库同步 |
 | R3 引用式问答 | 结构切块、索引、资料范围问答、引用跳转、无证据拒答 | 引用覆盖与定位通过评测；删除来源后不可检索；StagedDocument 无法被问答召回 | 公网自动补答 |
 | R4 场景产品化 | `class_slides` 与 `lab_report` 模板、校对面板和导出 | 真实但获授权样本完成端到端验收；实验数值零静默改写 | 音视频转写 |
 | R5 批量商业化 | `book_digitization`、批次 QA、稳定公开 API、webhook、连接器和自部署交付 | 百页级批次、部分失败重试、幂等回调和恢复演练 | 未验证需求的连接器矩阵 |
