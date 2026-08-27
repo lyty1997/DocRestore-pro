@@ -9,6 +9,18 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-27 · Android CI command-line tools 入口修复
+
+**结论**：首次推送 Android 工程后，GitHub `ubuntu-24.04` runner 的 `mobile-android` job 在安装 SDK
+步骤以 exit 127 失败；job 原始日志确认根因是 `sdkmanager: command not found`，并非 Kotlin、Gradle
+或移动源码失败。CI 现先通过 `android-actions/setup-android@v4` 建立 Android SDK 环境，显式锁定
+command-line tools 22 的 build `15859902`，再安装原先固定的 API 36/37、Build Tools 35/36/37、
+NDK 27.1.12297006 与 CMake 3.22.1。
+
+**验证与边界**：本地 YAML 解析、typos、文档链接、密钥扫描、许可证边界和 `git diff --check` 通过；
+修复后的远端 Android job 结果见本轮后续 CI。此次只修正 hosted runner 工具入口，不改变 Android
+版本基线、真机验收范围、应用代码或发行边界。
+
 ## 2026-08-25 · #54 Android 工程基线与平台 probe（工程部分完成）
 
 **结论**：已建立 Android-only 的 React Native + Expo development build 工程、最小 Kotlin 平台模块、

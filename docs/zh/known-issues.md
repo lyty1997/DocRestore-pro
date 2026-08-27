@@ -868,6 +868,17 @@ finalize/Staging 任务。照此实施只有两种结果：R0 先写一套必然
 本次重构见 [移动连接设计](mobile-connectivity.md) 与 GitHub Epic #14；它只修正设计/实施顺序，不代表
 移动能力已经编码交付。
 
+## GitHub Ubuntu runner 不再保证 `sdkmanager` 在 PATH（2026-08-27，已修复）
+
+**现象**：Android CI 在 `ubuntu-latest` 的 “Install pinned Android SDKs” 首行以 exit 127 失败；runner
+镜像虽能配置 JDK，但日志明确显示 `sdkmanager: command not found`，后续移动依赖与构建步骤均未执行。
+
+**处理原则**：不能把 hosted runner 的预装 Android SDK 或 PATH 当成稳定契约。CI 先使用
+`android-actions/setup-android@v4` 建立 SDK command-line tools 与许可环境，并把工具版本锁定到
+command-line tools 22 的 build `15859902`；随后仍由显式 `sdkmanager` 参数安装固定的 Platform、
+Build Tools、NDK 与 CMake。setup action 只补工具入口，不取代仓库自己的版本清单，也不允许使用
+`latest` 隐式漂移。
+
 ## 请求级覆盖基础设施字段：RCE（paddle_python）+ SSRF（api_base / paddle_server_url）（#32 / #33，已修复 2026-06-13）
 
 **现象**：创建任务的请求体里，OCR/LLM 配置覆盖经 `routes.py` 的 `model_copy(update=req.*.model_dump())`

@@ -130,6 +130,13 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: "15859902"
+          packages: ""
+          log-accepted-android-sdk-licenses: false
+
       - name: Install pinned Android SDKs
         run: |
           sdkmanager "platform-tools" \
