@@ -1,0 +1,48 @@
+{
+  "name": "@docrestore/android",
+  "version": "0.1.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "index.ts",
+  "engines": {
+    "node": ">=22.13 <23"
+  },
+  "scripts": {
+    "start": "expo start --dev-client",
+    "android": "expo run:android",
+    "prebuild:android": "expo prebuild --clean --platform android --no-install && node ./scripts/verify-prebuild.mjs",
+    "prebuild:android:api37": "cross-env DOCRESTORE_ANDROID_PROFILE=api37-probe expo prebuild --clean --platform android --no-install && cross-env DOCRESTORE_ANDROID_PROFILE=api37-probe node ./scripts/verify-prebuild.mjs",
+    "build:debug": "npm run prebuild:android && npm run build:debug:prepared",
+    "build:debug:prepared": "cross-env NODE_ENV=development ./android/gradlew --no-daemon -p android :app:assembleDebug",
+    "test:kotlin": "npm run prebuild:android && npm run test:kotlin:prepared",
+    "test:kotlin:prepared": "./android/gradlew --no-daemon -p android :docrestore-platform:testDebugUnitTest :docrestore-platform:assembleDebugAndroidTest :docrestore-platform:lintDebug",
+    "test:instrumented:prepared": "./android/gradlew --no-daemon -p android :docrestore-platform:connectedDebugAndroidTest",
+    "config:check": "expo config --type public",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "quality": "npm run typecheck && npm run lint && npm run test && npm run config:check"
+  },
+  "dependencies": {
+    "expo": "~57.0.16",
+    "expo-build-properties": "~57.0.14",
+    "expo-dev-client": "~57.0.15",
+    "react": "19.2.3",
+    "react-native": "0.86.2",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.4",
+    "@types/node": "^24.12.0",
+    "@types/react": "~19.2.2",
+    "cross-env": "^10.1.0",
+    "eslint": "^9.39.4",
+    "eslint-plugin-react": "^7.37.5",
+    "eslint-plugin-react-hooks": "^7.0.1",
+    "globals": "^17.4.0",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.57.0",
+    "vitest": "^4.1.0"
+  }
+}

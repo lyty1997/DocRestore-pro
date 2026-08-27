@@ -83,6 +83,18 @@ def test_license_class_routes_notices_and_binary_assets_explicitly() -> None:
         checker.Change(status="A", path="OPEN_SOURCE_PROVENANCE.md"),
     ) == "special"
     assert checker.license_class(
+        checker.Change(status="A", path="mobile/package.json"),
+    ) == "special"
+    assert checker.license_class(
+        checker.Change(
+            status="A",
+            path=(
+                "mobile/modules/docrestore-platform/"
+                "expo-module.config.json"
+            ),
+        ),
+    ) == "special"
+    assert checker.license_class(
         checker.Change(
             status="A",
             path="test_images/book_photos/IMG_20260713_173237.jpg",

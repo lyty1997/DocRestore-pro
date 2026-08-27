@@ -47,6 +47,13 @@ build/
 node_modules/
 package-lock.json
 package.json
+!mobile/package-lock.json
+!mobile/package.json
+
+# Android-only Expo development build 的可再生本地产物
+/mobile/.expo/
+/mobile/.gradle/
+/mobile/android/
 
 # 中间产物
 .playwright-mcp/
