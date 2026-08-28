@@ -9,6 +9,45 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-28 · 托管本地 LLM L1 详细设计冻结
+
+**结论**：新增 [托管本地 LLM L1 详细设计](managed-local-llm-design.md)，把已确认的“用户手动下载/
+更新、用户手动性能校准、只展示完整任务合格模型、硬件不足时建议显式 cloud/`no_refine`、明确停机切换”
+下沉为可实现契约。L1 先限定 Linux/WSL x86_64 CPU-first：固定 `llama-server` binary/依赖，普通 catalog
+只含精确 GGUF 质量门通过项，更新检查也必须由用户触发；当前 BYO `provider=local + api_base` 不自动迁成
+托管模式。
+
+**根因级补强**：下载在 `cache-root` 完整校验后复制到 `models-root` 内部 staging，再次全量校验；物理 GGUF
+blob 与 logical artifact 分层 no-replace 发布，每次 rename 同时 fsync source/destination parent，共享 blob
+只在无逻辑引用时删除。实际 selection、blob/artifact、operation/action 幂等 ledger、append-only revocation、
+cleanup owner、lease、generation、calibration 和 license acceptance 收口到
+`tasks-root/local-llm/registry.sqlite3`。沙箱外只运行有硬上限的 GGUF envelope parser；完整 native load 强制在
+PID/IPC/user/mount/network 隔离、最小 `/proc`、无 capability/额外 FD/网络的 sandbox 内。启动明确使用
+`isolate_group + die_with_parent`，并在 `spawn` 返回后的首个 await 前调用现有 `ProcessSupervisor` 显式 track；
+终态 operation/stopped generation 都不得遗留 cleanup owner。
+
+**Pipeline 与产品契约**：任务 intent 分为 `managed_local`、`external_local`、`cloud`、`no_refine`，另存
+服务端 resolved snapshot，并冻结旧 task 的逐类 backfill/reject 矩阵。TaskManager-owned shared/exclusive
+processing gate 覆盖四模式及 API/内部/retry/resume；`local_only` × 四模式在 OCR 前 fail-closed，连
+`no_refine` 也全程持 egress-policy lease。身份拆为 generation 共享的 inference identity 与 operation
+fingerprint，cache v2 再绑定包含具体 retry hint/title/page/messages/sampling 的完整 canonical request body。
+所有请求由实际 generation 计算完整 chat body token 数。本机校准只在 catalog 已认证 tuple 中按固定
+`balanced-v1` hard filter、统计和 tie-break 推荐，不改变 correctness。切换先关新 task admission，让已有任务
+完成，归零后才关 request gate、停旧启新；target/rollback/start 共用单一 generation commit/owner-transfer
+事务，任何时刻最多一个模型进程。
+
+**管理与边界**：冻结独立 loopback management app 的 typed operation API、action 幂等 ledger、一次性 import
+upload attempt、校准 confirm、selection clear、稳定错误、状态/readiness、首次设置 UX、故障注入矩阵和
+D0–L1-F 实施顺序；业务 LAN router 与 Android gateway 不挂管理 mutation。同步修正路线图的跨盘安装、
+artifact/operation 状态混用、单层 fingerprint 和校准语义漂移，
+并更新架构、部署、LLM/API 模块及根/中文/后端索引。当前仍只有 BYO OpenAI 兼容端点，未实现下载器、
+registry、sandbox、受管进程、cache v2、校准器、管理 API 或 UI，也未改变移动 R0/R1 优先级。
+
+**验证**：详细设计内 2 个 PlantUML 块完成提取、编译、写回和再次编译，最终 2/2 通过；`typos`、Markdown
+链接检查、密钥扫描、商业许可证边界和 `git diff --check` 通过。此次只修改文档，没有运行产品代码测试，
+也没有下载模型、启动推理服务、创建 commit/tag 或 push；精确 runtime/model/许可/质量/性能与 C0 仍是
+编码或发行前的实证门。
+
 ## 2026-08-28 · Android review 缺陷复核与异步所有权收口
 
 **结论**：review 报告的两个问题都是真实缺陷。Expo SDK 57 内锁定的 Expo CLI 57.0.18 会把

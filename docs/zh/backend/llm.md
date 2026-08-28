@@ -160,7 +160,9 @@ class BaseLLMRefiner:
 `LocalLLMRefiner(BaseLLMRefiner)` 为本地 provider 的实现：
 
 - 纯继承基类的 `refine()/fill_gap()/final_refine()`
-- 不再有任何 PII 实体检测方法（原 `detect_pii_entities` 已整链 S4 删除）；PII 脱敏由本地 NER + 正则 + 自定义敏感词承担，数据不出本地
+- 不再有任何 PII 实体检测方法（原 `detect_pii_entities` 已整链 S4 删除）；PII 实体词表由本地 NER +
+  正则 + 自定义敏感词生成。精修内容是否离开本机仍取决于实际 `api_base`，`provider=local` 本身不是
+  `local_only` 证明
 
 ### 5.4 prompt 模板与 GAP 解析（llm/prompts.py）
 
@@ -296,7 +298,13 @@ Pipeline._reassemble()  # 简单 join
 停机，不运行双模型。严格本地任务在托管模型不满足准入条件时失败关闭，不自动切换云端；用户另行选择
 `no_refine` 时只生成明确标记的本地草稿。
 
-托管模式还需引入覆盖模型 SHA、runtime build、chat template、prompt schema 与完整采样参数的稳定
-`inference_fingerprint`，供任务快照、readiness、service generation 租约和新版 cache 共用；随机端口与
-短期 API key 不属于稳定身份。完整职责、L0–L3 阶段、工作量和验收门见
-[托管本地 LLM 路线](../managed-local-llm-roadmap.md)。这些内容是目标设计，不代表当前接口已实现。
+托管模式使用两层身份：`inference_identity_fingerprint` 固定模型 SHA、runtime build、chat template、
+semantic profile 与完整采样参数，供任务快照、readiness 和 service generation/task lease 共用；
+`operation_fingerprint` 再绑定具体 prompt、版本化 operation context 和输入/输出预算；cache v2 还绑定
+包含实际 retry hint/messages/sampling/max tokens 的 canonical request body digest。每个
+segment/slide/gap/final/code 请求必须让实际 generation 对即将发送的完整 chat body 一次计数，证明
+`counted_prompt + reserved_output + guard` 不超过每槽认证 context，不能沿用当前字符上限或分别 token 化后
+相加作为正确性证明。随机 socket、短期 API key 和 PID
+不属于稳定身份。阶段与工作量见 [托管本地 LLM 路线](../managed-local-llm-roadmap.md)，L1 组件、registry、
+事务、sandbox、API 和 Pipeline 接缝见 [L1 详细设计](../managed-local-llm-design.md)。这些内容是目标设计，
+不代表当前接口已实现。

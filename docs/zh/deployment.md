@@ -273,7 +273,7 @@ OPENAI_API_BASE=https://your-proxy.com/v1
 
 #### 本地兼容端点（BYO）
 
-接入任意 OpenAI 兼容的本地服务，无需 API Key：
+接入任意 OpenAI 兼容的本地服务；是否需要 API Key 由该端点决定：
 
 | 后端 | 启动示例 | 默认 api_base |
 |------|---------|--------------|
@@ -288,7 +288,8 @@ loopback 服务的 `.env` API Key 可留空；若服务要求认证则按其文�
 
 > 当前本地模式仍是 BYO 接入：用户需要自行安装模型、启动服务并配置 `api_base`。DocRestore 托管
 > `llama.cpp`、模型下载/校验、启停、更新回滚和 Pipeline 自动绑定的一键能力尚未实现；目标边界与
-> 分期见 [托管本地 LLM 路线](managed-local-llm-roadmap.md)。
+> 分期见 [托管本地 LLM 路线](managed-local-llm-roadmap.md)，L1 的 registry、事务、管理 API、sandbox、
+> token budget 与停机切换契约见 [L1 详细设计](managed-local-llm-design.md)。
 
 #### 凭据持久化策略（api_key 不落库，#37）
 
@@ -489,10 +490,12 @@ huggingface-cli download deepseek-ai/DeepSeek-OCR-2 \
 
 | 字段 | 默认 | 说明 |
 |------|------|------|
-| `provider` | `"cloud"` | `"cloud"` 走 litellm + LLM PII 实体识别；`"local"` 走本地 OpenAI 兼容服务，跳过 LLM 实体识别只走 regex 脱敏 |
+| `provider` | `"cloud"` | `"cloud"` 走云端/BYO API；`"local"` 走 BYO OpenAI 兼容服务。人名/机构检测始终走本地 NER，与 provider 无关 |
 | `model` | — | litellm 模型名；本地服务建议带 `openai/` 前缀（OpenAI schema 兜底） |
-| `api_base` | `""` | 自定义 API 地址；本地模式必填 |
-| `api_key` | `""` | 留空时由 litellm 从 `.env` 自动读取；本地模式可留空 |
+| `api_base` | `""` | 自定义 API 地址；空值会交给 litellm 默认路由。BYO 本地模式必须显式配置，当前 config model 尚未强制非空 |
+| `api_key` | `""` | 留空时由 litellm 从 `.env` 自动读取；BYO 端点不要求认证时才可留空 |
+| `enable_refine` | `true` | 文档、代码、PPT 共用的任务级 LLM 精修开关；关闭后只运行 OCR/程序化阶段 |
+| `max_chars_per_segment` | `8000` | 当前按字符估算的分段上限；托管 L1 会替换为精确 tokenizer 的 operation token budget |
 | `max_concurrent_requests` | `3` | 全局并发上限（跨 pipeline 共享 asyncio.Semaphore） |
 | `code_refine_mode` | `"refine"` | 代码模式：`refine` 行数守恒；`rewrite` 允许重排（需更强模型） |
 
@@ -703,4 +706,5 @@ tail -f logs/docrestore.log
 - [后端架构](backend/README.md)
 - [前端架构](frontend/README.md)
 - [托管本地 LLM 路线（目标，尚未实现）](managed-local-llm-roadmap.md)
+- [托管本地 LLM L1 详细设计（目标，尚未实现）](managed-local-llm-design.md)
 - [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md)

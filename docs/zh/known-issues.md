@@ -1997,6 +1997,17 @@ descriptor close 抛错后的 FD 终态同样不可由 fd number/inode 安全重
 发布侧在 rename 前移交路径 owner，只在原语明确返回失败时重新接管；终态未知时保留可识别残留，也不能用路径
 重查换取并发误删。
 
+**2026-08-28 托管本地 LLM 设计扩展（尚未实现）**：多个受管 writable root 是相互独立的挂载边界，
+`cache-root` 与 `models-root` 即使在开发机上同盘也不能形成产品假设。网络 scratch 先在 cache 完整重读，
+随后流式复制到 models 内部 staging，再次全量校验/fsync；物理 content-addressed blob 与 logical artifact
+metadata 分层 no-replace publish，不能让同一 GGUF 的多个认证身份共享一份可被误删的 metadata。跨目录
+rename 后 source/destination parent 都要 fsync，trash 递归删除后也要 fsync trash 及 parent；不同 `st_dev`
+必须成为门禁。实际 selection、operation/action 幂等、revocation、cleanup owner 与 generation 也必须进入
+单一控制 registry，不能与 `config-root` JSON 拼成跨文件“事务”。异步 spawn 仍需先登记 intent，返回 handle
+后在首个 await 前显式持久 track；operation 终态和 generation stopped 都以物理资源已收口为必要条件。
+专项契约见
+[托管本地 LLM L1 详细设计](managed-local-llm-design.md)。
+
 **2026-08-24 后续递归清理复核**：Python 3.11/3.12 的 `shutil.rmtree()` 可能在同 UID 并发清理者先删除
 已枚举子项时向外抛出该子项的 `FileNotFoundError`。旧边界把任意层级的该异常都当作顶层目录已消失，会让
 materializer 私有树进入后续规范化和发布，也会令 package-lock scratch 或外层临时输出静默残留。现在两条

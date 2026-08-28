@@ -49,7 +49,8 @@ DocRestore 当前将连续拍摄的文档照片还原为格式化的 Markdown �
 为避免历史方案影响代码开发，按下面优先级读取文档：
 
 1. 目标产品与路线：`personal-library-product.md`；移动连接专项：`mobile-connectivity.md`；托管本地 LLM
-   专项：`managed-local-llm-roadmap.md`。其中明确标记的目标能力不代表当前已实现。
+   阶段路线：`managed-local-llm-roadmap.md`，L1 实现契约：`managed-local-llm-design.md`。其中明确标记的
+   目标能力不代表当前已实现。
 2. 当前实现事实源：`architecture.md`、`backend/*.md`、`frontend/*.md`、`deployment.md`。
 3. 迭代状态与经验沉淀：`progress.md`、`known-issues.md`。
 4. 历史设计与评估：`backend/references/*.md`。这些文件可解释设计来源，但其中的“待实施”“后续”不一定仍成立，开发前必须回到当前模块文档和代码确认。
@@ -65,6 +66,7 @@ docs/zh/
 ├── personal-library-product.md  # 个人移动图书馆目标产品、领域边界与路线
 ├── mobile-connectivity.md       # 局域网连接与用户自托管远程接入边界
 ├── managed-local-llm-roadmap.md # 托管本地 LLM、模型生命周期与分期验收路线
+├── managed-local-llm-design.md  # 托管本地 LLM L1 组件、事务、API 与恢复详细设计
 ├── android-platform-baseline.md # Android 工程、JS/Kotlin 边界、transport 与真机 probe 门
 ├── deployment.md                # 部署与环境配置
 ├── linux-production-runtime.md  # Linux 生产 runtime 与独立 staging 契约（#46）
@@ -129,6 +131,8 @@ docs/zh/
   唯一 transport、API 37 兼容 probe 与 #63/#54 共享真机矩阵
 - [托管本地 LLM 路线](managed-local-llm-roadmap.md) - 一键部署、模型生命周期、Pipeline 内化、
   Linux/WSL/Windows 分期和验收门；当前是目标设计，尚未实现
+- [托管本地 LLM L1 详细设计](managed-local-llm-design.md) - Linux/WSL CPU-first 的 registry、两级
+  staging、sandbox/UDS、管理 API、任务身份、token budget 与停机切换；尚未实现
 - [当前系统架构](architecture.md) - 已实现的照片/PDF/PPTX 还原引擎
 - [Pro 基础设施与多端架构](pro-architecture.md) - Windows、移动接入、SaaS 与开放 API 的支撑能力；
   旧产品阶段顺序已由个人图书馆路线覆盖
@@ -146,6 +150,8 @@ docs/zh/
 - [可复现 WSL rootfs 与内部 artifact 契约](reproducible-wsl-staging.md) - Linux 侧确定性构建、inventory/SBOM 骨架与 internal-only 门禁；不包含 Windows 实机执行
 - [托管本地 LLM 路线](managed-local-llm-roadmap.md) - `llama.cpp` CPU-first 目标、模型供应链、
   readiness、资源调度和可交付阶段
+- [托管本地 LLM L1 详细设计](managed-local-llm-design.md) - L1 组件所有权、状态恢复、管理面和 Pipeline
+  接缝的实现契约
 - [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md) - 后续 Windows/WSL 产品层；当前不代表实机实现完成
 
 ### 后端开发
@@ -187,7 +193,9 @@ docs/zh/
 - [Android 工程基线与平台能力门](android-platform-baseline.md) - #54 工程版本、原生边界、平台 probe
   与真机完成门
 - [托管本地 LLM 路线](managed-local-llm-roadmap.md) - 本地 LLM 部署和使用内化的 L0–L3 路线、
-  累计工作量、验收矩阵、已确认产品决策与 L1 剩余冻结门
+  累计工作量、验收矩阵和已确认产品决策
+- [托管本地 LLM L1 详细设计](managed-local-llm-design.md) - registry/schema、模型事务、sandbox、
+  校准、停机切换、管理 API、任务快照与 token budget
 - [开源基线与商业闭源边界](commercial-boundary.md) - 公开 SHA、仓库级许可证迁移、商业资产范围与
   外部发行 C0 生效门
 - [私有仓离线备份与无 Actions 同步](offline-backup.md) - `git bundle`、加密 benchmark 证据、恢复演练
