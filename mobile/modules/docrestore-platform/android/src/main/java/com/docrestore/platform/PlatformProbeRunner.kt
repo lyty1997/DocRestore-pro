@@ -611,49 +611,53 @@ internal class PlatformProbeRunner(
     val capability = PlatformCapability.WORK_MANAGER
     val workName = "docrestore-platform-probe-${UUID.randomUUID()}"
     val manager = WorkManager.getInstance(context)
-    var enqueued = false
-    val bodyResult = try {
-      val request = OneTimeWorkRequest.Builder(ProbeWorker::class.java).build()
-      manager.enqueueUniqueWork(
-        workName,
-        ExistingWorkPolicy.REPLACE,
-        request,
-      ).result.get(WORK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-      enqueued = true
-      result(
-        capability,
-        ProbeStatus.SUPPORTED,
-        ProbeCode.OK,
-        ProbeCleanup.COMPLETE,
-      )
-    } catch (_: Exception) {
-      result(
-        capability,
-        ProbeStatus.FAILED,
-        ProbeCode.OPERATION_REJECTED,
-        ProbeCleanup.COMPLETE,
-      )
-    }
+    val request = OneTimeWorkRequest.Builder(ProbeWorker::class.java).build()
+    val outcome = runWorkManagerProbeLifecycle(
+      workName = workName,
+      timeoutSeconds = WORK_TIMEOUT_SECONDS,
+      enqueue = { uniqueName ->
+        manager.enqueueUniqueWork(
+          uniqueName,
+          ExistingWorkPolicy.REPLACE,
+          request,
+        ).result
+      },
+      cancel = { uniqueName ->
+        manager.cancelUniqueWork(uniqueName).result
+      },
+    )
 
-    val cleanupComplete = try {
-      if (enqueued) {
-        manager.cancelUniqueWork(workName).result.get(
-          WORK_TIMEOUT_SECONDS,
-          TimeUnit.SECONDS,
-        )
-      }
-      true
-    } catch (_: Exception) {
-      false
-    }
-    return if (cleanupComplete) {
-      bodyResult
-    } else {
-      result(
+    if (outcome.cleanup == WorkManagerCleanupOutcome.FAILED) {
+      return result(
         capability,
         ProbeStatus.FAILED,
         ProbeCode.CLEANUP_FAILED,
         ProbeCleanup.FAILED,
+      )
+    }
+    val cleanup = when (outcome.cleanup) {
+      WorkManagerCleanupOutcome.NOT_APPLICABLE -> ProbeCleanup.NOT_APPLICABLE
+      WorkManagerCleanupOutcome.COMPLETE -> ProbeCleanup.COMPLETE
+      WorkManagerCleanupOutcome.FAILED -> error("cleanup failure handled above")
+    }
+    return when (outcome.enqueue) {
+      WorkManagerEnqueueOutcome.CONFIRMED -> result(
+        capability,
+        ProbeStatus.SUPPORTED,
+        ProbeCode.OK,
+        cleanup,
+      )
+      WorkManagerEnqueueOutcome.TIMED_OUT -> result(
+        capability,
+        ProbeStatus.FAILED,
+        ProbeCode.TIMEOUT,
+        cleanup,
+      )
+      WorkManagerEnqueueOutcome.REJECTED -> result(
+        capability,
+        ProbeStatus.FAILED,
+        ProbeCode.OPERATION_REJECTED,
+        cleanup,
       )
     }
   }

@@ -6,6 +6,10 @@ const { join } = require('node:path');
 
 const { withDangerousMod } = require('@expo/config-plugins');
 
+const {
+  DEBUG_CLEARTEXT_DOMAINS,
+} = require('./restrictedDebugNetworkPolicy.cjs');
+
 const DEBUG_VARIANTS = ['debug', 'debugOptimized'];
 const NETWORK_CONFIG_NAME = 'docrestore_debug_network_security_config';
 const NETWORK_CONFIG = `<?xml version="1.0" encoding="utf-8"?>
@@ -16,7 +20,9 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
     <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">localhost</domain>
+${DEBUG_CLEARTEXT_DOMAINS.map(
+  (domain) => `        <domain includeSubdomains="false">${domain}</domain>`,
+).join('\n')}
     </domain-config>
 </network-security-config>
 `;

@@ -18,8 +18,10 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
 Expo Go 不包含本项目 Kotlin module，不能用于运行或验收。
 
-development build 的 Metro 明文流量只允许走设备回环地址。真机调试前建立端口反向映射，再用
-`localhost` 启动开发服务器：
+development build 的 Metro 明文流量只允许走设备回环地址。Expo SDK 57 会把 `--localhost` 生成的
+native/dev-client URL 规范化为 `127.0.0.1`；debug/debugOptimized 因而只精确放行 `localhost` 与
+`127.0.0.1`，其他明文目标仍由 base policy 拒绝。真机调试前建立端口反向映射，再用 `localhost` 启动
+开发服务器：
 
 ```bash
 adb reverse tcp:8081 tcp:8081

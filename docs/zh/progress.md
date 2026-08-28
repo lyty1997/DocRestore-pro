@@ -9,6 +9,38 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-28 · Android review 缺陷复核与异步所有权收口
+
+**结论**：review 报告的两个问题都是真实缺陷。Expo SDK 57 内锁定的 Expo CLI 57.0.18 会把
+`--localhost` 对应的 native/dev-client URL host 规范化为 `127.0.0.1`，旧 debug Network Security Config 只放行
+`localhost`，会在 base cleartext 拒绝策略下阻断 Metro。WorkManager probe 又只在 enqueue future
+成功后登记 `enqueued=true`；future 超时或在 work 可能已持久化后失败时会漏掉同名取消，却误报
+`cleanup=complete`。
+
+**历史与根因**：两段具体实现均由 `6024f8a` 首次引入，本轮前没有同路径历史修复，不是字面意义上的反复
+回归。P1 是把 CLI 参数名当成最终网络目标，prebuild 门也只检查单个正向 substring，未连接锁定 Expo
+CLI 的真实 URL 与 Android allowlist。P2 虽是新实现，但重犯了 #8/#9/#26 和 runtime 所有权评审中已
+记录的缺陷类型：把“异步 operation 已确认成功”与“副作用提交后已取得清理责任”混成一个布尔状态；
+已有经验没有被新 Android 模块继承为跨语言契约和故障注入测试。
+
+**修复**：debug/debugOptimized 只精确放行 `localhost` 与 `127.0.0.1`，禁止子域；base 继续拒绝其他
+明文目标，main/release 不引用 debug 配置。共享 policy、Expo URL 契约测试和严格 prebuild verifier
+共同用独立 canonical XML 精确比对把两个直属 domain 绑定到唯一 cleartext opt-in，并拒绝额外/注释伪
+结构、manifest 格式/namespace 绕过与非 debug 泄漏；拆分 allow/deny `domain-config` 和注释伪元素的反例
+会明确失败，无 `application` 的合法 release overlay 不误拒。WorkManager 生命周期核心拆成纯 Kotlin：
+`enqueueUniqueWork` 正常返回 operation 即取得 cleanup ownership，早于等待 future；后续 confirmed、
+timeout 或 exceptional completion 均按同一不可猜名称取消并等待，取消失败/超时覆盖主体结果为
+`cleanup_failed`，只有同步提交在取得 owner 前失败才返回 `cleanup=not_applicable`。该不变量已同步到
+Android 基线与已知问题台账，作为后续异步资源实现的通用约束。
+
+**验证与边界**：baseline/API 37 两套 clean Expo prebuild 及安全 verifier 均通过；移动 typecheck、
+ESLint、Expo config 与 Vitest 为 `4 files / 13 tests passed`。API 36 标准 Android Gradle 门完成 9 条
+Kotlin 单测、instrumentation APK 编译和严格 Lint，完整 Debug APK 也构建成功；对 APK 的 AAPT2 反编译
+确认 merged manifest 为 `usesCleartextTraffic=false` 且引用 debug config，编译后 config 仍只有两个直属
+回环地址、base deny 与唯一 domain allow。没有真机，不能宣称 Metro/WebSocket 或 WorkManager OEM 行为已
+实测。文档链接、typos、密钥扫描、商业许可证边界和 `git diff --check` 通过；未读取、复制或上传用户内容，
+未创建 commit、tag 或 push。
+
 ## 2026-08-28 · 托管本地 LLM 路线评审决策收口
 
 **结论**：完成 [托管本地 LLM 路线](managed-local-llm-roadmap.md) 的首轮设计评审并冻结产品取舍。

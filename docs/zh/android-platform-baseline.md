@@ -51,8 +51,13 @@ R0/R1 的配对 bootstrap 与 operational API 统一使用 Kotlin 原生 transpo
 不使用 JS `fetch`、Expo 网络 API、进程级 `bindProcessToNetwork` 或第二套 OkHttp client 发送配对、原图、
 状态和处置请求。React Native 自身可继续为 development tooling 使用其网络栈，但业务模块不得调用它。
 Expo 模板在 debug overlay 中默认恢复全局明文流量；本工程通过本地 config plugin 把 base cleartext 固定
-为拒绝，只为 `localhost` 开例外。真机 Metro 必须使用 `adb reverse tcp:8081 tcp:8081` 与
-`expo start --localhost`，不得用局域网 IP 放宽 debug 包。release/main manifest 不存在明文例外。
+为拒绝，只为设备回环的 `localhost` 与 `127.0.0.1` 开精确例外，且两者都禁止匹配子域。Expo SDK 57 会把
+`expo start --localhost` 的 native/dev-client URL host 规范化为 `127.0.0.1`，所以安全门必须校验实际生成的
+运行时地址，不能把 CLI 参数名当作网络目标。真机 Metro 必须使用 `adb reverse tcp:8081 tcp:8081` 与
+`expo start --localhost`，不得放行局域网 IP、`0.0.0.0` 或其他明文目标。release/main manifest 不存在
+network security config 明文例外。prebuild 门必须用独立 canonical XML 精确比对，确认两个地址都是唯一
+`cleartextTrafficPermitted=true` 的 `domain-config` 直属项；不能把 domain 集合与 opt-in 分开计数，也不能
+把注释中的伪元素当成有效策略后误报通过。
 
 选择平台 transport 的原因：
 
@@ -149,6 +154,12 @@ Android `Network` 对连接绑定的官方语义见
 
 所有自动 probe 使用虚构内容，并清理自己创建的 alias、文件、相册项和 work。清理失败必须返回 `failed`，
 不能把主体步骤成功覆盖清理失败。
+
+异步提交型 probe 必须把“提交已确认完成”和“已取得清理责任”分开建模：side-effecting 提交 API 正常返回
+后、等待其 completion future 之前即取得清理责任。后续等待超时或抛错只表示提交终态未知，仍须按本 probe
+的不可猜唯一名称执行幂等清理并等待清理 operation 完成；只有该等待成功才可返回 `cleanup=complete`。
+WorkManager probe 因而必须在 `enqueueUniqueWork` 返回后无条件承担 `cancelUniqueWork` 责任，不能用 enqueue
+future 是否已完成来决定是否取消。
 
 ### 3.2 脱敏结果 schema
 

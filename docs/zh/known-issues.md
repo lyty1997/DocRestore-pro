@@ -2045,3 +2045,34 @@ sampler 将信号转发给 `nvidia-smi`，两者正常退出，证据树连续�
 增加明确的父进程 liveness 契约，并以真实父进程强杀回归验证 sampler、`nvidia-smi` 和输出文件停止；
 终止前仍须复核保存的进程身份，不能仅凭可能复用的裸 PID 杀进程。离线备份继续保持 fail-loud，不能以
 忽略活动文件、复制过程中重试单文件或放宽 tree digest 作为兜底。
+
+## Android debug 回环地址与 WorkManager 清理所有权缺口（已修复 2026-08-28）
+
+**现象与复核**：Android 工程基线首次实现后有两个可触发缺陷。其一，文档与 debug Network Security
+Config 只放行 `localhost`，但锁定的 Expo CLI 57.0.18 会把 `expo start --localhost` 的 native/dev-client
+URL host 规范化为 `127.0.0.1`；base cleartext 又固定为拒绝，因此 `adb reverse` 正确建立后，设备仍会
+阻断 Metro bundle/WebSocket。其二，WorkManager probe 把 `enqueued=true` 放在
+`enqueueUniqueWork(...).result.get(...)` 成功之后；future 超时或在 work 已持久化后失败时会跳过
+`cancelUniqueWork`，却返回 `cleanup=complete`。
+
+**历史与根因**：两段 Android 代码均由 `6024f8a` 首次引入，本轮前没有同路径历史修复，不是 literal regression。
+P1 的根因是把 CLI 参数名误当成最终网络目标，且 prebuild 门只做单个 substring 正向检查，没有连接“Expo
+实际 URL → Android 精确 allowlist”。P2 虽是新代码，却重犯 #8/#9/#26 与 runtime 所有权评审已经记录的
+问题类型：把“异步 operation 已确认成功”与“副作用提交后已取得清理责任”混为一个布尔状态；新 Android
+模块又没有继承相应的故障注入测试，所以已有跨语言经验没有变成可执行门禁。
+
+**修复与可复用约束**：debug/debugOptimized 的明文 allowlist 精确为 `{localhost, 127.0.0.1}`，两项均
+`includeSubdomains=false`，base 继续拒绝，release/main 不引用该配置；prebuild 用独立 canonical XML 精确
+比对把两项直属 domain 绑定到唯一 cleartext opt-in，并拒绝额外/注释伪结构、非 debug 资源或 manifest
+泄漏；release overlay 合法省略 `application` 时不误拒。依赖契约测试用锁定 Expo CLI 生成真实 dev-client
+URL。异步提交 API
+正常返回即取得 cleanup ownership，必须早于任何 future wait；等待超时/失败只表示终态未知，仍须按不可猜
+唯一名幂等取消并等待取消完成。取消失败或超时必须覆盖主体结果为 `cleanup_failed`，同步提交在取得 owner
+前失败则标为 `cleanup=not_applicable`。这条所有权规则不区分 Python、Kotlin、进程、文件或 WorkManager。
+
+**回归边界**：JVM 单测注入 completed、timeout、exceptional 与同步抛错 future，覆盖“入队等待超时但
+随后完成仍按同名取消”、持久化后 operation 失败仍取消、取消超时覆盖主体结果和提交前失败不伪报已清理。
+Network Security 回归另用拆分成 allow/deny 两个 `domain-config`、把全部安全元素藏进注释的反例锁住旧
+verifier 假绿窗口，并覆盖无 `application` release overlay。
+prebuild/编译只能证明配置与代码契约；没有真机时不得把它写成 Metro/WebSocket 或 WorkManager OEM 行为已
+实测通过。
