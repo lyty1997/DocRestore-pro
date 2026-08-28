@@ -95,6 +95,7 @@ backend/docrestore/
 | OCR 层 | [ocr.md](ocr.md) | `OCREngine.ocr()`, `OCREngine.ocr_batch()`, `EngineManager` |
 | 处理层 | [processing.md](processing.md) | `OCRCleaner.clean()`, `PageDeduplicator.merge_all_pages()`, `group_into_files()`, `CodeDiagnosticRunner` |
 | LLM 精修层 | [llm.md](llm.md) | `LLMRefiner.refine()`, `fill_gap()`, `final_refine()` |
+| 托管本地 LLM（目标） | [../managed-local-llm-roadmap.md](../managed-local-llm-roadmap.md) | 模型生命周期、受管端点、readiness 与分期验收；尚未实现 |
 | PII 脱敏 | [privacy.md](privacy.md) | `PIIGuard.redact_for_cloud()`, `PIIGuard.detect_entities()`, `PIIRedactor.redact_snippet()` |
 | Pipeline 编排 | [pipeline.md](pipeline.md) | `Pipeline.process_many()`, `TaskManager` |
 | API 层 | [api.md](api.md) | REST + WebSocket + 上传 + 鉴权 |
@@ -212,5 +213,6 @@ await pipeline.shutdown()
 - [OCR 层](ocr.md)
 - [处理层](processing.md)
 - [LLM 层](llm.md)
+- [托管本地 LLM 路线（目标，尚未实现）](../managed-local-llm-roadmap.md)
 - [Pipeline](pipeline.md)
 - [API](api.md)

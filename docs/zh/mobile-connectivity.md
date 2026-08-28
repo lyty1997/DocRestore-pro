@@ -216,7 +216,10 @@ R0 广播 `_docrestore._tcp.local`，TXT 记录只允许包含协议版本、`se
 - 服务端在接受会话和 finalize 前解析最终配置，任何 cloud provider、外部 `api_base`、远程 OCR endpoint
   或外部 embedding endpoint 均拒绝创建/处理。
 - 所有出云调用继续受统一 egress chokepoint 约束；不能只靠 UI 隐藏云选项。
-- 本地模型缺失、加载失败或资源不足时返回稳定错误并保留原图/暂存证据，不自动回退云端或低保真路径。
+- 任务仍选择本地 LLM 精修而模型缺失、加载失败或资源不足时，在 OCR 长链前返回稳定错误并保留原图/
+  暂存证据，不自动回退云端或低保真路径。用户可以在处理前另行显式选择 `no_refine`，只生成带“未经过
+  LLM 精修”标记的本地 OCR/程序化草稿；这是新任务配置，不是运行时 fallback，云端选项对严格本地
+  profile 始终不可用。
 - PII 脱敏只能降低显式云任务的风险，不能把外部推理重新定义为 `local_only`。
 - `lab_report` 锁定 `lan_only + local_only`，普通客户端和请求字段均无权解除；管理员改变组织策略需另建
   会话并留下审计记录。

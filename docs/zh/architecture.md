@@ -202,6 +202,8 @@ docrestore/
 - 流式按标题/空行切段，段长 L* 由 `RateController` 运行时自适应
 - 相邻段保留 backward overlap 提供上下文（拼入段文本，由 LLM 精修时去重）
 - 支持云端（litellm）和本地（OpenAI 兼容 API：vLLM / ollama / llama.cpp）两种 provider
+- 当前本地 provider 仍要求用户自行部署端点；产品内托管 `llama.cpp`、模型生命周期、readiness 和
+  Pipeline 内部端点注入属于 [托管本地 LLM 路线](managed-local-llm-roadmap.md)，尚未实现
 - 截断双层检测：模型 `finish_reason` + 输出/输入行数比启发式阈值（`LLMConfig.truncation_*`）
 - 代码 refine 模式对大 SourceFile 按行数/字符数自动切块，单个 chunk 失败只回退该 chunk；rewrite 模式不自动切块
 
@@ -249,5 +251,6 @@ docrestore/
 - [Pro 总体架构](pro-architecture.md)
 - [个人移动图书馆产品设计](personal-library-product.md)
 - [移动连接与用户自托管远程接入设计](mobile-connectivity.md)
+- [托管本地 LLM 路线（目标，尚未实现）](managed-local-llm-roadmap.md)
 - [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md)
 - [开发进度](progress.md)

@@ -9,6 +9,61 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-28 · 托管本地 LLM 路线评审决策收口
+
+**结论**：完成 [托管本地 LLM 路线](managed-local-llm-roadmap.md) 的首轮设计评审并冻结产品取舍。
+普通用户 catalog 只展示通过当前完整 refine 任务质量矩阵的开放权重/开源模型，0.5B 等不合格小模型仅作
+内部 smoke；模型检查更新、下载、更新和导入均由用户显式发起，不存在后台自动下载/激活。性能 profile
+也改为用户在实际机器上手动发起合成 benchmark，由系统联合测试参数并推荐，用户确认后保存。
+
+**失败与切换语义**：模型切换采用用户可见停机，不做双模型热切：阻止新任务、有界排空、停旧、启新、
+smoke 后才提交，候选失败则重启旧 revision。机器无法运行任一合格模型时，不降低质量门；普通任务只建议
+用户显式配置云端 LLM 或关闭 refine，`local_only` / `lab_report` 不显示云端选项，只能显式创建带“未经
+LLM 精修”标记的本地草稿，或继续保持阻塞。该选择不是运行时 fallback，要求 LLM 的 profile 不能把草稿
+标成完整处理。
+
+**设计补强**：新增模型/runtime/template/采样参数统一的 `inference_fingerprint` 与 cache v2 迁移门；
+固定并加固 `llama-server` argv/env 和实际 OpenAI 子集；模型网络 operation 与 `local_only` 准入互斥；
+事务安装使用无覆盖原子提交；性能证据至少覆盖 3 次独立 server 启动并区分冷/暖缓存。BYO
+`provider=local` 不再仅凭名称宣称数据不出本地，实际边界由 `api_base` 决定。路线估算调整为更保守的累计
+区间：L0 6–10、L1 35–55、L2 60–90、L3 90–130+ 人日；L0 不挤占移动 R0/R1，L1 仍受移动垂直门或
+用户明确重排优先级约束。
+
+**边界**：本轮只收口设计与跨文档契约，没有实现管理 API、模型下载器、受管进程、cache v2、校准器或
+UI，也未改变当前 BYO 本地 LLM 的运行行为。`typos`、Markdown 链接检查、密钥扫描、商业许可证边界和
+`git diff --check` 均通过；本轮未修改 PlantUML 或产品代码，未运行图编译和代码测试。
+
+## 2026-08-27 · 托管本地 LLM 一键部署与 Pipeline 内化路线
+
+> 本节记录初稿与当日 spike；其中工作量和待确认决策已由 2026-08-28 评审结论覆盖。
+
+**结论**：新增 [托管本地 LLM 路线](managed-local-llm-roadmap.md)，把“已有 OpenAI 兼容本地端点
+connector”和“产品内一键安装/使用”明确拆开。首个托管后端默认采用固定版本 `llama.cpp`、独立
+`llama-server` 子进程和 CPU-first profile；binary 进入不可变 runtime prefix，GGUF 进入可写
+`models-root` 并以受信 catalog、完整 SHA-256、`fsync` 和原子 rename 管理。托管端点只监听 loopback
+并由 Pipeline 内部注入；现有手工 `api_base` 保留为 `external_local` 高级模式。Android 只消费主服务的
+脱敏可用性状态，不安装模型或直连 LLM；`lab_report` / `local_only` 不满足本地模型准入时失败关闭，
+禁止自动转云。
+
+**路线与工作量**：L0 内部 smoke 累计 4–6 人日；L1 Linux/WSL CPU-first 一键产品闭环累计
+20–30 人日（约 4–6 周）；L2 加 GPU/OCR 统一资源协调、离线包和长期运维累计 30–45 人日（约
+6–9 周）；L3 从当前全项目基线连同尚未实现的 Windows Installer/Launcher/WSL2 产品层累计
+50–70+ 人日（约 10–14+ 周）。这些数字是累计估算，不能逐行相加；外部法务等待、硬件采购和发行审核
+不计入。L0 可按默认方向推进，L1 编码前仍需确认生产模型、交付来源、GPU 阶段、版本保留、管理入口和
+严格本地失败语义。
+
+**实测依据与边界**：在 48 逻辑 CPU、无 GPU 环境用官方 `Qwen2.5-0.5B-Instruct Q4_K_M` GGUF
+接通现有 Pipeline；16 推理线程/16 batch 线程/3 槽时常驻约 792 MiB，首轮完整 warmup 6.55 秒，
+已预热顺序请求中位数 1.49 秒，3 并发 wall time 13.07 秒，Pipeline 单段精修 1.86 秒、追加整篇精修
+5.42 秒。合成事实 6/6 保留且无截断/GAP/warning，但模型未可靠去除故意重复并产生额外/嵌套 code
+fence，因此 0.5B 只作为 smoke/doctor，不作为生产默认。线程超配到 24/48/3 槽时并发 wall time
+退化到 27.25 秒，路线已把“按槽分配 CPU 预算”写成回归门；Xet `.incomplete` 不能凭长度判完整的实测
+也已转成完整重读摘要与原子提交要求。
+
+**文档同步与验证**：根/中文/后端索引、架构、部署和 LLM 模块文档已链接专项路线并标明“尚未实现”；
+没有修改产品代码或把目标 API 冒充当前契约。`typos`、Markdown 链接检查、密钥扫描、商业许可证边界、
+全量 PlantUML 编译和 `git diff --check` 通过。
+
 ## 2026-08-27 · Android CI CameraX 严格 lint 修复
 
 **结论**：补齐 Android command-line tools 后，远端 API 36 冷构建进入原生 lint，并确认

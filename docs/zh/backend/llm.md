@@ -14,6 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # LLM 精修层（llm/）
 
 ## 1. 职责
@@ -274,3 +283,20 @@ Pipeline._reassemble()  # 简单 join
     └─（可选）整篇精修：BaseLLMRefiner.final_refine()
          └─ parse_gaps()（最终精修也可能产生新的 gap）
 ```
+
+## 8. 托管本地 LLM 的目标边界
+
+当前实现只负责调用用户提供的 OpenAI 兼容本地端点：用户仍需自行安装模型、启动 Ollama/vLLM/
+`llama-server`，并在任务配置中填写 `model` 和 `api_base`。仓库目前没有产品级模型 catalog、下载校验、
+受管进程、更新回滚或一键部署 UI。
+
+目标态会新增独立的 `managed_local` 路径：Linux runtime 管理固定推理 binary 和 GGUF 模型生命周期，
+向本层内部注入 loopback 端点与精确模型身份；现有用户自建端点保留为 `external_local` 高级模式。
+用户只会看到通过完整任务质量门的模型，下载/更新和本机性能校准均由用户显式发起；模型切换采用可见
+停机，不运行双模型。严格本地任务在托管模型不满足准入条件时失败关闭，不自动切换云端；用户另行选择
+`no_refine` 时只生成明确标记的本地草稿。
+
+托管模式还需引入覆盖模型 SHA、runtime build、chat template、prompt schema 与完整采样参数的稳定
+`inference_fingerprint`，供任务快照、readiness、service generation 租约和新版 cache 共用；随机端口与
+短期 API key 不属于稳定身份。完整职责、L0–L3 阶段、工作量和验收门见
+[托管本地 LLM 路线](../managed-local-llm-roadmap.md)。这些内容是目标设计，不代表当前接口已实现。

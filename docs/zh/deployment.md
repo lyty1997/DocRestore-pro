@@ -271,7 +271,7 @@ OPENAI_API_BASE=https://your-proxy.com/v1
 
 人名/机构名实体识别走本地 NER（spaCy，`privacy/ner.py`），名字不出本机，与 regex 脱敏叠加；不再依赖 LLM provider（原云端 LLM 实体检测已于 S4 删除，2026-06-15）。
 
-#### 本地模式（数据不出本地）
+#### 本地兼容端点（BYO）
 
 接入任意 OpenAI 兼容的本地服务，无需 API Key：
 
@@ -281,7 +281,14 @@ OPENAI_API_BASE=https://your-proxy.com/v1
 | vLLM | `vllm serve Qwen/Qwen2.5-14B-Instruct --port 8001` | `http://localhost:8001/v1` |
 | llama.cpp | `llama-server -m model.gguf --port 8080` | `http://localhost:8080/v1` |
 
-本地模式下实体识别同样走本地 NER（spaCy，名字不出本机，与 provider 无关），regex 脱敏叠加其上；精修也在本机完成，故 **数据不会发送到任何外部服务**。`.env` 里的 API Key 可留空。
+`provider=local` 只表示使用 `LocalLLMRefiner`，实际数据边界由 `api_base` 指向的服务决定。只有端点确实是
+同机 loopback，或经过单独审计的用户自部署边界时，才能声明精修内容未发往第三方；仅凭 provider 名称
+不能证明 `local_only`。实体识别仍走本地 NER（spaCy，与 provider 无关），regex 脱敏叠加其上。
+loopback 服务的 `.env` API Key 可留空；若服务要求认证则按其文档配置。
+
+> 当前本地模式仍是 BYO 接入：用户需要自行安装模型、启动服务并配置 `api_base`。DocRestore 托管
+> `llama.cpp`、模型下载/校验、启停、更新回滚和 Pipeline 自动绑定的一键能力尚未实现；目标边界与
+> 分期见 [托管本地 LLM 路线](managed-local-llm-roadmap.md)。
 
 #### 凭据持久化策略（api_key 不落库，#37）
 
@@ -695,4 +702,5 @@ tail -f logs/docrestore.log
 - [系统架构](architecture.md)
 - [后端架构](backend/README.md)
 - [前端架构](frontend/README.md)
+- [托管本地 LLM 路线（目标，尚未实现）](managed-local-llm-roadmap.md)
 - [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md)
