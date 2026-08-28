@@ -9,6 +9,41 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-28 · 托管本地 LLM 一键部署 GitHub Issue 拆解
+
+**结论**：在私有仓库建立总跟踪 Epic
+[#77](https://github.com/lyty1997/DocRestore-pro/issues/77)，把已冻结的 D0/L0/F0、L1-A–F 和独立 W0
+拆为 26 个可独立验收的开放子 Issue。所有新事项统一保留在 `priority:backlog`，没有改变 Android
+[#14](https://github.com/lyty1997/DocRestore-pro/issues/14) 的唯一 P0 主线，也没有据此启动产品编码。
+
+| 批次 | 跟踪 Issue |
+|---|---|
+| D0 契约与 fixture | [#78 schema golden](https://github.com/lyty1997/DocRestore-pro/issues/78)、[#79 corpus/token/阈值](https://github.com/lyty1997/DocRestore-pro/issues/79) |
+| L0 internal smoke | [#80 固定 runtime/UDS 契约](https://github.com/lyty1997/DocRestore-pro/issues/80)、[#81 sandbox/进程原语/0.5B smoke](https://github.com/lyty1997/DocRestore-pro/issues/81) |
+| F0 产品可行性门 | [#82 候选与认证 harness](https://github.com/lyty1997/DocRestore-pro/issues/82)、[#83 semantic + allocation 裁决](https://github.com/lyty1997/DocRestore-pro/issues/83) |
+| L1-A 供应链 | [#84 内置 catalog policy](https://github.com/lyty1997/DocRestore-pro/issues/84)、[#87 control registry](https://github.com/lyty1997/DocRestore-pro/issues/87)、[#85 双 staging store](https://github.com/lyty1997/DocRestore-pro/issues/85)、[#86 artifact 生命周期](https://github.com/lyty1997/DocRestore-pro/issues/86) |
+| L1-B service/platform | [#88 Linux bootstrap/cgroup](https://github.com/lyty1997/DocRestore-pro/issues/88)、[#89 FD-to-inode sandbox spawn](https://github.com/lyty1997/DocRestore-pro/issues/89)、[#90 generation service](https://github.com/lyty1997/DocRestore-pro/issues/90)、[#91 停机切换/回滚](https://github.com/lyty1997/DocRestore-pro/issues/91) |
+| L1-C Pipeline | [#92 intent/snapshot 迁移](https://github.com/lyty1997/DocRestore-pro/issues/92)、[#93 admission/lease saga](https://github.com/lyty1997/DocRestore-pro/issues/93)、[#94 token-aware operation](https://github.com/lyty1997/DocRestore-pro/issues/94)、[#95 cache v2/execution summary](https://github.com/lyty1997/DocRestore-pro/issues/95) |
+| L1-D calibration | [#96 allocation selector](https://github.com/lyty1997/DocRestore-pro/issues/96)、[#97 独占编排/确认/失效](https://github.com/lyty1997/DocRestore-pro/issues/97) |
+| L1-E 管理产品 | [#98 loopback/bootstrap session](https://github.com/lyty1997/DocRestore-pro/issues/98)、[#99 typed 管理 API](https://github.com/lyty1997/DocRestore-pro/issues/99)、[#100 设置 UI](https://github.com/lyty1997/DocRestore-pro/issues/100) |
+| L1-F Linux 候选 | [#102 clean-root/SBOM/verify-install](https://github.com/lyty1997/DocRestore-pro/issues/102)、[#103 最终再认证与总验收](https://github.com/lyty1997/DocRestore-pro/issues/103) |
+| 独立 W0 | [#101 真实 WSL2 bootstrap/sandbox/Launcher 技术门](https://github.com/lyty1997/DocRestore-pro/issues/101) |
+
+**依赖与关闭门**：[#83](https://github.com/lyty1997/DocRestore-pro/issues/83) 只有明确记录 `F0 PASS` 才能
+解除 L1-A 阻塞；候选全部失败时保留裁决证据并停止后续实现。W0
+[#101](https://github.com/lyty1997/DocRestore-pro/issues/101) 不阻塞 Linux L1，通过也只允许给 Windows Epic
+[#13](https://github.com/lyty1997/DocRestore-pro/issues/13) 增加后续集成 WBS。Linux 最终门
+[#103](https://github.com/lyty1997/DocRestore-pro/issues/103) 通过仍只代表内部技术候选；任何外部发行继续受
+C0 [#47](https://github.com/lyty1997/DocRestore-pro/issues/47) 阻断。
+
+**远端复核**：GitHub 返回 #78–#103 恰好 26 个 MLLM 子 Issue，全部为 `OPEN`，均带
+`enhancement`、`priority:backlog`、`area:server`，且正文引用 #77。父 Epic 的 task list 恰好覆盖这 26 项，
+无缺失或重复。并行建单时一条 registry 请求超时，经标题查询确认远端未创建后补建为 #87，并修正 #85/#86
+的依赖；最终正文无无效依赖占位符。
+
+**边界**：本轮只修改私有 GitHub Issue 元数据和本进度记录；没有实现、下载或启动模型/runtime，没有改变
+Pipeline、网络、隐私或发行行为，未读取、复制或上传用户/客户内容。
+
 ## 2026-08-28 · 托管本地 LLM 评审建议落地与条件冻结
 
 > 本节覆盖同日较早的“L1 详细设计冻结”和 35–55 人日路线估算；产品取舍保持冻结，L1 实现契约改为
