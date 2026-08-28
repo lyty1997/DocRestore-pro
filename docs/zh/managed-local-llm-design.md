@@ -26,9 +26,10 @@ L1 要把“用户自行安装并运行本地模型”变成 DocRestore 管理�
    任务只能显式选择 `no_refine` 或保持阻塞；
 8. 对外发行仍受[商业边界](commercial-boundary.md)的 `C0` 约束，内部工程通过不等于可分发 binary 或模型。
 
-本文不能单独授权进入 L1-A。D0 完成后必须先通过 §15 的 F0 生产模型可行性门；目标 WSL2 还必须通过 W0
-平台 bootstrap 门。任一门失败都应回到模型/产品范围或平台架构决策，不能先完成下载器、registry 和 UI 后
-再用不合格模型或不完整 sandbox 填空。
+本文不能单独授权进入 L1-A。D0 完成后必须先通过 §15 的 F0 生产模型可行性门，并通过独立
+`L1-START` 排期门；后者还要求个人移动图书馆 R1 垂直门通过，或用户留下明确重排优先级记录。目标 WSL2
+还必须通过 W0 平台 bootstrap 门。任一门失败都应回到模型/产品范围或平台架构决策，不能先完成下载器、
+registry 和 UI 后再用不合格模型、不完整 sandbox 或 backlog 标签填空。
 
 “一键部署”在 L1 中表示**不需要终端和底层参数**，不表示只允许一个不可撤销按钮。首次设置仍保留三个
 独立用户确认：接受精确模型许可并下载、手动发起本机性能校准、确认推荐 profile 并启用。这样既满足
@@ -61,8 +62,9 @@ L1 要把“用户自行安装并运行本地模型”变成 DocRestore 管理�
 | I12 | correctness 参数由 catalog 的已认证 semantic profile 固定；本机校准只在受审计候选集合内选择资源分配，不任意改 prompt、sampling 或上下文 |
 | I13 | 主 runtime readiness 与本地 LLM 任务准入分离；本地 LLM 损坏时仍允许 UI 启动并修复，但托管任务在 OCR 前失败关闭 |
 | I14 | runtime-host 启动独立 loopback management app/listener；Linux 由受信 desktop entry 经 0600 Unix control socket 换取短期单次 bootstrap code，浏览器交换为 HttpOnly session 后再执行 Host/Origin/CSRF 检查；管理路由不挂到业务 app，移动 gateway 无可代理目标 |
-| I15 | D0 后先跑 F0：2–4 个现实候选在目标 CPU/RAM 档覆盖全部 mandatory operation 与 token 边界；至少一个同时通过语义质量和产品资源线，才允许进入 L1-A |
+| I15 | D0 后先跑 F0：2–4 个现实候选在目标 CPU/RAM 档覆盖全部 mandatory operation 与 token 边界；必须存在同一 production 组合，其 semantic identity 与绑定 allocation 同时通过语义质量和产品资源线，禁止跨候选拼接证据 |
 | I16 | 语义质量认证与 allocation 资源认证分层；L1 不自建 JCS/Ed25519 在线更新协议。远程目录、撤销与密钥轮换若进入 L2，必须采用单独 ADR 选定 TUF 等成熟框架并重新建模 |
+| I17 | F0 评测结果与 L1 开工权限分离；独立 `L1-START` 只有在 F0 PASS，且 R1 垂直门通过或用户明确重排优先级时才能关闭，F0 FAIL 结案不得自动放行 L1-A |
 
 ## 3. 当前接缝与必须替换的假设
 
@@ -804,6 +806,12 @@ closed 与 repair 状态，不能为了让校准 operation 终态而放行无服
 
 下图使用时序图，因为关键是不允许“先发布 endpoint、后停旧进程”的顺序反转。
 
+WBS 边界必须保持可独立实现：L1-B 先按 §8.2 冻结的 task-admission port 完成 service 级切换状态机，使用
+确定性 fake gate 与 registry 预置的合成 task lease 验证关门、排空、超时恢复和回滚，不依赖尚未落地的
+TaskManager 或主任务库。L1-C 再由 TaskManager 提供 production `ProcessingAdmissionGate`、跨库 lease saga
+和真实任务联调，并复跑切换/排空 E2E。L1-B 不得用 mock 宣称真实 TaskManager 已集成，L1-C 也不得重新
+实现第二套 service switch 状态机。
+
 ```plantuml
 @startuml
 skinparam shadowing false
@@ -1296,10 +1304,12 @@ operation token budget。
 使用冻结输出快照和 digest，不写“当前云端模型”这类可漂移比较。
 
 F0 必须在目标 CPU/RAM 档选择 2–4 个现实生产候选，而非继续用 0.5B smoke 代替；每个候选跑全部 mandatory
-operation、短/长输入和 token 上下界，冻结原始输出、摘要、失败归因、资源峰值和许可结论。至少一个候选的
-semantic identity 通过上述完整 corpus，且至少一个可交付 allocation 在目标机通过 RAM/swap/verified-start/
-吞吐硬线，才允许进入 L1-A。若全部失败，路线回到模型、token budget 或“是否提供 CPU 一键部署”的产品
-决策，不允许先建完整平台后把质量门降级。
+operation、短/长输入和 token 上下界，冻结原始输出、摘要、失败归因、资源峰值和许可结论。必须存在同一
+production 组合 `C`，使 `semantic_pass(C.identity)` 与 `allocation_pass(C.identity, C.allocation)` 同时成立；
+allocation 绑定的模型、runtime、template、sampling、token budget 与 operation set 必须与通过完整 corpus
+的 semantic identity 一致，不得把候选 A 的语义证据与候选 B 的资源证据拼接。F0 PASS 后仍须通过
+`L1-START` 排期门才允许进入 L1-A。若全部失败，路线回到模型、token budget 或“是否提供 CPU 一键部署”
+的产品决策，不允许先建完整平台后把质量门降级。
 
 L1 初始 catalog 可以只有一个合格模型和一个 CPU build；没有任何候选通过时，正确结果是 catalog 对用户
 为空，而不是为了“一键”降低门槛。0.5B 仍只在 internal doctor manifest。
@@ -1386,7 +1396,7 @@ generation DB commit、memory publish。
 |---|---:|---|---|
 | D0 契约与 fixture | 5–8 | 四模式 schema、两层 fingerprint、token budget、内置 catalog/registry/API/error schema、完整 corpus 许可 | schema golden/迁移/负向契约与质量阈值评审通过 |
 | L0 runtime smoke | 6–10 | 固定 CPU binary、sandbox/UDS transport、ProcessSupervisor、0.5B internal smoke | 三次启动、断网、完整回收；不进入用户 catalog |
-| **F0 生产模型可行性门** | **8–15** | 2–4 个现实候选、目标 CPU/RAM、全部 mandatory operation/token boundary、许可与资源证据 | 至少一个 semantic identity 和一个 allocation 同时通过；否则停止 L1-A |
+| **F0 生产模型可行性门** | **8–15** | 2–4 个现实候选、目标 CPU/RAM、全部 mandatory operation/token boundary、许可与资源证据 | 同一 production 组合的 semantic identity 与绑定 allocation 同时通过；否则停止 L1-A |
 | L1-A 供应链 | 14–22 | release 内置 catalog/blocklist、双 staging store、registry/owner、install/单 GGUF import/update/delete/recovery | 不同文件系统与逐阶段故障注入通过 |
 | L1-B service/platform | 18–30 | delegated cgroup/bootstrap、FD-to-inode handoff、generation gate、start/stop/handshake/crash loop、switch/rollback、readiness | 无路径重开/双进程，commit point、资源归因与重启恢复通过 |
 | L1-C Pipeline | 10–16 | intent/snapshot migration、TaskManager admission、token-aware operations、cache v2、execution summary | retry/resume/strict-local/全 operation E2E |
@@ -1398,8 +1408,9 @@ W0 是独立的 **5–10 人日技术门**，可在 L0 后与 Linux 工作并行
 bootstrap/systemd 等价路径、cgroup delegation、namespace/seccomp、Launcher 控制通道和生命周期。它不计入
 上面的 Linux 总量；通过只允许把 WSL 集成纳入后续 WBS，不能自动宣称 Windows 产品完成。
 
-实现代码前的优先顺序是：先 schema/identity/token budget 与 F0，再 registry/store/service，随后接
-TaskManager，最后做 UI。F0 未通过时不创建 L1-A 代码；W0 未通过不影响 Linux 原型，但禁止任何 WSL 支持声明。
+实现代码前的优先顺序是：先 schema/identity/token budget 与 F0，再通过 `L1-START`，之后做
+registry/store/service，随后接 TaskManager，最后做 UI。F0 或 `L1-START` 未通过时不创建 L1-A 代码；
+W0 未通过不影响 Linux 原型，但禁止任何 WSL 支持声明。
 
 路线优先级仍受个人移动图书馆 R0/R1 垂直闭环约束。用户本轮授权的是详细设计；除非另行明确重排，本文
 完成不自动开始 L1 产品编码或改变 Android 主线。
@@ -1407,10 +1418,12 @@ TaskManager，最后做 UI。F0 未通过时不创建 L1-A 代码；W0 未通过
 ## 16. 有条件冻结门与剩余证据
 
 用户已经确认的手动下载/更新、手动校准、合格模型、硬件不足、停机切换等产品取舍不再重问。编码/发行前
-仍要用实证填充下列版本化物料；其中 F0 阻止进入 L1-A，W0 阻止 WSL 支持声明，其余分别阻止对应批次或发行：
+仍要用实证填充下列版本化物料；其中 F0 与 `L1-START` 共同阻止进入 L1-A，W0 阻止 WSL 支持声明，其余
+分别阻止对应批次或发行：
 
-1. **F0**：2–4 个现实候选的精确 GGUF/provenance/SHA-256/许可，在目标 CPU/RAM 档跑全 mandatory
-   operation/token boundary；至少一个 semantic + allocation 组合通过冻结硬门；
+1. **F0 / `L1-START`**：2–4 个现实候选的精确 GGUF/provenance/SHA-256/许可，在目标 CPU/RAM 档跑全
+   mandatory operation/token boundary；同一 semantic identity + 绑定 allocation 组合通过冻结硬门，并且
+   移动 R1 垂直门通过或用户明确重排优先级；
 2. 精确 `llama.cpp` commit、CPU build、sandbox helper、动态依赖和 OpenAI/LiteLLM golden contract；
 3. 内置 catalog/blocklist/license 的 release manifest 路径、摘要、strict parser fixture 与包升级策略；L1 不再
    等待 catalog signing key、sequence 或在线分发位置；
@@ -1422,8 +1435,8 @@ TaskManager，最后做 UI。F0 未通过时不创建 L1-A 代码；W0 未通过
    seccomp 和 FD handoff 在真实目标 WSL rootfs 的验证；
 8. `C0` 的 EULA、SBOM/NOTICE、签名、真实安装包和逐文件复核。
 
-internal L0/fixture 可在 F0 前继续降险；F0 未通过不得进入 L1-A，W0 未通过只能交付/验证 Linux 路径。其他
-证据缺失时不能把对应模型放入 production catalog，也不能宣称一键部署已经可发行。
+internal L0/fixture 可在 F0 前继续降险；F0 或 `L1-START` 未通过不得进入 L1-A，W0 未通过只能交付/验证
+Linux 路径。其他证据缺失时不能把对应模型放入 production catalog，也不能宣称一键部署已经可发行。
 
 ## 17. 上游依据与相关事实源
 

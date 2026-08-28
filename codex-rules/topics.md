@@ -17,6 +17,7 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 | 商业、闭源、开源、许可、版权、商标、依赖合规、安装包或发行物 | [codex 工作流](rules/codex-workflow.md)、[Markdown 文档](rules/markdown-docs.md)、[质量门禁](rules/quality-gates.md) | [开源基线与商业闭源边界](../docs/zh/commercial-boundary.md) |
 | 测试、fixture、OCR 样本、文件名或数据集断言 | [测试数据](rules/test-data-rules.md)、对应语言规则、[质量门禁](rules/quality-gates.md) | 当前测试、输入 fixture 与对应模块文档 |
 | Git、分支、commit、push、PR 或 CI | [Git 工作流](rules/git-workflow.md) | 仓库 hook、[CI workflow](../.github/workflows/ci.yml) |
+| GitHub Issue、Epic、Sub-issue、任务拆解、依赖或 DAG | [GitHub Issue 工作流](rules/github-issues.md)、[codex 工作流](rules/codex-workflow.md) | 对应设计文档、[开发进度](../docs/zh/progress.md) |
 
 ## 问题入口
 

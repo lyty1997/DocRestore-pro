@@ -70,8 +70,8 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 - `codex-rules/global-AGENTS.md`：规则加载顺序、优先级和上下文控制。
 - `codex-rules/topics.md`：任务主题到专项规则与设计真相源的路由。
-- `codex-rules/rules/`：Codex 工作流、质量门禁、Python、TypeScript / 前端、Markdown / PlantUML、
-  测试数据和 Git 工作流等细则。
+- `codex-rules/rules/`：Codex 工作流、质量门禁、GitHub Issue、Python、TypeScript / 前端、
+  Markdown / PlantUML、测试数据和 Git 工作流等细则。
 - `CLAUDE.md` 仅为 Claude Code 兼容导航，不是独立规则真相源。
 
 ## Codex 技能

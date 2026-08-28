@@ -9,7 +9,51 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-29 · 托管本地 LLM Issue DAG 修正与 GitHub 原生关系落地
+
+**结论**：修正 #77 初次拆解中“正文有图、GitHub 原生关系为空”的执行缺口。新建独立开工门
+[#104](https://github.com/lyty1997/DocRestore-pro/issues/104)，把 F0 评测结果与 L1 开工权限分离；Linux
+主图现在由 #77 的 26 个原生 Sub-issues 和 33 条内部最小直接依赖组成。加上 Android R1
+[#75](https://github.com/lyty1997/DocRestore-pro/issues/75) 到 #104 的默认跨 Epic 优先级边，以及 W0
+[#101](https://github.com/lyty1997/DocRestore-pro/issues/101) 的独立边，共复核 28 个相关节点、35 条直接边，
+无环且可收敛。
+
+**条件门与归属修正**：
+
+- [#83](https://github.com/lyty1997/DocRestore-pro/issues/83) 从直接开工 gate 改为可记录 `F0 PASS/FAIL` 的
+  Evaluation；PASS 必须证明同一 production 组合的 semantic identity 与绑定 allocation 同时通过，禁止跨
+  候选拼证据。
+- #104 默认原生 blocked by #83 与 #75；只有用户留下明确重排优先级记录时，才可同步移除 #75 依赖。
+  [#84](https://github.com/lyty1997/DocRestore-pro/issues/84) 与
+  [#87](https://github.com/lyty1997/DocRestore-pro/issues/87) 只直接依赖 #104，因此 F0 FAIL 结案不会误放行。
+- #101 删除对 #77 的双父表述，原生归入 Windows
+  [#13](https://github.com/lyty1997/DocRestore-pro/issues/13)；#13 原正文已有的 #12/#46/#48 也一并补为
+  原生 Sub-issues。#101 继续由 #81 阻塞，但不参与 Linux #77 的关闭计数。
+- [#91](https://github.com/lyty1997/DocRestore-pro/issues/91) 明确只用冻结 admission port、fake gate 与合成
+  lease 验证 service 级切换；[#93](https://github.com/lyty1997/DocRestore-pro/issues/93) 负责 production
+  `ProcessingAdmissionGate`、跨库 saga 和真实 TaskManager 切换/排空 E2E，消除隐藏反向依赖。
+- [#103](https://github.com/lyty1997/DocRestore-pro/issues/103) 改为只有 `L1 PASS` 才可关闭；失败运行保留
+  证据、挂接修复项并保持 OPEN，避免最终 gate 以 FAIL 关闭后让 Epic 假收敛。
+
+**原生 DAG 复核**：GitHub 返回 #77 的 Sub-issues 精确为 #78–#100、#102–#104，#13 的 Sub-issues 为
+#12/#46/#48/#101；逐节点 `blockedBy` 与正文最小直接边零差异。包含外部 #75 和独立 #101 的拓扑共有
+18 个波次，关键路径为
+`#78 → #80 → #81 → #82 → #83 → #104 → #84 → #85 → #86 → #90 → #91 → #92 → #93 → #97 → #99 → #100 → #102 → #103`。
+所有 28 个相关节点当前均为 OPEN；#103 是 Linux 唯一终点，#101 是 Windows 支线终点。
+
+**规则沉淀**：新增 [`codex-rules/rules/github-issues.md`](../../codex-rules/rules/github-issues.md)，并接入
+根 `AGENTS.md` 与 `codex-rules/topics.md`。以后创建 Issue 必须在同一工作流建立并反查原生 Sub-issues/
+`blocked by`，对条件门建独立 gate，检查单一父归属、传递约简、环、关键路径和 PASS-only 收口；只写正文
+引用不得汇报为 DAG 已建立。相关经验同步到 [known-issues](known-issues.md)。
+
+**边界**：本轮修改私有 GitHub Issue 标题、正文、标签和原生关系，以及本地规则/设计/进度文档；没有实现、
+下载或启动模型/runtime，没有改变 Pipeline、网络、隐私或发行行为，未读取、复制或上传用户/客户内容，
+未 commit、push、创建 tag/Release 或对外分发。
+
 ## 2026-08-28 · 托管本地 LLM 一键部署 GitHub Issue 拆解
+
+> 本节记录首次正文拆解；父子、依赖、条件门和 W0 归属已由上节原生 DAG 修正覆盖，执行时以 #77/#104
+> 当前原生关系和正文为准。
 
 **结论**：在私有仓库建立总跟踪 Epic
 [#77](https://github.com/lyty1997/DocRestore-pro/issues/77)，把已冻结的 D0/L0/F0、L1-A–F 和独立 W0
@@ -50,8 +94,9 @@ Pipeline、网络、隐私或发行行为，未读取、复制或上传用户/�
 > 有条件冻结，当前仍未实现任何托管本地 LLM 产品能力。
 
 **前置产品门**：接受设计评审的六项建议，把生产模型可行性从 L1-F 前移为 F0。D0 冻结 corpus、mandatory
-operation 与 token boundary 后，先在目标 CPU/RAM 档评估 2–4 个现实候选；至少一个 semantic identity 通过
-完整质量矩阵、且至少一个 allocation 同时通过 RAM/swap/verified-start/吞吐硬线，才允许进入 L1-A。0.5B
+operation 与 token boundary 后，先在目标 CPU/RAM 档评估 2–4 个现实候选；必须存在同一 production 组合，
+其 semantic identity 通过完整质量矩阵、且绑定 allocation 同时通过 RAM/swap/verified-start/吞吐硬线，
+再满足移动垂直门或用户明确重排的 `L1-START` 才允许进入 L1-A。0.5B
 Qwen 继续只作 internal smoke，不能用“链路可通”替代产品质量证据。语义质量认证与 threads/batch/slots 的
 allocation 资源认证已经拆层，避免把完整 corpus 机械乘以每个资源 tuple；allocation 造成语义差异时仍须
 完整再认证。

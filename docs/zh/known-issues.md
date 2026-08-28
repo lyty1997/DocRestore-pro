@@ -868,6 +868,28 @@ finalize/Staging 任务。照此实施只有两种结果：R0 先写一套必然
 本次重构见 [移动连接设计](mobile-connectivity.md) 与 GitHub Epic #14；它只修正设计/实施顺序，不代表
 移动能力已经编码交付。
 
+## GitHub Issue DAG 不能只存在于正文（2026-08-29，已纠正）
+
+**现象**：托管本地 LLM 初次拆解把父子、`Blocked by` 和条件门全部写进 Issue 正文，但 GitHub 原生
+Sub-issues 与 dependencies 为空。正文图虽然无环，却不能可靠生成 ready queue、父项 roll-up 或阻止提前
+开工；评测 Issue 若以 `FAIL` 关闭，还会被普通“前置已关闭”语义误判为放行。独立 WSL2 spike 同时引用
+Linux/Windows 两个父 Epic，也让 Linux Epic 的终点不唯一。
+
+**处理原则**：
+
+- 原生 Sub-issues 与 `blocked by` 是执行图事实源，正文/task list 只作导航；建单后必须反查原生关系，不能
+  把“正文引用父 Issue”汇报成“已建立子 Issue”。
+- 原生依赖只保留传递约简后的直接硬前置；非阻塞消费写 `Related`。写入后核对节点/边、单一父归属、环、
+  拓扑波次、关键路径和唯一最终 gate。
+- PASS/FAIL 评测与开工权限分离。条件逻辑使用独立 gate；评测可用 FAIL 留证结束，但 gate 只有满足明确
+  PASS 谓词才关闭。GitHub 的 AND 关系不能直接表达 OR，默认挂当前有效前置；用户选择替代分支时必须在
+  留下决策证据的同时更新原生关系。
+- 跨 Epic 任务只保留一个原生父项。其他路线用依赖或 Related 链接关联，不让独立支线误阻塞主 Epic。
+
+本次修正把 Linux L1 的开工权限独立为 #104，把 #101 原生归入 Windows Epic #13，并将 #77 的 26 个
+Sub-issues 与 33 条内部直接边全部写入 GitHub 原生关系；完整执行要求已固化在
+[GitHub Issue 工作流](../../codex-rules/rules/github-issues.md)。
+
 ## GitHub Ubuntu runner 不再保证 `sdkmanager` 在 PATH（2026-08-27，已修复）
 
 **现象**：Android CI 在 `ubuntu-latest` 的 “Install pinned Android SDKs” 首行以 exit 127 失败；runner

@@ -6,8 +6,8 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 # 托管本地 LLM：部署、模型生命周期与 Pipeline 内化路线
 
 > 状态：路线设计，2026-08-28 产品取舍已确认、L1 实现契约有条件冻结，尚未实现。本文定义托管本地 LLM
-> 的目标边界、阶段、验收门和工作量；F0 生产模型门通过前不得进入 L1-A，W0 平台门通过前不得宣称
-> WSL2 兼容。当前可用能力仍以 [LLM 精修层](backend/llm.md)、
+> 的目标边界、阶段、验收门和工作量；F0 生产模型门与独立 `L1-START` 排期门通过前不得进入 L1-A，
+> W0 平台门通过前不得宣称 WSL2 兼容。当前可用能力仍以 [LLM 精修层](backend/llm.md)、
 > [部署指南](deployment.md) 和代码为准。L1 的组件、registry、事务、管理 API、Pipeline 身份和恢复契约
 > 已在 [L1 详细设计](managed-local-llm-design.md) 有条件冻结；两者冲突时，路线负责阶段和产品边界，详细设计
 > 负责 L1 实现契约。
@@ -41,7 +41,8 @@ DocRestore 已能把 `provider=local` 的精修请求发给用户自行启动的
   [商业边界](commercial-boundary.md) 的 C0 门约束。
 
 这是一条服务端使能路线，不调整个人移动图书馆 R0/R1 的优先级，也不把公网发现、NAT 穿透、
-DocRestore 运营中继、手机端推理或多用户模型托管纳入当前范围。
+DocRestore 运营中继、手机端推理或多用户模型托管纳入当前范围。L1-A 的开始权限由独立
+`L1-START` gate 承载，不能只靠 backlog 标签或正文提醒维持顺序。
 
 ## 2. “一键部署”的完成定义
 
@@ -117,9 +118,10 @@ artifact/model 生命周期、管理面、资源 profile、状态持久化、故
 - 生产“均衡”档必须用真实文档语料重新选择模型并通过内容保真门，不能默认采用 0.5B。
 
 因此生产模型选择不再留到 L1-F。D0 冻结 corpus/operation/token budget 后，F0 必须先在目标 CPU/RAM 档
-评估 2–4 个现实候选，覆盖全部 mandatory refine operation 与短/长/token 边界；至少一个 semantic identity
-通过完整质量门，且至少一个对应 allocation 同时通过 RAM/swap/verified-start/吞吐产品线，才允许进入
-L1-A。若无候选通过，路线必须回到模型、预算或 CPU-only 产品承诺，不先建设完整平台再降低质量门。
+评估 2–4 个现实候选，覆盖全部 mandatory refine operation 与短/长/token 边界；必须存在同一个 production
+组合，其 semantic identity 通过完整质量门，且绑定该 identity 的 allocation 同时通过
+RAM/swap/verified-start/吞吐产品线，才允许进入 L1-A。不得把候选 A 的语义结果与候选 B 的资源结果拼成
+一次 PASS。若无候选通过，路线必须回到模型、预算或 CPU-only 产品承诺，不先建设完整平台再降低质量门。
 
 下载过程中还观察到 Hugging Face Xet 的 `.incomplete` 文件不能按普通线性前缀推断完整性。实现必须在
 下载结束后重新读取完整文件并校验可信 catalog 中的摘要，不能仅依据文件长度或临时文件名宣布成功。
@@ -520,6 +522,9 @@ Android 只显示服务端返回的“可本地精修/当前质量档/不可用�
 
 L0 只是可随时停止的内部降险 spike，不能挤占个人移动图书馆 R0/R1 主线。L1 产品编码只有在 R0/R1
 垂直闭环通过其既定门，或用户另行明确调整优先级后才能开始；本文不能凭路线存在自动改变项目顺序。
+GitHub 上使用独立 `L1-START` gate 表达这个条件：它同时要求 `F0 PASS`，并要求 R1 垂直门通过，或者附有
+用户明确重排优先级的可审计记录。F0 评测可以以 `FAIL` 留证结束，但 `L1-START` 不得因此关闭；默认的 R1
+原生依赖只有在用户明确选择替代分支时才能同步移除。
 
 ### L0：内部托管 smoke（6–10 人日）
 
@@ -551,8 +556,10 @@ F0 发生在 D0 corpus/token contract 之后、L1-A 之前，不是 L1-F 的收�
 - 对 semantic identity 跑完整语义 corpus，对候选 allocation 跑资源/延迟/并发与 sentinel/token-boundary 子集；
 - 冻结原始输出/摘要、逐样本失败、RAM/cgroup peak/swap、preflight/spawn/verified-start、吞吐和许可证据。
 
-只有至少一个 semantic identity 与一个产品可交付 allocation 同时通过，F0 才成功。全部失败时停止 L1-A，
-回到模型、token budget 或 CPU-only 产品承诺；不得用 0.5B smoke 或尚未跑完的候选占位。
+只有存在一个 production 组合 `C`，使 `semantic_pass(C.identity)` 与
+`allocation_pass(C.identity, C.allocation)` 同时成立，F0 才成功。allocation 必须绑定同一精确模型、runtime、
+template、sampling、token budget 与 operation set 的 semantic identity；不得跨候选拼接证据。全部失败时
+停止 L1-A，回到模型、token budget 或 CPU-only 产品承诺；不得用 0.5B smoke 或尚未跑完的候选占位。
 
 ### L1：Linux 可交付的一键本地 LLM（从当前基线粗估 90–155 人日）
 
@@ -563,7 +570,7 @@ F0 发生在 D0 corpus/token contract 之后、L1-A 之前，不是 L1-F 的收�
 |---|---:|---|
 | D0 契约/fixture | 5–8 | schema、身份、token budget、内置 catalog、完整 corpus/阈值 |
 | L0 runtime smoke | 6–10 | 固定 binary、sandbox/UDS、监督与 0.5B internal smoke |
-| F0 模型门 | 8–15 | 现实候选的 semantic + allocation 产品证据 |
+| F0 模型门 | 8–15 | 同一 production 组合的 semantic identity + 绑定 allocation 产品证据 |
 | L1-A 供应链 | 14–22 | 内置 catalog/blocklist、store/registry、事务与恢复 |
 | L1-B service/platform | 18–30 | privileged cgroup bootstrap、FD handoff、generation/切换/回收 |
 | L1-C Pipeline | 10–16 | 四模式、snapshot、lease、token-aware request、cache v2 |
@@ -728,12 +735,12 @@ profile 的提示词变化，并满足：
 | D9 身份与缓存 | 推理身份与 operation 指纹分层；任务/readiness/租约用前者，cache v2 再绑定后者与输入 |
 | D10 进程安全 | 固定并加固 `llama-server` argv/env 与 OpenAI 子集；强制 privileged cgroup bootstrap、同 FD hash→mount、无网络最小 sandbox |
 | D11 出网证明 | 模型网络 operation 与 `local_only` 互斥；按统一 egress chokepoint 证明任务内容不出本机 |
-| D12 排期顺序 | L0 不挤占移动 R0/R1；L1 仅在移动垂直门通过或用户明确重排后启动；撤回 35–55 人日，按 90–155 人日首版 WBS 在 F0/L1-B 后重估 |
+| D12 排期顺序 | L0 不挤占移动 R0/R1；独立 `L1-START` 仅在 F0 PASS，且移动垂直门通过或用户明确重排后关闭；撤回 35–55 人日，按 90–155 人日首版 WBS 在 F0/L1-B 后重估 |
 | D13 catalog 安全边界 | L1 只用 release 内置 catalog/blocklist/license；远程目录/撤销/完整离线 bundle 移到 L2，并须独立 TUF ADR |
-| D14 前置实证门 | F0 至少一个现实模型+allocation 通过才进 L1-A；W0 未通过不得宣称 WSL2 兼容 |
+| D14 前置实证门 | F0 必须有同一现实 semantic identity + 绑定 allocation 组合通过；再经 `L1-START` 才进 L1-A；W0 未通过不得宣称 WSL2 兼容 |
 
 上述产品与架构取舍不再作为 L1 待确认项，管理 API/schema、cache、错误、状态、校准边界和 WBS 已进入
-[L1 详细设计](managed-local-llm-design.md)。L1-A 编码前先过 F0；发行前还需精确 binary/argv、内置 catalog
+[L1 详细设计](managed-local-llm-design.md)。L1-A 编码前先过 F0 与 `L1-START`；发行前还需精确 binary/argv、内置 catalog
 manifest、模型许可、token budget、质量/性能阈值、Linux sandbox/bootstrap 与 C0 证据。WSL 支持另受 W0
 阻断，不得用暂定默认替代。
 
@@ -741,7 +748,7 @@ manifest、模型许可、token budget、质量/性能阈值、Linux sandbox/boo
 
 | 风险 | 控制 |
 |---|---|
-| 平台建完才发现生产模型不可用 | F0 前置评估 2–4 个现实候选；至少一个 semantic + allocation 通过才进入 L1-A |
+| 平台建完才发现生产模型不可用 | F0 前置评估 2–4 个现实候选；同一 semantic identity + 绑定 allocation 通过后再过 `L1-START` 才进入 L1-A |
 | 小模型请求成功但破坏文档 | 未通过完整矩阵就不进入用户 catalog；内容级语料门与运行时保护字段校验 |
 | CPU 超配导致吞吐反降 | 用户触发的联合参数实测；至少 3 次独立启动；不把 16 线程/3 槽泛化到其他主机 |
 | 不完整下载被误判成功 | 完整重读 SHA-256、精确长度、GGUF 校验、fsync 和无覆盖原子提交 |
