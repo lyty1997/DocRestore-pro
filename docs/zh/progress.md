@@ -9,6 +9,46 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-28 · 托管本地 LLM 评审建议落地与条件冻结
+
+> 本节覆盖同日较早的“L1 详细设计冻结”和 35–55 人日路线估算；产品取舍保持冻结，L1 实现契约改为
+> 有条件冻结，当前仍未实现任何托管本地 LLM 产品能力。
+
+**前置产品门**：接受设计评审的六项建议，把生产模型可行性从 L1-F 前移为 F0。D0 冻结 corpus、mandatory
+operation 与 token boundary 后，先在目标 CPU/RAM 档评估 2–4 个现实候选；至少一个 semantic identity 通过
+完整质量矩阵、且至少一个 allocation 同时通过 RAM/swap/verified-start/吞吐硬线，才允许进入 L1-A。0.5B
+Qwen 继续只作 internal smoke，不能用“链路可通”替代产品质量证据。语义质量认证与 threads/batch/slots 的
+allocation 资源认证已经拆层，避免把完整 corpus 机械乘以每个资源 tuple；allocation 造成语义差异时仍须
+完整再认证。
+
+**平台与安全门**：L1 首个可交付支持矩阵收窄为 Linux x86_64 CPU-first；WSL2 在 W0 前只算待验证目标。
+W0 要在真实 `.wsl` rootfs 选定 root-owned systemd/等价 privileged bootstrap，向 UID 1000 runtime 委派
+cpu/memory/pids cgroup v2，并实测 `clone3` 原子 placement、namespace/seccomp、最小 mount、Launcher 控制
+通道及升级/terminate/卸载恢复；失败时稳定报告 platform sandbox unsupported，不退到裸进程/rlimit，也不
+宣称 WSL 一键兼容。每次 generation 启动改为在同一只读 FD 上完整 hash、前后复核 inode/stat，再把该 FD
+只读挂入 sandbox；禁止 hash 后按 pathname 重开。启动指标拆为 preflight hash、spawn-to-ready 和
+verified-start，因 hash 已读取 GGUF，未受控 page cache 不得标 cold-cache。
+
+**范围与管理面**：L1 采用 ADR-MLLM-001——catalog/blocklist/license 只随 verified DocRestore release 内置，
+删除自建 JCS/Ed25519 在线 sequence/expiry/revocation/key-rotation 链和 `check_updates` API。远程目录、即时
+撤销与跨 release 完整离线 bundle 移到 L2，进入实现前另立 ADR 并优先采用 TUF；L1“离线导入”明确只上传
+一个与当前内置条目精确匹配的 GGUF。Linux 管理入口新增 desktop helper → 0600 Unix control socket → 短
+TTL 单次 bootstrap code → `HttpOnly; SameSite=Strict` session → Host/Origin/CSRF 的完整首屏路径，解决浏览器
+初次导航无法附带 Bearer 的缺口；Windows/WSL 继续由 Launcher 控制通道负责同类交换。
+
+**计划与一致性**：撤回 35–55 人日及其 L2/L3 派生累计数字，按 D0/L0/F0、供应链、service/platform、
+Pipeline、calibration、管理产品和 Linux 发行候选拆出首版 90–155 人日 WBS，并要求在 F0、L1-B 后重估；
+W0 另记 5–10 人日技术门，不等同 Windows 产品交付。路线中的 `degraded` 已收敛为 `ready + warnings[]`，
+readiness profile 统一为 `balanced-v1`，L2 重复的目录/更新/离线范围改成 TUF 远程 metadata 与完整 bundle。
+
+**边界**：本轮只修改 [L1 详细设计](managed-local-llm-design.md)、
+[阶段路线](managed-local-llm-roadmap.md)与本进度事实源；没有实现或启动 manager、下载器、registry、sandbox、
+模型服务、校准器、管理 API/UI，也没有改变 BYO `provider=local` 行为。
+
+**验证**：详细设计的 2 个 PlantUML 块完成修改前提取/编译、修改后提取/编译、写回和再次全量编译，均
+2/2 通过；目标三文档的 `typos`、Markdown 链接、密钥扫描、商业许可证边界和 `git diff --check` 通过。
+此次没有运行产品代码测试，没有下载模型、启动推理服务或创建 commit/tag/push。
+
 ## 2026-08-28 · 托管本地 LLM L1 详细设计冻结
 
 **结论**：新增 [托管本地 LLM L1 详细设计](managed-local-llm-design.md)，把已确认的“用户手动下载/

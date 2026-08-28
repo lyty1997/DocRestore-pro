@@ -5,9 +5,10 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
 # 托管本地 LLM L1 详细设计
 
-> 状态：2026-08-28 详细设计 v1，尚未实现。本文冻结 Linux/WSL CPU-first 的组件边界、持久化、
-> 管理 API、模型事务、用户触发校准、停机切换、Pipeline 接缝和故障恢复。阶段顺序、累计工作量与
-> 产品决策仍以[托管本地 LLM 路线](managed-local-llm-roadmap.md)为准；当前可运行能力仍只有
+> 状态：2026-08-28 产品决策已冻结、L1 实现契约**有条件冻结**，尚未实现。本文定义 Linux x86_64
+> CPU-first 的组件边界、持久化、管理 API、模型事务、用户触发校准、停机切换、Pipeline 接缝和故障恢复；
+> WSL2 只能在 §5.4 的平台 bootstrap 门通过后进入支持矩阵。阶段顺序、工作量与产品决策仍以
+> [托管本地 LLM 路线](managed-local-llm-roadmap.md)为准；当前可运行能力仍只有
 > [LLM 精修层](backend/llm.md)记录的 BYO OpenAI 兼容端点，不能把本文中的目标接口当成已经交付。
 
 ## 1. 设计目标与完成边界
@@ -16,13 +17,18 @@ L1 要把“用户自行安装并运行本地模型”变成 DocRestore 管理�
 
 1. DocRestore release 固定并验证 `llama-server`，用户不需要安装 Ollama、Conda、编译器或第三方 daemon；
 2. 普通 catalog 只出现已通过当前完整 refine 任务质量矩阵的模型；诊断小模型不对用户可见；
-3. 检查更新、下载、更新、离线导入和性能校准只在用户明确操作后发生，不后台联网或自动执行；
+3. 模型下载、更新、离线导入和性能校准只在用户明确操作后发生，不后台联网或自动执行；L1 catalog
+   只随已验证 DocRestore release 更新，不实现在线 catalog 检查；
 4. 安装、校验、校准、启停、切换、回滚、删除和崩溃恢复都具有可持久化状态和稳定错误；
 5. Pipeline 取得的是短生命周期、与精确推理身份绑定的内部端点租约，不接触模型路径、端口或 API key；
 6. 模型切换明确停机：先阻止新任务并排空，再停旧、启新、smoke、提交；任何时刻最多一个模型进程；
 7. 机器无法安全运行任何合格模型时不降低质量门：普通任务建议显式选择云端或 `no_refine`，严格本地
    任务只能显式选择 `no_refine` 或保持阻塞；
 8. 对外发行仍受[商业边界](commercial-boundary.md)的 `C0` 约束，内部工程通过不等于可分发 binary 或模型。
+
+本文不能单独授权进入 L1-A。D0 完成后必须先通过 §15 的 F0 生产模型可行性门；目标 WSL2 还必须通过 W0
+平台 bootstrap 门。任一门失败都应回到模型/产品范围或平台架构决策，不能先完成下载器、registry 和 UI 后
+再用不合格模型或不完整 sandbox 填空。
 
 “一键部署”在 L1 中表示**不需要终端和底层参数**，不表示只允许一个不可撤销按钮。首次设置仍保留三个
 独立用户确认：接受精确模型许可并下载、手动发起本机性能校准、确认推荐 profile 并启用。这样既满足
@@ -41,9 +47,9 @@ L1 要把“用户自行安装并运行本地模型”变成 DocRestore 管理�
 
 | 编号 | 决策 |
 |---|---|
-| I1 | L1 支持矩阵先限定为 Linux/WSL x86_64 CPU-first；所需 CPU feature 由 release manifest 精确声明，预检不通过即不可用 |
+| I1 | L1 首个可交付支持矩阵限定为 Linux x86_64 CPU-first；所需 CPU feature 由 release manifest 精确声明。WSL2 在 W0 前只记为待验证技术兼容目标，不进入支持声明 |
 | I2 | `llama-server` binary 与动态依赖进入不可变 prefix；模型只进入可写 `models-root`，可写目录中的文件永不作为可执行程序 |
-| I3 | catalog 随 release 内置；只有用户点击“检查更新”才获取新的签名 catalog，`GET catalog` 本身绝不联网 |
+| I3 | L1 catalog 只随 DocRestore release 内置并由 release manifest/包签名保护；没有远程 catalog、在线验签链、撤销流或 `check_updates` operation，`GET catalog` 永不联网 |
 | I4 | 模型更新等价于安装新的 immutable revision；下载完成不自动校准、切换或删除旧 revision |
 | I5 | cache 下载目录与模型发布目录采用两级 staging，不假定 `cache-root` 与 `models-root` 位于同一文件系统 |
 | I6 | 运行选择、operation、generation、校准和租约只有一个控制 registry；配置文件或 UI 偏好不得成为第二份恢复授权 |
@@ -54,7 +60,9 @@ L1 要把“用户自行安装并运行本地模型”变成 DocRestore 管理�
 | I11 | 选择提交的耐久线性化点是控制 registry 的单次事务；候选在该事务前不可被 Pipeline 观察 |
 | I12 | correctness 参数由 catalog 的已认证 semantic profile 固定；本机校准只在受审计候选集合内选择资源分配，不任意改 prompt、sampling 或上下文 |
 | I13 | 主 runtime readiness 与本地 LLM 任务准入分离；本地 LLM 损坏时仍允许 UI 启动并修复，但托管任务在 OCR 前失败关闭 |
-| I14 | runtime-host 启动独立 loopback management app/listener，并要求现有 Bearer token、本机 peer、Host/Origin/CSRF 三重检查；管理路由不挂到业务 app，移动 gateway 无可代理目标 |
+| I14 | runtime-host 启动独立 loopback management app/listener；Linux 由受信 desktop entry 经 0600 Unix control socket 换取短期单次 bootstrap code，浏览器交换为 HttpOnly session 后再执行 Host/Origin/CSRF 检查；管理路由不挂到业务 app，移动 gateway 无可代理目标 |
+| I15 | D0 后先跑 F0：2–4 个现实候选在目标 CPU/RAM 档覆盖全部 mandatory operation 与 token 边界；至少一个同时通过语义质量和产品资源线，才允许进入 L1-A |
+| I16 | 语义质量认证与 allocation 资源认证分层；L1 不自建 JCS/Ed25519 在线更新协议。远程目录、撤销与密钥轮换若进入 L2，必须采用单独 ADR 选定 TUF 等成熟框架并重新建模 |
 
 ## 3. 当前接缝与必须替换的假设
 
@@ -84,6 +92,7 @@ skinparam componentStyle rectangle
 skinparam shadowing false
 
 actor "本机用户" as User
+component "受信 desktop entry\nbootstrap helper" as LocalEntry
 component "本机设置 UI" as UI
 component "loopback 管理 Router" as AdminApi
 component "业务 Task API" as TaskApi
@@ -107,23 +116,24 @@ component "ProcessSupervisor\n+ production watchdog" as Supervisor
 component "Managed UDS Transport" as Transport
 component "sandbox-exec\n最小 mount / 无网络" as Sandbox
 component "llama-server\n单模型、Unix socket" as Llama
-cloud "签名 catalog /\n模型 artifact 来源" as Origin
+cloud "模型 artifact 来源" as Origin
 
-folder "config-root\n签名 catalog" as ConfigRoot
+folder "immutable prefix\nruntime + 内置 catalog" as ReleaseRoot
 folder "cache-root\n传输 scratch" as CacheRoot
 folder "models-root\nLLM artifact" as ModelsRoot
-folder "tasks-root\nregistry / 临时 secret" as TasksRoot
+folder "tasks-root\nregistry / control socket / 临时 secret" as TasksRoot
 
-User --> UI
-UI --> AdminApi : Bearer + CSRF
+User --> LocalEntry
+LocalEntry --> AdminApi : 0600 UDS 换单次 code\n浏览器换 HttpOnly session
+AdminApi --> UI : 同源静态入口
+UI --> AdminApi : session + CSRF
 AdminApi --> Ops
 Ops --> Catalog
 Ops --> Store
 Ops --> Calibration
 Ops --> Service
 Ops --> Registry
-Catalog --> ConfigRoot
-Catalog --> Origin : 仅用户触发检查
+Catalog --> ReleaseRoot
 Store --> Origin : 仅用户触发下载
 Store --> CacheRoot
 Store --> ModelsRoot
@@ -135,6 +145,7 @@ Admission --> Refiner : 短生命周期 endpoint lease
 Refiner --> Transport : OpenAI 兼容子集
 Transport --> Llama : 受保护 Unix socket
 Service --> Supervisor
+Service --> ReleaseRoot
 Supervisor --> Sandbox
 Sandbox --> Llama
 Service --> ModelsRoot
@@ -150,7 +161,7 @@ end note
 
 | 组件 | 唯一职责 | 不得承担 |
 |---|---|---|
-| `ManagedLocalLLMCatalog` | 验签、版本/回滚保护、资源与质量 eligibility | 下载模型、选择当前模型 |
+| `ManagedLocalLLMCatalog` | 解析 release 内置 catalog，核对 manifest digest、schema、资源与质量 eligibility | 联网更新 catalog、下载模型、选择当前模型 |
 | `ManagedLocalLLMOperationManager` | 幂等创建、冲突锁、取消、暂停、恢复和终态收口 | 直接持有子进程裸 PID |
 | `ManagedLocalLLMStore` | 两级 staging、完整校验、发布、隔离和 trash 清理 | 执行模型目录中的任何文件 |
 | `ManagedLocalLLMCalibrationManager` | 枚举受限候选、测量、推荐、确认/失效 profile | 自动后台校准、读取用户文档 |
@@ -172,8 +183,8 @@ Linux manager 仍是 `llama-server` 的唯一 owner。`ProcessSupervisor` 管 sp
 
 | 域 | 输入可信度 | 约束 |
 |---|---|---|
-| immutable release | 构建时受信 | binary、直接依赖、trust anchor、内置 catalog 和协议 fixture 全部进 manifest/SBOM |
-| 签名 catalog | 内容经 trust anchor 验证，网络不受信 | 拒绝降序 sequence、过期、未知 key、runtime 不兼容和非规范 payload |
+| immutable release | 构建/安装验证后受信 | binary、直接依赖、内置 catalog、release blocklist、许可文本和协议 fixture 全部进 manifest/SBOM；文件摘要不符即整项不可用 |
+| 模型 artifact 来源 | 网络与镜像完全不受信 | 只有用户发起 install/update 后访问 catalog 固定 HTTPS 来源；最终只信精确长度、SHA-256 与本地 envelope 验证 |
 | GGUF/离线导入 | 完全不可信，直到全量验证完成 | 精确长度、SHA-256、GGUF 头/metadata、普通文件和边界检查通过后才能发布 |
 | 用户任务内容 | 私密且不受信 | 只发往当前 generation 的 loopback endpoint；不进入 catalog、operation 或原始日志 |
 
@@ -207,12 +218,27 @@ L1 release manifest 为每个允许的 `llama-server` build 固定：
 同时具备 UI、router/远程下载、tools/agent、slots 等大量非本项目能力，因此“只传 model 和 port”不满足
 L1 加固要求。
 
-L1 必须先给现有 `ProcessSupervisor` Protocol/实现增加受测的 `ManagedCgroupPolicy(cgroup_dirfd)` 参数，进程调用
-固定为 `spawn(..., isolate_group=True, die_with_parent=True, resource_policy=...)`。Linux 实现使用
+L1 必须先给现有 `ProcessSupervisor` Protocol/实现增加受测的 `ManagedCgroupPolicy(cgroup_dirfd)` 与
+`ManagedModelFd(model_fd)`，进程调用固定为
+`spawn(..., isolate_group=True, die_with_parent=True, resource_policy=..., model_fd_policy=...)`。后者只允许
+一个已验证只读 GGUF FD 传给固定 sandbox helper，禁止开放通用 `pass_fds` 给任务配置。Linux 实现使用
 `clone3(CLONE_INTO_CGROUP)` 或经真实证据等价的原语，让 sandbox helper 从首条用户态指令起就在预建专属
 cgroup 内；不能 spawn 后再由 manager 写 `cgroup.procs` 留出无限制窗口，也不能绕开 supervisor 直接 Popen。
 独占进程组、父死 watchdog 或原子 cgroup placement 任一不可用时标为 unsupported。真实 host `SIGKILL`
 测试必须覆盖 spawn→track 窗口并证明整个 sandbox/process group/cgroup 被收口。
+
+这里的 delegated cgroup 不能由 UID 1000 的应用进程凭空创建。Linux 安装/启动边界必须先由 root-owned
+systemd unit 或同等受签名 privileged bootstrap 创建父 subtree，启用并委派 `cpu/memory/pids` controller，固定
+owner/mode，再以非 root `docrestore` 身份启动 runtime-host；应用只能在已委派 subtree 内创建 generation
+cgroup。bootstrap 必须验证 unified cgroup v2、controller 可用性、`cgroup.subtree_control`、委派目录 owner、
+`clone3(CLONE_INTO_CGROUP)`、`memory.peak`、`memory.swap.current` 与 stop 后 `populated=0`，并把结果作为
+platform capability，而不是在启动模型后补探测。
+
+当前 WSL rootfs 设计以 UID 1000 直接启动且尚未承诺 systemd/cgroup delegation，因此 **WSL2 支持在 W0 前
+未冻结**。W0 必须在真实 `.wsl` 安装形态中选定并交付 root-owned systemd/bootstrap 路径、非交互启动顺序、
+委派生命周期与卸载恢复，覆盖 WSL 冷启动/terminate/升级后 controller 仍正确；同时验证 user/mount/PID/
+IPC/network namespace、seccomp、只读 mount 和原子 placement。任何一项缺失时只报告
+`LOCAL_LLM_PLATFORM_SANDBOX_UNSUPPORTED`，不得把该环境列为“一键部署兼容”，也不得退到裸进程或仅 rlimit。
 
 sampling、stop 和 `max_tokens` 是每个 OpenAI 请求的 correctness 参数，不是伪装成 server argv 的性能项。
 它们由 operation semantic profile 显式注入，并同时进入两层指纹、token budget 和 golden contract；请求
@@ -230,7 +256,7 @@ L1 必须把 sandbox runner 作为 release artifact 和启动硬门，而不是�
 
 - 使用固定、进入 manifest/SBOM 的 namespace/sandbox helper；隔离 user、mount、PID、IPC 和 network
   namespace，只挂载最小只读 `/proc`，关闭继承 FD，设置 `no_new_privs`、清空 capability，并应用针对固定
-  runtime build 的 seccomp/等价 syscall allowlist。目标 Linux/WSL 缺少其中任一硬门时，本地 LLM 标为
+  runtime build 的 seccomp/等价 syscall allowlist。目标 Linux 或通过 W0 的 WSL2 缺少其中任一硬门时，本地 LLM 标为
   unsupported，不退到裸进程；
 - 只读暴露精确 binary/共享库、当前一个 GGUF 和必要系统 ABI；不暴露 HOME、源码、config、客户输入/
   输出、其他模型或任意宿主目录；
@@ -270,7 +296,7 @@ Linux pathname Unix socket 的 `sockaddr_un.sun_path` 很短，不能直接把�
 `/proc/self/fd/<dirfd>/l.sock` 连接同一 pathname socket；两侧地址在 UTF-8 编码后都必须小于运行平台探测的
 `sun_path` 上限，并由真实 bind/connect contract test 证明。dirfd、session 与 generation 一起关闭；
 generation 实体路径逐级拒绝 symlink，唯一允许的间接层是内核把 `/proc/self/fd/<dirfd>` 解析到 manager
-仍持有的同一 descriptor。若 `/proc/self/fd` 或 bind mount 方案在目标 Linux/WSL 不成立，平台预检失败关闭，
+仍持有的同一 descriptor。若 `/proc/self/fd` 或 bind mount 方案在目标 Linux/已过 W0 的 WSL2 不成立，平台预检失败关闭，
 不得改用 `/tmp` 短链、全局固定 socket、抽象 socket 或 TCP fallback。
 
 ### 5.5 Release contract 与 generation 握手
@@ -307,9 +333,6 @@ response 的 alias 继续作为服务身份交叉验证。
 ## 6. 可写目录与两级 staging
 
 ```text
-config-root/local-llm/
-└── catalogs/<catalog-digest>.json        # immutable；当前接受值只由 registry 指定
-
 cache-root/local-llm/operations/<op-id>/
 ├── download.part
 └── resume.json
@@ -328,6 +351,8 @@ models-root/local-llm/
 tasks-root/local-llm/
 ├── registry.sqlite3
 ├── upload-token.key                       # 0600；不进入 registry/log/API
+├── management/
+│   └── control.sock                       # 0700 parent / 0600 socket；bootstrap code 仅内存
 └── generations/<generation-id>/
     ├── l.sock
     └── api-key
@@ -336,13 +361,16 @@ logs-root/local-llm/
 └── managed-local-llm.log                # 仅脱敏结构化事件
 ```
 
+内置 catalog/blocklist/license 位于 immutable prefix 的 `share/docrestore/catalogs/`，不复制到上述可写根。
+`config-root` 若保存 UI 展示偏好，也不得保存 catalog 或任何 selection/许可授权事实。
+
 所有目录名都由内部 UUID、固定常量或 64 位小写十六进制 SHA-256 推导；model ID、revision、上传文件名、
 URL basename 和用户路径都不参与物理路径拼接。普通 API 永不返回这些路径。
 
 `cache-root` 只承担可续传下载。验证后的内容必须流式复制到 `models-root/local-llm/.staging/<op-id>`，关闭
 写句柄后在**模型文件系统内再次从头读取**，验证长度、SHA-256 和有界 GGUF envelope，再执行 file/directory
 `fsync`。GGUF 字节是物理 blob；`logical-artifact-id` 则是 canonical logical identity 的 SHA-256，identity 至少
-包含 model/revision、blob digest、catalog、quality、license 和 certification digest。同一 blob 可被多个
+包含 model/revision、blob digest、catalog、quality、license、semantic 与 allocation certification digest。同一 blob 可被多个
 逻辑 revision/质量合同安全引用，不能让单份 `artifact.json` 冒充两层身份。
 
 最终只允许在同一模型文件系统内做无覆盖 rename：`.staging` 候选发布到 content-addressed blob 目录，逻辑
@@ -360,100 +388,68 @@ metadata 以独立临时文件发布到 `artifacts/`。目标已存在时，必�
 
 ## 7. Catalog、身份与 registry
 
-### 7.1 签名 catalog
+### 7.1 L1 release 内置 catalog
 
-内置和远程 catalog 使用同一 envelope，避免把 `signature` 自己含进待签名对象。验签前先限制 HTTP body
-精确最大字节数，再用 strict UTF-8/I-JSON parser 解析；重复 member、BOM、非法 Unicode、schema 外字段、
-超出上限的 depth/entry/string/integer 都在 JCS 前拒绝，避免 parser 歧义和验签前资源耗尽。顶层只允许：
+**ADR-MLLM-001（L1 已选）**：L1 不实现远程 catalog、JCS/Ed25519 单签名链、在线撤销或密钥轮换。catalog、
+许可文本与 release blocklist 都是 immutable release artifact，受现有安装包签名、release manifest、SBOM 和
+`verify-install` 共同保护。这样把模型字节下载与“谁有权改变允许模型集合”分开：用户可单独下载 GGUF，
+但只有安装新的已验证 DocRestore release 才能新增/删除 catalog 条目或改变 blocklist。
 
-| envelope 字段 | 契约 |
-|---|---|
-| `envelope_schema` | 固定 `1` |
-| `algorithm` | 固定 `Ed25519`，未知值拒绝，不做算法协商 |
-| `key_id` | trust store 中的稳定 ASCII key ID |
-| `payload` | 下表 catalog object |
-| `signature` | 64-byte Ed25519 signature 的无 padding base64url；非规范编码拒绝 |
-
-`payload` 使用 RFC 8785 JCS 生成唯一 UTF-8 bytes，catalog 数值字段只允许 schema 声明的 integer 或
-decimal string，禁止实现相关的 float/NaN/Infinity。签名输入精确为
-`b"DocRestore managed-local-llm catalog\x00v1\x00" + key_id_utf8 + b"\x00" + jcs_payload`；
-`signature`、`algorithm` 和其他 envelope 表示不进入 JCS，其中 algorithm 因 L1 只接受 Ed25519 而无歧义。
-`catalog_digest = sha256(jcs_payload)`。trust anchor 和经 golden vector 验证的 JCS/Ed25519 实现随 immutable
-release 进入 manifest/SBOM，私钥永不进入仓库、runtime 或模型来源。payload 最小字段为：
+内置文件固定为 `share/docrestore/catalogs/managed-local-llm-v1.json`；release manifest 记录其精确路径、长度与
+SHA-256。parser 在使用前先验证 manifest，再用有界 strict UTF-8 JSON schema 拒绝重复 member、BOM、非法
+Unicode、schema 外字段、float/NaN/Infinity 以及超限的 depth/entry/string/integer。`catalog_digest` 是该文件
+精确 bytes 的 SHA-256，不另包自定义签名 envelope。顶层最小字段为：
 
 | 字段 | 契约 |
 |---|---|
 | `schema_version` | L1 固定 `1`，未知 major 拒绝 |
-| `catalog_sequence` | 单调递增整数；低于本机最高已接受值视为 rollback |
-| `previous_catalog_digest` | 前一 sequence 的完整 payload digest；只有 release 内置 genesis/checkpoint 可为 null |
-| `issued_at` / `expires_at` | UTC 时间；过期 catalog 不用于新安装，但既有已验证 artifact 可继续离线运行 |
+| `release_id` | 必须与当前 verified release manifest 相同 |
 | `runtime_protocol` | 必须等于本 release 支持的 `managed-local-llm-openai-v1` |
 | `quality_contract` | 完整任务语料、阈值与报告的 ID/digest |
-| `models` | 用户可见的合格模型条目；不含内部 smoke artifact |
-| `revocations` | 自 release checkpoint 起的累计撤销快照；空数组也必须存在，远程序列不得省略/降级 |
+| `models` | 用户可见的合格模型条目；不含 internal smoke artifact |
+| `blocked_targets` | 本 release 禁止新安装/启动或只告警的 digest 集合；空数组也必须存在 |
 
-每个 envelope 都先通过 raw/schema/JCS/signature 检查才比较 sequence。远程 discovery/HTTP body 不受信；若最新值高于
-本机，`check_updates` 必须取得从 `accepted_sequence + 1` 到目标的**无缺口有序 envelope chain**，逐项验证
-`sequence + 1` 和 `previous_catalog_digest`，不能直接跳到最新。服务端可返回有界 bundle，缺项/乱序/超上限
-均失败且不部分接受。chain 的 issued_at 必须单调且不超过可信时间的允许未来偏差；终端 payload 必须当前
-未过期并匹配本 release runtime protocol。中间 link 可以已经过期或属于旧 runtime，但只能在同一原子 bundle
-中证明 hash/sequence、累计 revocation 与 equivocation，绝不能临时授权其中 models/license/source 或成为
-current catalog；这样错过更新的客户端仍能追到有效末端。末端过期则整个更新失败。
+每个模型条目至少包含稳定 model ID、immutable revision、GGUF SHA-256/精确字节数/量化、固定 HTTPS 来源与
+redirect host、许可 ID/内置文本 digest/商用与再分发审计版本、支持 CPU feature、最低/建议 RAM 和磁盘、
+semantic profile、`semantic_certification` 与有限 `allocation_certifications`。两层认证职责固定分开：
 
-所有 catalog 文件先按 digest 在 `config-root` 内 no-replace 发布，并 fsync 文件及
-source/destination parent；随后单个 registry 事务原子推进 accepted sequence/digest、追加 revocation ledger，
-才是授权点。崩溃留下的未引用文件只是可清理孤儿，不能自动采用。等 sequence + 等 digest 是幂等重取，
-等 sequence + 不同 digest 报 `LOCAL_LLM_CATALOG_EQUIVOCATION` 并保留旧 catalog，低 sequence 报 rollback。
-L1 的 signing key 新增、轮换、撤销和 reinstatement **只随新 DocRestore release 的 immutable trust metadata**
-引入；不声称支持尚未定义 wire format 的在线交叉签名/threshold 更新。catalog payload 不能让当前 signer
-自行改写验签 trust store。系统时间不可信或倒退时拒绝接受远程更新，但既有已验证 artifact 仍可离线运行。
+- `semantic_certification` 精确绑定模型/runtime build、OpenAI contract、template/tokenizer/sampling/token-budget、
+  mandatory operation set、版本化 corpus 与完整质量报告；它在参考 allocation 上覆盖完整语义矩阵；
+- 每个 `allocation_certification` 固定 candidate/family/priority、threads、batch threads、batch/ubatch、slots、
+  CPU class、资源/性能硬门和测量 suite，并在 advertised concurrency 下通过资源、延迟、错误率、结构 sentinel
+  与 token-boundary 子集；它不重复整套语义 corpus；
+- 若 allocation 改变导致任何保护字段、结构或基准输出超出 semantic contract，整个 tuple 失效并触发完整
+  语义再认证，不能把差异归为“性能波动”。用户校准不得合成列表外数值。每个可晋级 family 至少有一个
+  `slots=1` anchor，否则该模型条目无效。
 
-每个模型条目至少包含稳定 model ID、immutable revision、GGUF SHA-256/精确字节数/量化、受信来源及
-redirect host、许可 ID/文本 digest/商用与再分发审计版本、支持 CPU feature、最低/建议 RAM 和磁盘、
-semantic profile，以及有限的 `certifications`。每个 certification 精确绑定 runtime binary/build/dependency
-digest、OpenAI contract、template/tokenizer/sampling/token-budget digest、支持 CPU class、有限
-allocation candidate tuple 列表及其完整质量报告 digest；仅 `runtime_protocol` 相同但 build digest 不同不能
-复用报告。每个 allocation tuple 固定 candidate ID、family ID、priority、threads、batch threads、
-batch/ubatch、slots、资源/性能硬门和测量 suite，且已在其 advertised concurrency 下通过完整任务矩阵；
-用户校准不得合成列表外数值。family/priority 都是已签名显式字段，selector 不能按参数外观猜测；catalog
-validator 要求每个可晋级 family 至少存在一个 `slots=1` anchor，否则整份 certification 无效。
+复合摘要统一使用 `sha256(canonical-json(versioned object))`；canonical JSON 只用于确定性身份，不承担网络
+签名职责。schema 固定 UTF-8、键排序、数组排序及 integer/string 约束，禁止实现自行拼字符串，并提供跨语言
+golden vector：
 
-三个复合摘要统一使用 `sha256(JCS(versioned canonical object))`，不允许 signer/client 各自拼字符串：
+- `runtime_build_digest` 固定 upstream commit/release、binary digest、target triple、build flags、required CPU
+  features、ELF interpreter、动态依赖闭包、sandbox helper/profile、runtime protocol 与 transport contract；
+- `semantic_certification_digest` 固定 model/revision/blob、runtime build、template/tokenizer/special-token、
+  semantic/sampling/token-budget/operation set、corpus 与完整质量报告；
+- `allocation_certification_digest` 固定 semantic digest、CPU class、candidate tuple、资源/性能门与 suite/report；
+- `logical_artifact_id` 固定 model/revision、blob、catalog/quality/license、semantic digest 与允许的 allocation
+  digest 集合；它不含路径、下载 URL、安装时间或本机 eligibility。
 
-- `runtime_build_digest` 的 `runtime-build-v1` 对象固定 upstream commit/release、binary digest、target triple、
-  build flags、required CPU features、ELF interpreter、按 SONAME + relative path + digest 排序的动态依赖闭包、
-  sandbox helper/profile digest、runtime protocol 与 OpenAI/LiteLLM transport contract digest；
-- `certification_digest` 的 `certification-v1` 对象固定 model ID/revision/blob digest、runtime build digest、
-  template/tokenizer/special-token、semantic/sampling/token-budget/certified-operation-set、CPU class、corpus/quality
-  report digest，以及按 candidate ID 排序的完整 allocation tuple（含 family/priority、资源/性能门和 suite）；
-- `logical_artifact_id` 的 `logical-artifact-v1` 对象固定 model ID/revision、blob digest、catalog/quality/license 与
-  certification digest。它不含路径、下载 URL、安装时间或本机 eligibility。
+`blocked_targets[]` 只允许 `{kind,digest,reason_code,action}`；`kind` 固定为
+`blob_digest | logical_artifact_id | semantic_certification_digest | allocation_certification_digest |
+runtime_build_digest`，`action` 固定为 `block_new_install | block_start | warn`。runtime-host 在开放任务准入前
+把当前 verified release 的 catalog/blocklist digest 提交为 policy epoch；若 `block_start` 命中 committed
+selection，先保持 task gate closed、停净旧 generation，再开放修复 UI，绝不自动切云。普通用户显式安装旧版
+软件属于 release anti-rollback/发行策略问题，L1 不以自定义在线协议伪装已经解决。
 
-所有数组排序、integer/string 约束沿用 catalog JCS schema，三类 digest 都必须有跨语言 golden vector；
-revocation、profile 失效、registry FK 和启动握手只比较这些完整 32-byte digest，不能比较展示缩写。
+release 升级后，已安装 artifact 只有在新 catalog 仍含**完全相同 logical identity**且未被 block 时才能继续
+启动；条目消失或 semantic/allocation/runtime identity 改变都使 selection 不可准入，并在 startup task gate
+仍关闭时停净旧 generation。物理 blob/artifact 可保留供审计或后续受信 release 恢复，但不得因“以前装过”
+绕过当前 release policy，也不自动删除用户已下载的字节。
 
-`revocations[]` 每项只允许 `{kind, digest, reason_code, effective_sequence, action}`；L1 不做未来定时生效，
-要求 `0 < effective_sequence <= containing catalog_sequence`，ledger 对同一 target 保留首次生效 sequence
-和历史最大 action。`kind` 固定为
-`blob_digest | logical_artifact_id | certification_digest | runtime_build_digest`，`action` 固定为
-`block_new_install | block_start | warn`。接受新 catalog 后，`block_new_install` 阻止后续安装/导入；
-`block_start` 还会把对应 artifact/profile 标为不可启动。若当前 generation 命中刚接受的 `block_start`，同一
-check-updates operation 必须先关闭其新 task admission、有界排空并停净，完成后才终态；绝不自动切云端。
-排空失败则保留非终态 cleanup owner 和不可准入状态。catalog 过期本身不废止已安装 blob；离线启动只受
-本机**已经接受**的撤销约束，不后台联网获取新撤销。`warn` 只进入管理 UI/审计，不能静默升级为删除。
-动作严重度固定为 `warn < block_new_install < block_start`，后者包含前者的限制。撤销匹配范围没有别名猜测：
-blob 命中其所有 logical artifact，logical ID 只命中该认证身份，certification
-命中引用它的 profile，runtime build 命中该 build 的全部 generation；canonical digest 与级联关系有 golden
-vector。每个远程 payload 的累计快照必须是本机 ledger（扣除当前 release 明确 reinstatement 后）的超集，
-且不得降低 action；否则整个 chain 拒绝。新安装从 release 内置的累计 checkpoint 开始，不能从陈旧 genesis
-直接跳过历史撤销。release 升级可以在验证 immutable manifest 后安装更高 checkpoint，但必须先用旧 ledger
-减去该 release 显式 reinstatement，再证明新 checkpoint 是其超集，最后原子推进 accepted state；remote chain
-从该 checkpoint 继续。普通远程 catalog 无权恢复被 block 的目标。fresh-install 跳序、旧装逐序升级、遗漏/
-降级和 release reinstatement 都有交叉 golden/E2E。
-
-远程 `check_updates` 只获取 catalog 和随签名绑定的许可文本，不下载模型。用户确认模型和精确许可 digest
-后，`install/update` 才能访问条目中的 artifact 来源。catalog 不能包含任意 post-install script、动态 Python
-代码、`trust_remote_code` 或运行时插件。
+用户确认模型和精确许可 digest 后，`install/update` 才能访问内置条目的 artifact 来源。catalog 不能包含
+post-install script、动态 Python、`trust_remote_code` 或运行时插件。远程 catalog、即时撤销和目录密钥轮换
+属于 L2 新安全子系统；进入实现前必须单独 ADR，并优先采用 [TUF 规范](https://github.com/theupdateframework/specification/blob/master/tuf-spec.md)
+提供的角色、threshold、root rotation、rollback/freeze 防护，而不是恢复本文已删除的单签名链。
 
 ### 7.2 模型 eligibility
 
@@ -461,12 +457,12 @@ vector。每个远程 payload 的累计快照必须是本机 ledger（扣除当�
 eligibility 至少检查：
 
 - release/runtime 协议、架构和 CPU feature；
-- 当前 binary/build/dependency/OpenAI contract 与某个 certification 精确匹配；
+- 当前 binary/build/dependency/OpenAI contract 与 semantic certification 及至少一个 allocation certification 精确匹配；
 - 安装需要的模型目录可用空间，以及下载 scratch 的独立空间；
 - 总 RAM、启动安全余量和 catalog 最低值；可用 RAM 属启动时动态检查，不写入硬件 identity；
 - 许可审计允许当前产品使用方式；
 - 当前质量 contract 与该模型报告完全匹配；
-- 本机 append-only revocation ledger 没有对 blob/logical artifact/certification/runtime build 的阻断动作。
+- 当前 verified release blocklist 没有对 blob/logical artifact/semantic/allocation/runtime build 的阻断动作。
 
 `license_accepted` 是与 eligibility 分开的动作前置条件：用户必须能先选择 eligible 模型、阅读许可，再在
 install/import 请求中接受精确 digest；未接受时返回 `LOCAL_LLM_LICENSE_REQUIRED`，不能因为接受记录尚未
@@ -484,18 +480,18 @@ L1 最小表如下；列名是设计契约，落地前可在不改变语义的�
 
 | 表 | 关键字段与不变量 |
 |---|---|
-| `llm_control` | singleton、schema/control epoch、accepted catalog sequence/digest、control state、committed artifact/calibration/fingerprint、active generation、transition op、selection revision、desired service state、last error；实际选择唯一事实源 |
+| `llm_control` | singleton、schema/control epoch、verified release/catalog/blocklist digest 与 policy epoch、control state、committed artifact/calibration/fingerprint、active generation、transition op、selection revision、desired service state、last error；实际选择唯一事实源 |
 | `llm_blob` | GGUF digest/size/content-derived relative ID、`ready/invalid/deleting`、verified time；物理字节的唯一事实源 |
-| `llm_artifact` | logical artifact ID、model/revision/catalog/quality/license/certification identity、blob digest FK、`ready/invalid/deleting` 与 verified time；不存在 downloading 状态 |
+| `llm_artifact` | logical artifact ID、model/revision/catalog/quality/license/semantic/allocation identity、blob digest FK、`ready/invalid/deleting` 与 verified time；不存在 downloading 状态 |
 | `llm_operation` | op kind/state/phase、目标 identity、进度、pause/cancel flag、owner instance/attempt/heartbeat、稳定 error、retryable 与时间；不覆盖幂等请求历史 |
 | `llm_idempotency_request` | client scope + key、HTTP method/target/action、canonical request digest、parent/result operation 与 response digest；每次 create/action 各一行，唯一键不可覆盖 |
 | `llm_upload_attempt` | import operation、单调 attempt revision、创建 ledger FK、token digest、`issued/consuming/consumed/invalid`、期限/Content-Length/时间；同一 import 最多一个 issued/consuming |
 | `llm_owned_resource` | operation/generation 对 cache scratch、network producer、model staging、trash、generation cgroup/handle、runtime dir/UDS/API-key、dirfd/transport session/drain obligation、process group 的 cleanup ownership；terminal operation 和 stopped generation 不得有未 released 行 |
 | `llm_lease` | model/service/egress 资源的 shared/exclusive 长租约，owner 只允许 operation 或 task；不能仅凭 TTL 抢占 |
 | `llm_generation` | 单次进程 incarnation、sequence、owner instance、artifact/calibration/fingerprint、slots、状态、task-admission-open、request-acceptance-open、ownership-unresolved、时间和错误 |
-| `llm_calibration` | hardware/model/runtime/semantic/suite identity、selector version/digest、candidate ID、版本化 canonical allocation snapshot（threads/batch threads/batch/ubatch/slots/cpuset 与内存预算）及 digest、`staged/confirmed/invalid`、独立脱敏 metrics 与确认时间 |
+| `llm_calibration` | hardware/model/runtime/semantic/suite identity、selector version/digest、allocation certification/candidate ID、版本化 canonical allocation snapshot（threads/batch threads/batch/ubatch/slots/cpuset 与内存预算）及 digest、`staged/confirmed/invalid`、独立脱敏 metrics 与确认时间 |
 | `llm_license_acceptance` | model ID、license digest、catalog digest、接受时间与 UI 文本版本；license digest 改变后必须重新确认 |
-| `llm_revocation` | target kind/digest、first/effective sequence、最大 action、reason/source catalog digest 与 reinstatement release；接受后单调、离线可恢复 |
+| `llm_release_policy` | 当前 verified release ID、catalog/blocklist digest、manifest digest、应用时间；只由本地 release 验证推进，不接受网络 payload |
 
 进程的 kill 权威仍是现有 `runtime-host.processes.json` 中的精确 pid/starttime/pgid/sid/uid 指纹与 watchdog。
 `llm_owned_resource.process_group` 只关联 cleanup duty 和诊断，不能复制裸 PID 后绕开 `ProcessSupervisor` 发信号。
@@ -510,14 +506,14 @@ L1 最小表如下；列名是设计契约，落地前可在不改变语义的�
    generation 进入 `stopped` 前，process/drain/session/dirfd/UDS/key/runtime dir/cgroup 必须全部物理收口且 owner
    released。任何清理结果未确认时，operation 保持非终态 `cleanup_required`；generation/control 锁存
    `failed + ownership_unresolved`，保留 owner 和 service 排他锁，禁止任何新 spawn，直到定向恢复成功。
-4. **安全策略在提交点重验**：operation 保存创建时 catalog/revocation epoch，但预检不构成授权。blob/artifact
-   ready commit、calibration confirm 和 `commit_and_publish_generation` 必须在同一 registry 事务重读最新 accepted
-   catalog、append-only revocation、license/quality/certification/runtime target；epoch 改变则按最新状态重算，
-   任一 block/stale/mismatch 都拒绝提交。已经发布但未入 registry 的文件仍由 operation intent 清理/隔离；
-   provisional process 必须停净，不能因下载或 spawn 已付成本而越过新撤销。
+4. **安全策略在提交点重验**：operation 保存创建时 verified release policy epoch，但预检不构成授权。
+   blob/artifact ready commit、calibration confirm 和 `commit_and_publish_generation` 必须在同一 registry 事务
+   重读当前 release catalog/blocklist、license/quality/semantic/allocation/runtime target；epoch 改变则按最新
+   状态重算，任一 block/stale/mismatch 都拒绝提交。已经发布但未入 registry 的文件仍由 operation intent
+   清理/隔离；provisional process 必须停净，不能因下载或 spawn 已付成本而越过新 release policy。
 
 前 3 条把现有 runtime 和 Android probe 已经反复暴露的异步所有权经验提升为跨模块契约，第 4 条关闭
-precheck→publish/spawn 的撤销 TOCTOU，避免再用
+precheck→publish/spawn 的 release-policy TOCTOU，避免再用
 `try/finally` 外观掩盖尚未完成的物理清理。
 
 ### 7.5 两层推理身份与 cache v2
@@ -570,6 +566,12 @@ payload 同时保存 schema、两层 fingerprint、request body/input/output dig
 UI 的“下载中”“校验中”是 `operation.kind + phase` 的投影，不把 artifact 同时写成 downloading/verifying。
 同理，`service ready` 必须由 generation 精确握手派生；control stable 不能单独证明服务可调用。
 
+对外 `service.state` 不是第六套持久状态，而是固定投影：无 active generation 为 `stopped`，control
+`starting` 或 generation `provisioning/validating` 为 `starting`，generation `ready` 且两 gate 一致为 `ready`，
+generation `draining/stopping` 或 control `switching/stopping` 为 `stopping`，其余不变量/启动/回收失败为
+`failed`。L1 不定义独立 `degraded` 状态；仍可安全服务的资源压力或历史重启只进入结构化 `warnings[]`，
+任何影响身份、能力、资源硬门或请求安全的情况都必须离开 `ready` 并失败关闭。
+
 ### 8.2 幂等创建与冲突
 
 所有 `POST` mutation 要求 `Idempotency-Key`。`llm_idempotency_request` 的唯一键为
@@ -600,7 +602,7 @@ API error 和 doctor bundle；key/token 不进 registry，只有 token digest �
 
 | operation | 模型网络 egress | 可与 active managed task lease 并行 | 额外排他资源 |
 |---|---|---:|---|
-| `check_updates` / 在线 `install` / `update` | catalog / artifact | 是，受 I/O 限速 | egress policy lease；影响当前服务的撤销按下述两阶段升级 |
+| 在线 `install` / `update` | artifact | 是，受 I/O 限速 | egress policy lease + artifact lock |
 | 离线 `import` | 无 | 是，受 I/O 限速 | 同 artifact lock |
 | `verify` 当前 artifact | 无 | 否 | service gate |
 | `calibrate` | 无 | 否 | service gate + 全部 DocRestore processing idle gate |
@@ -611,12 +613,10 @@ API error 和 doctor bundle；key/token 不进 registry，只有 token digest �
 都与 active `local_only` policy lease 冲突，即使它不影响当前 service；发生冲突时不自动取消任一方，API
 返回稳定错误，UI 让用户暂停/取消下载或等待任务完成。service gate 只阻止 managed generation lease。
 
-`check_updates` 先只持 egress 获取、验签和落盘**尚未接受**的候选 catalog；若撤销不影响 current generation，
-可直接提交。若命中当前身份，必须先关闭网络 producer并释放 egress，随后按固定顺序取得 service/control
-排他锁和 generation task-admission gate。在该 gate lock 内，一个 registry 事务同时接受 catalog/revocation、
-关闭新 task admission并登记 transition operation，事务后无 await 发布内存 closed 状态，再排空/停净。
-不能在持 egress 时等待 service lock，也不能先接受撤销后仍让新任务穿越。取消只允许在接受事务前；崩溃后
-accepted revocation 和 closed gate 是恢复事实源，必须完成停机，不能恢复被撤销 generation。
+DocRestore release 更新不是本管理 API 的 operation。runtime-host 每次启动都先验证 immutable manifest，
+再把新的 release catalog/blocklist 写成 policy epoch；若它阻断 current selection，则在 task gate 尚未开放时
+完成停机/失效收敛。manifest/catalog 验证失败时只开放修复状态，不能沿用 registry 中旧 policy 绕过新
+release，也不会为取得 catalog 发生网络访问。
 
 校准为避免 OCR/cloud/external/no-refine 任务污染测量，不复用本地 LLM registry 的“看一眼”标志。TaskManager
 拥有单一 `ProcessingAdmissionGate`：每次 task 创建、内部创建、retry、resume 或恢复调度，都必须先在线性化
@@ -690,28 +690,35 @@ startup 在开放管理 mutation 和托管任务前执行：
 6. operation 进入 `commit_pending`：先 no-replace 发布/复用 content-addressed blob，再 no-replace 发布/复用
    `artifacts/<logical-artifact-id>.json`；每次 rename 后都 fsync source 与 destination parent，目标已存在则
    完整复核而不覆盖；
-7. 单个 registry 事务先按最新 catalog/revocation epoch 重验 blob/logical/certification/runtime、许可、质量和
-   当前安装策略，再插入/复用 `llm_blob.ready` 与 `llm_artifact.ready`，校验逻辑 row 精确引用 blob，并把
-   两个已发布对象从 operation cleanup intent 转成耐久 registry roots；命中撤销/过期策略时不登记 ready，
-   已发布实体继续由 intent 清理/隔离；崩溃恢复也只能按匹配 intent 与最新安全状态补登；
+7. 单个 registry 事务先按当前 verified release policy epoch 重验 blob/logical/semantic/allocation/runtime、
+   许可、质量和 blocklist，再插入/复用 `llm_blob.ready` 与 `llm_artifact.ready`，校验逻辑 row 精确引用 blob，
+   并把两个已发布对象从 operation cleanup intent 转成耐久 registry roots；命中 block/stale/mismatch 时不登记
+   ready，已发布实体继续由 intent 清理/隔离；崩溃恢复也只能按匹配 intent 与当前 release policy 补登；
 8. 清理 cache scratch 和残余 staging，逐级 fsync；owned resource 全部 released 后 operation 才 succeeded。
 
-每次 generation spawn 前仍使用 models-root dirfd + `O_NOFOLLOW` 复核 logical metadata、blob 目录、普通
-文件、link count、owner、mode 和精确 size，并重新完整计算选中 GGUF SHA-256。安装时的 `ready` 不是永久
-信任；启动复核失败会原子置 blob 及其引用 artifact invalid 并拒绝服务。
+每次 generation spawn 前仍使用 models-root dirfd 与 `openat2`/受证等价约束打开精确 GGUF：拒绝 symlink、
+magic link、跨根解析和非常规文件，复核 link count、owner、mode、size，并在**同一只读 FD**上重新完整计算
+SHA-256。hash 前后 `fstat` 的 device/inode/size/ctime 必须一致；该 FD 保持打开并作为唯一 allowlisted inherited
+FD 交给 sandbox helper，再通过 fd-based bind/open-tree 机制只读挂到 sandbox 固定模型路径。helper、server
+不得按 models-root pathname 重新打开模型；目标内核/文件系统无法证明“已验证 FD → 实际加载 inode”一致时，
+平台 unsupported。这样既避免 hash 后换文件的 TOCTOU，也不把安装时的 `ready` 当成永久信任；启动复核失败
+会原子置 blob 及其引用 artifact invalid 并拒绝服务。
 
-URL 只能来自已验签 catalog。每个 redirect hop 均要求 HTTPS、catalog 允许 host、公共目标地址与证书
+URL 只能来自当前 verified release 的内置 catalog。每个 redirect hop 均要求 HTTPS、catalog 允许 host、公共目标地址与证书
 验证；跨 host 不转发认证信息，不接受用户 query/header。下载器不调用上游能隐式解析 revision、执行代码
 或补拉额外文件的 SDK。
 
-### 9.2 离线导入
+### 9.2 L1 单 GGUF 匹配导入
 
 浏览器/Launcher 不能把用户任意绝对路径传给 Linux runtime。管理 API 先创建 import operation，再通过
 generation 无关的 `PUT content` 将单个文件流式写入 cache scratch；要求精确 Content-Length、请求上限和
 客户端可见进度。本地连接中断后可由用户从零重传，L1 不为本机导入实现分块续传协议。
 
-导入仍必须选择 catalog 中精确 model/revision 并通过相同双重校验、许可和 publish 流程。开发 doctor 可有
-独立 smoke manifest，但 production management API 不接受 catalog 外 artifact。
+导入仍必须选择**当前 verified release 内置 catalog**中的精确 model/revision，并通过相同双重校验、内置
+许可文本确认和 publish 流程。它只解决“模型大文件通过 U 盘/本机文件传入”，不携带或更新 catalog、许可、
+质量报告、runtime 或信任根，因此不是完整离线安装 bundle；接收方 release 没有该精确条目时必须拒绝。
+开发 doctor 可有独立 smoke manifest，但 production management API 不接受 catalog 外 artifact。可跨 release
+分发的签名离线 catalog/license/model bundle 属 L2 TUF/发行设计，不得用 L1 单文件上传名义绕过。
 
 ### 9.3 用户触发性能校准
 
@@ -719,7 +726,7 @@ generation 无关的 `PUT content` 将单个文件流式写入 cache scratch；�
 旋钮：chat template、context per slot、sampling、max input/output token budget、段长策略、final-refine
 开关/分块、KV 类型和 prompt cache/context-shift 语义。
 
-可校准值只包括 certification 中逐项列出的 generation threads、batch threads、parallel slots 和
+可校准值只包括 allocation certification 中逐项列出的 generation threads、batch threads、parallel slots 和
 batch/ubatch tuple。selector 根据 effective cpuset/cgroup/WSL quota、物理/逻辑拓扑、MemAvailable、cgroup
 memory limit 和为 OCR/API/OS 保留的预算**过滤与排序这些有限 tuple**；不能用宿主可见 CPU 数替代实际
 配额，也不能按比例算出 catalog 从未认证的新数值。
@@ -743,13 +750,18 @@ tuple 在排序前淘汰。按 1/2→2/3→1 的 bucket 顺序取前 2 并以 ca
 quota 边界、缺测剪枝与结果列表进入 selector golden，不能用“约”或实现自选舍入。
 
 校准 operation 设总候选数、单候选和总墙钟硬上限。`llama-bench` 只能作粗筛；最终选择必须走实际
-`llama-server`、UDS transport、LiteLLM 与 Refiner 请求路径。指标至少包括 cold start、TTFT、端到端
-P50/P95、token/s、task throughput、错误/截断率、PSS/USS、cgroup memory peak、swap、major faults、FD 与
-进程数。mmap 下不把 RSS 当独占内存；无特权时不声称清过主机 page cache，只区分首次安装、process-cold
-和 page-cache-warm。
+`llama-server`、UDS transport、LiteLLM 与 Refiner 请求路径。每次 start 分开记录
+`preflight_verify_ms`（打开/完整 hash/复核同一 FD）、`spawn_to_ready_ms`（sandbox spawn 到握手）和
+`verified_start_ms`（两者之和），以及 TTFT、端到端 P50/P95、token/s、task throughput、错误/截断率、
+PSS/USS、cgroup memory peak、swap、major faults、FD 与进程数。mmap 下不把 RSS 当独占内存。
 
-L1 只发布一个选择目标 `balanced-v1`，避免 UI 标签没有数学语义。每阶段先应用 certification 的硬门：
-sentinel/结构正确、零截断/解析/请求错误、零 OOM、cold-start/TTFT/P95 不超上限、PSS/USS/cgroup peak、major
+启动前完整 hash 本身会读取 GGUF 并影响主机 page cache，因此产品内校准只能把新进程称为
+`process-cold`，并把 hash 后的加载阶段标为 `page-cache-state=uncontrolled`；不得把它宣传成 page-cache-cold。
+`page-cache-warm` 只有在连续 start 且证据明确时才能作为描述性标签。真正 cold-cache 数据只能由隔离认证
+harness 在重启或受控清缓存后采集，必须记录方法和权限，并与用户校准报告分栏，不能混入同一 P50/P95。
+
+L1 只发布一个选择目标 `balanced-v1`，避免 UI 标签没有数学语义。每阶段先应用 allocation certification 的硬门：
+sentinel/结构正确、零截断/解析/请求错误、零 OOM、verified-start/spawn-to-ready/TTFT/P95 不超上限、PSS/USS/cgroup peak、major
 fault、FD/进程数和 `memory.swap.current` 增量不超上限。swap 优先按 candidate cgroup 在测量窗口的 delta
 归因；专属 cgroup、`memory.peak` 或 swap accounting 任一不可用时该机器不支持 L1 校准/生产 profile，不能
 把宿主总 swap 或抽样 RSS 猜成 candidate 指标。PSS/USS 仍从受管进程组所有 descendant 的 `smaps` 采样，
@@ -758,7 +770,7 @@ fault、FD/进程数和 `memory.swap.current` 增量不超上限。swap 优先�
 通过硬门后，stage 1/2 以合成 E2E task throughput 排名并保留前述 family 数；finalist 的
 `balanced-v1` 仍以**最大化合成端到端 task throughput**为唯一主目标，同时满足所有延迟与资源硬门。相对
 差异不超过 selector 固定的 3% 视为 tie，依次选择较低 cgroup memory peak、较低 P95、较少 threads、较少
-slots、最后 candidate ID 字典序较小者。日后若增加 `low-latency`，必须另有已签名目标/硬门和 selector
+slots、最后 candidate ID 字典序较小者。日后若增加 `low-latency`，必须另有 release-fixed 目标/硬门和 selector
 version，不能只换显示名称。
 
 每个 finalist 的每次独立 start 对每个串行 workload 先丢弃 1 次 warm-up，再至少记录 10 次 measured run；
@@ -775,10 +787,12 @@ semantic profile、cpuset/内存上限或校准 schema 变化时 profile invalid
 暂时失败，不永久改变 identity。release 当前 selector version/digest 任一与 row 不符也必须 invalid；不能让
 同 version 下漂移的 suite/目标/常量继续复用，golden replay 先核对 digest再重放证据。
 
-完整质量认证发生在 catalog 发布前，覆盖每个可选 allocation tuple；本机 calibration 只在这些已认证 tuple
-之间做性能/资源选择并运行边界 sentinel，不承担用小样本替代完整质量矩阵的职责。confirmed row 保存完整
-canonical allocation snapshot 与 digest，generation argv/limiter 只能从该快照重建；脱敏 metrics 是证据，
-不能反向成为配置事实源。tuple 或 certification digest 不匹配时 profile 失效而不是“最接近”迁移。
+完整语义质量认证发生在 catalog 发布前，按 model/runtime/template/sampling/token-budget/operation set 的
+semantic identity 跑一次完整 corpus；allocation certification 则对每个可选 tuple 跑资源/延迟/并发和
+sentinel/token-boundary 子集。两层都通过才可进入本机 calibration；校准只做性能/资源选择，不承担用小样本
+替代完整质量矩阵的职责。confirmed row 保存完整 canonical allocation snapshot 与 digest，generation
+argv/limiter 只能从该快照重建；脱敏 metrics 是证据，不能反向成为配置事实源。semantic 或 allocation digest
+不匹配时 profile 失效而不是“最接近”迁移。
 
 校准取得 processing exclusive 和 service gate 后，先按 §9.4 的 task/request 两级 gate 排空并停净原
 generation；candidate 始终是 operation-owned provisional generation，永不向 TaskManager 发布 endpoint。
@@ -868,7 +882,7 @@ shielded cleanup 中调用 `terminate_tree`；终止/摘管不能确认就保留
 provisional generation 作诊断；commit 前 provisional row 本身不拥有 live resource，避免双 owner。
 
 target、rollback、start 和 restart 共用唯一 `commit_and_publish_generation`。它在一个 registry 事务内更新
-并重验最新 catalog/revocation epoch 和精确 blob/logical/certification/runtime block 状态；通过后才更新
+并重验当前 verified release policy epoch 和精确 blob/logical/semantic/allocation/runtime block 状态；通过后才更新
 control 的 active generation/transition/state，写 generation identity/slots/两 gate 状态，把 process、cgroup、
 runtime dir、UDS/key、dirfd/transport session/stdout-stderr drain obligation 的**完整 live-resource 集合**从 operation
 转给 generation；target 另外更新 committed selection/fingerprint
@@ -876,7 +890,8 @@ runtime dir、UDS/key、dirfd/transport session/stdout-stderr drain obligation �
 替换 immutable `PublishedGeneration`；operation 只有清完所有残余资源后才终态。target 与 rollback 都失败时，
 先收口候选资源，再提交 active generation null/control failed；若收口未确认则保持 transition operation 非终态、
 generation `failed + ownership_unresolved` 和两 gate closed，不能伪装成已失败完毕后再启动第三组。
-若安全重验失败，provisional generation 按候选失败路径停净，绝不能发布刚被撤销的 target/rollback profile。
+若安全重验失败，provisional generation 按候选失败路径停净，绝不能发布已被当前 release block 的
+target/rollback profile。
 
 ### 9.5 启停、崩溃与删除
 
@@ -966,7 +981,7 @@ profile policy 与 mode 在 OCR 前按下表解析，不能只依赖调用期 co
 | `no_refine` | 允许，执行配置不含 model/base/key | 仅 profile 明确允许本地未精修草稿时允许；仍取得全程 local-only policy lease |
 
 每个 `local_only` task（包括 `no_refine`）在 OCR 前取得 shared egress-policy lease并持有到 task cleanup，因而
-与 catalog/download/update 网络 operation 互斥；`external_local` 还要逐连接验证实际 loopback peer，不能只
+与 model download/update 网络 operation 互斥；`external_local` 还要逐连接验证实际 loopback peer，不能只
 看字符串 hostname。`no_refine` 是无 LLM transport 的新模式，不等同于给旧 `LLMConfig` 只改
 `enable_refine=false`。
 
@@ -981,7 +996,7 @@ invariant error。普通 cloud/external/no_refine 若不需要任一本地长租
 
 host 恢复在开放 gate 前逐个把 reserved lease 与主 task DB 对账：exact nonterminal task 才 promote，缺行才
 release，冲突行失败关闭；active lease 也必须对应待恢复 task，不能按 heartbeat TTL 抢占。这个小型 saga 保证
-切换不会穿过“task 已落库但 generation lease 尚未取得”的窗口，也保证 catalog 下载不会穿过 local-only
+切换不会穿过“task 已落库但 generation lease 尚未取得”的窗口，也保证 model artifact 下载不会穿过 local-only
 task 的 egress reservation。
 
 创建/内部创建/retry/resume 先取得 §8.2 的 shared `ProcessingAdmissionGate` token，在 token 内解析 profile、
@@ -1012,7 +1027,7 @@ counted_prompt_tokens(final_chat_body) + reserved_output_tokens + protocol_guard
 chat body 调用同一 generation 的 `/v1/chat/completions/input_tokens`，由选中 GGUF 的实际 chat template/
 tokenizer 一次计入 role、BOS/EOS、special token 和 add-generation-prompt；计数 body digest 必须等于随后
 completion 的 messages/model/template 相关字段 digest，否则重新计数。`reserved_output_tokens` 就是显式发送
-的 `max_tokens`，`protocol_guard_tokens` 是 certification 固定的非负整数，不从字符数估算。固定本地
+的 `max_tokens`，`protocol_guard_tokens` 是 semantic certification 固定的非负整数，不从字符数估算。固定本地
 tokenizer 只有在精确 runtime/model/template 上逐 token golden 对照通过时才能作为优化，任何分歧回到 UDS
 计数或失败关闭。catalog 为 segment、slide、gap、final、code refine/rewrite/repair/audit 分别固定最大
 prompt/output 与 guard，并把上下文边界用例纳入质量矩阵。
@@ -1036,7 +1051,7 @@ prompt/output 与 guard，并把上下文边界用例纳入质量矩阵。
 - “使用当前模型重新处理”是用户显式创建新 task，不借 retry 暗改历史身份；
 - cache v2 只在两层 fingerprint 和输入完全匹配时命中；generation 变化但稳定 identity 不变可以命中；
 - managed 内容调用继续穿过 `BaseLLMRefiner._call_llm` 的统一内容 egress policy，不能另建旁路；
-- catalog/model 网络 operation 使用独立 egress lease。`local_only` task lease 存在期间不得取得该网络租约；
+- model artifact 网络 operation 使用独立 egress lease。`local_only` task lease 存在期间不得取得该网络租约；
 - `llama-server` 自身在无网络 namespace 中，任务阶段不存在补模型、查 revision 或遥测外连路径。
 
 ## 11. 管理 API 契约
@@ -1045,15 +1060,26 @@ prompt/output 与 guard，并把上下文边界用例纳入质量矩阵。
 
 `runtime-host` 在核心业务 app 之外启动一个共享同一 manager 实例的 management ASGI app：
 
-- 只绑定 `127.0.0.1` 或安全等价 Unix/Windows forwarding 入口，不接受 `0.0.0.0`、LAN 地址或 forwarded
+- 只绑定 `127.0.0.1` 或受证安全等价的 Windows forwarding 入口，不接受 `0.0.0.0`、LAN 地址或 forwarded
   peer；management app 自身不创建第二个 registry、service 或 ProcessSupervisor owner；
 - 由同源 management app 提供“设置 → 本地 AI”静态入口，CORS 只允许该精确 origin；
-- 复用安全 device Bearer token，并要求真实 socket peer 为 loopback、精确 Host、同源 Origin 和每次启动的
-  CSRF nonce；不读取 `X-Forwarded-For`；
+- 浏览器首次导航无法附带 Bearer，不能把它留给用户手工复制。Linux release 必须安装受信 `.desktop` entry
+  与固定 argv helper；helper 通过 `tasks-root/local-llm/management/control.sock`（父目录 0700、socket 0600）
+  请求 `issue_browser_bootstrap`。control protocol 同时校验 `SO_PEERCRED` 的固定 UID 与现有 device Bearer，
+  返回 listener port 和至少 256-bit、最多 30 秒、单次使用、只在 runtime 内存中的 code；
+- helper 打开 `http://127.0.0.1:<port>/bootstrap#code=<base64url>`。fragment 不进入 HTTP request、Referer 或
+  access log；同源 bootstrap 页读取 code 后先用 `history.replaceState` 清掉 fragment，再把 code 作为 body
+  提交同源 HTML form 到 `POST /api/v1/session/bootstrap`。服务端立刻消费 code、设置
+  `HttpOnly; SameSite=Strict` 的短期 session cookie，并 `303` 到无 code 的设置 URL。Bearer、code、cookie
+  均禁止进入日志、history payload、task 或 registry；
+- 后续请求要求真实 socket peer 为 loopback、精确 Host、同源 Origin、有效 session 和 session-bound CSRF；
+  不读取 `X-Forwarded-For`。直接手输管理 URL但没有 bootstrap session 时只显示“请从 DocRestore 本机入口打开”，
+  不回退到 query Bearer、宽松 CORS 或免鉴权；
 - 核心业务 router 不 include 管理 route，移动 gateway 的 route allowlist 中也不存在这些 path；即使 gateway
   到核心的连接 peer 是 loopback，也没有 mutation 目标可误放行；
-- management listener 的 port/nonce 由 runtime-host 启动控制通道或本机入口提供，不进入 task、fingerprint、
-  Android 状态或日志；
+- Windows/WSL2 不复用 Linux desktop helper：由已验证 Launcher 控制通道取得 port/bootstrap code，并遵循
+  [Windows 外壳与 WSL2 运行时架构 §9.1](windows-wsl2-product-architecture.md#91-网络)的 WebView2/系统浏览器
+  session 交换；W0 必须实测该控制通道。management port/code 不进入 Android 状态或普通业务 API；
 - listener 启停仍属于 runtime-host lifespan。management server 失败不能生成第二个 owner，且关闭顺序先
   停 mutation/新 task，再收口 operation/service/registry。
 
@@ -1062,24 +1088,27 @@ service port、内部 key 或控制动作。
 
 ### 11.2 路由表
 
-所有 mutation 返回 operation ID；L1 用 1 秒退避轮询，不同时引入 SSE/WebSocket 第二套进度协议。
+除 session bootstrap 外，所有 local-llm mutation 返回 operation ID；L1 用 1 秒退避轮询，不同时引入
+SSE/WebSocket 第二套进度协议。
 
 | 方法 | management path | 语义 |
 |---|---|---|
+| `POST` | `/api/v1/session/bootstrap` | 仅同源 bootstrap 页使用；消费短期单次 code，建立 HttpOnly session；不接受长期 Bearer query |
 | `GET` | `/api/v1/local-llm/status` | control/service/selection/profile/资源预检、最后稳定错误；不联网 |
-| `GET` | `/api/v1/local-llm/catalog` | 本机最后已接受 catalog、eligibility、安装/更新状态；不联网 |
-| `GET` | `/api/v1/local-llm/licenses/{digest}` | 已验签许可文本和审计摘要，不按用户 URL 获取 |
+| `GET` | `/api/v1/local-llm/catalog` | 当前 verified release 内置 catalog、eligibility、安装/更新状态；不联网 |
+| `GET` | `/api/v1/local-llm/licenses/{digest}` | manifest 已验证的内置许可文本和审计摘要，不按用户 URL 获取 |
 | `GET` | `/api/v1/local-llm/operations?state=&page=` | 分页查询可见 operation |
 | `GET` | `/api/v1/local-llm/operations/{id}` | state、phase、字节/候选进度、错误、retryable/actions |
-| `POST` | `/api/v1/local-llm/operations` | discriminated union：`check_updates/install/update/verify/calibrate/delete` |
+| `POST` | `/api/v1/local-llm/operations` | discriminated union：`install/update/verify/calibrate/delete` |
 | `POST` | `/api/v1/local-llm/operations/{id}/actions` | `pause/resume/cancel/new_upload_attempt`；动作不适用或过了 point-of-no-return 时稳定拒绝 |
-| `POST` | `/api/v1/local-llm/imports` | 选定 catalog artifact 并创建离线 import operation |
+| `POST` | `/api/v1/local-llm/imports` | 选定当前内置 catalog artifact 并创建单 GGUF 匹配导入；不是 catalog/bundle 导入 |
 | `PUT` | `/api/v1/local-llm/imports/{id}/content` | 带一次性 `X-Upload-Attempt` 流式上传唯一 GGUF；精确 Content-Length，断线用新 attempt 从零重传 |
 | `POST` | `/api/v1/local-llm/calibrations/{id}/actions` | `confirm/invalidate` staged calibration；只改确认状态，不隐式启用 |
 | `POST` | `/api/v1/local-llm/selection` | 创建 `switch/rollback/clear` operation，带 expected selection revision；switch 明确目标 confirmed calibration |
 | `POST` | `/api/v1/local-llm/service-actions` | 创建 `start/stop/restart/doctor` operation；doctor 纯本地且不改 selection |
 
-`POST` mutation 均要求 `Idempotency-Key`；selection 另要求
+`/api/v1/local-llm` 下的 `POST` mutation 均要求 `Idempotency-Key`；session bootstrap 只依赖单次 code，
+不进入 operation ledger。selection 另要求
 `expected_selection_revision`，catalog 定位要求 `catalog_digest`，许可确认要求 `license_digest`，防止用户
 页面打开后 catalog/selection 已变化却继续操作旧目标。PUT 的一次性 CAS 语义见 §8.2，不与 POST ledger
 混用。
@@ -1149,12 +1178,12 @@ status 中的 `current_model` 只包含 model ID、revision、quality contract�
 
 | HTTP | 稳定码类别 |
 |---:|---|
-| 400 | `LOCAL_LLM_REQUEST_INVALID`、`LOCAL_LLM_CATALOG_INVALID`、`LOCAL_LLM_CATALOG_EQUIVOCATION`、`LOCAL_LLM_CATALOG_ROLLBACK`、`LOCAL_LLM_SOURCE_REJECTED`、`LOCAL_LLM_BLOB_DIGEST_MISMATCH` |
-| 401 | 沿用现有认证失败 |
+| 400 | `LOCAL_LLM_REQUEST_INVALID`、`LOCAL_LLM_CATALOG_INVALID`、`LOCAL_LLM_SOURCE_REJECTED`、`LOCAL_LLM_BLOB_DIGEST_MISMATCH` |
+| 401 | 沿用现有认证失败；bootstrap code/session 无效统一失败且不泄露是否存在 |
 | 403 | `LOCAL_LLM_MANAGEMENT_LOCAL_ONLY`、`LOCAL_LLM_ORIGIN_REJECTED`、`LOCAL_LLM_MODEL_NOT_ALLOWED` |
 | 404 | `LOCAL_LLM_MODEL_NOT_FOUND`、`LOCAL_LLM_ARTIFACT_NOT_FOUND`、`LOCAL_LLM_OPERATION_NOT_FOUND`、`LOCAL_LLM_CALIBRATION_NOT_FOUND` |
 | 409 | `LOCAL_LLM_OPERATION_CONFLICT`、`LOCAL_LLM_IDEMPOTENCY_MISMATCH`、`LOCAL_LLM_SWITCH_IN_PROGRESS`、`LOCAL_LLM_CALIBRATION_IN_PROGRESS`、`LOCAL_LLM_GENERATION_MISMATCH`、`LOCAL_LLM_SELECTION_REVISION_MISMATCH`、`LOCAL_LLM_CALIBRATION_REVISION_MISMATCH`、`LOCAL_LLM_MODEL_IN_USE`、`LOCAL_LLM_OPERATION_NOT_CANCELLABLE`、`LOCAL_LLM_UPLOAD_ATTEMPT_INVALID`、`LOCAL_LLM_PAUSE_FAILED` |
-| 412 | `LOCAL_LLM_LICENSE_REQUIRED`、`LOCAL_LLM_PROFILE_UNCALIBRATED`、`LOCAL_LLM_PROFILE_INVALIDATED`、`LOCAL_LLM_INSUFFICIENT_RESOURCES`、`LOCAL_LLM_CATALOG_STALE`、`LOCAL_LLM_NOT_INSTALLED`、`LOCAL_LLM_MODEL_INVALID`、`LOCAL_LLM_REQUIRED`、`LOCAL_LLM_RUNTIME_CPU_UNSUPPORTED`、`LOCAL_LLM_REVOKED`、`LOCAL_LLM_LEGACY_SNAPSHOT_UNRESOLVED`、`LOCAL_LLM_CREDENTIALS_REQUIRED` |
+| 412 | `LOCAL_LLM_LICENSE_REQUIRED`、`LOCAL_LLM_PROFILE_UNCALIBRATED`、`LOCAL_LLM_PROFILE_INVALIDATED`、`LOCAL_LLM_INSUFFICIENT_RESOURCES`、`LOCAL_LLM_NOT_INSTALLED`、`LOCAL_LLM_MODEL_INVALID`、`LOCAL_LLM_REQUIRED`、`LOCAL_LLM_RUNTIME_CPU_UNSUPPORTED`、`LOCAL_LLM_PLATFORM_SANDBOX_UNSUPPORTED`、`LOCAL_LLM_RELEASE_POLICY_BLOCKED`、`LOCAL_LLM_LEGACY_SNAPSHOT_UNRESOLVED`、`LOCAL_LLM_CREDENTIALS_REQUIRED` |
 | 502 | `LOCAL_LLM_DOWNLOAD_FAILED` |
 | 507 | `LOCAL_LLM_DISK_SPACE_INSUFFICIENT` |
 | 503 | `LOCAL_LLM_NOT_READY`、`LOCAL_LLM_START_FAILED`、`LOCAL_LLM_DRAIN_TIMEOUT`、`LOCAL_LLM_STOP_FAILED`、`LOCAL_LLM_CRASH_LOOP`、`LOCAL_LLM_PROCESS_OWNERSHIP_UNRESOLVED`、`LOCAL_LLM_OPERATION_INTERRUPTED`、`LOCAL_LLM_SWITCH_FAILED_ROLLED_BACK`、`LOCAL_LLM_SWITCH_FAILED_ROLLBACK_FAILED`、`LOCAL_LLM_CALIBRATION_UNSTABLE`、`LOCAL_LLM_CALIBRATION_UNSUPPORTED` |
@@ -1175,7 +1204,7 @@ status 中的 `current_model` 只包含 model ID、revision、quality contract�
 
 “设置 → 本地 AI”固定为：
 
-1. **环境检查**：runtime build、CPU feature、两个磁盘预算、RAM/cgroup、sandbox 和 registry；
+1. **环境检查**：runtime build、CPU feature、两个磁盘预算、RAM/cgroup delegation、sandbox/bootstrap 和 registry；
 2. **选择合格模型**：只展示 catalog 合格项、用途、质量报告、下载/落盘/内存、许可与本机 eligibility；
 3. **用户确认下载**：显示精确 revision/license，支持暂停、继续、取消和失败重试；
 4. **安装完成**：只表示 artifact ready，提示“尚未校准”；
@@ -1194,10 +1223,10 @@ operation、许可和停机提示。
 | RAM/磁盘不足 | 展示实际可用量与最低值；不建议更小但不合格模型 |
 | 模型已安装但未校准 | 允许复核/删除/发起校准，不允许 managed task |
 | 校准所有候选失败 | 保留 artifact 但不可启用；说明资源还是性能硬门失败 |
-| 更新可用 | 只显示上次用户手动检查得到的结果；不自动下载/切换 |
+| 当前 release 含新模型 revision | 显示“可下载新 revision”；catalog 本身不联网更新，也不自动下载/切换 |
 | 切换 | 展示排空、停旧、校验、启新、smoke、提交/回滚时间线 |
 | 删除当前选择 | 先提示“停机并清除选择”；disable 本身不允许直接删除 |
-| 当前身份被新 catalog 撤销 | 停止新任务并排空停机；展示 reason/action，不自动改云端或删除文件 |
+| 当前身份被新 release policy 阻断 | 启动时保持新任务 gate 关闭并停净服务；展示 reason/action，不自动改云端或删除文件 |
 | cleanup/ownership 未收口 | 状态为“需要修复”，禁用冲突操作；不显示伪 terminal 成功 |
 | strict-local 服务不可用 | 在 OCR 前阻塞；只提供修复、显式 no_refine 或取消任务 |
 
@@ -1220,7 +1249,7 @@ model path 或自由命令行；高级表单也不得读取/修改受管 selecti
       "model_id": "catalog-model-id",
       "revision": "immutable-revision",
       "quality_contract": "refine-quality-v1",
-      "profile": "balanced"
+      "profile": "balanced-v1"
     }
   }
 }
@@ -1266,20 +1295,31 @@ operation token budget。
 衔接和 Markdown 改善。每个实际请求继续运行保护字段 guard，失败即保留原文 + warning。云端/程序化基线
 使用冻结输出快照和 digest，不写“当前云端模型”这类可漂移比较。
 
+F0 必须在目标 CPU/RAM 档选择 2–4 个现实生产候选，而非继续用 0.5B smoke 代替；每个候选跑全部 mandatory
+operation、短/长输入和 token 上下界，冻结原始输出、摘要、失败归因、资源峰值和许可结论。至少一个候选的
+semantic identity 通过上述完整 corpus，且至少一个可交付 allocation 在目标机通过 RAM/swap/verified-start/
+吞吐硬线，才允许进入 L1-A。若全部失败，路线回到模型、token budget 或“是否提供 CPU 一键部署”的产品
+决策，不允许先建完整平台后把质量门降级。
+
 L1 初始 catalog 可以只有一个合格模型和一个 CPU build；没有任何候选通过时，正确结果是 catalog 对用户
 为空，而不是为了“一键”降低门槛。0.5B 仍只在 internal doctor manifest。
 
 ### 14.2 供应链与 sandbox
 
-- clean-root build 固定 binary/lib/provenance/SBOM、内置 trust anchor/catalog；若启用远程 catalog，覆盖
-  raw-size/depth/duplicate key、未知 key、坏签名、过期、sequence rollback/equivocation、runtime 不兼容、
-  过期中间链 + 有效末端、末端过期、append-only 撤销/级联与 release-only trust rotation；
+- clean-root build 固定 binary/lib/provenance/SBOM、内置 catalog/blocklist/license；覆盖 manifest digest 不符、
+  release ID/runtime 不兼容、raw-size/depth/duplicate key/schema 外字段、block target 级联及启动前 policy
+  收敛。L1 负向测试必须证明不存在远程 catalog route、后台 metadata 请求或自定义验签 key；
 - partial/range/redirect、错误长度/hash、恶意 GGUF metadata 边界/溢出、symlink/hardlink、磁盘满、两个
   `st_dev`、每个 file/source-parent/destination-parent fsync、rename/DB 边界崩溃均有 E2E；安装后断网仍能
-  verify/start/run；同 blob 的两个 logical artifact 可独立安装/删除而不误删共享字节；
+  verify/start/run；同 blob 的两个 logical artifact 可独立安装/删除而不误删共享字节；单文件离线导入对
+  catalog 外 artifact、伪 bundle 和许可替换全部拒绝；
+- generation 启动在完整 hash 前后交换 pathname/inode、原地改 size/ctime、替换目录项和重挂载的竞态测试
+  中，要么加载 hash 对应的同一 FD/inode，要么在 spawn 前失败；不得重新按路径打开另一个文件；
 - sandbox 实测最小只读 mount、专属 tmp/socket、无 HOME/客户目录、无外网、core dump off、rlimit/cgroup；
 - PID/IPC/user/mount/network 隔离、最小 `/proc`、FD close、no_new_privs/capability/seccomp 负向证明不能
   kill/ptrace 宿主、枚举宿主 PID、接触宿主 IPC 或越过 filesystem/network policy；
+- Linux/WSL 平台门分别验证 root-owned bootstrap、cgroup v2 controller 委派、原子 placement 和卸载恢复；
+  未通过 W0 的 `.wsl` 结果只能记录 unsupported，不能计作 Linux clean-root 通过；
 - 实际 argv/env 负向证明 CPU-only、无 remote/router/UI/slots/metrics/tools/agent/MCP/adapter；
 - transport 在 socket 前拒绝错误 request model；错 key、response/model alias、context boundary 和
   `/health/models/props/chat` golden contract 使用固定 upstream commit。
@@ -1317,10 +1357,11 @@ generation DB commit、memory publish。
   snapshot digest promote，孤儿 reservation 释放，永不让 task row 与 generation/local-only lease 分叉；
 - token-budget 的每种 operation 边界、final retry/code rewrite 超长输入、finish_reason length 和 cache v1/v2
   隔离；相同 input 的不同具体 retry hint/title/page/request body 不得互相命中；
-- `check_updates` 接受撤销与 install/import/start/switch/calibration 的 precheck→commit 竞态，最终 ready/
-  generation commit 必须按新 epoch 拒绝且清净已发布文件或 provisional process；
+- verified release policy epoch 切换与 install/import/start/switch/calibration 的 precheck→commit 竞态，最终
+  ready/generation commit 必须按新 blocklist 拒绝且清净已发布文件或 provisional process；
 - finalist 三次独立 start，短/长/单槽/认证推荐并发合成链（推荐为 3 时才测 3 槽）；候选列表、剪枝原因、
-  hard filter、balanced 目标、3% tie-break、统计重放、选择函数版本和原始脱敏 JSON 留证；
+  hard filter、`balanced-v1` 目标、3% tie-break、统计重放、选择函数版本和原始脱敏 JSON 留证；报告必须拆开
+  preflight hash、spawn-to-ready 和端到端 verified-start，未受控 page cache 不得标 cold-cache；
 - 校准取消/失败恢复旧 profile；CPU/cpuset/cgroup/RAM limit/runtime/model/semantic 变化触发正确失效；
 - 50 个连续任务后进程、FD、PSS/USS、临时文件、lease、owner 与 registry 无无界增长。
 
@@ -1330,50 +1371,68 @@ generation DB commit、memory publish。
 - `llama-server` sandbox 零网络；日志、API、doctor bundle 对 prompt/output/key/path sentinel 扫描为零；
 - 普通/strict-local 在无模型、资源不足、性能不合格时的 UI 动作符合 §12；
 - Android token/gateway 无法枚举 catalog 或调用 mutation；
+- Linux desktop entry 的 UDS peer/token、bootstrap TTL/单次消费、fragment 清理、cookie/Origin/CSRF 和直接导航
+  负向 E2E 通过；access log、history state 与错误响应中均无 Bearer/code/session；
 - 切换时间线和进程证据证明旧进程完全退出后才启动候选，失败回滚也没有双模型窗口。
 
-## 15. 实施顺序
+## 15. 实施顺序与 WBS
 
-详细设计把 L1 拆成依赖有向、可单独验收的实现批次；不是把相邻工作量重新相加：
+原 35–55 人日估算已撤回。以下是从当前代码基线到 Linux L1 内部候选的首版 WBS；人日含实现、契约测试、
+故障注入和本批文档，不含外部法务/下载等待/硬件采购。区间相加约 **90–155 人日**，是容量规划基线而非
+交付承诺；F0 后必须按实际模型体量重估，L1-B 后再按 sandbox/bootstrap 证据重估。并行只能缩短日历时间，
+不能删除集成与验收人日。
 
-| 批次 | 内容 | 进入下一批的门 |
-|---|---|---|
-| D0 契约与 fixture | 四模式 schema、两层 fingerprint、token budget、catalog/registry/API/error schema、合成 corpus 许可 | schema golden/迁移/负向契约评审通过 |
-| L0 runtime smoke | 固定 CPU binary、sandbox/UDS transport、ProcessSupervisor、0.5B internal smoke | 三次启动、断网、完整回收；不进入用户 catalog |
-| L1-A 供应链 | trust anchor/catalog、双 staging store、registry/owner、install/import/update/delete/recovery | 不同文件系统与逐阶段故障注入通过 |
-| L1-B service | generation gate、start/stop/handshake/crash loop、switch/rollback、optional readiness | 无双进程、commit point 与重启恢复通过 |
-| L1-C Pipeline | intent/snapshot migration、TaskManager admission、token-aware operations、cache v2、execution summary | retry/resume/strict-local/全 operation E2E |
-| L1-D calibration | 有界候选、指标采集、确认/失效、硬件不足策略 | 多启动证据与取消恢复通过 |
-| L1-E 管理产品 | 独立 loopback app、typed API、设置 UI、许可/进度/诊断 | 本机无终端完整旅程与 LAN/Android 负向测试 |
-| L1-F 发行候选 | clean-root、SBOM/NOTICE、长跑、真实模型质量/性能矩阵、安全演练 | Linux/WSL 技术门；对外仍需 C0 |
+| 批次 | 粗估人日 | 内容 | 进入下一批的门 |
+|---|---:|---|---|
+| D0 契约与 fixture | 5–8 | 四模式 schema、两层 fingerprint、token budget、内置 catalog/registry/API/error schema、完整 corpus 许可 | schema golden/迁移/负向契约与质量阈值评审通过 |
+| L0 runtime smoke | 6–10 | 固定 CPU binary、sandbox/UDS transport、ProcessSupervisor、0.5B internal smoke | 三次启动、断网、完整回收；不进入用户 catalog |
+| **F0 生产模型可行性门** | **8–15** | 2–4 个现实候选、目标 CPU/RAM、全部 mandatory operation/token boundary、许可与资源证据 | 至少一个 semantic identity 和一个 allocation 同时通过；否则停止 L1-A |
+| L1-A 供应链 | 14–22 | release 内置 catalog/blocklist、双 staging store、registry/owner、install/单 GGUF import/update/delete/recovery | 不同文件系统与逐阶段故障注入通过 |
+| L1-B service/platform | 18–30 | delegated cgroup/bootstrap、FD-to-inode handoff、generation gate、start/stop/handshake/crash loop、switch/rollback、readiness | 无路径重开/双进程，commit point、资源归因与重启恢复通过 |
+| L1-C Pipeline | 10–16 | intent/snapshot migration、TaskManager admission、token-aware operations、cache v2、execution summary | retry/resume/strict-local/全 operation E2E |
+| L1-D calibration | 8–14 | 有界 allocation、分段启动指标、确认/失效、硬件不足策略 | 多启动证据、page-cache 标签正确与取消恢复通过 |
+| L1-E 管理产品 | 10–18 | 独立 loopback app、Linux desktop bootstrap、typed API、设置 UI、许可/进度/诊断 | 本机无终端完整旅程与 session/LAN/Android 负向测试 |
+| L1-F Linux 发行候选 | 12–20 | clean-root、SBOM/NOTICE、长跑、F0 入选模型再认证、安全演练 | Linux 技术门；对外仍需 C0 |
 
-实现代码前的优先顺序是：先 schema/identity/token budget，再 registry/store/service，随后接 TaskManager，最后
-做 UI。直接从下载按钮或 `llama-server` 启动脚本开工会迫使状态、身份和恢复语义在代码中反向生长。
+W0 是独立的 **5–10 人日技术门**，可在 L0 后与 Linux 工作并行：只验证真实 `.wsl` rootfs 的 privileged
+bootstrap/systemd 等价路径、cgroup delegation、namespace/seccomp、Launcher 控制通道和生命周期。它不计入
+上面的 Linux 总量；通过只允许把 WSL 集成纳入后续 WBS，不能自动宣称 Windows 产品完成。
+
+实现代码前的优先顺序是：先 schema/identity/token budget 与 F0，再 registry/store/service，随后接
+TaskManager，最后做 UI。F0 未通过时不创建 L1-A 代码；W0 未通过不影响 Linux 原型，但禁止任何 WSL 支持声明。
 
 路线优先级仍受个人移动图书馆 R0/R1 垂直闭环约束。用户本轮授权的是详细设计；除非另行明确重排，本文
 完成不自动开始 L1 产品编码或改变 Android 主线。
 
-## 16. 实证冻结门与剩余非产品选择
+## 16. 有条件冻结门与剩余证据
 
 用户已经确认的手动下载/更新、手动校准、合格模型、硬件不足、停机切换等产品取舍不再重问。编码/发行前
-仍要用实证填充下列版本化物料；它们是工程证据，不是把产品决定重新交回用户：
+仍要用实证填充下列版本化物料；其中 F0 阻止进入 L1-A，W0 阻止 WSL 支持声明，其余分别阻止对应批次或发行：
 
-1. 精确 `llama.cpp` commit、CPU build、sandbox helper、动态依赖和 OpenAI/LiteLLM golden contract；
-2. catalog signing key 管理、sequence/expiry/rotation 测试向量与远程分发位置；
-3. 至少一个候选 GGUF 的完整许可/商业使用/用户下载/再分发结论、conversion provenance 和 SHA-256；
-4. corpus 与所有 mandatory operation 的 token budget、逐样本硬门、聚合质量阈值；
-5. 合格模型的最低 RAM/磁盘/性能线、校准候选上限和 Linux/WSL 认证机证据；
-6. management listener/Launcher 控制通道、sandbox/user namespace 在目标 WSL rootfs 的真实验证；
-7. `C0` 的 EULA、SBOM/NOTICE、签名、真实安装包和逐文件复核。
+1. **F0**：2–4 个现实候选的精确 GGUF/provenance/SHA-256/许可，在目标 CPU/RAM 档跑全 mandatory
+   operation/token boundary；至少一个 semantic + allocation 组合通过冻结硬门；
+2. 精确 `llama.cpp` commit、CPU build、sandbox helper、动态依赖和 OpenAI/LiteLLM golden contract；
+3. 内置 catalog/blocklist/license 的 release manifest 路径、摘要、strict parser fixture 与包升级策略；L1 不再
+   等待 catalog signing key、sequence 或在线分发位置；
+4. corpus 许可、所有 mandatory operation 的 token budget、逐样本硬门、聚合质量阈值，以及 semantic/
+   allocation 两层报告；
+5. 合格模型的最低 RAM/磁盘/verified-start/性能线、校准候选上限和 Linux clean-root 认证机证据；
+6. Linux desktop entry/control UDS/bootstrap session 与目标发行版的 privileged cgroup/sandbox 安装证据；
+7. **W0**：management listener/Launcher 控制通道、systemd/等价 bootstrap、cgroup delegation、namespace/
+   seccomp 和 FD handoff 在真实目标 WSL rootfs 的验证；
+8. `C0` 的 EULA、SBOM/NOTICE、签名、真实安装包和逐文件复核。
 
-任一项没有证据时允许继续开发 internal L0/fixture，但不能把对应模型放入 production catalog，也不能宣称
-一键部署已经可发行。
+internal L0/fixture 可在 F0 前继续降险；F0 未通过不得进入 L1-A，W0 未通过只能交付/验证 Linux 路径。其他
+证据缺失时不能把对应模型放入 production catalog，也不能宣称一键部署已经可发行。
 
 ## 17. 上游依据与相关事实源
 
 - [llama-server 官方文档](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
 - [llama.cpp 安全策略](https://github.com/ggml-org/llama.cpp/blob/master/SECURITY.md)
 - [llama-bench 官方说明](https://github.com/ggml-org/llama.cpp/blob/master/tools/llama-bench/README.md)
+- [Linux kernel cgroup v2 文档](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+- [Microsoft WSL systemd 文档](https://learn.microsoft.com/windows/wsl/systemd)
+- [The Update Framework 规范](https://github.com/theupdateframework/specification/blob/master/tuf-spec.md)
 - [托管本地 LLM 路线](managed-local-llm-roadmap.md)
 - [LLM 精修层](backend/llm.md)
 - [API 层](backend/api.md)

@@ -5,10 +5,11 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
 # 托管本地 LLM：部署、模型生命周期与 Pipeline 内化路线
 
-> 状态：路线设计，2026-08-28 产品与架构取舍已确认，尚未实现。本文定义托管本地 LLM 的目标边界、
-> 阶段、验收门和累计工作量；当前可用能力仍以 [LLM 精修层](backend/llm.md)、
+> 状态：路线设计，2026-08-28 产品取舍已确认、L1 实现契约有条件冻结，尚未实现。本文定义托管本地 LLM
+> 的目标边界、阶段、验收门和工作量；F0 生产模型门通过前不得进入 L1-A，W0 平台门通过前不得宣称
+> WSL2 兼容。当前可用能力仍以 [LLM 精修层](backend/llm.md)、
 > [部署指南](deployment.md) 和代码为准。L1 的组件、registry、事务、管理 API、Pipeline 身份和恢复契约
-> 已在 [L1 详细设计](managed-local-llm-design.md) 冻结；两者冲突时，路线负责阶段和产品边界，详细设计
+> 已在 [L1 详细设计](managed-local-llm-design.md) 有条件冻结；两者冲突时，路线负责阶段和产品边界，详细设计
 > 负责 L1 实现契约。
 
 ## 1. 目标与事实源边界
@@ -17,8 +18,9 @@ DocRestore 已能把 `provider=local` 的精修请求发给用户自行启动的
 端点”不等于“产品内化了本地 LLM”。本路线要把下列职责收进 DocRestore 的受管运行时：
 
 - 提供经过版本和摘要约束的推理 runtime，不要求用户先安装 Ollama、vLLM 或手工启动服务；
-- 只展示通过完整任务质量门的开放权重/开源模型及其大小、许可和资源要求；模型下载、更新或离线导入
-  均由用户显式发起，系统负责校验、激活、回滚和删除；
+- 只展示通过完整任务质量门的开放权重/开源模型及其大小、许可和资源要求；L1 catalog 只随 verified
+  DocRestore release 更新，模型下载、更新或单 GGUF 匹配导入均由用户显式发起，系统负责校验、激活、
+  回滚和删除；
 - 在强制 sandbox 中启停只暴露受保护 Unix socket 的本地推理进程，并把健康状态、日志和明确错误纳入运行时；
 - 为 Pipeline 注入内部端点和模型身份，用户不再为托管模式填写 `api_base`；
 - 对 `local_only` / `lab_report` 等严格本地任务失败关闭，禁止因本地模型不可用而自动转云；
@@ -47,8 +49,9 @@ DocRestore 运营中继、手机端推理或多用户模型托管纳入当前范
 
 1. 用户在本机管理界面选择一个已通过完整任务质量门的模型；界面先展示下载量、磁盘占用、最低内存、
    许可和适用场景。太小或未通过质量门的诊断模型不进入普通用户 catalog。
-2. 只有用户点击下载、更新或导入并确认许可后，系统才执行环境预检、断点下载或离线包导入、全量摘要
-   校验和原子安装；不得后台轮询后自动下载或自动更新模型。
+2. 只有用户点击下载、更新或导入并确认许可后，系统才执行环境预检、断点下载或单 GGUF 匹配导入、全量
+   摘要校验和原子安装；不得后台轮询后自动下载或自动更新模型。L1 没有在线 catalog 检查，新增允许项只随
+   verified DocRestore release 到达。
 3. 用户显式启动性能校准后，系统用合成输入测试候选线程、batch 和并发槽组合，给出推荐 profile；
    用户确认后才保存并用于任务，不要求用户手工理解或填写底层参数。
 4. 系统按已确认 profile 启动固定版本的推理进程，直到 OpenAI 兼容端点通过能力握手。
@@ -67,7 +70,7 @@ DocRestore 运营中继、手机端推理或多用户模型托管纳入当前范
 | 任务配置 | 前端/API 可填写 `provider`、`model`、`api_base` | 托管模式只选 profile；外部本地服务继续作为高级 BYO 模式 |
 | 进程监督 | 已有 POSIX `ProcessSupervisor` 与进程组回收能力 | 用同一抽象管理推理进程、输出排空、超时和父进程退出 |
 | Linux runtime | 已有不可变 prefix、八个可写根和 OCR readiness | manifest/readiness 尚未描述 LLM artifact、模型状态和 required/optional 关系 |
-| 模型供应链 | OCR 已有精确 revision、树摘要和 staging 契约 | LLM 尚无产品内 catalog、下载事务、离线包、回滚和删除契约 |
+| 模型供应链 | OCR 已有精确 revision、树摘要和 staging 契约 | LLM 尚无产品内 catalog、下载事务、单 GGUF 匹配导入、回滚和删除契约 |
 | 资源调度 | OCR 有 GPU lock；LLM 请求 semaphore 在应用启动时固定 | CPU profile 尚未绑定 server 槽与任务准入；GPU LLM 尚未与 OCR 统一仲裁 |
 | Windows 产品层 | 有设计，Launcher/Installer 尚未实现 | 后续由 Launcher 调用 Linux 内部管理面，不在 Windows 再建一套推理实现 |
 | Android | 已建立 Android-only 工程与平台 probe | 只消费脱敏后的可用性状态，不提供安装、更新、删除或直接访问 LLM endpoint |
@@ -113,13 +116,19 @@ artifact/model 生命周期、管理面、资源 profile、状态持久化、故
 - 小模型适合安装诊断、离线 smoke 和性能基线；
 - 生产“均衡”档必须用真实文档语料重新选择模型并通过内容保真门，不能默认采用 0.5B。
 
+因此生产模型选择不再留到 L1-F。D0 冻结 corpus/operation/token budget 后，F0 必须先在目标 CPU/RAM 档
+评估 2–4 个现实候选，覆盖全部 mandatory refine operation 与短/长/token 边界；至少一个 semantic identity
+通过完整质量门，且至少一个对应 allocation 同时通过 RAM/swap/verified-start/吞吐产品线，才允许进入
+L1-A。若无候选通过，路线必须回到模型、预算或 CPU-only 产品承诺，不先建设完整平台再降低质量门。
+
 下载过程中还观察到 Hugging Face Xet 的 `.incomplete` 文件不能按普通线性前缀推断完整性。实现必须在
 下载结束后重新读取完整文件并校验可信 catalog 中的摘要，不能仅依据文件长度或临时文件名宣布成功。
 
 ## 5. 已确认技术方向
 
-以下方向已经本轮设计评审确认。L1 的实际 API/schema、状态和工作分解已由
-[L1 详细设计](managed-local-llm-design.md) 冻结；模型、runtime、语料、阈值和发行物仍须通过实证门与 C0。
+以下产品方向已经本轮设计评审确认。L1 的实际 API/schema、状态和工作分解由
+[L1 详细设计](managed-local-llm-design.md) 有条件冻结；F0/W0、模型、runtime、语料、阈值和发行物仍须
+通过对应实证门与 C0。
 
 ### 5.1 首个托管后端
 
@@ -138,15 +147,22 @@ MIT 许可证；但二进制构建参数、间接依赖和每个模型的许可�
 | 物料 | 所有权与位置 | 更新方式 |
 |---|---|---|
 | `llama-server` 及直接 runtime 依赖 | 生产 release 的只读 prefix；进入 manifest、inventory 和 SBOM | 随 DocRestore release 更新和回滚 |
-| 模型 catalog | 受版本与签名/摘要约束的产品 metadata | 随 release，或由用户手动检查并确认 catalog 更新 |
+| 模型 catalog、blocklist 与许可文本 | 不可变 prefix；由 release manifest/安装包签名保护 | 只随 DocRestore release 更新；L1 不在线获取 metadata |
 | GGUF 模型 | 既有 `models-root` 下的 LLM 专属命名空间 | 单独安装、验证、激活、回滚和删除 |
 | 下载临时文件 | `cache-root` 下的 operation 专属目录 | 只承担可续传传输 scratch；不得直接 rename 到模型目录 |
 | 运行选择、状态、许可与租约 | `tasks-root/local-llm/registry.sqlite3` | 唯一控制事实源；host 独占写入，崩溃后可恢复 |
 | 脱敏日志 | `logs-root` | 按既有日志保留策略轮换 |
-| catalog 与 UI 偏好 | `config-root` | 只保存已验签 catalog 和非授权偏好；不得复制实际 selection 或许可接受记录 |
+| UI 偏好 | `config-root` | 只保存非授权展示偏好；不得复制 catalog、实际 selection 或许可接受记录 |
 
 模型不能塞进不可变 prefix，否则每次切换模型都会变成整包升级；推理二进制也不能下载到可写模型目录后
 直接执行，否则会绕开生产 manifest、依赖闭包和商业发行审计。
+
+**ADR-MLLM-001** 已选择“L1 只用 release 内置 catalog”。L1 删除自建 JCS/Ed25519 单签名、在线 sequence/
+expiry/revocation/key rotation 子系统；用户仍可按内置条目单独下载大模型字节。远程目录、即时撤销与跨
+release 离线 bundle 若进入 L2，必须另立安全 ADR，优先采用 [TUF](https://github.com/theupdateframework/specification/blob/master/tuf-spec.md)
+的角色、threshold、root rotation、rollback/freeze 防护，不恢复一次性自定义签名链。
+已安装 artifact 在 release 升级后只有仍被新 catalog 以完全相同 logical identity 列出且未 block 才能启动；
+否则保留字节供审计，但 selection 失败关闭，不能用历史安装授权覆盖当前 release policy。
 
 ### 5.3 网络与调用边界
 
@@ -169,8 +185,8 @@ MIT 许可证；但二进制构建参数、间接依赖和每个模型的许可�
 
 | 组件 | 职责 | 明确不负责 |
 |---|---|---|
-| `ManagedLocalLLMCatalog` | 解析受信 catalog、模型许可、资源门和完整性身份 | 不下载，不启动进程 |
-| `ManagedLocalLLMStore` | 断点下载/离线导入、全量校验、fsync、原子提交、回滚和删除 | 不选择 Pipeline provider |
+| `ManagedLocalLLMCatalog` | 验证并解析 release 内置 catalog/blocklist、模型许可、资源门和完整性身份 | 不联网更新，不下载，不启动进程 |
+| `ManagedLocalLLMStore` | 断点下载/单 GGUF 匹配导入、全量校验、fsync、原子提交、回滚和删除 | 不选择 Pipeline provider |
 | `ManagedLocalLLMProfileResolver` | 按 CPU、内存、模型和并发预算解析确定性启动参数 | 不静默换到另一个模型或云端 |
 | `ManagedLocalLLMService` | 通过 `ProcessSupervisor` 启停 sandbox 进程、排空输出、健康/能力握手和回收 | 不接受来自任务的任意命令行 |
 | `ManagedLocalLLMRegistry` | 持久化 artifact、选择、operation、资源 owner、lease、generation 与校准 | 不把进程 PID 当作模型已就绪证据 |
@@ -205,16 +221,17 @@ artifact 至少保留到候选提交成功，供失败时重新启动回滚，�
 | `stopped` | 没有受管进程，可能按需冷启动 |
 | `starting` | 进程已创建但尚未通过健康和能力握手 |
 | `ready` | PID/进程组、模型摘要、API schema 和最小推理均匹配预期 |
-| `degraded` | 仍可服务，但资源压力、重启频率或能力检查出现告警 |
 | `stopping` | 拒绝新租约，等待在途调用的有界退出 |
 | `failed` | 启动、握手、运行或回收失败；保存稳定错误与脱敏诊断 |
 
 仅“Unix socket 可连接”或“进程存在”都不能进入 `ready`。握手至少核对预期模型、兼容接口、上下文上限和一次
-不含用户内容的固定 smoke；超时后必须终止完整进程组。
+不含用户内容的固定 smoke；超时后必须终止完整进程组。L1 不持久化独立 `degraded`：仍可安全服务的资源
+压力或历史重启放在 `ready + warnings[]`；影响身份、能力或资源硬门时必须进入 `failed`。该服务视图由详细
+设计的 control/generation 状态固定投影，不另建一套恢复状态。
 
 ### 7.3 管理 operation 状态
 
-检查更新、安装、导入、更新、复核、校准、切换和删除都使用可持久化 operation：
+安装、导入、更新、复核、校准、切换和删除都使用可持久化 operation：
 `pending`、`running`、`paused`、`succeeded`、`failed`、`cancelled`。同一模型的冲突 operation 必须
 被互斥；服务重启后，`running` 不能直接冒充继续成功，而应根据临时文件、已提交目录和校验记录恢复、
 转为 `paused` 或明确失败。operation 只有在物理资源已清理或 ownership 已原子转交后才可进入终态；
@@ -237,10 +254,16 @@ artifact 至少保留到候选提交成功，供失败时重新启动回滚，�
 - 稳定 `model_id`、展示名、上游仓库和 immutable revision；
 - artifact 文件名、精确字节数、SHA-256、GGUF 架构/量化和预计落盘占用；
 - 模型许可证 SPDX/自定义标识、许可文本来源、是否允许商业使用与再分发的审计结论版本；
-- 最低/建议 RAM、CPU 指令集、上下文上限，以及逐项签名且完整质量认证的有限 allocation tuple；
+- 最低/建议 RAM、CPU 指令集、上下文上限、完整 `semantic_certification` 与有限
+  `allocation_certifications`；
 - chat template 或可验证的模板来源、stop token 与 OpenAI 兼容 model 名；
 - 完整能力矩阵版本、质量报告身份、适用任务和性能定位；所有可见模型都必须胜任当前公开的完整精修任务；
 - artifact 来源列表和来源策略。镜像之间必须交付同一摘要，不能以 URL 身份代替内容身份。
+
+完整 corpus 只按 model/runtime/template/sampling/token-budget/operation set 的 semantic identity 认证；每个
+allocation tuple 另跑资源、延迟、并发、结构 sentinel 与 token-boundary 子集。两层都通过才可见，但不再把
+完整 corpus 乘以每个 threads/batch/slots tuple。若某 tuple 造成语义结果超出 contract，它必须失效并触发
+完整语义再认证，不能按性能噪声放行。
 
 0.5B Qwen 等未通过完整质量门的 artifact 只存在于开发/doctor manifest，不进入普通 catalog API、UI 或
 生产自动选择，也不能成为任何合格模型的隐式 fallback。
@@ -256,15 +279,17 @@ doctor 或 catalog 展示都不得隐式触发网络下载。在线下载流程�
 4. 下载结束后关闭写句柄，重新从头读取 cache 文件并计算 SHA-256，同时用有硬上限的项目内 parser 验证
    GGUF header、metadata/tensor layout、offset/overflow/文件边界；完整 native parse 只在 sandbox；
 5. 流式复制到 `models-root` 内部的 operation staging，关闭后在模型文件系统再次全量验证；物理 GGUF blob
-   与绑定 model/revision/catalog/quality/license/certification 的 logical artifact metadata 分层发布；
+   与绑定 model/revision/catalog/quality/license/semantic/allocation certification 的 logical artifact metadata 分层发布；
 6. 对候选文件/目录执行 `fsync`，再从模型 staging 以“目标必须不存在”的同文件系统原子提交原语发布；每次
    rename 后都 `fsync` source 与 destination parent，新建 parent chain 也逐级 fsync；禁止假设两根同盘或用
    覆盖式 rename；
 7. 最后在唯一控制 registry 事务登记/复用 blob 与 logical artifact，再清理 cache/staging；任何前置步骤失败
    都不得产生 `ready` 记录，共享 blob 只在不存在 logical artifact/selection/lease 引用时物理删除。
 
-离线导入复用同一校验与原子提交路径，只把“下载器”换成受控上传/本地包来源。离线包自身仍需许可、
-catalog 版本和摘要，不允许管理员通过“本地文件”绕过模型身份门。
+L1 离线导入复用同一校验与原子提交路径，只把“下载器”换成受控上传；输入是单个 GGUF，必须匹配当前
+verified release 内置 catalog 的精确 model/revision/length/hash，并确认其内置许可。它不携带 catalog、许可、
+质量报告、runtime 或信任根，不是完整离线 bundle；接收方 release 没有该条目时拒绝。跨 release 的签名
+catalog/license/model bundle 留到 L2 TUF/发行设计。
 
 ### 8.3 更新、回滚与删除
 
@@ -288,13 +313,20 @@ catalog 版本和摘要，不允许管理员通过“本地文件”绕过模型
 - runtime host 是 `llama-server` 的唯一 owner，通过现有 `ProcessSupervisor` 启动独立进程组；
 - 启动参数由受信 profile 组装，`shell=False`，模型路径来自已验证 registry；Unix socket、API key 文件、
   model、线程、batch、上下文和槽数均由明确 allowlist 生成，任务字段不能追加参数；
+- 每次 spawn 用 models-root dirfd 打开精确普通文件，在同一只读 FD 上完整 hash，并复核 hash 前后
+  device/inode/size/ctime；该 FD 直接交给 sandbox helper 做 fd-based 只读挂载，server 不得再按 pathname
+  打开模型。无法证明“已验证 FD = 实际加载 inode”的平台失败关闭；
 - 启动前从最小环境重建子进程环境，清除代理和未列入契约的 `LLAMA_*` 变量；固定关闭 Web UI、通配
   CORS、slot 持久化和远程加载等非必需表面，若目标版本无法加固则该 runtime 不得进入 L1；
 - stdout/stderr 必须持续排空并脱敏，不能因 pipe 填满阻塞推理；
 - 扩展现有 `ProcessSupervisor` 以接受专属 cgroup dirfd，并用 `clone3(CLONE_INTO_CGROUP)`/受证等价原语
   原子 placement；同时固定 `isolate_group=True`、`die_with_parent=True`，不能先 spawn 再 attach；
 - L1 要求 delegated cgroup v2 的 cpu/memory/pids 与 `memory.peak`/`memory.swap.current`，用于硬限制和可归因
-  校准；目标 Linux/WSL 缺失时本地 LLM unsupported，不以 RSS/宿主 swap 猜测；
+  校准；目标 Linux 或已过 W0 的 WSL2 缺失时本地 LLM unsupported，不以 RSS/宿主 swap 猜测；
+- 委派必须由 root-owned systemd unit 或同等受签名 privileged bootstrap 在 runtime-host 前创建并验证；非 root
+  应用只管理已委派 subtree。当前 UID 1000 直启、未承诺 systemd/cgroup delegation 的 WSL rootfs 不满足该门；
+- W0 必须在真实 `.wsl` 形态验证 bootstrap/升级/卸载、controller 委派、user/mount/PID/IPC/network namespace、
+  seccomp、只读 mount 和原子 placement。未通过时只报告 platform unsupported，不把 WSL 列为兼容；
 - graceful stop 有明确上限，超时后升级到进程组终止并确认无受管后代；
 - stop 还要等待 `cgroup.events populated=0`、读取最终指标并删除专属 cgroup，失败保留 owner并阻止新 spawn；
 - 同一 host 只允许一个 owner 租约；孤儿扫描使用 PID/starttime/进程组身份，不能仅凭进程名误杀；
@@ -303,7 +335,7 @@ catalog 版本和摘要，不允许管理员通过“本地文件”绕过模型
 ### 9.2 用户触发的 CPU 性能校准
 
 L1 保留一个只供开发/doctor 使用的安全 `smoke_cpu`，但普通任务的生产 profile 必须来自用户在实际机器上
-显式发起的性能校准。校准器只过滤、排序并测试签名 certification 中的有限 allocation tuple，绝不生成新
+显式发起的性能校准。校准器只过滤、排序并测试当前 release `allocation_certifications` 中的有限 tuple，绝不生成新
 参数；用户不需要填写线程数。它至少联合考察：
 
 - 可用逻辑/物理核、为 OCR/API/操作系统保留的 CPU 预算、server 线程/batch 线程和并发槽数；
@@ -314,8 +346,11 @@ L1 保留一个只供开发/doctor 使用的安全 `smoke_cpu`，但普通任务
 未经后端语义证明的通用公式。L1 只冻结 `balanced-v1`：先过 correctness/OOM/swap/延迟/资源 hard filter，
 再最大化合成端到端 task throughput；3% 内平局依次按更低内存、P95、threads、slots 和 candidate ID 决胜。
 每个 finalist 至少 3 次独立 start，按固定 warm-up/样本数报告 nearest-rank P50/P95、throughput、
-PSS/USS/cgroup peak、swap 和跨 start CV；证据可按 selector digest 离线重放。后台不得自动运行或读取用户
-文档。context、token budget、分段/final 策略、prompt 与 sampling 属正确性契约，不得由校准修改。
+PSS/USS/cgroup peak、swap 和跨 start CV；启动时间必须拆为完整 hash 的 `preflight_verify_ms`、
+`spawn_to_ready_ms` 和端到端 `verified_start_ms`。启动前 hash 已读取 GGUF，所以产品内只能声称 process-cold，
+page cache 未受控时不得标 cold-cache；真正 cold-cache 只由隔离认证 harness 单列。证据可按 selector digest
+离线重放。后台不得自动运行或读取用户文档。context、token budget、分段/final 策略、prompt 与 sampling
+属正确性契约，不得由校准修改。
 
 校准结果以硬件摘要、模型 SHA-256、runtime build、能力矩阵和校准 schema 为键；任一身份变化后结果失效，
 需用户重新发起并确认。UI 展示 `balanced-v1` 推荐、淘汰原因和预计占用，用户确认后才写入生产
@@ -417,7 +452,7 @@ token count，证明 `counted_prompt + reserved output + guard <= certified cont
 - 安装遥测默认不包含文件名、prompt、输出、目录、任务 ID 或用户模型内容；若未来加入遥测，必须另行设计同意门；
 - 健康 smoke 使用仓库内固定合成输入，不读取用户任务；
 - 日志只保留模型/operation 的非敏感标识、耗时、token 数、退出码和稳定错误；原始 prompt/response 默认不落日志；
-- catalog 检查、模型下载/更新与云端任务分别取得可审计 egress 租约；网络型模型 operation 与已准入或
+- 模型下载/更新与云端任务分别取得可审计 egress 租约；网络型模型 operation 与已准入或
   在途 `local_only` 任务互斥，冲突时排队或返回稳定错误，不靠“用户大概不会同时点击”维持边界；
 - `local_only` 负向验收按任务调用链证明其内容和请求未越过统一 egress chokepoint。若测试要求主机级
   “零外连”，必须在排除并发普通云任务和用户手动下载 operation 的独占测试窗口内声明该结论，不能把
@@ -435,6 +470,12 @@ token count，证明 `counted_prompt + reserved output + guard <= certified cont
 `X-Forwarded-For`。Windows 形态中，Launcher 管 WSL2/发行版生命周期，Linux runtime 继续管理
 `llama-server`，避免形成两个进程 owner。
 
+Linux 浏览器首次导航不能附带 Bearer，因此 L1 必须安装受信 desktop entry/helper：helper 经 0600 Unix
+control socket 与 `SO_PEERCRED + device token` 换取短 TTL、单次 bootstrap code，使用 URL fragment 打开同源
+bootstrap 页；页面 POST code 后换成 `HttpOnly; SameSite=Strict` session、清空 fragment，再用 session-bound
+CSRF 调用 API。直接输入 URL 不得降级到 query token 或免鉴权。Windows/WSL2 则由 Launcher 控制通道发放
+同类 code；两条路径都必须做无终端 E2E 和日志/历史 secret 扫描。
+
 ### 11.2 L1 API 摘要
 
 以下是已冻结管理表面的摘要；精确路径、schema、幂等/取消、错误与 HTTP 映射见
@@ -444,9 +485,9 @@ token count，证明 `counted_prompt + reserved output + guard <= certified cont
 |---|---|---|
 | 查询状态 | `GET /api/v1/local-llm/status` | 安装/服务/readiness、当前模型、资源 profile、最后错误 |
 | 查询 catalog | `GET /api/v1/local-llm/catalog` | 仅返回完整质量门通过项，以及大小、许可、资源要求、安装状态 |
-| 创建操作 | `POST /api/v1/local-llm/operations` | operation ID；check_updates/install/verify/update/calibrate/delete，import 走独立上传入口 |
+| 创建操作 | `POST /api/v1/local-llm/operations` | operation ID；install/verify/update/calibrate/delete，import 走独立上传入口 |
 | 查询操作 | `GET /api/v1/local-llm/operations/{id}` | 阶段、已完成字节、总字节、速度、错误、可重试性 |
-| 离线导入 | `POST /api/v1/local-llm/imports` + `PUT .../content` | 一次性 upload attempt；断线用新 attempt 从零上传 |
+| 单 GGUF 匹配导入 | `POST /api/v1/local-llm/imports` + `PUT .../content` | 只匹配当前内置 catalog；一次性 upload attempt，断线用新 attempt 从零上传 |
 | 确认校准 | `POST /api/v1/local-llm/calibrations/{id}/actions` | staged 结果的 confirm/invalidate；确认本身不启用 |
 | 激活/清除模型 | `POST /api/v1/local-llm/selection` | switch/rollback/clear；预计停机、排空/停止/启动/smoke/回滚阶段 |
 | 服务控制 | `POST /api/v1/local-llm/service-actions` | start/stop/restart/doctor 的有界状态 |
@@ -458,10 +499,10 @@ L1 使用 operation 轮询，不同时引入事件推送；普通 LAN router 不
 
 本机“设置 → 本地 AI”至少展示：
 
-- 未安装、下载中、校验中、可用、需修复和更新可用等真实状态；
+- 未安装、下载中、校验中、可用、需修复，以及当前 release 内新 revision 可下载等真实状态；
 - 每个合格模型的适用用途、质量报告、下载/落盘大小、预计内存和许可入口；未通过完整任务门的小模型不展示；
 - 预检失败的具体资源与所需空间，不用“安装失败”吞掉根因；
-- 只有用户点击后才运行的更新检查、可取消/重试下载，以及复核、回滚和安全删除；
+- 只有用户点击后才运行的模型下载/更新，可取消/重试下载，以及复核、回滚和安全删除；catalog 本身不联网检查；
 - 当前实际模型、CPU/GPU profile、服务健康、最近错误，以及用户手动发起的性能校准和一键 doctor；
 - 切换模型前说明会暂停新的 LLM 任务并短暂停机；展示排空、停止旧模型、启动候选、smoke 和回滚进度；
 - 机器无法安全运行任一合格本地模型时，普通任务建议用户显式配置云端 LLM 或关闭 refine；严格本地任务
@@ -472,14 +513,15 @@ Android 只显示服务端返回的“可本地精修/当前质量档/不可用�
 
 ## 12. 分阶段路线与完成门
 
-各阶段工作量是从当前代码基线出发的累计规划区间，不应把相邻行简单相加。按一名熟悉项目的工程师估算，
-包含设计/API 冻结、实现、故障注入、文档和内部验收，不含外部法务等待、模型下载带宽、Windows 真实认证
-硬件采购和应用商店审核；进入里程碑前仍须拆 WBS，区间不是交付承诺。
+原 L1 35–55 人日及其派生累计区间已撤回：它把模型可行性、sandbox/cgroup、供应链、状态恢复、Pipeline、
+校准、管理鉴权/UI 和发行资格压成了一个数字。新估算按 WBS 统计设计/API、实现、故障注入、文档和内部
+验收，不含外部法务等待、模型下载带宽、Windows 认证硬件采购和应用商店审核；F0 与 L1-B 后必须用实证
+再次重估，区间不是交付承诺。
 
 L0 只是可随时停止的内部降险 spike，不能挤占个人移动图书馆 R0/R1 主线。L1 产品编码只有在 R0/R1
 垂直闭环通过其既定门，或用户另行明确调整优先级后才能开始；本文不能凭路线存在自动改变项目顺序。
 
-### L0：内部托管 smoke（累计 6–10 人日）
+### L0：内部托管 smoke（6–10 人日）
 
 目标是把已验证的手工 spike 变成可重复的开发闭环，不作为用户发行功能。
 
@@ -497,23 +539,49 @@ L0 只是可随时停止的内部降险 spike，不能挤占个人移动图书�
 - 断网运行通过，任务期间零外部连接；
 - 固定合成事实 100% 保留，无截断；0.5B artifact 仅存在于开发 manifest，不进入用户 catalog；
 - 证据包固定模型/runtime SHA、完整启动参数、输入或摘要、原始指标与 token 数；在至少 3 次独立 server
-  启动上报告中位数/范围并区分冷启动与暖页缓存。16 线程/3 槽只作为该主机历史点，不成为通用 profile。
+  启动上分开报告 preflight hash、spawn-to-ready 和 verified-start；启动前 hash 已读取模型，未受控 page cache
+  不得标 cold-cache。16 线程/3 槽只作为该主机历史点，不成为通用 profile。
 
-### L1：Linux/WSL 可交付的一键本地 LLM（累计 35–55 人日，约 7–11 周）
+### F0：生产模型产品可行性门（8–15 人日）
 
-目标是完成 CPU-first 的产品闭环。
+F0 发生在 D0 corpus/token contract 之后、L1-A 之前，不是 L1-F 的收尾 benchmark：
+
+- 选取 2–4 个现实生产候选，固定模型 revision、GGUF/conversion provenance、许可和 runtime build；
+- 在至少一个目标 CPU/RAM 档跑全部 mandatory operation、短/长输入和 token 上下界；
+- 对 semantic identity 跑完整语义 corpus，对候选 allocation 跑资源/延迟/并发与 sentinel/token-boundary 子集；
+- 冻结原始输出/摘要、逐样本失败、RAM/cgroup peak/swap、preflight/spawn/verified-start、吞吐和许可证据。
+
+只有至少一个 semantic identity 与一个产品可交付 allocation 同时通过，F0 才成功。全部失败时停止 L1-A，
+回到模型、token budget 或 CPU-only 产品承诺；不得用 0.5B smoke 或尚未跑完的候选占位。
+
+### L1：Linux 可交付的一键本地 LLM（从当前基线粗估 90–155 人日）
+
+目标是完成 Linux x86_64 CPU-first 产品闭环。该粗估包含 D0、L0、F0 与 L1-A–F；并行可缩短日历时间，
+不能删掉集成人日。WSL2 不计入该区间，也不因 Linux 通过而自动兼容。
+
+| WBS | 人日 | 独立交付物 |
+|---|---:|---|
+| D0 契约/fixture | 5–8 | schema、身份、token budget、内置 catalog、完整 corpus/阈值 |
+| L0 runtime smoke | 6–10 | 固定 binary、sandbox/UDS、监督与 0.5B internal smoke |
+| F0 模型门 | 8–15 | 现实候选的 semantic + allocation 产品证据 |
+| L1-A 供应链 | 14–22 | 内置 catalog/blocklist、store/registry、事务与恢复 |
+| L1-B service/platform | 18–30 | privileged cgroup bootstrap、FD handoff、generation/切换/回收 |
+| L1-C Pipeline | 10–16 | 四模式、snapshot、lease、token-aware request、cache v2 |
+| L1-D calibration | 8–14 | 有界 allocation、分段启动指标、确认/失效 |
+| L1-E 管理产品 | 10–18 | desktop bootstrap/session、typed API、设置 UI |
+| L1-F Linux 候选 | 12–20 | clean-root、再认证、长跑、安全演练、SBOM/NOTICE |
 
 范围：
 
 - 把固定 `llama-server` 和依赖纳入不可变 prefix、manifest、inventory、SBOM 和 verify-install；
-- 建立受版本约束且只含完整质量门通过项的 model catalog、许可展示、用户触发的在线下载/更新、离线
-  导入、全量摘要与无覆盖原子提交；
+- 建立随 release 内置、只含完整质量门通过项的 model catalog/blocklist/许可展示，以及用户触发的在线
+  下载/更新、单 GGUF 匹配导入、全量摘要与无覆盖原子提交；
 - 完成 registry、operation 恢复、模型选择、更新/回滚/删除和故障诊断；
 - 扩展 runtime settings/readiness，接入加固后的 `ProcessSupervisor` 启动和结构化脱敏日志；
 - 落地 managed/external/cloud/`no_refine` 配置迁移、两层指纹/cache v2、任务身份快照和 `local_only` 准入；
 - 实现用户触发的本机性能校准、结果确认/失效语义，以及显式停机切换与失败回滚；
-- 实现 loopback 管理 API 和桌面 Web UI，不向 LAN 暴露 mutation；
-- 内部用多个尺寸候选跑真实文档完整质量/性能矩阵，只把通过项发布到 catalog，不预先承诺具体模型；
+- 实现 loopback 管理 API、Linux desktop bootstrap/session 和桌面 Web UI，不向 LAN 暴露 mutation；
+- 只把 F0 已通过候选在最终 runtime/build 上再认证后发布到 catalog，不把“寻找第一个可用模型”拖到 L1-F；
 - 覆盖损坏下载、磁盘满、socket 冲突/权限错误、kill、重启、旧 revision resume 和连续任务资源泄漏测试。
 
 完成门：
@@ -522,10 +590,24 @@ L0 只是可随时停止的内部降险 spike，不能挤占个人移动图书�
 - install 后断网可用，完整摘要和许可身份可审计；坏 artifact 永远不能进入 `ready`；
 - 选择本地精修的 `lab_report`/`local_only` 在模型缺失、启动失败或不满足资源门时于 OCR 前失败，零云端
   回退；用户另行显式创建的 `no_refine` 任务只产出带标记的本地草稿；
-- 用户 catalog 中每个模型都通过第 13 节完整门；0.5B 只保留在内部 doctor/smoke manifest；
+- 用户 catalog 中每个模型都有通过第 13 节的 semantic 认证和至少一个 allocation 认证；0.5B 只保留在
+  internal doctor/smoke manifest；
 - Linux clean-root 验收通过；对外发行仍需独立完成 C0，内部通过不等于可向客户分发。
 
-### L2：硬件适配、GPU 协调与长期维护（累计 60–90 人日，约 12–18 周）
+### W0：WSL2 sandbox/bootstrap 技术门（5–10 人日，不是产品交付）
+
+W0 可在 L0 后与 Linux 路径并行，但必须使用真实目标 `.wsl` rootfs，而不是普通 Linux 宿主代测：
+
+- 选定 root-owned systemd unit 或同等 privileged bootstrap，证明 UID 1000 runtime-host 只使用已委派的
+  cpu/memory/pids subtree；覆盖冷启动、`wsl --terminate`、升级和卸载恢复；
+- 实测 `clone3(CLONE_INTO_CGROUP)`/等价原子 placement、`memory.peak`/swap accounting、populated=0；
+- 实测 user/mount/PID/IPC/network namespace、seccomp、最小 `/proc`、只读 FD-to-model mount 和 UDS；
+- 实测 Launcher 控制通道、bootstrap session、Host/Origin/CSRF 与无孤儿退出。
+
+W0 失败不阻止 Linux L1，但 WSL2 必须保持 `LOCAL_LLM_PLATFORM_SANDBOX_UNSUPPORTED`。W0 通过只允许把
+WSL 集成加入后续 WBS；Windows 普通用户产品仍须 L3 Installer/Launcher/C0。
+
+### L2：硬件适配、远程目录安全与长期维护（增量需在 L1 后重估）
 
 目标是扩展性能档和运维可靠性，而不破坏 L1 的 CPU 退路。
 
@@ -533,7 +615,8 @@ L0 只是可随时停止的内部降险 spike，不能挤占个人移动图书�
 
 - OCR/LLM 统一 CPU、RAM、GPU/显存资源协调器；
 - 经认证硬件上的 GPU offload、驱逐、冷启动和 OOM 恢复矩阵；
-- 多个合格模型档、离线模型包、签名 catalog metadata、用户手动检查/下载更新和可靠回滚；
+- 多个合格模型档，以及基于独立 ADR/TUF 的远程 catalog、即时撤销、root rotation、用户手动检查 metadata
+  和跨 release 签名离线 catalog/license/model bundle；模型下载/激活仍需用户确认；
 - 8 小时以上长跑、混合 OCR/LLM 压力、崩溃循环抑制、磁盘配额和日志轮换；
 - 不同 CPU 指令集、低内存和受限磁盘的兼容 profile 与可解释不可用；不得为覆盖低配机器把未通过质量门的
   小模型加入用户 catalog。
@@ -544,10 +627,11 @@ L0 只是可随时停止的内部降险 spike，不能挤占个人移动图书�
 - 每个认证 profile 都有准确的吞吐、PSS/USS/cgroup memory peak/显存和质量报告；
 - 更新中断、断电等价恢复、旧版本回滚和离线包路径通过故障注入。
 
-### L3：Windows 产品集成与发行（从当前全项目基线累计 90–130+ 人日，约 18–26+ 周）
+### L3：Windows 产品集成与发行（W0 与 Linux L1 后重新估算）
 
-这个量级包含当前尚未实现的 Windows Installer/Launcher/WSL2 产品层，不是单独给 LLM 再追加
-90–130+ 人日。若 Windows 基础设施已由其他里程碑完成，本路线只计其增量集成与认证。
+当前尚未实现的 Windows Installer/Launcher/WSL2 产品层不能继续沿用原 90–130+ 累计区间。W0 只消除
+sandbox/bootstrap 架构不确定性；待 Windows 基础设施实际状态和 Linux L1 接口稳定后，再按增量集成、真实
+硬件认证、生命周期与发行门建立单独 WBS。
 
 范围：
 
@@ -568,7 +652,7 @@ L0 只是可随时停止的内部降险 spike，不能挤占个人移动图书�
 
 ### 13.1 功能与恢复
 
-- 干净安装、断点续传、取消/重试、离线导入、激活、切换、复核、回滚和删除均有 E2E；
+- 干净安装、断点续传、取消/重试、单 GGUF 匹配导入、激活、切换、复核、回滚和删除均有 E2E；
 - 模型部分下载、错误长度、错误摘要、截断 GGUF、不可写磁盘和磁盘满均失败关闭；
 - server 启动超时、socket 冲突/权限错误、握手模型不符、运行中崩溃和连续崩溃进入稳定、可恢复状态；
 - API/host 非正常退出后没有孤儿进程；重启不会把陈旧 PID 或 operation 标为 ready；
@@ -589,25 +673,29 @@ L0 只是可随时停止的内部降险 spike，不能挤占个人移动图书�
   参数注入均有负向测试；
 - paired Android token 不能调用安装、更新、删除或服务控制 API；
 - 任务请求不能覆盖托管 endpoint、binary、模型路径或启动参数；
-- 下载重定向、代理、来源 host、symlink/path traversal 和恶意离线包均有负向测试；
-- 启动/readiness/doctor 不会隐式检查更新或下载；只有本机用户创建的 operation 能取得模型来源 egress；
+- 下载重定向、代理、来源 host、symlink/path traversal、恶意单文件导入和伪 bundle 均有负向测试；
+- 启动/readiness/doctor 不会隐式下载；L1 没有远程 catalog route，只有本机用户创建的 install/update
+  operation 能取得模型 artifact 来源 egress；
 - 网络型模型 operation 与 `local_only` 准入互斥；`local_only` 任务在模型安装完成后断开外网仍成功，并
   通过 egress chokepoint 证明其内容和调用没有离开本机；
 - 日志、registry、任务快照和错误响应不包含 prompt、原始输出、API key 或本机任意路径。
 
 ### 13.3 质量与性能
 
-用户 catalog 中的每个模型都需在版本化语料集上满足完整公开任务矩阵；不提供“只支持部分 refine 操作”的
-用户可见小模型。矩阵至少覆盖当前启用的 segment refine、slide refine、gap fill、final refine、代码
-refine/rewrite/repair/audit、retry-hint 以及各 profile 的提示词变化，并满足：
+用户 catalog 中的每个 semantic identity 都需在版本化语料集上满足完整公开任务矩阵；不提供“只支持部分
+refine 操作”的用户可见小模型。每个 allocation tuple 另通过资源/延迟/并发与 sentinel/token-boundary 子集，
+不把完整 corpus 乘以 tuple 数；allocation 造成语义差异时必须触发完整再认证。语义矩阵至少覆盖当前启用的
+segment refine、slide refine、gap fill、final refine、代码 refine/rewrite/repair/audit、retry-hint 以及各
+profile 的提示词变化，并满足：
 
 - 数值、单位、样品 ID、标题层级和来源页标识 100% 保留；不得新增无来源事实；
 - 截断检测、GAP 和 code fence/表格/列表结构完整性不低于现有云端/程序化基线；
 - 重复消除、跨页衔接和 Markdown 修复达到单独冻结的阈值，不能只报告“请求成功”；
 - 数值、单位、样品 ID、页标识等保护字段在每次实际输出上接受程序化校验；校验失败时保留原文和明确
   warning，不让模型输出静默越过测试语料之外的事实门；
-- 分别报告冷启动、首 token、整段、final refine、单槽与认证/推荐并发（推荐为 3 时才测 3 槽）吞吐、
-  PSS/USS/cgroup memory peak、swap 和失败率；mmap 场景不以 RSS 充当独占内存；
+- 分别报告 preflight 完整 hash、spawn-to-ready、端到端 verified-start、首 token、整段、final refine、单槽
+  与认证/推荐并发（推荐为 3 时才测 3 槽）吞吐、PSS/USS/cgroup memory peak、swap 和失败率；mmap 场景不以
+  RSS 充当独占内存；产品内 hash 后加载不得标 cold-cache；
 - 50 个连续合成/脱敏任务后，进程数、FD、PSS/USS、磁盘临时文件和 registry 状态无无界增长。
 
 阈值、语料版本、候选模型和“机器可胜任”的最低延迟/RAM 安全线必须在 L1 benchmark 设计中冻结。每台
@@ -616,48 +704,58 @@ refine/rewrite/repair/audit、retry-hint 以及各 profile 的提示词变化，
 
 ### 13.4 供应链与平台
 
-- binary、共享库、模型、catalog、许可文本、构建参数和来源均可追溯到不可变身份；
-- catalog/update metadata 只在用户手动检查时联网，模型只在用户确认后下载；无后台自动更新路径；
+- binary、共享库、模型、内置 catalog/blocklist、许可文本、构建参数和来源均可追溯到不可变身份；
+- L1 catalog/update metadata 不联网；模型只在用户确认后下载，无后台自动更新路径；L2 若启用远程
+  metadata，必须由 TUF ADR 和用户手动检查门覆盖；
 - `verify-install` 能离线复核 runtime，模型 doctor 能重新读取完整 artifact 复核摘要；
 - runtime 不依赖源码 checkout、用户 HOME、Conda 激活、系统 Ollama 或任务时动态安装；
-- Linux clean-root 先通过；Windows 只有在 Launcher/Installer 与真实 WSL/硬件矩阵通过后才进入支持声明；
+- Linux clean-root 先通过；WSL2 先过 W0，Windows 只有在 Launcher/Installer 与真实 WSL/硬件矩阵通过后才
+  进入支持声明；
 - 外部发行前完成商业边界要求的模型再分发结论，不能只依据模型页面上的宽松许可证名称。
 
-## 14. 已确认决策与 L1 剩余冻结门
+## 14. 已确认决策与条件门
 
 | 决策 | 已确认结论 |
 |---|---|
 | D1 用户模型目录 | 只展示通过当前完整任务质量矩阵的模型；太小或未通过项不进入普通 catalog，0.5B 仅内部 smoke |
-| D2 模型下载/更新 | 开放权重/开源模型只由用户显式检查、下载、更新或导入；不得后台自动下载、更新或激活 |
+| D2 模型下载/更新 | 模型只由用户显式下载、更新或单 GGUF 匹配导入；不得后台自动下载、更新或激活 |
 | D3 性能分配 | 用户在实际机器上手动发起合成 benchmark；系统联合测试参数并推荐，用户确认后保存 profile |
 | D4 模型切换 | 明确停机切换：阻止新任务、排空、停旧、启新、smoke、提交；失败重启旧版本，禁止双模型并行 |
 | D5 GPU 阶段 | L1 CPU-first；GPU 放到 L2 统一 OCR/LLM 资源协调之后 |
 | D6 版本保留 | 更新成功后保留当前与上一已验证 revision，其余按配额和用户显式清理 |
-| D7 管理入口 | Linux 本机 Web 管理面；Windows 后续由 Launcher 调用；Android 仅消费只读脱敏状态 |
+| D7 管理入口 | Linux desktop entry 用 UDS/bootstrap code 换 HttpOnly session；Windows 后续由 Launcher 调用；Android 仅消费只读脱敏状态 |
 | D8 硬件不足 | 不降低模型质量门；普通任务建议用户显式选云端或 `no_refine`，严格本地只允许 `no_refine` 或阻塞 |
 | D9 身份与缓存 | 推理身份与 operation 指纹分层；任务/readiness/租约用前者，cache v2 再绑定后者与输入 |
-| D10 进程安全 | 固定并加固 `llama-server` argv/env 与 OpenAI 子集；强制无网络、最小 mount sandbox |
+| D10 进程安全 | 固定并加固 `llama-server` argv/env 与 OpenAI 子集；强制 privileged cgroup bootstrap、同 FD hash→mount、无网络最小 sandbox |
 | D11 出网证明 | 模型网络 operation 与 `local_only` 互斥；按统一 egress chokepoint 证明任务内容不出本机 |
-| D12 排期顺序 | L0 不挤占移动 R0/R1；L1 仅在移动垂直门通过或用户明确重排后启动，估算采用保守累计区间 |
+| D12 排期顺序 | L0 不挤占移动 R0/R1；L1 仅在移动垂直门通过或用户明确重排后启动；撤回 35–55 人日，按 90–155 人日首版 WBS 在 F0/L1-B 后重估 |
+| D13 catalog 安全边界 | L1 只用 release 内置 catalog/blocklist/license；远程目录/撤销/完整离线 bundle 移到 L2，并须独立 TUF ADR |
+| D14 前置实证门 | F0 至少一个现实模型+allocation 通过才进 L1-A；W0 未通过不得宣称 WSL2 兼容 |
 
 上述产品与架构取舍不再作为 L1 待确认项，管理 API/schema、cache、错误、状态、校准边界和 WBS 已进入
-[L1 详细设计](managed-local-llm-design.md)。编码/发行前剩余的是精确 binary/argv、签名 key、模型许可、
-token budget、质量/性能阈值、sandbox/WSL 和 C0 的实证冻结门，不得用暂定默认替代证据。
+[L1 详细设计](managed-local-llm-design.md)。L1-A 编码前先过 F0；发行前还需精确 binary/argv、内置 catalog
+manifest、模型许可、token budget、质量/性能阈值、Linux sandbox/bootstrap 与 C0 证据。WSL 支持另受 W0
+阻断，不得用暂定默认替代。
 
 ## 15. 主要风险与控制
 
 | 风险 | 控制 |
 |---|---|
+| 平台建完才发现生产模型不可用 | F0 前置评估 2–4 个现实候选；至少一个 semantic + allocation 通过才进入 L1-A |
 | 小模型请求成功但破坏文档 | 未通过完整矩阵就不进入用户 catalog；内容级语料门与运行时保护字段校验 |
 | CPU 超配导致吞吐反降 | 用户触发的联合参数实测；至少 3 次独立启动；不把 16 线程/3 槽泛化到其他主机 |
 | 不完整下载被误判成功 | 完整重读 SHA-256、精确长度、GGUF 校验、fsync 和无覆盖原子提交 |
+| hash 后按路径重开加载了不同文件 | 同一只读 FD 完整 hash、前后 stat，再 fd-based 只读挂载给 sandbox；无法证明则 unsupported |
+| 完整 hash 污染冷启动指标 | 分拆 preflight/spawn/verified-start；page cache 未受控时不标 cold-cache |
 | 托管端点被用户请求改写 | endpoint resolver 内部注入；managed/external 配置类型分离 |
 | 本地模型不可用时泄露到云 | `local_only` 准入失败关闭；负向网络测试；禁止自动 provider fallback |
 | GPU 与 OCR 抢显存 | L1 CPU-first；L2 统一资源协调后才开放 GPU |
 | 进程/socket 泄漏 | 单一 owner、进程组监督、能力握手、有界退出和孤儿扫描 |
+| WSL 无 cgroup 委派却误称 sandbox 完整 | W0 实机验证 root-owned bootstrap/systemd 等价路径与 controller/namespace/seccomp；失败不进支持矩阵 |
+| 浏览器首屏无法携带 Bearer | Linux desktop helper 经 0600 UDS 发单次 code，换 HttpOnly session；Host/Origin/CSRF 与 secret 扫描 E2E |
 | 模型更新破坏 resume/cache | 稳定推理指纹和 cache v2；任务固定 revision；停机切换并保留上一版本 |
 | 切换时身份与实际进程错配 | service generation 租约；切换期间阻止请求；停旧后启新，失败重启旧版本 |
-| 后台更新与严格本地任务并发出网 | 不做自动模型更新；用户网络 operation 与 `local_only` 准入/运行互斥 |
+| 模型下载与严格本地任务并发出网 | 用户 install/update operation 与 `local_only` 准入/运行互斥；L1 catalog 不联网 |
 | 许可证允许使用但不允许分发 | 每个 artifact 独立审计；C0 未完成只允许 internal artifact |
 | Windows/Linux 形成双控制面 | Launcher 只编排 WSL/调用管理面；Linux runtime 是 LLM 进程唯一 owner |
 
@@ -665,7 +763,8 @@ token budget、质量/性能阈值、sandbox/WSL 和 C0 的实证冻结门，不
 
 - 不把 Ollama 安装器或任意第三方 daemon 当作 DocRestore 首版托管 runtime；
 - 不在 FastAPI 进程内直接加载模型，也不在任务开始时 `pip install`、编译或下载缺失依赖；
-- 不后台自动检查并下载/更新模型，不在未获用户确认时运行本机性能校准；
+- L1 不在线检查 catalog，也不后台下载/更新模型；不在未获用户确认时运行本机性能校准；
+- 不把单 GGUF 匹配导入描述成可跨 release 的完整离线 bundle；
 - 不为低配机器向用户展示未通过完整任务质量门的小模型；用户 catalog 可以为空；
 - 不允许手机直接连接 `llama-server`，不在 Android 设备部署 GGUF；
 - 不在 L1 支持多租户配额、远程集群调度、模型训练/微调或用户上传任意可执行模型插件；
@@ -678,6 +777,9 @@ token budget、质量/性能阈值、sandbox/WSL 和 C0 的实证冻结门，不
 - [llama.cpp 项目与运行方式](https://github.com/ggml-org/llama.cpp)
 - [llama-server 官方文档](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
 - [llama.cpp MIT License](https://github.com/ggml-org/llama.cpp/blob/master/LICENSE)
+- [Linux kernel cgroup v2 文档](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+- [Microsoft WSL systemd 文档](https://learn.microsoft.com/windows/wsl/systemd)
+- [The Update Framework 规范](https://github.com/theupdateframework/specification/blob/master/tuf-spec.md)
 - [Qwen2.5-0.5B-Instruct GGUF 文件](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/main)
 - [Qwen2.5-0.5B-Instruct License](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/LICENSE)
 
