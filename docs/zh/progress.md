@@ -9,6 +9,38 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-29 · Android 六项 review 缺陷复核与最终产物门禁
+
+**结论**：逐条复核确认第二轮 review 的六项报告都是真实缺陷，并已完成修复。API 37 真机入口此前安装
+`com.docrestore.platform.test` library test APK，却只在 `:app` manifest 声明局域网权限；默认 Expo 命令
+仍选择 LAN host。应用/测试 manifest 还遗漏 `CAMERA` 隐含的后摄与 autofocus 可选覆盖，以及 WorkManager
+`SystemForegroundService` 的 `dataSync` type；MediaStore 只查 `SIZE` 未回读，FGS probe 未检查 component/type，
+CameraX provider deadline 则误归 `internal_error`。相邻审计还修正 TLS deadline/线程清理假绿与 WorkManager
+wrapped timeout 分类。
+
+**历史与根因**：上述具体实现都来自 Android 基线提交 `6024f8a`，除开发命令外此前未改，不是同一行反复
+回归。默认命令是前一日 `f1de4c7` localhost 修复未闭环的同类复发：当时只把显式 localhost URL 与网络
+allowlist 连起来，未验证 package script 默认入口。其余缺陷共同暴露“源配置/能编译不等于最终 consumer
+APK 与 probe 完成谓词正确”：已有内容完整性、Future deadline 和 cleanup ownership 经验没有转成 Android
+跨 capability 的负向门禁。详细复盘已写入 [known-issues](known-issues.md)。
+
+**修复**：`npm start` 默认固定 `--localhost`；`npm run android` 禁用内置 bundler，并只在该 CLI 进程内
+把 dev-client URL 固定到 `127.0.0.1`。Gradle 按冻结 target 36/37 选择 profile-aware androidTest manifest，
+API 37 测试包独立声明 `ACCESS_LOCAL_NETWORK`。新增 namespace-aware 的最终 merged manifest policy，强制
+app/test 两包的 package/target、profile permission、camera/camera.any/autofocus 可选性、FGS permissions 与
+`dataSync` type；instrumentation 再用 `PackageManager` 复核 component 已启用。MediaStore 重新打开 URI、
+读取并解码校验 1×1 白色 PNG；Camera/TLS/WorkManager 以纯 JVM deadline classifier 区分主体 timeout、环境
+观察窗和 cleanup failure；FGS 静态前提不全明确返回 `failed/dependency_not_ready`。
+
+**验证与边界**：移动 typecheck、ESLint、Expo config 与 Vitest 为 `5 files / 19 tests passed`；Kotlin JVM
+为 `21 tests / 0 failed`。baseline/API 37 两套 clean prebuild 后均完成 Kotlin 单测、instrumentation APK
+编译、严格 Lint、完整 Debug APK 与 app/test packaged-manifest verifier。AAPT2 对两档二进制再次确认
+baseline app/test 均 target 36 且不声明局域网权限，API 37 app 与 `com.docrestore.platform.test` 均
+target 37 且声明该权限；两档三项相机 feature 均 not-required，WorkManager service type 都为
+`0x1 (dataSync)`。API 37 仍保留 AGP 8.12.0 只认证到 compile SDK 36 的上游
+告警，不用 suppress 掩盖。当前没有登记真机，不能宣称局域网授权/拒绝/撤销、MediaStore OEM 行为、
+CameraX 或 FGS 前后台限制已通过设备验收；未读取、复制或上传用户内容，未创建 commit、tag 或 push。
+
 ## 2026-08-29 · 托管本地 LLM 设计与 GitHub Issue 五项对齐修正
 
 **结论**：关闭一键部署设计与 GitHub WBS 的五处漂移。L1 首次设置统一为许可/下载、发起校准、确认

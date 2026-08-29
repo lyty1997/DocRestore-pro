@@ -4,6 +4,7 @@
 package com.docrestore.platform
 
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeoutException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -88,6 +89,28 @@ class WorkManagerProbeLifecycleTest {
     assertEquals(WorkManagerCleanupOutcome.COMPLETE, outcome.cleanup)
     assertEquals(1, cancelCalls)
     assertFalse(workActive)
+  }
+
+  @Test
+  fun `wrapped timeout still cancels a possibly persisted work`() {
+    val timedOutEnqueue = CompletableFuture<Unit>().apply {
+      completeExceptionally(TimeoutException("scheduler deadline"))
+    }
+    var cancelCalls = 0
+
+    val outcome = runWorkManagerProbeLifecycle(
+      workName = WORK_NAME,
+      timeoutSeconds = 0,
+      enqueue = { timedOutEnqueue },
+      cancel = {
+        cancelCalls += 1
+        CompletableFuture.completedFuture(Unit)
+      },
+    )
+
+    assertEquals(WorkManagerEnqueueOutcome.TIMED_OUT, outcome.enqueue)
+    assertEquals(WorkManagerCleanupOutcome.COMPLETE, outcome.cleanup)
+    assertEquals(1, cancelCalls)
   }
 
   @Test

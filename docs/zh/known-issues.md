@@ -2118,3 +2118,44 @@ Network Security 回归另用拆分成 allow/deny 两个 `domain-config`、把�
 verifier 假绿窗口，并覆盖无 `application` release overlay。
 prebuild/编译只能证明配置与代码契约；没有真机时不得把它写成 Metro/WebSocket 或 WorkManager OEM 行为已
 实测通过。
+
+## Android capability probe 的最终产物与负路径门禁缺口（已修复 2026-08-29）
+
+**现象与复核**：第二轮 Android review 的六项报告均为真实缺陷。API 37 真机入口实际安装的是
+`com.docrestore.platform.test` library test APK，它不合并 `:app` manifest，因而没有
+`ACCESS_LOCAL_NETWORK`；默认 `npm start`/`npm run android` 又回退到 Expo LAN host，与回环-only
+Network Security Config 冲突。最终 manifest 还保留了 `CAMERA` 隐含的后摄与 autofocus 必需筛选，且
+WorkManager `SystemForegroundService` 没有 `dataSync` type。运行期 probe 只查询 MediaStore `SIZE`、没有
+回读解码 PNG，CameraX provider 的截止异常会落成 `internal_error`，前台服务 probe 也未检查 component/type。
+相邻审计同时确认 TLS 主体 timeout 会被压成 `operation_rejected`，executor 未在截止内退出仍可能假报
+cleanup complete。
+
+**历史与根因**：上述具体脚本、manifest 和 probe 均由 `6024f8a` 首次引入，此后除默认开发网络这一调用面
+外没有被反复修改，不是同一行的 literal regression。默认命令则是 `f1de4c7` localhost 修复未闭环：当时
+只校验手工构造的 `hostType=localhost` 与 allowlist，没有把 package script 入口纳入门禁。更深层是已有经验
+没有横向转成 Android 可执行契约：#40 已要求内容产物不能只验格式/尺寸，前一轮刚为 WorkManager 建立
+deadline/cleanup 故障注入，但新 runner 仍集中实现 12 项 capability、主要依赖 happy-path instrumentation；
+CI 又只把“源配置正确/能编译”当成“实际 app/test APK 语义正确”。因此本轮不是逐行偶发，而是最终产物、
+负路径和调用入口三层门禁同时缺失。
+
+**修复与可复用约束**：`start` 默认固定 `--localhost`；`android` 同时禁用内置 bundler，并只为该 CLI
+进程把 dev-client URL host 固定到 `127.0.0.1`。API 37 根据 prebuild 持久化的 target 选择专用 androidTest
+manifest，baseline 不携带局域网权限。namespace-aware 的 merged manifest verifier 在每次原生测试/Debug
+构建后同时检查真实 package/target、profile permission、三项可选 camera feature、两项 FGS permission 与
+WorkManager `dataSync`；伪 Android namespace 不能骗过门禁，真机 instrumentation 再用 `PackageManager`
+复核同一静态前提。以后 capability 依赖不得只查 Expo config、模块源 manifest 或 app APK，更不能把 app
+权限外推到另一个 instrumentation package。
+
+MediaStore 现在重新打开 URI、读取字节并以 PNG signature、Bitmap decode、`1×1`/白像素完成谓词；读取、
+解码或校验失败仍进入统一删除责任。CameraX 的确定 deadline 返回 `failed/timeout`；纯 JVM classifier 只把
+直接或标准 Future wrapper 内的 concurrent/socket timeout 归为 deadline，Wi-Fi 观察窗仍是
+`blocked/no_wifi_network`，清理截止仍是 `cleanup_failed`，interrupt 不冒充 timeout。TLS 复用同一分类，
+并要求 socket/future/executor cleanup 全部确认后才删除 alias/报告完成。前台服务只有在实际 package 同时
+声明权限、component 存在且启用、service type 含 `dataSync` 后才返回 `manual_required`，否则明确
+`failed/dependency_not_ready`。
+
+**验证边界**：纯 JVM 覆盖 MediaStore 内容、deadline wrapper/interrupt、TLS executor cleanup、FGS 静态
+组合和 WorkManager wrapped timeout；Vitest 把默认 CLI、锁定 Expo URL、精确网络策略与最终 manifest 反例
+串成门禁。baseline/API 37 均须 clean prebuild，随后运行 Kotlin 单测、instrumentation APK 编译、严格
+Lint、完整 Debug APK 与两个 merged manifest verifier。当前没有登记真机，以上仍不能替代局域网权限
+授予/拒绝/撤销、相册 OEM 行为或前后台 FGS 的设备矩阵。

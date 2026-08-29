@@ -54,9 +54,12 @@ Expo 模板在 debug overlay 中默认恢复全局明文流量；本工程通过
 为拒绝，只为设备回环的 `localhost` 与 `127.0.0.1` 开精确例外，且两者都禁止匹配子域。Expo SDK 57 会把
 `expo start --localhost` 的 native/dev-client URL host 规范化为 `127.0.0.1`，所以安全门必须校验实际生成的
 运行时地址，不能把 CLI 参数名当作网络目标。真机 Metro 必须使用 `adb reverse tcp:8081 tcp:8081` 与
-`expo start --localhost`，不得放行局域网 IP、`0.0.0.0` 或其他明文目标。release/main manifest 不存在
-network security config 明文例外。prebuild 门必须用独立 canonical XML 精确比对，确认两个地址都是唯一
-`cleartextTrafficPermitted=true` 的 `domain-config` 直属项；不能把 domain 集合与 opt-in 分开计数，也不能
+`expo start --localhost`，不得放行局域网 IP、`0.0.0.0` 或其他明文目标。`npm start` 必须默认固定
+`--localhost`；`npm run android` 不得启动 Expo 内置的 LAN bundler，并须把其用于唤起 dev-client 的
+manifest URL host 固定为 `127.0.0.1`，复用另一个终端中已启动的回环 Metro。release/main manifest 不存在
+network security config 明文例外。测试必须把 package scripts、锁定 Expo CLI 生成的真实 URL 与 Android
+精确 allowlist 连起来；prebuild 门还须用独立 canonical XML 精确比对，确认两个地址都是唯一
+`cleartextTrafficPermitted=true` 的 `domain-config` 直属项，不能把 domain 集合与 opt-in 分开计数，也不能
 把注释中的伪元素当成有效策略后误报通过。
 
 选择平台 transport 的原因：
@@ -132,6 +135,9 @@ Android `Network` 对连接绑定的官方语义见
 - native 对外只返回 `supported / needs_permission / manual_required / blocked / unsupported / failed` 与稳定
   code。未知 capability、权限拒绝、无 Wi-Fi、系统配额和内部异常必须可区分；原始异常只进入本地受限
   调试日志，证据文件不得收集异常 message/stack。
+- 主体操作的确定截止异常返回 `failed/timeout`；环境观察窗到期可按能力语义返回 `blocked`，清理等待到期
+  必须返回 `failed/cleanup_failed`。标准 `Future` 包装的截止异常仍按其根因分类，不能统一吞成
+  `internal_error` 或 `operation_rejected`；线程中断不冒充 timeout，并须恢复 interrupt 标志。
 
 ## 3. Probe 契约
 
@@ -139,8 +145,8 @@ Android `Network` 对连接绑定的官方语义见
 
 | capability | 自动 probe 的完成谓词 | 必须人工/真机补充 |
 |---|---|---|
-| `camera` | CameraX provider 可初始化并发现后摄 | 授权/拒绝、打开/关闭、锁屏/切后台、连续 10 页 |
-| `media_store` | 写入并读取虚构 1×1 PNG，随后删除本 probe 资产 | 相册可见、空间不足、权限/厂商相册失败表现 |
+| `camera` | 可选 camera/后摄/autofocus manifest 前提成立，CameraX provider 可在截止内初始化并发现后摄 | 授权/拒绝、打开/关闭、锁屏/切后台、连续 10 页 |
+| `media_store` | 写入虚构 1×1 PNG，重新打开 URI 回读并解码校验尺寸/像素，随后删除本 probe 资产 | 相册可见、空间不足、权限/厂商相册失败表现 |
 | `no_backup_storage` | no-backup 目录写入、读取、fsync、删除随机 probe bytes | App 升级/备份恢复与低存储 |
 | `keystore_aes` | 不可导出 AES-GCM key 完成加解密并删除 alias | 锁屏、系统升级、清数据、硬件级别记录 |
 | `keystore_device_key` | 不可导出 EC key 完成签名/验签并删除 alias | 客户端证书签发、撤销和私钥丢失 |
@@ -150,7 +156,7 @@ Android `Network` 对连接绑定的官方语义见
 | `wifi_network` | 找到 Wi-Fi `Network` 且能创建绑定 socket factory | Wi-Fi↔蜂窝/VPN 切换、无互联网同 LAN、禁止代发 |
 | `notifications` | 通知能力/权限返回明确状态 | 拒绝/撤销、OEM 通知开关 |
 | `work_manager` | 唯一 probe work 可入队并取消 | 进程杀死、重启、Doze、OEM 自启动限制 |
-| `foreground_service` | manifest/权限/通知前提有结构化判断 | 前后台启动限制、长传、用户停止、系统配额 |
+| `foreground_service` | manifest/权限/通知前提有结构化判断，包括 WorkManager service 的 `dataSync` type | 前后台启动限制、长传、用户停止、系统配额 |
 
 所有自动 probe 使用虚构内容，并清理自己创建的 alias、文件、相册项和 work。清理失败必须返回 `failed`，
 不能把主体步骤成功覆盖清理失败。
@@ -160,6 +166,12 @@ Android `Network` 对连接绑定的官方语义见
 的不可猜唯一名称执行幂等清理并等待清理 operation 完成；只有该等待成功才可返回 `cleanup=complete`。
 WorkManager probe 因而必须在 `enqueueUniqueWork` 返回后无条件承担 `cancelUniqueWork` 责任，不能用 enqueue
 future 是否已完成来决定是否取消。
+
+Manifest 能力门必须检查 Gradle merge 后的最终 app 与 standalone library instrumentation manifests，不能用
+Expo 配置、模块源 manifest 或“APK 编译成功”替代。两种 APK 都须显式取消 `CAMERA` 隐含的后摄与 autofocus
+硬件筛选，并为 WorkManager `SystemForegroundService` 声明 `dataSync`；API 37 profile 的实际被测包
+`com.docrestore.platform.test` 还必须以 target 37 声明 `ACCESS_LOCAL_NETWORK`，baseline 测试包则不得携带。
+最终产物门通过后，真机仍须用 `PackageManager` 复核同一静态前提，再执行授权、拒绝与撤销矩阵。
 
 ### 3.2 脱敏结果 schema
 

@@ -5,7 +5,6 @@ package com.docrestore.platform
 
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 
 internal enum class WorkManagerEnqueueOutcome {
   CONFIRMED,
@@ -36,10 +35,12 @@ internal fun runWorkManagerProbeLifecycle(
     ownsSubmittedWork = true
     enqueueResult.get(timeoutSeconds, TimeUnit.SECONDS)
     WorkManagerEnqueueOutcome.CONFIRMED
-  } catch (_: TimeoutException) {
-    WorkManagerEnqueueOutcome.TIMED_OUT
-  } catch (_: Exception) {
-    WorkManagerEnqueueOutcome.REJECTED
+  } catch (failure: Exception) {
+    if (failure.isProbeDeadlineExceeded()) {
+      WorkManagerEnqueueOutcome.TIMED_OUT
+    } else {
+      WorkManagerEnqueueOutcome.REJECTED
+    }
   }
 
   val cleanupOutcome = if (!ownsSubmittedWork) {
@@ -48,7 +49,8 @@ internal fun runWorkManagerProbeLifecycle(
     try {
       cancel(workName).get(timeoutSeconds, TimeUnit.SECONDS)
       WorkManagerCleanupOutcome.COMPLETE
-    } catch (_: Exception) {
+    } catch (failure: Exception) {
+      failure.isProbeDeadlineExceeded()
       WorkManagerCleanupOutcome.FAILED
     }
   }

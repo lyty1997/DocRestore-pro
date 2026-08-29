@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 lyty1997
 // SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
+import { env } from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
@@ -17,7 +19,10 @@ interface ExpoUrlCreator {
 }
 
 type ExpoUrlCreatorConstructor = new (
-    defaults: { readonly hostType: 'localhost'; readonly scheme: string },
+    defaults: {
+      readonly hostType?: 'lan' | 'localhost' | 'tunnel';
+      readonly scheme: string;
+    },
     bundlerInfo: {
       readonly port: number;
       readonly getTunnelUrl: () => null;
@@ -26,6 +31,13 @@ type ExpoUrlCreatorConstructor = new (
   ) => ExpoUrlCreator;
 
 type XmlPolicyCheck = (source: string, path: string) => void;
+type ResolveHostType = (options: {
+  readonly host?: string;
+  readonly offline?: boolean;
+  readonly lan?: boolean;
+  readonly localhost?: boolean;
+  readonly tunnel?: boolean;
+}) => 'lan' | 'localhost' | 'tunnel';
 
 const policySchema = z.object({
   DEBUG_CLEARTEXT_DOMAINS: z.array(z.string()).readonly(),
@@ -34,6 +46,17 @@ const expoCliSchema = z.object({
   UrlCreator: z.custom<ExpoUrlCreatorConstructor>(
     (value) => typeof value === 'function',
   ),
+});
+const expoResolveOptionsSchema = z.object({
+  resolveHostType: z.custom<ResolveHostType>(
+    (value) => typeof value === 'function',
+  ),
+});
+const packageJsonSchema = z.object({
+  scripts: z.object({
+    start: z.string(),
+    android: z.string(),
+  }),
 });
 const prebuildPolicySchema = z.object({
   requireExactDebugNetworkConfig: z.custom<XmlPolicyCheck>(
@@ -62,6 +85,100 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 `;
 
 describe('restricted Android debug network policy', () => {
+  it('locks the default start command to the Expo localhost mode', () => {
+    const packageJsonSource: unknown = JSON.parse(
+      readFileSync(join(mobileRoot, 'package.json'), 'utf8'),
+    );
+    const packageJson = packageJsonSchema.parse(packageJsonSource);
+    const resolveOptionsModule: unknown = require(
+      join(
+        mobileRoot,
+        'node_modules',
+        'expo',
+        'node_modules',
+        '@expo',
+        'cli',
+        'build',
+        'src',
+        'start',
+        'resolveOptions.js',
+      ),
+    );
+    const { resolveHostType } =
+      expoResolveOptionsSchema.parse(resolveOptionsModule);
+
+    expect(packageJson.scripts.start).toBe(
+      'expo start --dev-client --localhost',
+    );
+    expect(resolveHostType({})).toBe('lan');
+    expect(resolveHostType({ localhost: true })).toBe('localhost');
+  });
+
+  it('reuses a loopback Metro server without starting the LAN bundler', () => {
+    const packageJsonSource: unknown = JSON.parse(
+      readFileSync(join(mobileRoot, 'package.json'), 'utf8'),
+    );
+    const packageJson = packageJsonSchema.parse(packageJsonSource);
+    const expoCliModule: unknown = require(
+      join(
+        mobileRoot,
+        'node_modules',
+        'expo',
+        'node_modules',
+        '@expo',
+        'cli',
+        'build',
+        'src',
+        'start',
+        'server',
+        'UrlCreator.js',
+      ),
+    );
+    const { UrlCreator } = expoCliSchema.parse(expoCliModule);
+    const rawPreviousPackagerHostname: unknown =
+      env['REACT_NATIVE_PACKAGER_HOSTNAME'];
+    const previousPackagerHostname = z
+      .string()
+      .optional()
+      .parse(rawPreviousPackagerHostname);
+
+    try {
+      delete env['REACT_NATIVE_PACKAGER_HOSTNAME'];
+      const lanCreator = new UrlCreator(
+        { scheme: 'docrestore' },
+        { port: 8081, getTunnelUrl: () => null },
+        { address: '192.0.2.1' },
+      );
+      const lanDevClientUrl = lanCreator.constructDevClientUrl();
+      const lanManifestUrl = new URL(
+        lanDevClientUrl ?? '',
+      ).searchParams.get('url');
+
+      env['REACT_NATIVE_PACKAGER_HOSTNAME'] = '127.0.0.1';
+      const loopbackCreator = new UrlCreator(
+        { scheme: 'docrestore' },
+        { port: 8081, getTunnelUrl: () => null },
+        { address: '192.0.2.1' },
+      );
+      const loopbackDevClientUrl = loopbackCreator.constructDevClientUrl();
+      const loopbackManifestUrl = new URL(
+        loopbackDevClientUrl ?? '',
+      ).searchParams.get('url');
+
+      expect(packageJson.scripts.android).toBe(
+        'cross-env REACT_NATIVE_PACKAGER_HOSTNAME=127.0.0.1 expo run:android --no-bundler',
+      );
+      expect(new URL(lanManifestUrl ?? '').hostname).toBe('192.0.2.1');
+      expect(new URL(loopbackManifestUrl ?? '').hostname).toBe('127.0.0.1');
+    } finally {
+      if (previousPackagerHostname === undefined) {
+        delete env['REACT_NATIVE_PACKAGER_HOSTNAME'];
+      } else {
+        env['REACT_NATIVE_PACKAGER_HOSTNAME'] = previousPackagerHostname;
+      }
+    }
+  });
+
   it('covers the actual Expo localhost development-client hostname', () => {
     const policyModule: unknown = require(
       join(mobileRoot, 'plugins', 'restrictedDebugNetworkPolicy.cjs'),

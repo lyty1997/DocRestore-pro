@@ -5,10 +5,13 @@ package com.docrestore.platform
 
 import android.Manifest
 import android.app.NotificationManager
+import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.Network
@@ -24,6 +27,7 @@ import android.security.keystore.KeyProperties
 import androidx.camera.core.CameraSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.graphics.createBitmap
+import androidx.core.graphics.get
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequest
 import androidx.work.WorkManager
@@ -51,6 +55,7 @@ import java.util.Date
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -125,7 +130,15 @@ internal class PlatformProbeRunner(
       )
     }
 
-    val provider = ProcessCameraProvider.getInstance(context).get(5, TimeUnit.SECONDS)
+    val providerFuture = ProcessCameraProvider.getInstance(context)
+    val provider = try {
+      providerFuture.get(CAMERA_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+    } catch (failure: Exception) {
+      if (failure.isProbeDeadlineExceeded()) {
+        return result(capability, ProbeStatus.FAILED, ProbeCode.TIMEOUT)
+      }
+      throw failure
+    }
     return if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) {
       result(capability, ProbeStatus.SUPPORTED, ProbeCode.OK)
     } else {
@@ -177,6 +190,11 @@ internal class PlatformProbeRunner(
         check(cursor.getLong(0) > 0L)
       } ?: error("MediaStore probe row is unavailable")
 
+      val readback = resolver.openInputStream(uri)?.use { input ->
+        input.readBytes()
+      } ?: error("MediaStore input stream is unavailable")
+      check(validateMediaStoreProbePng(readback, ::decodeMediaStoreProbePng))
+
       result(
         capability,
         ProbeStatus.SUPPORTED,
@@ -213,6 +231,19 @@ internal class PlatformProbeRunner(
         ProbeCode.CLEANUP_FAILED,
         ProbeCleanup.FAILED,
       )
+    }
+  }
+
+  private fun decodeMediaStoreProbePng(payload: ByteArray): DecodedProbeImage? {
+    val bitmap = BitmapFactory.decodeByteArray(payload, 0, payload.size) ?: return null
+    return try {
+      DecodedProbeImage(
+        width = bitmap.width,
+        height = bitmap.height,
+        argb = bitmap[0, 0],
+      )
+    } finally {
+      bitmap.recycle()
     }
   }
 
@@ -492,18 +523,38 @@ internal class PlatformProbeRunner(
         SecureRandom(),
       )
 
-      check(runLoopbackMtls(serverContext, clientContext))
-      result(
-        capability,
-        ProbeStatus.SUPPORTED,
-        ProbeCode.OK,
-        ProbeCleanup.COMPLETE,
-      )
-    } catch (_: Exception) {
+      val loopbackResult = runLoopbackMtls(serverContext, clientContext)
+      when {
+        !loopbackResult.cleanupComplete -> result(
+          capability,
+          ProbeStatus.FAILED,
+          ProbeCode.CLEANUP_FAILED,
+          ProbeCleanup.FAILED,
+        )
+        loopbackResult.outcome == LoopbackMtlsOutcome.SUCCEEDED -> result(
+          capability,
+          ProbeStatus.SUPPORTED,
+          ProbeCode.OK,
+          ProbeCleanup.COMPLETE,
+        )
+        loopbackResult.outcome == LoopbackMtlsOutcome.TIMED_OUT -> result(
+          capability,
+          ProbeStatus.FAILED,
+          ProbeCode.TIMEOUT,
+          ProbeCleanup.COMPLETE,
+        )
+        else -> result(
+          capability,
+          ProbeStatus.FAILED,
+          ProbeCode.OPERATION_REJECTED,
+          ProbeCleanup.COMPLETE,
+        )
+      }
+    } catch (failure: Exception) {
       result(
         capability,
         ProbeStatus.FAILED,
-        ProbeCode.OPERATION_REJECTED,
+        classifyProbeBodyFailure(failure, ProbeCode.OPERATION_REJECTED),
         ProbeCleanup.COMPLETE,
       )
     }
@@ -666,22 +717,27 @@ internal class PlatformProbeRunner(
     val capability = PlatformCapability.FOREGROUND_SERVICE
     val packageManager = context.packageManager
     val packageName = context.packageName
-    if (
-      packageManager.checkPermission(
-        Manifest.permission.FOREGROUND_SERVICE,
-        packageName,
-      ) != PackageManager.PERMISSION_GRANTED
-    ) {
-      return result(capability, ProbeStatus.UNSUPPORTED, ProbeCode.API_UNAVAILABLE)
-    }
-    if (
-      Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-      packageManager.checkPermission(
-        Manifest.permission.FOREGROUND_SERVICE_DATA_SYNC,
-        packageName,
-      ) != PackageManager.PERMISSION_GRANTED
-    ) {
-      return result(capability, ProbeStatus.UNSUPPORTED, ProbeCode.API_UNAVAILABLE)
+    val requestedPermissions = findRequestedPermissions(packageManager, packageName)
+    val hasForegroundServicePermission =
+      Manifest.permission.FOREGROUND_SERVICE in requestedPermissions
+    val hasDataSyncPermission =
+      FOREGROUND_SERVICE_DATA_SYNC_PERMISSION in requestedPermissions
+    val serviceInfo = findSystemForegroundService(packageManager, packageName)
+    val prerequisites = ForegroundServicePrerequisites(
+      hasForegroundServicePermission = hasForegroundServicePermission,
+      hasDataSyncPermission = hasDataSyncPermission,
+      servicePresent = serviceInfo != null,
+      serviceEnabled = serviceInfo?.enabled == true,
+      hasDataSyncServiceType = serviceInfo != null &&
+        (serviceInfo.foregroundServiceType and
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) != 0,
+    )
+    if (!prerequisites.areReady()) {
+      return result(
+        capability,
+        ProbeStatus.FAILED,
+        ProbeCode.DEPENDENCY_NOT_READY,
+      )
     }
     if (
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -694,11 +750,67 @@ internal class PlatformProbeRunner(
         ProbeCode.PERMISSION_REQUIRED,
       )
     }
+    val notificationManager = context.getSystemService(NotificationManager::class.java)
+      ?: return result(
+        capability,
+        ProbeStatus.FAILED,
+        ProbeCode.DEPENDENCY_NOT_READY,
+      )
+    if (!notificationManager.areNotificationsEnabled()) {
+      return result(
+        capability,
+        ProbeStatus.BLOCKED,
+        ProbeCode.OPERATION_REJECTED,
+      )
+    }
     return result(
       capability,
       ProbeStatus.MANUAL_REQUIRED,
       ProbeCode.MANUAL_TRANSITION_REQUIRED,
     )
+  }
+
+  @Suppress("DEPRECATION")
+  private fun findRequestedPermissions(
+    packageManager: PackageManager,
+    packageName: String,
+  ): Set<String> = try {
+    val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      packageManager.getPackageInfo(
+        packageName,
+        PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()),
+      )
+    } else {
+      packageManager.getPackageInfo(packageName, PackageManager.GET_PERMISSIONS)
+    }
+    packageInfo.requestedPermissions?.toSet().orEmpty()
+  } catch (_: PackageManager.NameNotFoundException) {
+    emptySet()
+  }
+
+  @Suppress("DEPRECATION")
+  private fun findSystemForegroundService(
+    packageManager: PackageManager,
+    packageName: String,
+  ): ServiceInfo? {
+    val component = ComponentName(packageName, SYSTEM_FOREGROUND_SERVICE_CLASS_NAME)
+    return try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        packageManager.getServiceInfo(
+          component,
+          PackageManager.ComponentInfoFlags.of(
+            PackageManager.MATCH_DISABLED_COMPONENTS.toLong(),
+          ),
+        )
+      } else {
+        packageManager.getServiceInfo(
+          component,
+          PackageManager.MATCH_DISABLED_COMPONENTS,
+        )
+      }
+    } catch (_: PackageManager.NameNotFoundException) {
+      null
+    }
   }
 
   private fun androidKeyStore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply {
@@ -779,7 +891,7 @@ internal class PlatformProbeRunner(
   private fun runLoopbackMtls(
     serverContext: SSLContext,
     clientContext: SSLContext,
-  ): Boolean {
+  ): LoopbackMtlsResult {
     val serverSocket = serverContext.serverSocketFactory.createServerSocket(
       0,
       1,
@@ -789,21 +901,23 @@ internal class PlatformProbeRunner(
     serverSocket.needClientAuth = true
     serverSocket.soTimeout = TLS_TIMEOUT_MILLIS
     val executor = Executors.newSingleThreadExecutor()
-    val serverResult = executor.submit<Boolean> {
-      (serverSocket.accept() as SSLSocket).use { socket ->
-        socket.enabledProtocols = arrayOf(LanTransportPolicy.TLS_PROTOCOL)
-        socket.soTimeout = TLS_TIMEOUT_MILLIS
-        socket.startHandshake()
-        check(socket.session.protocol == LanTransportPolicy.TLS_PROTOCOL)
-        val challenge = socket.inputStream.read()
-        check(challenge == TLS_PROBE_CHALLENGE)
-        socket.outputStream.write(TLS_PROBE_RESPONSE)
-        socket.outputStream.flush()
-        true
+    var serverResult: Future<Boolean>? = null
+    var outcome = LoopbackMtlsOutcome.REJECTED
+    try {
+      val submittedServerResult = executor.submit<Boolean> {
+        (serverSocket.accept() as SSLSocket).use { socket ->
+          socket.enabledProtocols = arrayOf(LanTransportPolicy.TLS_PROTOCOL)
+          socket.soTimeout = TLS_TIMEOUT_MILLIS
+          socket.startHandshake()
+          check(socket.session.protocol == LanTransportPolicy.TLS_PROTOCOL)
+          val challenge = socket.inputStream.read()
+          check(challenge == TLS_PROBE_CHALLENGE)
+          socket.outputStream.write(TLS_PROBE_RESPONSE)
+          socket.outputStream.flush()
+          true
+        }
       }
-    }
-
-    return try {
+      serverResult = submittedServerResult
       val clientSocket = clientContext.socketFactory.createSocket(
         InetAddress.getLoopbackAddress(),
         serverSocket.localPort,
@@ -817,14 +931,39 @@ internal class PlatformProbeRunner(
         socket.outputStream.flush()
         check(socket.inputStream.read() == TLS_PROBE_RESPONSE)
       }
-      serverResult.get(TLS_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-    } finally {
-      serverSocket.close()
-      serverResult.cancel(true)
-      executor.shutdownNow()
-      executor.awaitTermination(TLS_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+      outcome = if (submittedServerResult.get(TLS_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+        LoopbackMtlsOutcome.SUCCEEDED
+      } else {
+        LoopbackMtlsOutcome.REJECTED
+      }
+    } catch (failure: Exception) {
+      outcome = if (failure.isProbeDeadlineExceeded()) {
+        LoopbackMtlsOutcome.TIMED_OUT
+      } else {
+        LoopbackMtlsOutcome.REJECTED
+      }
     }
+    val cleanupComplete = confirmProbeExecutorCleanup(
+      closeResource = { serverSocket.close() },
+      cancelOperation = { serverResult?.cancel(true) },
+      shutdownExecutor = { executor.shutdownNow() },
+      awaitExecutorTermination = {
+        executor.awaitTermination(TLS_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+      },
+    )
+    return LoopbackMtlsResult(outcome, cleanupComplete)
   }
+
+  private enum class LoopbackMtlsOutcome {
+    SUCCEEDED,
+    TIMED_OUT,
+    REJECTED,
+  }
+
+  private data class LoopbackMtlsResult(
+    val outcome: LoopbackMtlsOutcome,
+    val cleanupComplete: Boolean,
+  )
 
   private class SingleAliasKeyManager(
     private val delegate: X509KeyManager,
@@ -878,7 +1017,12 @@ internal class PlatformProbeRunner(
     private const val GCM_TAG_BITS = 128
     private const val QR_DIMENSION = 128
     private const val DOCRESTORE_SERVICE_TYPE = "_docrestore._tcp."
+    private const val SYSTEM_FOREGROUND_SERVICE_CLASS_NAME =
+      "androidx.work.impl.foreground.SystemForegroundService"
+    private const val FOREGROUND_SERVICE_DATA_SYNC_PERMISSION =
+      "android.permission.FOREGROUND_SERVICE_DATA_SYNC"
     private const val NSD_TIMEOUT_SECONDS = 5L
+    private const val CAMERA_TIMEOUT_SECONDS = 5L
     private const val WIFI_TIMEOUT_SECONDS = 5L
     private const val WORK_TIMEOUT_SECONDS = 5L
     private const val TLS_TIMEOUT_SECONDS = 5L

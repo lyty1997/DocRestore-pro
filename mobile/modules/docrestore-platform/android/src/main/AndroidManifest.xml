@@ -2,9 +2,17 @@
 SPDX-FileCopyrightText: 2026 lyty1997
 SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest
+  xmlns:android="http://schemas.android.com/apk/res/android"
+  xmlns:tools="http://schemas.android.com/tools">
   <uses-feature
     android:name="android.hardware.camera.any"
+    android:required="false" />
+  <uses-feature
+    android:name="android.hardware.camera"
+    android:required="false" />
+  <uses-feature
+    android:name="android.hardware.camera.autofocus"
     android:required="false" />
 
   <uses-permission android:name="android.permission.CAMERA" />
@@ -15,4 +23,11 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+  <application>
+    <service
+      android:name="androidx.work.impl.foreground.SystemForegroundService"
+      android:foregroundServiceType="dataSync"
+      tools:node="merge" />
+  </application>
 </manifest>

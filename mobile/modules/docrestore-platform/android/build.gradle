@@ -9,6 +9,28 @@ plugins {
 group = 'com.docrestore.platform'
 version = '0.1.0'
 
+def persistedTargetSdk = providers.gradleProperty('android.targetSdkVersion').orNull
+if (persistedTargetSdk == null) {
+  throw new GradleException(
+    'android.targetSdkVersion 必须由 Expo prebuild 写入 gradle.properties'
+  )
+}
+
+def docrestoreTargetSdkVersion
+try {
+  docrestoreTargetSdkVersion = Integer.parseInt(persistedTargetSdk)
+} catch (NumberFormatException error) {
+  throw new GradleException(
+    "android.targetSdkVersion 必须是整数，实际为 ${persistedTargetSdk}",
+    error
+  )
+}
+if (!(docrestoreTargetSdkVersion in [36, 37])) {
+  throw new GradleException(
+    "android.targetSdkVersion 只允许 36 或 37，实际为 ${docrestoreTargetSdkVersion}"
+  )
+}
+
 android {
   namespace 'com.docrestore.platform'
 
@@ -26,6 +48,14 @@ android {
 
   testOptions {
     unitTests.returnDefaultValues = false
+  }
+
+  sourceSets {
+    androidTest {
+      if (docrestoreTargetSdkVersion == 37) {
+        manifest.srcFile 'src/androidTestApi37/AndroidManifest.xml'
+      }
+    }
   }
 
   lint {
