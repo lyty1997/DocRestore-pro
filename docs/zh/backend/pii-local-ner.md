@@ -3,6 +3,15 @@ Copyright 2026 @lyty1997
 Licensed under the Apache License, Version 2.0 (the "License").
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # PII 本地 NER 详细设计（S3）
 
 > 状态：**已落地**（2026-06-14，分支 `feature/pii-unify-s3`）——S3.1–S3.6 全部完成。
@@ -300,4 +309,5 @@ CI **不下载真实模型**（体量大），全部用注入式 fake 覆盖逻�
 - [pii-unification.md](pii-unification.md) — PII 统一总设计（§5 本地 NER、§6 迁移计划、§9 决策）
 - [privacy.md](privacy.md) — 现状 PII 脱敏层
 - [pipeline.md](pipeline.md) — Pipeline 数据流
-- 产品北极星「数据不出本机」（桌面服务 + 手机配对 + 云中继哑加密管道）
+- 产品北极星“数据不出用户控制的处理边界”；移动 R0/R1 只连接同一局域网服务，未来远程仅使用用户
+  自管基础设施，见 [移动连接设计](../mobile-connectivity.md)

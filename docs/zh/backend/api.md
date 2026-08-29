@@ -93,10 +93,13 @@ API 层使用 pydantic `BaseModel`（同源：请求侧 `*Request` + 响应侧 `
 
 ```python
 class LLMConfigRequest(BaseModel):
+    provider: Literal["cloud", "local"] | None = None
     model: str | None = None
     api_base: str | None = None
     api_key: str | None = None
     max_chars_per_segment: int | None = None
+    code_refine_mode: str | None = None
+    enable_refine: bool | None = None
 
 class OCRConfigRequest(BaseModel):
     # 安全约束（#32 / #33）：基础设施字段绝不在此暴露。paddle_python /
@@ -634,6 +637,20 @@ doc-2/images/...
   `400 OCR_OPTION_UNSUPPORTED`；warmup 请求不含任务模式。创建任务时，代码模式和 PPT 模式也会返回同一
   结构化错误。内部直接调用 OCR 工厂或 Pipeline 时则抛 `ValueError`，同样不会静默忽略
 
+### 3.4 托管本地 LLM 管理 API（目标，尚未实现）
+
+当前主业务 app 没有模型安装、更新、校准、切换或服务控制路由。L1 目标是在 `runtime-host` 中启动独立的
+loopback management app，与业务 app 共享唯一 manager，但不把 mutation route 挂入本文件上面的 LAN
+router，也不允许移动 gateway 代理。目标表面固定为 `/api/v1/local-llm/status`、`catalog`、`licenses`、
+`operations`、`imports`、`calibrations`、`selection` 和 `service-actions`；POST mutation 使用
+`Idempotency-Key` 并返回可轮询 operation，import content PUT 改用一次性 upload-attempt CAS，不同时引入
+SSE/WebSocket。
+
+精确路径、discriminated request/response、selection revision、取消边界、稳定错误和 HTTP 映射见
+[托管本地 LLM L1 详细设计 §11](../managed-local-llm-design.md#11-管理-api-契约)。这些 schema 尚未出现在
+`api/schemas.py`，不能把目标文档当作当前可调用接口。四种任务意图 `managed_local`、`external_local`、
+`cloud`、`no_refine` 同样属于目标 schema；现有 `provider=local` 只表示 BYO OpenAI 兼容端点。
+
 ## 4. 依赖的接口
 
 | 来源 | 使用 |
@@ -643,12 +660,17 @@ doc-2/images/...
 | `pipeline/config.py` | `PipelineConfig` |
 | `models.py` | `TaskProgress`, `PipelineResult` |
 | `storage/local.py` | app 级 `LocalFileSystemStorage` 与 P0 key/path 过渡桥 |
+| 目标 `ManagedLocalLLMManager` / `ProcessingAdmissionGate` Protocol | 仅独立 loopback management app 的模型控制，以及业务 TaskManager 的 OCR 前 mode/policy 准入；尚未实现 |
 
-API 层不直接依赖 OCR 层、处理层、LLM 层或输出层。
+**当前业务 app** 不直接依赖 OCR、处理、LLM 或输出实现层；它通过 TaskManager/Protocol 取能力。目标
+management app 可以依赖受窄化的 managed manager Protocol，但仍不得直接构造 store、registry、service 或
+ProcessSupervisor，也不得把管理 route include 回业务 router。
 
 ## 5. 内部实现要点
 
-- **请求级配置合成**（`create_task`）：路由是"增量字段 → 完整 Config"的唯一合成点。对每类 Config 取 `manager.pipeline.config` 默认值，用 `model_copy(update=req.xxx.model_dump(exclude_none=True))` 叠加非空字段，PII 自定义敏感词经 `_to_custom_words()` 统一转 `CustomWord`。下游 `TaskManager` / Pipeline 不再做合并。
+- **当前请求级配置合成**（`create_task`）：现有业务路由是旧 schema 下“增量字段 → 完整 Config”的合成点。
+  L1 四模式落地后，所有入口先经 TaskManager-owned processing admission/resolver 生成版本化 intent + resolved
+  execution snapshot；management app 不参与任务配置合成。下游 Pipeline 仍不得临时读取当前默认改写快照。
 - **后台执行**：`asyncio.create_task(manager.run_task(...))` + `manager.register_running_task()`；取消/删除时 TaskManager 负责中断并清理 handle。
 - **Storage 生命周期**：`create_app()` 创建单个 LocalFS 实例并同时注入 `TaskManager` /
   `UploadRuntime`；业务路由经 manager 访问同一实例。复杂的 result.json / ZIP / 导出 helper 使用短

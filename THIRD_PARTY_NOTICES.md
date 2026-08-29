@@ -24,6 +24,9 @@ not only from development manifests. At minimum, audit:
   `pyproject.toml` and installed by setup scripts;
 - frontend packages incorporated into the production bundle, using both
   `frontend/package.json` and the exact lock file;
+- Android JavaScript and Gradle dependencies incorporated into the development
+  build or APK, using `mobile/package-lock.json`, the generated Gradle graph,
+  and the exact native artifact inventory;
 - Conda, CUDA, OCR runtimes, system libraries, document converters, fonts,
   and other native components;
 - model code, remote code, tokenizer/config files, and model weights;

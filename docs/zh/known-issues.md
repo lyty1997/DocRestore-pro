@@ -837,6 +837,80 @@ mypy --strict + ruff + typos 全绿，tests/api 132 passed。
 **教训**：安全默认必须 fail-closed。「方便开发」的 fail-open 默认在绑 0.0.0.0 时就是公网洞。面向手机
 配对的服务，正确解法不是「锁死 loopback」，而是「默认即有凭据、永不裸奔」，凭据顺带成为配对密钥。
 
+**2026-08-24 目标设计补充**：上述修复解决的是当前 API 的“未鉴权暴露”，末句“凭据顺带成为配对
+密钥”已被移动产品设计取代。共享 bearer token 不提供传输加密、服务身份 pinning 或逐设备撤销，不能
+直接进入手机二维码；目标形态采用核心 loopback、独立 HTTPS/TLS 1.3 移动网关、一次性 pairing session
+和逐设备 mTLS。R0/R1 仅同一局域网，未来远程只使用用户自管基础设施；见
+[移动连接设计](mobile-connectivity.md)。当前实现尚未具备这些能力，不能把本条“已修复”误读为移动
+传输安全已经交付。
+
+## 移动可靠上传的 issue 不能先于耐久事实源（2026-08-25，设计已纠正）
+
+**现象**：初版 Android issue 链要求 R0 的上传任务在服务端“落盘、哈希验证和会话归属提交”后返回
+`unit.accepted`，但持久 `CaptureSession/CaptureUnit` Repository 与幂等请求指纹被整体塞进 R1 的
+finalize/Staging 任务。照此实施只有两种结果：R0 先写一套必然废弃的临时持久化，或把 HTTP 2xx/文件
+落盘误当成耐久提交，都会在进入 R1 时返工。
+
+同一轮还暴露了配对信任阶段冲突：网关若笼统规定“所有非环回 API 必须 mTLS”，首次配对又不可能已经
+持有客户端证书，开发时就会被迫开一个未设计的宽松旁路。
+
+**处理原则**：
+
+- 按可证明提交边界拆任务：R0 先实现最小持久 CaptureSession/CaptureUnit Repository，再实现流式接收
+  和唯一 `unit.accepted`；R1 只增加页面修订、finalize、Pipeline、Staging、事件和三向处置。
+- 按信任阶段拆网关：mDNS 只发现；bootstrap 使用服务身份 pinning + 一次性 secret，不要求客户端证书；
+  operational API 才要求逐设备 mTLS；创建/确认/撤销只在 loopback 管理面。
+- 每个 issue 只拥有一个事实源或一种故障边界，并区分“可用 fixture 开始”与“关闭前必须真实联调”；
+  阶段末另设真机 gate，不能用模块单测拼出端到端结论。
+- 任务依赖必须从验收谓词反推：任何 issue 声称“耐久、唯一、可恢复”，其 Repository、幂等键、崩溃
+  恢复和故障注入资源必须已经存在，不能排在后续阶段。
+
+本次重构见 [移动连接设计](mobile-connectivity.md) 与 GitHub Epic #14；它只修正设计/实施顺序，不代表
+移动能力已经编码交付。
+
+## GitHub Issue DAG 不能只存在于正文（2026-08-29，已纠正）
+
+**现象**：托管本地 LLM 初次拆解把父子、`Blocked by` 和条件门全部写进 Issue 正文，但 GitHub 原生
+Sub-issues 与 dependencies 为空。正文图虽然无环，却不能可靠生成 ready queue、父项 roll-up 或阻止提前
+开工；评测 Issue 若以 `FAIL` 关闭，还会被普通“前置已关闭”语义误判为放行。独立 WSL2 spike 同时引用
+Linux/Windows 两个父 Epic，也让 Linux Epic 的终点不唯一。
+
+**处理原则**：
+
+- 原生 Sub-issues 与 `blocked by` 是执行图事实源，正文/task list 只作导航；建单后必须反查原生关系，不能
+  把“正文引用父 Issue”汇报成“已建立子 Issue”。
+- 原生依赖只保留传递约简后的直接硬前置；非阻塞消费写 `Related`。写入后核对节点/边、单一父归属、环、
+  拓扑波次、关键路径和唯一最终 gate。
+- PASS/FAIL 评测与开工权限分离。条件逻辑使用独立 gate；评测可用 FAIL 留证结束，但 gate 只有满足明确
+  PASS 谓词才关闭。GitHub 的 AND 关系不能直接表达 OR，默认挂当前有效前置；用户选择替代分支时必须在
+  留下决策证据的同时更新原生关系。
+- 跨 Epic 任务只保留一个原生父项。其他路线用依赖或 Related 链接关联，不让独立支线误阻塞主 Epic。
+
+本次修正把 Linux L1 的开工权限独立为 #104，把 #101 原生归入 Windows Epic #13，并将 #77 的 26 个
+Sub-issues 与 33 条内部直接边全部写入 GitHub 原生关系；完整执行要求已固化在
+[GitHub Issue 工作流](../../codex-rules/rules/github-issues.md)。
+
+## GitHub Ubuntu runner 不再保证 `sdkmanager` 在 PATH（2026-08-27，已修复）
+
+**现象**：Android CI 在 `ubuntu-latest` 的 “Install pinned Android SDKs” 首行以 exit 127 失败；runner
+镜像虽能配置 JDK，但日志明确显示 `sdkmanager: command not found`，后续移动依赖与构建步骤均未执行。
+
+**处理原则**：不能把 hosted runner 的预装 Android SDK 或 PATH 当成稳定契约。CI 先使用
+`android-actions/setup-android@v4` 建立 SDK command-line tools 与许可环境，并把工具版本锁定到
+command-line tools 22 的 build `15859902`；随后仍由显式 `sdkmanager` 参数安装固定的 Platform、
+Build Tools、NDK 与 CMake。setup action 只补工具入口，不取代仓库自己的版本清单，也不允许使用
+`latest` 隐式漂移。
+
+## Android 严格 lint 会因已固定依赖出现新 patch 而阻断（2026-08-27，已修复）
+
+**现象**：本地验证时 CameraX `1.6.1` 尚未触发错误；远端冷构建重新解析依赖元数据后，Android Lint
+发现 `camera-camera2` 与 `camera-lifecycle` 已有稳定版 `1.6.2`。由于模块启用 `warningsAsErrors`，两条
+`GradleDependency` 提示使 `:docrestore-platform:lintDebug` 正确失败。
+
+**处理原则**：严格 lint 是依赖漂移门禁，不为恢复 CI 添加 baseline、禁用 `GradleDependency` 或降低
+告警等级。先确认报告针对稳定 patch，再同步升级同一组件族、重跑原生单测、instrumentation APK 编译、
+lint 与应用 Debug 构建；若必须停留旧版，应记录明确兼容原因并只对精确坐标做有期限的抑制。
+
 ## 请求级覆盖基础设施字段：RCE（paddle_python）+ SSRF（api_base / paddle_server_url）（#32 / #33，已修复 2026-06-13）
 
 **现象**：创建任务的请求体里，OCR/LLM 配置覆盖经 `routes.py` 的 `model_copy(update=req.*.model_dump())`
@@ -1512,6 +1586,14 @@ PYTHONPATH=backend /home/lyty/work/ai/env/anaconda3/envs/docrestore/bin/python -
 统一把当前 `backend/docrestore` 投影到一次性 control venv，再以该解释器启动 watchdog/target；这样旧
 editable 既不会制造 `ModuleNotFoundError` 假失败，也不会让另一 checkout 的旧代码产生假通过。
 
+**2026-08-24 benchmark 复测补充**：同一机器状态还会影响 `scripts/bench_ocr.py`。该脚本只把当前
+`backend` 插入父进程 `sys.path`；`PosixProcessSupervisor` 随后以父进程 `sys.executable -I -m
+docrestore.supervisor.watchdog` 启动隔离 watchdog，仍会读旧 editable 安装。复用 2026-07-31 的原命令时，
+因此在 ppocr-server 启动前 fail-loud 为 `ModuleNotFoundError: docrestore.supervisor`，没有产生可比较的
+GPU 数据。当前本机复测通过一次性 `system_site_packages=True` control venv 投影当前包完成，不改写全局
+conda 环境。后续 benchmark runner 应在启动 GPU 前验证隔离解释器实际导入路径，或显式接收/构造已安装
+当前包的 control interpreter；在此之前不能把父进程能导入当前 checkout 当成 benchmark 可运行证据。
+
 ## 持久层写路径零 rollback，半开事务被下一写者连带提交（#18，已修复 2026-07-13）
 
 现象：
@@ -1937,6 +2019,26 @@ descriptor close 抛错后的 FD 终态同样不可由 fd number/inode 安全重
 发布侧在 rename 前移交路径 owner，只在原语明确返回失败时重新接管；终态未知时保留可识别残留，也不能用路径
 重查换取并发误删。
 
+**2026-08-28 托管本地 LLM 设计扩展（尚未实现）**：多个受管 writable root 是相互独立的挂载边界，
+`cache-root` 与 `models-root` 即使在开发机上同盘也不能形成产品假设。网络 scratch 先在 cache 完整重读，
+随后流式复制到 models 内部 staging，再次全量校验/fsync；物理 content-addressed blob 与 logical artifact
+metadata 分层 no-replace publish，不能让同一 GGUF 的多个认证身份共享一份可被误删的 metadata。跨目录
+rename 后 source/destination parent 都要 fsync，trash 递归删除后也要 fsync trash 及 parent；不同 `st_dev`
+必须成为门禁。实际 selection、operation/action 幂等、revocation、cleanup owner 与 generation 也必须进入
+单一控制 registry，不能与 `config-root` JSON 拼成跨文件“事务”。异步 spawn 仍需先登记 intent，返回 handle
+后在首个 await 前显式持久 track；operation 终态和 generation stopped 都以物理资源已收口为必要条件。
+专项契约见
+[托管本地 LLM L1 详细设计](managed-local-llm-design.md)。
+
+**2026-08-29 设计/Issue 对齐复核**：production catalog 只收录通过质量门的模型，但管理面仍须返回其中
+全部条目及本机 eligibility；机器不兼容项保持可见并说明原因，只有 `eligible=true` 才能安装。许可审计
+结论属于 eligibility，用户 `license_accepted` 则是 install/import 的独立动作前置条件，不能靠隐藏条目
+代替许可确认。L1 不实现后台 retention/quota：更新、release 升级、selection 变化和磁盘水位都不自动删除
+已安装 revision，只有用户显式 delete 可以回收空间；自动淘汰留到 L2 重新冻结 owner、引用保护和恢复契约。
+Linux 发行候选始终继承既有八个可写根，MLLM 只占用其中 `cache/models/tasks/logs` 四个命名空间，不能把
+“使用四根”误写成“运行时只有四根”。首次设置的校准确认与 selection 启用是两个决定点，因此完整流程
+固定为许可/下载、发起校准、确认 profile、显式启用四个决定点。
+
 **2026-08-24 后续递归清理复核**：Python 3.11/3.12 的 `shutil.rmtree()` 可能在同 UID 并发清理者先删除
 已枚举子项时向外抛出该子项的 `FileNotFoundError`。旧边界把任意层级的该异常都当作顶层目录已消失，会让
 materializer 私有树进入后续规范化和发布，也会令 package-lock scratch 或外层临时输出静默残留。现在两条
@@ -1944,6 +2046,30 @@ materializer 私有树进入后续规范化和发布，也会令 package-lock sc
 则继续进入稳定清理失败边界并阻止发布。可复用约束是：递归删除中的子项 `ENOENT` 不能证明整个受管资源已经
 消失，清理成功必须由顶层物理终态确认。四条精确回归覆盖 base/package-lock 不发布、外层清理显式失败和顶层
 确实消失的幂等路径；Python 3.12 的 atomic/base/provenance 合集 `67 passed`，相关 Ruff 与 strict mypy 通过。
+
+## 单次 OCR 冷启动基准未控制页缓存与 readiness 契约（2026-08-24，测量口径未修复）
+
+**现象**：2026-08-24 复用 W0 工作负载时，当前 HEAD 的首个 `init_elapsed` 为 `71.990 s`，相对
+2026-07-31 单样本 `58.702 s` 看似回退 22.64%；但同机连续复测可回到 `61.191～63.291 s`，且原基线
+提交在当天也变成 `60.720～60.996 s`。只比较两次单样本会把宿主状态和计时契约变化误报成代码回归。
+
+**根因与实证**：
+
+- W0 只记录一次初始化，未固定 Linux 文件页缓存状态；PaddleOCR-VL server、1.93 GB 模型、vLLM/torch
+  原生库和 Paddle client/layout 模型的首次进程冷读均落在 `init_elapsed` 内。只读
+  `POSIX_FADV_DONTNEED` 实验中，仅回收模型页使 0.1 秒轮询结果从 `59.313 s` 增到 `61.474 s`；回收
+  实际相关 OCR runtime 包与模型页后增到 `64.553 s`，已因果确认至少 `5.240 s` 是页缓存冷暖差异。
+- 基线提交的 readiness 只检查 TCP 可连接；当前会读取 `/v1/models` 并确认唯一模型身份。默认 2 秒
+  轮询使就绪时刻偶尔多跨一个采样窗。同一 control interpreter、同机交替三轮的当前/原提交均值为
+  `62.581 / 60.860 s`；把两者轮询都临时缩到 0.1 秒后为 `59.313 / 59.688 s`，产品初始化链没有回归。
+- 首个慢样本的 GPU trace 在首次 GPU 分配前已多等约 2.5 秒，达到 8 GiB 又累计多等约 6.5 秒；不是
+  显存占用冲突或新增 worker 初始化阶段。未被 cache 干预解释且无法复现的余量只能保守归为宿主 I/O/调度
+  状态，不能伪造更细的单一根因。
+
+**后续约束**：冷启动回归必须用同一 readiness 语义，至少三次独立进程启动并报告 median/range；明确区分
+warm-page 与经受控方法得到的 cold-page 口径，并拆分 server ready、Paddle worker ready 阶段。不能为减少
+约一个轮询窗退回 TCP-only，因为模型身份校验属于正确性和供应链边界。当前 benchmark runner 尚未自动
+记录/控制这些条件，所以该测量口径问题仍未修复；在工具补齐前，不得用 W0 的单个初始化值设回归门禁。
 
 ## benchmark 父进程被强杀后遗留独立 session GPU sampler（#50 演练发现，未修复 2026-08-20）
 
@@ -1961,3 +2087,75 @@ sampler 将信号转发给 `nvidia-smi`，两者正常退出，证据树连续�
 增加明确的父进程 liveness 契约，并以真实父进程强杀回归验证 sampler、`nvidia-smi` 和输出文件停止；
 终止前仍须复核保存的进程身份，不能仅凭可能复用的裸 PID 杀进程。离线备份继续保持 fail-loud，不能以
 忽略活动文件、复制过程中重试单文件或放宽 tree digest 作为兜底。
+
+## Android debug 回环地址与 WorkManager 清理所有权缺口（已修复 2026-08-28）
+
+**现象与复核**：Android 工程基线首次实现后有两个可触发缺陷。其一，文档与 debug Network Security
+Config 只放行 `localhost`，但锁定的 Expo CLI 57.0.18 会把 `expo start --localhost` 的 native/dev-client
+URL host 规范化为 `127.0.0.1`；base cleartext 又固定为拒绝，因此 `adb reverse` 正确建立后，设备仍会
+阻断 Metro bundle/WebSocket。其二，WorkManager probe 把 `enqueued=true` 放在
+`enqueueUniqueWork(...).result.get(...)` 成功之后；future 超时或在 work 已持久化后失败时会跳过
+`cancelUniqueWork`，却返回 `cleanup=complete`。
+
+**历史与根因**：两段 Android 代码均由 `6024f8a` 首次引入，本轮前没有同路径历史修复，不是 literal regression。
+P1 的根因是把 CLI 参数名误当成最终网络目标，且 prebuild 门只做单个 substring 正向检查，没有连接“Expo
+实际 URL → Android 精确 allowlist”。P2 虽是新代码，却重犯 #8/#9/#26 与 runtime 所有权评审已经记录的
+问题类型：把“异步 operation 已确认成功”与“副作用提交后已取得清理责任”混为一个布尔状态；新 Android
+模块又没有继承相应的故障注入测试，所以已有跨语言经验没有变成可执行门禁。
+
+**修复与可复用约束**：debug/debugOptimized 的明文 allowlist 精确为 `{localhost, 127.0.0.1}`，两项均
+`includeSubdomains=false`，base 继续拒绝，release/main 不引用该配置；prebuild 用独立 canonical XML 精确
+比对把两项直属 domain 绑定到唯一 cleartext opt-in，并拒绝额外/注释伪结构、非 debug 资源或 manifest
+泄漏；release overlay 合法省略 `application` 时不误拒。依赖契约测试用锁定 Expo CLI 生成真实 dev-client
+URL。异步提交 API
+正常返回即取得 cleanup ownership，必须早于任何 future wait；等待超时/失败只表示终态未知，仍须按不可猜
+唯一名幂等取消并等待取消完成。取消失败或超时必须覆盖主体结果为 `cleanup_failed`，同步提交在取得 owner
+前失败则标为 `cleanup=not_applicable`。这条所有权规则不区分 Python、Kotlin、进程、文件或 WorkManager。
+
+**回归边界**：JVM 单测注入 completed、timeout、exceptional 与同步抛错 future，覆盖“入队等待超时但
+随后完成仍按同名取消”、持久化后 operation 失败仍取消、取消超时覆盖主体结果和提交前失败不伪报已清理。
+Network Security 回归另用拆分成 allow/deny 两个 `domain-config`、把全部安全元素藏进注释的反例锁住旧
+verifier 假绿窗口，并覆盖无 `application` release overlay。
+prebuild/编译只能证明配置与代码契约；没有真机时不得把它写成 Metro/WebSocket 或 WorkManager OEM 行为已
+实测通过。
+
+## Android capability probe 的最终产物与负路径门禁缺口（已修复 2026-08-29）
+
+**现象与复核**：第二轮 Android review 的六项报告均为真实缺陷。API 37 真机入口实际安装的是
+`com.docrestore.platform.test` library test APK，它不合并 `:app` manifest，因而没有
+`ACCESS_LOCAL_NETWORK`；默认 `npm start`/`npm run android` 又回退到 Expo LAN host，与回环-only
+Network Security Config 冲突。最终 manifest 还保留了 `CAMERA` 隐含的后摄与 autofocus 必需筛选，且
+WorkManager `SystemForegroundService` 没有 `dataSync` type。运行期 probe 只查询 MediaStore `SIZE`、没有
+回读解码 PNG，CameraX provider 的截止异常会落成 `internal_error`，前台服务 probe 也未检查 component/type。
+相邻审计同时确认 TLS 主体 timeout 会被压成 `operation_rejected`，executor 未在截止内退出仍可能假报
+cleanup complete。
+
+**历史与根因**：上述具体脚本、manifest 和 probe 均由 `6024f8a` 首次引入，此后除默认开发网络这一调用面
+外没有被反复修改，不是同一行的 literal regression。默认命令则是 `f1de4c7` localhost 修复未闭环：当时
+只校验手工构造的 `hostType=localhost` 与 allowlist，没有把 package script 入口纳入门禁。更深层是已有经验
+没有横向转成 Android 可执行契约：#40 已要求内容产物不能只验格式/尺寸，前一轮刚为 WorkManager 建立
+deadline/cleanup 故障注入，但新 runner 仍集中实现 12 项 capability、主要依赖 happy-path instrumentation；
+CI 又只把“源配置正确/能编译”当成“实际 app/test APK 语义正确”。因此本轮不是逐行偶发，而是最终产物、
+负路径和调用入口三层门禁同时缺失。
+
+**修复与可复用约束**：`start` 默认固定 `--localhost`；`android` 同时禁用内置 bundler，并只为该 CLI
+进程把 dev-client URL host 固定到 `127.0.0.1`。API 37 根据 prebuild 持久化的 target 选择专用 androidTest
+manifest，baseline 不携带局域网权限。namespace-aware 的 merged manifest verifier 在每次原生测试/Debug
+构建后同时检查真实 package/target、profile permission、三项可选 camera feature、两项 FGS permission 与
+WorkManager `dataSync`；伪 Android namespace 不能骗过门禁，真机 instrumentation 再用 `PackageManager`
+复核同一静态前提。以后 capability 依赖不得只查 Expo config、模块源 manifest 或 app APK，更不能把 app
+权限外推到另一个 instrumentation package。
+
+MediaStore 现在重新打开 URI、读取字节并以 PNG signature、Bitmap decode、`1×1`/白像素完成谓词；读取、
+解码或校验失败仍进入统一删除责任。CameraX 的确定 deadline 返回 `failed/timeout`；纯 JVM classifier 只把
+直接或标准 Future wrapper 内的 concurrent/socket timeout 归为 deadline，Wi-Fi 观察窗仍是
+`blocked/no_wifi_network`，清理截止仍是 `cleanup_failed`，interrupt 不冒充 timeout。TLS 复用同一分类，
+并要求 socket/future/executor cleanup 全部确认后才删除 alias/报告完成。前台服务只有在实际 package 同时
+声明权限、component 存在且启用、service type 含 `dataSync` 后才返回 `manual_required`，否则明确
+`failed/dependency_not_ready`。
+
+**验证边界**：纯 JVM 覆盖 MediaStore 内容、deadline wrapper/interrupt、TLS executor cleanup、FGS 静态
+组合和 WorkManager wrapped timeout；Vitest 把默认 CLI、锁定 Expo URL、精确网络策略与最终 manifest 反例
+串成门禁。baseline/API 37 均须 clean prebuild，随后运行 Kotlin 单测、instrumentation APK 编译、严格
+Lint、完整 Debug APK 与两个 merged manifest verifier。当前没有登记真机，以上仍不能替代局域网权限
+授予/拒绝/撤销、相册 OEM 行为或前后台 FGS 的设备矩阵。

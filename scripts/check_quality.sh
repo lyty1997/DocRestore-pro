@@ -59,7 +59,7 @@ fi
 
 if require_tool typos; then
   run_required typos \
-    backend tests scripts frontend docs codex-rules legal LICENSE LICENSES \
+    backend tests scripts frontend mobile docs codex-rules legal LICENSE LICENSES \
     .codex/hooks/README.md AGENTS.md CLAUDE.md COPYRIGHT.md \
     OPEN_SOURCE_PROVENANCE.md README.md README.en.md \
     THIRD_PARTY_NOTICES.md TRADEMARKS.md pyproject.toml
@@ -70,6 +70,12 @@ if [ -f frontend/package.json ]; then
     run_required npm --prefix frontend run typecheck
     run_required npm --prefix frontend run lint
     run_required npm --prefix frontend run test
+  fi
+fi
+
+if [ -f mobile/package.json ]; then
+  if require_tool npm; then
+    run_required npm --prefix mobile run quality
   fi
 fi
 

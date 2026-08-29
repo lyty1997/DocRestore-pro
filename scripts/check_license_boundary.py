@@ -94,6 +94,9 @@ SPECIAL_PATHS = {
     "TRADEMARKS.md",
     "frontend/package-lock.json",
     "frontend/package.json",
+    "mobile/modules/docrestore-platform/expo-module.config.json",
+    "mobile/package-lock.json",
+    "mobile/package.json",
     "legal/drafts/EULA.template.txt",
 }
 
@@ -358,27 +361,33 @@ def check_repository_contract() -> list[str]:
     if "EULA.template.txt" in pyproject:
         errors.append("pyproject.toml must not package the draft EULA template")
 
-    package_json = _load_json_object(ROOT / "frontend/package.json")
-    if package_json.get("private") is not True:
-        errors.append("frontend/package.json must remain private")
-    if package_json.get("license") != "UNLICENSED":
-        errors.append("frontend/package.json license must be UNLICENSED")
-
-    package_lock = _load_json_object(ROOT / "frontend/package-lock.json")
-    if package_lock.get("license") != "UNLICENSED":
-        errors.append("frontend/package-lock.json root license must be UNLICENSED")
-    packages = package_lock.get("packages")
-    if not isinstance(packages, dict):
-        errors.append("frontend/package-lock.json packages must be an object")
-    else:
-        root_package = cast(dict[object, object], packages).get("")
-        if not isinstance(root_package, dict):
-            errors.append("frontend/package-lock.json is missing packages['']")
-        elif cast(dict[object, object], root_package).get("license") != "UNLICENSED":
+    for package_root in ("frontend", "mobile"):
+        package_json = _load_json_object(ROOT / package_root / "package.json")
+        if package_json.get("private") is not True:
+            errors.append(f"{package_root}/package.json must remain private")
+        if package_json.get("license") != "UNLICENSED":
             errors.append(
-                "frontend/package-lock.json packages[''].license "
-                "must be UNLICENSED",
+                f"{package_root}/package.json license must be UNLICENSED",
             )
+
+        lock_path = f"{package_root}/package-lock.json"
+        package_lock = _load_json_object(ROOT / lock_path)
+        if package_lock.get("license") != "UNLICENSED":
+            errors.append(f"{lock_path} root license must be UNLICENSED")
+        packages = package_lock.get("packages")
+        if not isinstance(packages, dict):
+            errors.append(f"{lock_path} packages must be an object")
+        else:
+            root_package = cast(dict[object, object], packages).get("")
+            if not isinstance(root_package, dict):
+                errors.append(f"{lock_path} is missing packages['']")
+            elif (
+                cast(dict[object, object], root_package).get("license")
+                != "UNLICENSED"
+            ):
+                errors.append(
+                    f"{lock_path} packages[''].license must be UNLICENSED",
+                )
 
     sidebar = (
         ROOT / "frontend/src/components/Sidebar.tsx"

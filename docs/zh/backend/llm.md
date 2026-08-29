@@ -14,6 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # LLM 精修层（llm/）
 
 ## 1. 职责
@@ -151,7 +160,9 @@ class BaseLLMRefiner:
 `LocalLLMRefiner(BaseLLMRefiner)` 为本地 provider 的实现：
 
 - 纯继承基类的 `refine()/fill_gap()/final_refine()`
-- 不再有任何 PII 实体检测方法（原 `detect_pii_entities` 已整链 S4 删除）；PII 脱敏由本地 NER + 正则 + 自定义敏感词承担，数据不出本地
+- 不再有任何 PII 实体检测方法（原 `detect_pii_entities` 已整链 S4 删除）；PII 实体词表由本地 NER +
+  正则 + 自定义敏感词生成。精修内容是否离开本机仍取决于实际 `api_base`，`provider=local` 本身不是
+  `local_only` 证明
 
 ### 5.4 prompt 模板与 GAP 解析（llm/prompts.py）
 
@@ -274,3 +285,26 @@ Pipeline._reassemble()  # 简单 join
     └─（可选）整篇精修：BaseLLMRefiner.final_refine()
          └─ parse_gaps()（最终精修也可能产生新的 gap）
 ```
+
+## 8. 托管本地 LLM 的目标边界
+
+当前实现只负责调用用户提供的 OpenAI 兼容本地端点：用户仍需自行安装模型、启动 Ollama/vLLM/
+`llama-server`，并在任务配置中填写 `model` 和 `api_base`。仓库目前没有产品级模型 catalog、下载校验、
+受管进程、更新回滚或一键部署 UI。
+
+目标态会新增独立的 `managed_local` 路径：Linux runtime 管理固定推理 binary 和 GGUF 模型生命周期，
+向本层内部注入 loopback 端点与精确模型身份；现有用户自建端点保留为 `external_local` 高级模式。
+用户只会看到通过完整任务质量门的模型，下载/更新和本机性能校准均由用户显式发起；模型切换采用可见
+停机，不运行双模型。严格本地任务在托管模型不满足准入条件时失败关闭，不自动切换云端；用户另行选择
+`no_refine` 时只生成明确标记的本地草稿。
+
+托管模式使用两层身份：`inference_identity_fingerprint` 固定模型 SHA、runtime build、chat template、
+semantic profile 与完整采样参数，供任务快照、readiness 和 service generation/task lease 共用；
+`operation_fingerprint` 再绑定具体 prompt、版本化 operation context 和输入/输出预算；cache v2 还绑定
+包含实际 retry hint/messages/sampling/max tokens 的 canonical request body digest。每个
+segment/slide/gap/final/code 请求必须让实际 generation 对即将发送的完整 chat body 一次计数，证明
+`counted_prompt + reserved_output + guard` 不超过每槽认证 context，不能沿用当前字符上限或分别 token 化后
+相加作为正确性证明。随机 socket、短期 API key 和 PID
+不属于稳定身份。阶段与工作量见 [托管本地 LLM 路线](../managed-local-llm-roadmap.md)，L1 组件、registry、
+事务、sandbox、API 和 Pipeline 接缝见 [L1 详细设计](../managed-local-llm-design.md)。这些内容是目标设计，
+不代表当前接口已实现。

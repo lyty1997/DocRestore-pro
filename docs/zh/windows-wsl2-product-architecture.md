@@ -8,6 +8,10 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 > 状态：**主路线已确认（2026-07-30），详细安全、更新和卸载契约待评审；尚未实现、尚未通过
 > Windows 实机认证，也未通过外部发行 `C0` 生效门**。
 >
+> 2026-08-24 产品方向调整后，Windows 外壳与 WSL2 被定位为个人移动图书馆的电脑工作台和高保真
+> Quality lane 计算节点；本文的安装、安全、运行时和数据边界仍有效，但独立于移动闭环的首发优先级已由
+> [个人移动图书馆产品设计](personal-library-product.md) R0–R5 路线覆盖。
+>
 > 本文是 Windows 外壳、托管 WSL2 发行版、GPU 认证、跨边界网络与数据流、安装/更新/卸载生命周期的
 > 设计真相源。OCR、Storage 与进程管理的内部契约仍分别以
 > [OCR 层](backend/ocr.md)、[Storage](backend/storage.md) 和
@@ -39,6 +43,9 @@ OCR 依赖和跨系统 OCR Worker 协议。vLLM 官方明确不原生支持 Wind
 ### 1.1 产品定位
 
 - **支持**：当前登录用户的前台桌面应用、单机单用户、按需启动、可离线处理本地文档。
+- **目标角色**：承载个人资料库权威副本、批量校对和高保真 OCR/连续归并；移动端只在与该运行时处于
+  同一局域网时通过受鉴权接口使用，每次快门的后台路径同步到已配对本地运行时，结束后先生成
+  StagedDocument，用户确认后才录入 Library；Staging/Library/LiveIngest 均尚未实现。
 - **不支持**：Windows Service、RDS 多用户共享、一个 WSL 发行版跨 Windows 账户共享、无人值守
   7×24 服务器。
 - 后台服务、多用户和集中式 GPU 属于远程 Linux Server/SaaS 形态，不在本文范围。

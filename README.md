@@ -11,6 +11,15 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 将一组文档屏幕拍摄照片（或 PDF）还原为原文格式的 Markdown 文档，并可按需导出为 docx / pdf / xlsx / pptx。
 
+> **产品方向（设计阶段）**：DocRestore 将演进为移动优先的个人图书馆。每次快门同时保存系统相册，并
+> 在同一局域网内后台同步到用户已配对的本地服务端；用户结束拍摄后得到多页连续、高保真的文档，再
+> 决定是否录入个人知识库。首版不提供公网、NAT 穿透或中继；离开该局域网时保留加密待传队列。当前
+> 版本仍是下述批量还原工具，目标能力和分阶段边界见
+> [个人移动图书馆产品设计](docs/zh/personal-library-product.md)。DocRestore 不运营中继；未来远程接入
+> 使用用户自管基础设施，专项边界见
+> [移动连接与用户自托管远程接入设计](docs/zh/mobile-connectivity.md)。首个移动实现只支持 Android；
+> HarmonyOS 等真实需求成立后另做兼容性评估，当前不开发 iOS。
+
 **处理流程**：照片 / PDF 逐页渲染 → OCR → 清洗 → 去重合并 → PII 脱敏（可选） → LLM 精修 → 缺口补充 → Markdown 输出
 
 **三种还原模式**（互斥三选一）：
@@ -91,7 +100,7 @@ bash scripts/start.sh --help
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `BACKEND_HOST` | `127.0.0.1` | 后端监听地址（默认仅本机；手机/局域网访问改 `0.0.0.0` 并配 `DOCRESTORE_API_TOKEN`） |
+| `BACKEND_HOST` | `127.0.0.1` | 当前后端监听地址；非环回只供受控开发/迁移并需 token，目标手机端改走独立 HTTPS/mTLS 网关 |
 | `BACKEND_PORT` | `8000` | 后端监听端口 |
 | `FRONTEND_PORT` | `5173` | Vite dev server 端口 |
 | `PPOCR_GPU_ID` | 留空 | 绑定 GPU 编号；留空则不导出 `CUDA_VISIBLE_DEVICES`，由 vLLM 自动枚举 + `gpu_detect.pick_best_gpu` 按显存挑卡 |
@@ -145,7 +154,8 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 
 后端**默认 fail-closed**：服务永不以未鉴权状态对外可达。Token 按优先级三选一（`backend/docrestore/api/auth.py`）：
 
-1. **显式 token**：设 `DOCRESTORE_API_TOKEN=<自定义token>`，最适合局域网 / 手机配对访问。
+1. **显式 token**：设 `DOCRESTORE_API_TOKEN=<自定义token>`，用于当前受控 API/开发访问；不是目标移动
+   配对凭据。
 2. **无鉴权逃生口**：设 `DOCRESTORE_ALLOW_INSECURE=1`，仅供本机调试，且 bind 守卫**只允许绑定环回地址**（`127.0.0.1`/`::1`）。
 3. **默认**：自动生成强随机 **device token** 并持久化到 `~/.config/docrestore/device_token`（POSIX，0600 权限；Windows 为 `%APPDATA%\docrestore\device_token`），重启复用。
 
@@ -156,7 +166,10 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 cat ~/.config/docrestore/device_token
 ```
 
-把它填进前端「Token 设置」即完成配对（手机配对同一 token）。前端可先请求免鉴权的 `GET /api/v1/auth/info` 判断是否需要 token 及其来源（`token_source`，**绝不返回 token 值**）。
+把它填进当前 Web 前端「Token 设置」即完成当前 API 鉴权。目标移动端尚未实现，将使用一次性扫码、服务
+身份 pinning 和逐设备 mTLS，不复用该长期共享 token；见
+[移动连接设计](docs/zh/mobile-connectivity.md)。前端可先请求免鉴权的 `GET /api/v1/auth/info` 判断是否
+需要 token 及其来源（`token_source`，**绝不返回 token 值**）。
 
 ### 请求携带方式
 

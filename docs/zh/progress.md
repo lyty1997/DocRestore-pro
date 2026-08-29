@@ -9,6 +9,695 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-29 · Android 六项 review 缺陷复核与最终产物门禁
+
+**结论**：逐条复核确认第二轮 review 的六项报告都是真实缺陷，并已完成修复。API 37 真机入口此前安装
+`com.docrestore.platform.test` library test APK，却只在 `:app` manifest 声明局域网权限；默认 Expo 命令
+仍选择 LAN host。应用/测试 manifest 还遗漏 `CAMERA` 隐含的后摄与 autofocus 可选覆盖，以及 WorkManager
+`SystemForegroundService` 的 `dataSync` type；MediaStore 只查 `SIZE` 未回读，FGS probe 未检查 component/type，
+CameraX provider deadline 则误归 `internal_error`。相邻审计还修正 TLS deadline/线程清理假绿与 WorkManager
+wrapped timeout 分类。
+
+**历史与根因**：上述具体实现都来自 Android 基线提交 `6024f8a`，除开发命令外此前未改，不是同一行反复
+回归。默认命令是前一日 `f1de4c7` localhost 修复未闭环的同类复发：当时只把显式 localhost URL 与网络
+allowlist 连起来，未验证 package script 默认入口。其余缺陷共同暴露“源配置/能编译不等于最终 consumer
+APK 与 probe 完成谓词正确”：已有内容完整性、Future deadline 和 cleanup ownership 经验没有转成 Android
+跨 capability 的负向门禁。详细复盘已写入 [known-issues](known-issues.md)。
+
+**修复**：`npm start` 默认固定 `--localhost`；`npm run android` 禁用内置 bundler，并只在该 CLI 进程内
+把 dev-client URL 固定到 `127.0.0.1`。Gradle 按冻结 target 36/37 选择 profile-aware androidTest manifest，
+API 37 测试包独立声明 `ACCESS_LOCAL_NETWORK`。新增 namespace-aware 的最终 merged manifest policy，强制
+app/test 两包的 package/target、profile permission、camera/camera.any/autofocus 可选性、FGS permissions 与
+`dataSync` type；instrumentation 再用 `PackageManager` 复核 component 已启用。MediaStore 重新打开 URI、
+读取并解码校验 1×1 白色 PNG；Camera/TLS/WorkManager 以纯 JVM deadline classifier 区分主体 timeout、环境
+观察窗和 cleanup failure；FGS 静态前提不全明确返回 `failed/dependency_not_ready`。
+
+**验证与边界**：移动 typecheck、ESLint、Expo config 与 Vitest 为 `5 files / 19 tests passed`；Kotlin JVM
+为 `21 tests / 0 failed`。baseline/API 37 两套 clean prebuild 后均完成 Kotlin 单测、instrumentation APK
+编译、严格 Lint、完整 Debug APK 与 app/test packaged-manifest verifier。AAPT2 对两档二进制再次确认
+baseline app/test 均 target 36 且不声明局域网权限，API 37 app 与 `com.docrestore.platform.test` 均
+target 37 且声明该权限；两档三项相机 feature 均 not-required，WorkManager service type 都为
+`0x1 (dataSync)`。API 37 仍保留 AGP 8.12.0 只认证到 compile SDK 36 的上游
+告警，不用 suppress 掩盖。当前没有登记真机，不能宣称局域网授权/拒绝/撤销、MediaStore OEM 行为、
+CameraX 或 FGS 前后台限制已通过设备验收；未读取、复制或上传用户内容，未创建 commit、tag 或 push。
+
+## 2026-08-29 · 托管本地 LLM 设计与 GitHub Issue 五项对齐修正
+
+**结论**：关闭一键部署设计与 GitHub WBS 的五处漂移。L1 首次设置统一为许可/下载、发起校准、确认
+profile、显式启用四个决定点；production catalog 的质量准入与本机 eligibility 分层，管理面展示全部
+production 条目及不合格原因，只有 `eligible=true` 可安装；许可审计属于 eligibility，用户
+`license_accepted` 只作为 install/import 的独立动作前置条件。
+
+**版本与运行时边界**：路线 D6 和详细设计统一为 L1 不做后台 retention/quota。更新、release 升级、
+selection 变化、磁盘水位或 revision 数量都不会自动淘汰已安装模型，空间只由用户显式 delete 回收；自动
+清理留到 L2 另行冻结引用保护、cleanup owner 和恢复契约。Linux 候选继续继承既有八个可写根，MLLM 只使用
+其中 `cache-root`、`models-root`、`tasks-root`、`logs-root` 四个命名空间，不缩减 runtime 边界。
+
+**Issue 与远端事实源**：同步修正 [#84](https://github.com/lyty1997/DocRestore-pro/issues/84) 的
+eligibility/许可分层、[#86](https://github.com/lyty1997/DocRestore-pro/issues/86) 的显式删除边界、
+[#100](https://github.com/lyty1997/DocRestore-pro/issues/100) 的 catalog 可见性与四步用户决定，以及
+[#102](https://github.com/lyty1997/DocRestore-pro/issues/102) 的八根继承契约。#77 继续以 `blob/dev` 链接
+设计事实源；此前本地领先的 DAG 修正与本轮文档一并同步到 `dev` 后，该链接不再落后一版。
+
+GitHub 写后复核确认 #77 仍精确包含 26 个 Linux Sub-issues；连同 #75 和独立 W0 #101，共 28 个 OPEN
+节点、35 条直接边、18 个拓扑波次，无环。四个被编辑 Issue 的唯一父项和原生 blocked-by 分别保持
+#84←#104、#86←#85、#100←#95/#99、#102←#100；#101 仍唯一归属 Windows Epic #13。
+
+**验证与边界**：文档 `typos`、Markdown 链接、密钥扫描、商业许可证边界、`git diff --check` 和全量
+pre-commit 通过。未实现、下载或启动模型/runtime，未改变 Pipeline、网络、用户数据或发行行为；外部状态
+只涉及私有仓库的上述 Issue 正文与 `dev` 分支，不创建 tag/Release，也不向客户或其他主体分发。
+
+## 2026-08-29 · 托管本地 LLM Issue DAG 修正与 GitHub 原生关系落地
+
+**结论**：修正 #77 初次拆解中“正文有图、GitHub 原生关系为空”的执行缺口。新建独立开工门
+[#104](https://github.com/lyty1997/DocRestore-pro/issues/104)，把 F0 评测结果与 L1 开工权限分离；Linux
+主图现在由 #77 的 26 个原生 Sub-issues 和 33 条内部最小直接依赖组成。加上 Android R1
+[#75](https://github.com/lyty1997/DocRestore-pro/issues/75) 到 #104 的默认跨 Epic 优先级边，以及 W0
+[#101](https://github.com/lyty1997/DocRestore-pro/issues/101) 的独立边，共复核 28 个相关节点、35 条直接边，
+无环且可收敛。
+
+**条件门与归属修正**：
+
+- [#83](https://github.com/lyty1997/DocRestore-pro/issues/83) 从直接开工 gate 改为可记录 `F0 PASS/FAIL` 的
+  Evaluation；PASS 必须证明同一 production 组合的 semantic identity 与绑定 allocation 同时通过，禁止跨
+  候选拼证据。
+- #104 默认原生 blocked by #83 与 #75；只有用户留下明确重排优先级记录时，才可同步移除 #75 依赖。
+  [#84](https://github.com/lyty1997/DocRestore-pro/issues/84) 与
+  [#87](https://github.com/lyty1997/DocRestore-pro/issues/87) 只直接依赖 #104，因此 F0 FAIL 结案不会误放行。
+- #101 删除对 #77 的双父表述，原生归入 Windows
+  [#13](https://github.com/lyty1997/DocRestore-pro/issues/13)；#13 原正文已有的 #12/#46/#48 也一并补为
+  原生 Sub-issues。#101 继续由 #81 阻塞，但不参与 Linux #77 的关闭计数。
+- [#91](https://github.com/lyty1997/DocRestore-pro/issues/91) 明确只用冻结 admission port、fake gate 与合成
+  lease 验证 service 级切换；[#93](https://github.com/lyty1997/DocRestore-pro/issues/93) 负责 production
+  `ProcessingAdmissionGate`、跨库 saga 和真实 TaskManager 切换/排空 E2E，消除隐藏反向依赖。
+- [#103](https://github.com/lyty1997/DocRestore-pro/issues/103) 改为只有 `L1 PASS` 才可关闭；失败运行保留
+  证据、挂接修复项并保持 OPEN，避免最终 gate 以 FAIL 关闭后让 Epic 假收敛。
+
+**原生 DAG 复核**：GitHub 返回 #77 的 Sub-issues 精确为 #78–#100、#102–#104，#13 的 Sub-issues 为
+#12/#46/#48/#101；逐节点 `blockedBy` 与正文最小直接边零差异。包含外部 #75 和独立 #101 的拓扑共有
+18 个波次，关键路径为
+`#78 → #80 → #81 → #82 → #83 → #104 → #84 → #85 → #86 → #90 → #91 → #92 → #93 → #97 → #99 → #100 → #102 → #103`。
+所有 28 个相关节点当前均为 OPEN；#103 是 Linux 唯一终点，#101 是 Windows 支线终点。
+
+**规则沉淀**：新增 [`codex-rules/rules/github-issues.md`](../../codex-rules/rules/github-issues.md)，并接入
+根 `AGENTS.md` 与 `codex-rules/topics.md`。以后创建 Issue 必须在同一工作流建立并反查原生 Sub-issues/
+`blocked by`，对条件门建独立 gate，检查单一父归属、传递约简、环、关键路径和 PASS-only 收口；只写正文
+引用不得汇报为 DAG 已建立。相关经验同步到 [known-issues](known-issues.md)。
+
+**边界**：本轮修改私有 GitHub Issue 标题、正文、标签和原生关系，以及本地规则/设计/进度文档；没有实现、
+下载或启动模型/runtime，没有改变 Pipeline、网络、隐私或发行行为，未读取、复制或上传用户/客户内容，
+未 commit、push、创建 tag/Release 或对外分发。
+
+## 2026-08-28 · 托管本地 LLM 一键部署 GitHub Issue 拆解
+
+> 本节记录首次正文拆解；父子、依赖、条件门和 W0 归属已由上节原生 DAG 修正覆盖，执行时以 #77/#104
+> 当前原生关系和正文为准。
+
+**结论**：在私有仓库建立总跟踪 Epic
+[#77](https://github.com/lyty1997/DocRestore-pro/issues/77)，把已冻结的 D0/L0/F0、L1-A–F 和独立 W0
+拆为 26 个可独立验收的开放子 Issue。所有新事项统一保留在 `priority:backlog`，没有改变 Android
+[#14](https://github.com/lyty1997/DocRestore-pro/issues/14) 的唯一 P0 主线，也没有据此启动产品编码。
+
+| 批次 | 跟踪 Issue |
+|---|---|
+| D0 契约与 fixture | [#78 schema golden](https://github.com/lyty1997/DocRestore-pro/issues/78)、[#79 corpus/token/阈值](https://github.com/lyty1997/DocRestore-pro/issues/79) |
+| L0 internal smoke | [#80 固定 runtime/UDS 契约](https://github.com/lyty1997/DocRestore-pro/issues/80)、[#81 sandbox/进程原语/0.5B smoke](https://github.com/lyty1997/DocRestore-pro/issues/81) |
+| F0 产品可行性门 | [#82 候选与认证 harness](https://github.com/lyty1997/DocRestore-pro/issues/82)、[#83 semantic + allocation 裁决](https://github.com/lyty1997/DocRestore-pro/issues/83) |
+| L1-A 供应链 | [#84 内置 catalog policy](https://github.com/lyty1997/DocRestore-pro/issues/84)、[#87 control registry](https://github.com/lyty1997/DocRestore-pro/issues/87)、[#85 双 staging store](https://github.com/lyty1997/DocRestore-pro/issues/85)、[#86 artifact 生命周期](https://github.com/lyty1997/DocRestore-pro/issues/86) |
+| L1-B service/platform | [#88 Linux bootstrap/cgroup](https://github.com/lyty1997/DocRestore-pro/issues/88)、[#89 FD-to-inode sandbox spawn](https://github.com/lyty1997/DocRestore-pro/issues/89)、[#90 generation service](https://github.com/lyty1997/DocRestore-pro/issues/90)、[#91 停机切换/回滚](https://github.com/lyty1997/DocRestore-pro/issues/91) |
+| L1-C Pipeline | [#92 intent/snapshot 迁移](https://github.com/lyty1997/DocRestore-pro/issues/92)、[#93 admission/lease saga](https://github.com/lyty1997/DocRestore-pro/issues/93)、[#94 token-aware operation](https://github.com/lyty1997/DocRestore-pro/issues/94)、[#95 cache v2/execution summary](https://github.com/lyty1997/DocRestore-pro/issues/95) |
+| L1-D calibration | [#96 allocation selector](https://github.com/lyty1997/DocRestore-pro/issues/96)、[#97 独占编排/确认/失效](https://github.com/lyty1997/DocRestore-pro/issues/97) |
+| L1-E 管理产品 | [#98 loopback/bootstrap session](https://github.com/lyty1997/DocRestore-pro/issues/98)、[#99 typed 管理 API](https://github.com/lyty1997/DocRestore-pro/issues/99)、[#100 设置 UI](https://github.com/lyty1997/DocRestore-pro/issues/100) |
+| L1-F Linux 候选 | [#102 clean-root/SBOM/verify-install](https://github.com/lyty1997/DocRestore-pro/issues/102)、[#103 最终再认证与总验收](https://github.com/lyty1997/DocRestore-pro/issues/103) |
+| 独立 W0 | [#101 真实 WSL2 bootstrap/sandbox/Launcher 技术门](https://github.com/lyty1997/DocRestore-pro/issues/101) |
+
+**依赖与关闭门**：[#83](https://github.com/lyty1997/DocRestore-pro/issues/83) 只有明确记录 `F0 PASS` 才能
+解除 L1-A 阻塞；候选全部失败时保留裁决证据并停止后续实现。W0
+[#101](https://github.com/lyty1997/DocRestore-pro/issues/101) 不阻塞 Linux L1，通过也只允许给 Windows Epic
+[#13](https://github.com/lyty1997/DocRestore-pro/issues/13) 增加后续集成 WBS。Linux 最终门
+[#103](https://github.com/lyty1997/DocRestore-pro/issues/103) 通过仍只代表内部技术候选；任何外部发行继续受
+C0 [#47](https://github.com/lyty1997/DocRestore-pro/issues/47) 阻断。
+
+**远端复核**：GitHub 返回 #78–#103 恰好 26 个 MLLM 子 Issue，全部为 `OPEN`，均带
+`enhancement`、`priority:backlog`、`area:server`，且正文引用 #77。父 Epic 的 task list 恰好覆盖这 26 项，
+无缺失或重复。并行建单时一条 registry 请求超时，经标题查询确认远端未创建后补建为 #87，并修正 #85/#86
+的依赖；最终正文无无效依赖占位符。
+
+**边界**：本轮只修改私有 GitHub Issue 元数据和本进度记录；没有实现、下载或启动模型/runtime，没有改变
+Pipeline、网络、隐私或发行行为，未读取、复制或上传用户/客户内容。
+
+## 2026-08-28 · 托管本地 LLM 评审建议落地与条件冻结
+
+> 本节覆盖同日较早的“L1 详细设计冻结”和 35–55 人日路线估算；产品取舍保持冻结，L1 实现契约改为
+> 有条件冻结，当前仍未实现任何托管本地 LLM 产品能力。
+
+**前置产品门**：接受设计评审的六项建议，把生产模型可行性从 L1-F 前移为 F0。D0 冻结 corpus、mandatory
+operation 与 token boundary 后，先在目标 CPU/RAM 档评估 2–4 个现实候选；必须存在同一 production 组合，
+其 semantic identity 通过完整质量矩阵、且绑定 allocation 同时通过 RAM/swap/verified-start/吞吐硬线，
+再满足移动垂直门或用户明确重排的 `L1-START` 才允许进入 L1-A。0.5B
+Qwen 继续只作 internal smoke，不能用“链路可通”替代产品质量证据。语义质量认证与 threads/batch/slots 的
+allocation 资源认证已经拆层，避免把完整 corpus 机械乘以每个资源 tuple；allocation 造成语义差异时仍须
+完整再认证。
+
+**平台与安全门**：L1 首个可交付支持矩阵收窄为 Linux x86_64 CPU-first；WSL2 在 W0 前只算待验证目标。
+W0 要在真实 `.wsl` rootfs 选定 root-owned systemd/等价 privileged bootstrap，向 UID 1000 runtime 委派
+cpu/memory/pids cgroup v2，并实测 `clone3` 原子 placement、namespace/seccomp、最小 mount、Launcher 控制
+通道及升级/terminate/卸载恢复；失败时稳定报告 platform sandbox unsupported，不退到裸进程/rlimit，也不
+宣称 WSL 一键兼容。每次 generation 启动改为在同一只读 FD 上完整 hash、前后复核 inode/stat，再把该 FD
+只读挂入 sandbox；禁止 hash 后按 pathname 重开。启动指标拆为 preflight hash、spawn-to-ready 和
+verified-start，因 hash 已读取 GGUF，未受控 page cache 不得标 cold-cache。
+
+**范围与管理面**：L1 采用 ADR-MLLM-001——catalog/blocklist/license 只随 verified DocRestore release 内置，
+删除自建 JCS/Ed25519 在线 sequence/expiry/revocation/key-rotation 链和 `check_updates` API。远程目录、即时
+撤销与跨 release 完整离线 bundle 移到 L2，进入实现前另立 ADR 并优先采用 TUF；L1“离线导入”明确只上传
+一个与当前内置条目精确匹配的 GGUF。Linux 管理入口新增 desktop helper → 0600 Unix control socket → 短
+TTL 单次 bootstrap code → `HttpOnly; SameSite=Strict` session → Host/Origin/CSRF 的完整首屏路径，解决浏览器
+初次导航无法附带 Bearer 的缺口；Windows/WSL 继续由 Launcher 控制通道负责同类交换。
+
+**计划与一致性**：撤回 35–55 人日及其 L2/L3 派生累计数字，按 D0/L0/F0、供应链、service/platform、
+Pipeline、calibration、管理产品和 Linux 发行候选拆出首版 90–155 人日 WBS，并要求在 F0、L1-B 后重估；
+W0 另记 5–10 人日技术门，不等同 Windows 产品交付。路线中的 `degraded` 已收敛为 `ready + warnings[]`，
+readiness profile 统一为 `balanced-v1`，L2 重复的目录/更新/离线范围改成 TUF 远程 metadata 与完整 bundle。
+
+**边界**：本轮只修改 [L1 详细设计](managed-local-llm-design.md)、
+[阶段路线](managed-local-llm-roadmap.md)与本进度事实源；没有实现或启动 manager、下载器、registry、sandbox、
+模型服务、校准器、管理 API/UI，也没有改变 BYO `provider=local` 行为。
+
+**验证**：详细设计的 2 个 PlantUML 块完成修改前提取/编译、修改后提取/编译、写回和再次全量编译，均
+2/2 通过；目标三文档的 `typos`、Markdown 链接、密钥扫描、商业许可证边界和 `git diff --check` 通过。
+此次没有运行产品代码测试，没有下载模型、启动推理服务或创建 commit/tag/push。
+
+## 2026-08-28 · 托管本地 LLM L1 详细设计冻结
+
+**结论**：新增 [托管本地 LLM L1 详细设计](managed-local-llm-design.md)，把已确认的“用户手动下载/
+更新、用户手动性能校准、只展示完整任务合格模型、硬件不足时建议显式 cloud/`no_refine`、明确停机切换”
+下沉为可实现契约。L1 先限定 Linux/WSL x86_64 CPU-first：固定 `llama-server` binary/依赖，普通 catalog
+只含精确 GGUF 质量门通过项，更新检查也必须由用户触发；当前 BYO `provider=local + api_base` 不自动迁成
+托管模式。
+
+**根因级补强**：下载在 `cache-root` 完整校验后复制到 `models-root` 内部 staging，再次全量校验；物理 GGUF
+blob 与 logical artifact 分层 no-replace 发布，每次 rename 同时 fsync source/destination parent，共享 blob
+只在无逻辑引用时删除。实际 selection、blob/artifact、operation/action 幂等 ledger、append-only revocation、
+cleanup owner、lease、generation、calibration 和 license acceptance 收口到
+`tasks-root/local-llm/registry.sqlite3`。沙箱外只运行有硬上限的 GGUF envelope parser；完整 native load 强制在
+PID/IPC/user/mount/network 隔离、最小 `/proc`、无 capability/额外 FD/网络的 sandbox 内。启动明确使用
+`isolate_group + die_with_parent`，并在 `spawn` 返回后的首个 await 前调用现有 `ProcessSupervisor` 显式 track；
+终态 operation/stopped generation 都不得遗留 cleanup owner。
+
+**Pipeline 与产品契约**：任务 intent 分为 `managed_local`、`external_local`、`cloud`、`no_refine`，另存
+服务端 resolved snapshot，并冻结旧 task 的逐类 backfill/reject 矩阵。TaskManager-owned shared/exclusive
+processing gate 覆盖四模式及 API/内部/retry/resume；`local_only` × 四模式在 OCR 前 fail-closed，连
+`no_refine` 也全程持 egress-policy lease。身份拆为 generation 共享的 inference identity 与 operation
+fingerprint，cache v2 再绑定包含具体 retry hint/title/page/messages/sampling 的完整 canonical request body。
+所有请求由实际 generation 计算完整 chat body token 数。本机校准只在 catalog 已认证 tuple 中按固定
+`balanced-v1` hard filter、统计和 tie-break 推荐，不改变 correctness。切换先关新 task admission，让已有任务
+完成，归零后才关 request gate、停旧启新；target/rollback/start 共用单一 generation commit/owner-transfer
+事务，任何时刻最多一个模型进程。
+
+**管理与边界**：冻结独立 loopback management app 的 typed operation API、action 幂等 ledger、一次性 import
+upload attempt、校准 confirm、selection clear、稳定错误、状态/readiness、首次设置 UX、故障注入矩阵和
+D0–L1-F 实施顺序；业务 LAN router 与 Android gateway 不挂管理 mutation。同步修正路线图的跨盘安装、
+artifact/operation 状态混用、单层 fingerprint 和校准语义漂移，
+并更新架构、部署、LLM/API 模块及根/中文/后端索引。当前仍只有 BYO OpenAI 兼容端点，未实现下载器、
+registry、sandbox、受管进程、cache v2、校准器、管理 API 或 UI，也未改变移动 R0/R1 优先级。
+
+**验证**：详细设计内 2 个 PlantUML 块完成提取、编译、写回和再次编译，最终 2/2 通过；`typos`、Markdown
+链接检查、密钥扫描、商业许可证边界和 `git diff --check` 通过。此次只修改文档，没有运行产品代码测试，
+也没有下载模型、启动推理服务、创建 commit/tag 或 push；精确 runtime/model/许可/质量/性能与 C0 仍是
+编码或发行前的实证门。
+
+## 2026-08-28 · Android review 缺陷复核与异步所有权收口
+
+**结论**：review 报告的两个问题都是真实缺陷。Expo SDK 57 内锁定的 Expo CLI 57.0.18 会把
+`--localhost` 对应的 native/dev-client URL host 规范化为 `127.0.0.1`，旧 debug Network Security Config 只放行
+`localhost`，会在 base cleartext 拒绝策略下阻断 Metro。WorkManager probe 又只在 enqueue future
+成功后登记 `enqueued=true`；future 超时或在 work 可能已持久化后失败时会漏掉同名取消，却误报
+`cleanup=complete`。
+
+**历史与根因**：两段具体实现均由 `6024f8a` 首次引入，本轮前没有同路径历史修复，不是字面意义上的反复
+回归。P1 是把 CLI 参数名当成最终网络目标，prebuild 门也只检查单个正向 substring，未连接锁定 Expo
+CLI 的真实 URL 与 Android allowlist。P2 虽是新实现，但重犯了 #8/#9/#26 和 runtime 所有权评审中已
+记录的缺陷类型：把“异步 operation 已确认成功”与“副作用提交后已取得清理责任”混成一个布尔状态；
+已有经验没有被新 Android 模块继承为跨语言契约和故障注入测试。
+
+**修复**：debug/debugOptimized 只精确放行 `localhost` 与 `127.0.0.1`，禁止子域；base 继续拒绝其他
+明文目标，main/release 不引用 debug 配置。共享 policy、Expo URL 契约测试和严格 prebuild verifier
+共同用独立 canonical XML 精确比对把两个直属 domain 绑定到唯一 cleartext opt-in，并拒绝额外/注释伪
+结构、manifest 格式/namespace 绕过与非 debug 泄漏；拆分 allow/deny `domain-config` 和注释伪元素的反例
+会明确失败，无 `application` 的合法 release overlay 不误拒。WorkManager 生命周期核心拆成纯 Kotlin：
+`enqueueUniqueWork` 正常返回 operation 即取得 cleanup ownership，早于等待 future；后续 confirmed、
+timeout 或 exceptional completion 均按同一不可猜名称取消并等待，取消失败/超时覆盖主体结果为
+`cleanup_failed`，只有同步提交在取得 owner 前失败才返回 `cleanup=not_applicable`。该不变量已同步到
+Android 基线与已知问题台账，作为后续异步资源实现的通用约束。
+
+**验证与边界**：baseline/API 37 两套 clean Expo prebuild 及安全 verifier 均通过；移动 typecheck、
+ESLint、Expo config 与 Vitest 为 `4 files / 13 tests passed`。API 36 标准 Android Gradle 门完成 9 条
+Kotlin 单测、instrumentation APK 编译和严格 Lint，完整 Debug APK 也构建成功；对 APK 的 AAPT2 反编译
+确认 merged manifest 为 `usesCleartextTraffic=false` 且引用 debug config，编译后 config 仍只有两个直属
+回环地址、base deny 与唯一 domain allow。没有真机，不能宣称 Metro/WebSocket 或 WorkManager OEM 行为已
+实测。文档链接、typos、密钥扫描、商业许可证边界和 `git diff --check` 通过；未读取、复制或上传用户内容，
+未创建 commit、tag 或 push。
+
+## 2026-08-28 · 托管本地 LLM 路线评审决策收口
+
+**结论**：完成 [托管本地 LLM 路线](managed-local-llm-roadmap.md) 的首轮设计评审并冻结产品取舍。
+普通用户 catalog 只展示通过当前完整 refine 任务质量矩阵的开放权重/开源模型，0.5B 等不合格小模型仅作
+内部 smoke；模型检查更新、下载、更新和导入均由用户显式发起，不存在后台自动下载/激活。性能 profile
+也改为用户在实际机器上手动发起合成 benchmark，由系统联合测试参数并推荐，用户确认后保存。
+
+**失败与切换语义**：模型切换采用用户可见停机，不做双模型热切：阻止新任务、有界排空、停旧、启新、
+smoke 后才提交，候选失败则重启旧 revision。机器无法运行任一合格模型时，不降低质量门；普通任务只建议
+用户显式配置云端 LLM 或关闭 refine，`local_only` / `lab_report` 不显示云端选项，只能显式创建带“未经
+LLM 精修”标记的本地草稿，或继续保持阻塞。该选择不是运行时 fallback，要求 LLM 的 profile 不能把草稿
+标成完整处理。
+
+**设计补强**：新增模型/runtime/template/采样参数统一的 `inference_fingerprint` 与 cache v2 迁移门；
+固定并加固 `llama-server` argv/env 和实际 OpenAI 子集；模型网络 operation 与 `local_only` 准入互斥；
+事务安装使用无覆盖原子提交；性能证据至少覆盖 3 次独立 server 启动并区分冷/暖缓存。BYO
+`provider=local` 不再仅凭名称宣称数据不出本地，实际边界由 `api_base` 决定。路线估算调整为更保守的累计
+区间：L0 6–10、L1 35–55、L2 60–90、L3 90–130+ 人日；L0 不挤占移动 R0/R1，L1 仍受移动垂直门或
+用户明确重排优先级约束。
+
+**边界**：本轮只收口设计与跨文档契约，没有实现管理 API、模型下载器、受管进程、cache v2、校准器或
+UI，也未改变当前 BYO 本地 LLM 的运行行为。`typos`、Markdown 链接检查、密钥扫描、商业许可证边界和
+`git diff --check` 均通过；本轮未修改 PlantUML 或产品代码，未运行图编译和代码测试。
+
+## 2026-08-27 · 托管本地 LLM 一键部署与 Pipeline 内化路线
+
+> 本节记录初稿与当日 spike；其中工作量和待确认决策已由 2026-08-28 评审结论覆盖。
+
+**结论**：新增 [托管本地 LLM 路线](managed-local-llm-roadmap.md)，把“已有 OpenAI 兼容本地端点
+connector”和“产品内一键安装/使用”明确拆开。首个托管后端默认采用固定版本 `llama.cpp`、独立
+`llama-server` 子进程和 CPU-first profile；binary 进入不可变 runtime prefix，GGUF 进入可写
+`models-root` 并以受信 catalog、完整 SHA-256、`fsync` 和原子 rename 管理。托管端点只监听 loopback
+并由 Pipeline 内部注入；现有手工 `api_base` 保留为 `external_local` 高级模式。Android 只消费主服务的
+脱敏可用性状态，不安装模型或直连 LLM；`lab_report` / `local_only` 不满足本地模型准入时失败关闭，
+禁止自动转云。
+
+**路线与工作量**：L0 内部 smoke 累计 4–6 人日；L1 Linux/WSL CPU-first 一键产品闭环累计
+20–30 人日（约 4–6 周）；L2 加 GPU/OCR 统一资源协调、离线包和长期运维累计 30–45 人日（约
+6–9 周）；L3 从当前全项目基线连同尚未实现的 Windows Installer/Launcher/WSL2 产品层累计
+50–70+ 人日（约 10–14+ 周）。这些数字是累计估算，不能逐行相加；外部法务等待、硬件采购和发行审核
+不计入。L0 可按默认方向推进，L1 编码前仍需确认生产模型、交付来源、GPU 阶段、版本保留、管理入口和
+严格本地失败语义。
+
+**实测依据与边界**：在 48 逻辑 CPU、无 GPU 环境用官方 `Qwen2.5-0.5B-Instruct Q4_K_M` GGUF
+接通现有 Pipeline；16 推理线程/16 batch 线程/3 槽时常驻约 792 MiB，首轮完整 warmup 6.55 秒，
+已预热顺序请求中位数 1.49 秒，3 并发 wall time 13.07 秒，Pipeline 单段精修 1.86 秒、追加整篇精修
+5.42 秒。合成事实 6/6 保留且无截断/GAP/warning，但模型未可靠去除故意重复并产生额外/嵌套 code
+fence，因此 0.5B 只作为 smoke/doctor，不作为生产默认。线程超配到 24/48/3 槽时并发 wall time
+退化到 27.25 秒，路线已把“按槽分配 CPU 预算”写成回归门；Xet `.incomplete` 不能凭长度判完整的实测
+也已转成完整重读摘要与原子提交要求。
+
+**文档同步与验证**：根/中文/后端索引、架构、部署和 LLM 模块文档已链接专项路线并标明“尚未实现”；
+没有修改产品代码或把目标 API 冒充当前契约。`typos`、Markdown 链接检查、密钥扫描、商业许可证边界、
+全量 PlantUML 编译和 `git diff --check` 通过。
+
+## 2026-08-27 · Android CI CameraX 严格 lint 修复
+
+**结论**：补齐 Android command-line tools 后，远端 API 36 冷构建进入原生 lint，并确认
+`androidx.camera:camera-camera2` 与 `camera-lifecycle` 固定的 `1.6.1` 已落后于稳定版 `1.6.2`；项目
+启用 `warningsAsErrors`，因此 `GradleDependency` 提示按设计阻断构建。两个 CameraX 组件现同步升级到
+`1.6.2`，不通过 lint baseline 或关闭规则掩盖版本漂移。
+
+**验证与边界**：本地重新执行 API 36 原生单测、instrumentation APK 编译、Android Lint 与 Debug APK
+构建；远端结果见修复提交对应 CI。本次只做 CameraX patch 升级，不改变相机业务契约、权限、SDK 基线
+或真机验收结论。
+
+## 2026-08-27 · Android CI command-line tools 入口修复
+
+**结论**：首次推送 Android 工程后，GitHub `ubuntu-24.04` runner 的 `mobile-android` job 在安装 SDK
+步骤以 exit 127 失败；job 原始日志确认根因是 `sdkmanager: command not found`，并非 Kotlin、Gradle
+或移动源码失败。CI 现先通过 `android-actions/setup-android@v4` 建立 Android SDK 环境，显式锁定
+command-line tools 22 的 build `15859902`，再安装原先固定的 API 36/37、Build Tools 35/36/37、
+NDK 27.1.12297006 与 CMake 3.22.1。
+
+**验证与边界**：本地 YAML 解析、typos、文档链接、密钥扫描、许可证边界和 `git diff --check` 通过；
+修复后的远端 Android job 结果见本轮后续 CI。此次只修正 hosted runner 工具入口，不改变 Android
+版本基线、真机验收范围、应用代码或发行边界。
+
+## 2026-08-25 · #54 Android 工程基线与平台 probe（工程部分完成）
+
+**结论**：已建立 Android-only 的 React Native + Expo development build 工程、最小 Kotlin 平台模块、
+API 36 主线与 API 37 隔离兼容 profile，并把两档原生编译纳入 CI。#54 目前不能关闭：本机没有 #63
+要求的两台 Android 真机和受控 LAN；仪器测试只完成 APK 编译，不能把它记作 Camera、MediaStore、
+Keystore、NSD、TLS、WorkManager 或前台服务的真机通过证据。
+
+**工程与安全边界**：
+
+- 新增 `mobile/` 私有工程，精确锁定 Expo SDK 57、React Native 0.86.2 与 React 19.2.3；只生成
+  Android，不创建 iOS/HarmonyOS target。主线固定 `minSdk=29 / compileSdk=36 / targetSdk=36`，
+  API 37 只作为独立 probe profile。
+- 新增 `docrestore-platform` Expo/Kotlin module 与脱敏 bridge contract，覆盖 CameraX、MediaStore、
+  no-backup 存储、Keystore AES/EC、NSD、ZXing、loopback TLS 1.3 mTLS、指定 Wi-Fi `Network`、通知、
+  WorkManager 和前台服务前置条件共 12 项 capability。probe 创建的文件、相册项、key alias 和 work
+  必须清理；清理失败不能被主体步骤成功掩盖。
+- 冻结业务网络为 Kotlin 平台 `Network.openConnection(URL)` + 加固 `HttpsURLConnection`；JS
+  `fetch`、第二套 OkHttp、进程级网络绑定、宽松 hostname verifier 和 transport 内隐藏重试均由契约测试
+  禁止。这里完成的是平台决策与 probe，生产配对/mTLS transport 仍归 #65。
+- Expo debug 包全局 `usesCleartextTraffic=false`，只允许 `localhost` 供 `adb reverse` 后的 Metro 使用；
+  prebuild 校验同时固定 `allowBackup=false`、禁用 Expo updates、拒绝旧共享存储权限，并核对 Gradle
+  wrapper URL、SHA-256 和超时。
+- CI 新增 Android job，固定 JDK 17、API 36/37.0、Build Tools 35/36/37、NDK 27.1.12297006 和
+  CMake 3.22.1；根质量门、商业许可证检查和第三方审计范围同步覆盖 `mobile/`。
+
+**验证证据**：
+
+- `npm --prefix mobile run quality`：typecheck、ESLint、Expo config 和 9 个 Vitest 用例通过；Kotlin
+  unit test 4/4 通过。
+- API 36 与 API 37 profile 均完成安全 prebuild、`testDebugUnitTest`、
+  `assembleDebugAndroidTest`、Android Lint 和 `:app:assembleDebug`；两档完整 Debug APK 均成功生成。
+- API 36 APK manifest 实测为 `minSdk=29 / targetSdk=36`，不声明 `ACCESS_LOCAL_NETWORK`；API 37
+  APK 为 `targetSdk=37` 且只在该 profile 声明此权限。两档均为 `allowBackup=false`、
+  `usesCleartextTraffic=false`，debug 网络配置只放行 `localhost`。
+- API 37 构建保留 Android Gradle Plugin 8.12.0 仅测试到 compile SDK 36 的上游告警，不将该 profile
+  冒充生产支持。其余源码弃用告警来自 Expo development build 依赖；自有 Kotlin module 的
+  warnings-as-errors Lint 已通过。
+- 根 `scripts/check_quality.sh` 已通过 strict mypy（360 个源码文件）、Ruff、typos、前端 347 个测试、
+  移动质量门、密钥扫描、文档链接和商业许可证边界；随后全量 pytest 收集 2780 项、skip 3 项，但在未被
+  本轮修改的 `tests/api/test_code_mode_e2e.py::TestCodeModeE2E::test_files_index_and_dir_emitted`
+  持续静默超过 6 分钟。隔离重跑并启用 60 秒 faulthandler 后仍在事件循环等待、执行器线程空闲，超过
+  90 秒未结束，已人工中止（exit 130）；因此本轮不宣称全量 Python suite 通过。
+
+**未完成门与边界**：设备 A/B 登记、真实 capability 执行、局域网权限授予/拒绝/撤销、OEM 后台行为、
+DHCP/客户端隔离/切网/响应丢失和真实网关 mTLS 均继续受 #63 阻塞，#54 保持开放。未读取或上传用户/客户
+内容，未使用 Expo 账号、发布签名密钥或云构建，未创建 Release/tag、commit 或 push。
+
+## 2026-08-25 · Android Issue 依赖重构与细粒度收敛门
+
+**结论**：复核 #14/#54–#62 后确认产品范围合理，但初版任务链无法顺滑收敛：#58 的耐久
+`unit.accepted` 依赖持久 CaptureSession/CaptureUnit，而该能力被整体放在 #59 之后的旧 #60；#55/#57
+又没有区分首次无客户端证书的 pairing bootstrap 与正式 mTLS API。现已按“先事实源、再集成、最后真机
+gate”重构，避免 R0 临时持久化、配对宽松旁路和 R1 大 issue 膨胀。
+
+**设计契约修正**：
+
+- R0 新增最小持久 CaptureSession/CaptureUnit 收件内核与幂等流式接收；只验收唯一
+  `unit.accepted`，不提前实现 finalize、Pipeline 或 Staging。R1 在同一 Repository 上增加页面 revision、
+  finalize、Pipeline 适配、事件日志和 StagedDocument。
+- 服务身份密钥与本地 CA 分工并用 identity document 绑定；网关明确分成 mDNS discovery、服务身份已
+  pin 的受限 TLS bootstrap、逐设备 mTLS operational API 和 loopback 管理面。pairing 状态固定为
+  `created → claimed → awaiting_confirmation → issued → consumed`，R0 不预做自动续期/身份备份。
+- R1 最小准入原子创建默认 Library 下的 `Source.admitted`、首个 ArtifactRevision 与 EvidenceAnchor；
+  KnowledgeChunk、全文/向量索引和 `Source.ready` 留到 R2，避免 #62 暗带一套索引系统。
+- R0 参考验收环境固定 native Linux + 至少两台 Android 真机 + 可注入 DHCP/客户端隔离/换网/响应丢失
+  的受控 LAN；Windows/WSL2 不替代首轮证据。
+
+**GitHub Issue 重构**：
+
+- 重写父 Epic [#14](https://github.com/lyty1997/DocRestore-pro/issues/14) 与原任务
+  [#54](https://github.com/lyty1997/DocRestore-pro/issues/54)–
+  [#62](https://github.com/lyty1997/DocRestore-pro/issues/62)：#54/#55 分别成为 Android 平台决策与
+  服务身份/PKI 网关骨架；#56 只做加密 CaptureJournal；#57 只做服务端配对状态机；#58 只做 Android
+  Worker；#59 只验收 R0 耐久收件；#60 只做 finalize/Pipeline；#61/#62 去掉页序编辑和服务端处置膨胀。
+- 新增 R0 Gate/子任务：[#63 参考环境](https://github.com/lyty1997/DocRestore-pro/issues/63)、
+  [#64 mDNS/LAN endpoint](https://github.com/lyty1997/DocRestore-pro/issues/64)、
+  [#65 Android 注册/mTLS transport](https://github.com/lyty1997/DocRestore-pro/issues/65)、
+  [#66 MediaStore 双路协调](https://github.com/lyty1997/DocRestore-pro/issues/66)、
+  [#67 Capture Repository](https://github.com/lyty1997/DocRestore-pro/issues/67) 与
+  [#68 幂等流式收件](https://github.com/lyty1997/DocRestore-pro/issues/68)。
+- 新增 R1 子任务与关闭门：[#69 Staging Repository](https://github.com/lyty1997/DocRestore-pro/issues/69)、
+  [#70 事件补拉](https://github.com/lyty1997/DocRestore-pro/issues/70)、
+  [#71 服务端页面 revision](https://github.com/lyty1997/DocRestore-pro/issues/71)、
+  [#72 Android 页序编辑](https://github.com/lyty1997/DocRestore-pro/issues/72)、
+  [#73 最小知识库准入](https://github.com/lyty1997/DocRestore-pro/issues/73)、
+  [#74 导出/丢弃状态机](https://github.com/lyty1997/DocRestore-pro/issues/74) 与
+  [#75 R1 真机闭环验收](https://github.com/lyty1997/DocRestore-pro/issues/75)。
+- #61/#62 正文区分“可用冻结 fixture 开始”与“关闭前必须真实联调”，保留 Android/服务端并行窗口；
+  #59/#75 分别成为 R0/R1 硬门。批量创建超时后补建产生的重复 #76 已明确指向 #74 并以
+  `not planned` 关闭，不承载独立范围。
+
+**依赖主链**：Gate 0 `#63 → (#54 || #55)`；R0 在 Android 的 `#54 → #56 → #66`、服务端的
+`#55 → (#64 || #67) → (#57/#68)` 收敛后，经 #65/#58 汇合到 #59；R1 由 #69/#71 提供 Staging 与
+revision 事实源，#60/#70 生成出文/事件，#61/#72/#62 完成 Android 体验，#73/#74 完成处置，最后由
+#75 关闭 Epic。完整依赖与验收谓词以 #14 正文为准。
+
+**验证**：`typos`、`python3 scripts/check_docs_links.py`、`python3 scripts/check_secrets.py`、
+`python3 scripts/check_license_boundary.py` 与 `git diff --check` 均 exit 0。线上自动复核 #54–#75 共 22 个
+子 issue：12 个 P0、10 个 P1，全部开放、均被 #14 task list 覆盖且正文引用父 Epic；预期依赖节点 22 个、
+无环、无缺失引用或开放标题重复，误建 #76 状态为 closed。
+
+**边界**：本轮只修改设计文档、进度/已知问题和私有 GitHub Issue 元数据；没有实现移动/服务端代码，
+没有创建安装包、Release/tag、commit 或 push，也没有读取、上传或修改用户/客户内容。
+
+## 2026-08-25 · Android-only 移动主线与 GitHub Issue 拆解
+
+> 本节记录首次拆解；其依赖关系已由上节同日重构覆盖，执行时以 #14 当前正文为准。
+
+**结论**：移动 R0/R1 平台范围收窄为 Android。沿用 React Native + Expo development build，但
+MediaStore、Keystore、NSD/mDNS、网络绑定、mTLS 与可靠后台执行由最小 Kotlin 原生模块承担；不创建
+iOS target、签名、CI 或空壳任务。HarmonyOS 只在 Android 使用需求得到验证且出现明确用户后另立技术
+spike，不预先承诺源码、原生模块或安装包兼容。
+
+**GitHub 排期调整**：
+
+- 新建 `priority:p0`、`priority:p1`、`priority:backlog`、`area:mobile`、`area:server`、
+  `platform:android`、`type:epic` 与 `gate:release` 八个标签，把优先级从易漂移的标题约定变为可查询
+  元数据；标题仍保留阶段前缀便于列表扫描。
+- 除被重构为 Android 父 Epic 的 [#14](https://github.com/lyty1997/DocRestore-pro/issues/14) 外，原开放
+  事项 [#12](https://github.com/lyty1997/DocRestore-pro/issues/12)、
+  [#13](https://github.com/lyty1997/DocRestore-pro/issues/13)、
+  [#15](https://github.com/lyty1997/DocRestore-pro/issues/15)、
+  [#16](https://github.com/lyty1997/DocRestore-pro/issues/16)、
+  [#17](https://github.com/lyty1997/DocRestore-pro/issues/17)、
+  [#47](https://github.com/lyty1997/DocRestore-pro/issues/47) 与
+  [#49](https://github.com/lyty1997/DocRestore-pro/issues/49) 均进入 `priority:backlog`，并逐项留下排期
+  说明。#47 同时保留 `gate:release`：它不占当前 Android 功能排期，但任何 Pro 对外发行前仍不可绕过。
+- #14 已从旧“Android/iOS + token/TLS + React Native MVP”占位重写为
+  **“Android 局域网采集与本地出文闭环” P0 Epic**，正文固定快门双路、同 LAN、服务身份 pinning、
+  逐设备 mTLS、结束后出文、显式处置、无官方中继以及 Android/HarmonyOS/iOS 平台边界。
+
+**R0 子任务（全部 P0）**：
+
+- [#54 Android 工程基线与真机能力矩阵](https://github.com/lyty1997/DocRestore-pro/issues/54)；
+- [#55 移动接入网关、服务身份与 mDNS](https://github.com/lyty1997/DocRestore-pro/issues/55)；
+- [#56 快门双路保存与加密持久队列](https://github.com/lyty1997/DocRestore-pro/issues/56)；
+- [#57 一次性配对、身份 pinning 与逐设备 mTLS](https://github.com/lyty1997/DocRestore-pro/issues/57)；
+- [#58 LAN-only 后台续传与 unit.accepted 幂等回执](https://github.com/lyty1997/DocRestore-pro/issues/58)；
+- [#59 Android 真机局域网故障矩阵与 R0 验收](https://github.com/lyty1997/DocRestore-pro/issues/59)。
+
+依赖固定为：#54/#55 可并行，#56 依赖 #54，#57 依赖 #54/#55，#58 依赖 #55/#56/#57，#59
+验收全部 R0 工作；模拟器、mock 或单次 happy path 不能替代 #59 的至少两台 Android 真机证据。
+
+**R1 子任务（全部 P1）**：
+
+- [#60 持久 CaptureSession、finalize 与 Staging API](https://github.com/lyty1997/DocRestore-pro/issues/60)；
+- [#61 相机优先会话 UI、页序编辑与连续出文进度](https://github.com/lyty1997/DocRestore-pro/issues/61)；
+- [#62 StagedDocument 预览与录入/导出/丢弃](https://github.com/lyty1997/DocRestore-pro/issues/62)。
+
+#60 依赖 #59，#61 依赖 #56/#58/#60，#62 依赖 #60/#61。R1 只实现最小默认 Library 准入边界；完整
+Collection、多源浏览、全文检索和 embedding 仍属于 R2。
+
+**设计同步与遗留门**：根工作流、README、中英文文档入口、个人图书馆产品设计、移动连接专项、Pro
+架构和历史阻碍评审均已明确 Android-only 首发范围。`lab_report` 的系统相册与 Google Photos/厂商
+相册/MDM 自动同步冲突继续保留为场景上线前安全门；通用 R0/R1 可先推进，但不能借局域网或
+`local_only` 宣称实验照片全链零外流。
+
+**验证与边界**：GitHub 开放事项复核显示 #14/#54–#59 是唯一 `priority:p0` 集合，#60–#62 为
+`priority:p1`，上述七个原开放事项均有 `priority:backlog`，#47 另有 `gate:release`。完整
+`pre-commit run --all-files` 通过 strict mypy、Ruff、typos、前端 typecheck/lint/Vitest、密钥扫描、文档
+链接与商业许可边界；`bash scripts/check_diagrams.sh` 复核全仓 19 张 PlantUML 全部通过，另有
+`git diff --check` 通过。当前设计文档已无
+`Android + iOS`、`Android/iOS`、`iOS/Android` 或 `iOS Photos` 的现行双端表述。未修改产品代码，未创建
+移动工程、安装包、Release/tag、commit 或 push；外部状态改动仅为私有仓库标签、Issue 标题/正文/评论
+与新增任务，未读取、上传或修改用户/客户内容。
+
+## 2026-08-24 · 移动连接四次确认：官方不运营中继，远程采用用户自管基础设施
+
+**结论**：用户确认当前只交付手机与本地服务端的局域网基础闭环。DocRestore 不建设或运营公网协调面、
+中继和临时对象存储，不经手用户远程内容与流量，也不承担带宽费用；未来异地访问只兼容用户自有
+overlay VPN、公网 IP/域名接入网关或用户 VPS 上的自建中继。DocRestore 提供的是满足明确前置条件后的
+安全接入、签名安装制品和自检工具，不把它宣传成无需公网资源与运维的“零配置穿透”。
+
+**设计落地**：
+
+- 新增 `mobile-connectivity.md` 作为移动发现、配对、传输、服务身份和未来远程责任边界的专项事实源；
+  用组件图固定用户手机、用户处理设备、用户自管远程基础设施与“官方公网数据面不存在”的所有权边界。
+- R0/R1 固定 `lan_only`：mDNS 只发现 endpoint 候选，`server_id` 与身份公钥 pin 才是服务身份；二维码
+  使用五分钟、单次高熵 pairing session，用户确认后签发逐设备 mTLS 证书。当前全局 device token 只属
+  Web/API 兼容面，不再作为未来手机长期凭据。
+- 将网络路径 `route_policy=lan_only` 与处理出云 `processing_policy=local_only` 分开。移动会话尤其
+  `lab_report` 在进入 Pipeline 前拒绝 cloud OCR/LLM/embedding，能力不足时 fail-closed，不能因为手机
+  连的是局域网就默认服务端不会出云。
+- 快门上传继续以 App 加密持久队列、单元幂等键、内容哈希和服务端落盘回执为可靠性事实；只有
+  `unit.accepted` 后才能推进 finalize 或清理对应队列，HTTP 成功和 WS 在线均不能冒充服务端已接收。
+- 未来远程分为用户自有 overlay VPN、公网 Access Gateway 和用户自建 Relay/Connector。三者复用同一
+  `server_id`、逐设备凭据、CaptureSession 与上传协议；自建 Relay 按不可信处理、不持有内容密钥，
+  首版只在线转发、不暂存密文。R1 通过后先验证用户 VPN 手动 endpoint，不与局域网主链并行建设。
+- “一键部署”定义为签名 CLI/安装器在用户已具备 VPS/公网 IP、域名和 443 等前置后完成最小权限安装、
+  配置、doctor、资源限制、更新与卸载；相关发行物仍受商业 `C0`、依赖/SBOM 和真实安装包复核阻塞。
+- 同步修正 README、文档索引、当前架构、Pro 架构、部署指南、历史阻碍评审、已知问题和 PII 专项中的
+  旧“长期 token 入码”“任意地址都安全”“官方云中继哑管道”表述；历史实现事实保留并增加目标设计覆盖
+  说明。
+
+**新识别的实施门**：系统相册可能由 iCloud Photos、Google Photos 或厂商服务自动同步，DocRestore
+无法跨平台可靠证明其已关闭。这与 `lab_report` 严格不出云和“每次快门必存系统相册”存在冲突。当前
+保留用户已经确认的通用双路行为，同时把实验 profile 的相册策略列为编码前待确认项；推荐实验照片先存
+App 私有加密资料夹、系统相册显式可选。在该取舍确认前，不把实验报告 profile 标记为可安全交付。
+
+**实施门**：本轮只写设计，不修改移动端、后端、网关或安装器代码，不启动公网服务，也不创建中继。
+下一步仍是 R0 真机 spike；远程专项必须等局域网可靠性与隐私门通过，并另做威胁模型和部署复现。
+
+**验证**：按 PlantUML 技能完成修改前编译、专项图提取/编译/写回和最终全量编译；新连接设计 1 张、
+个人产品设计 2 张、Pro 架构 4 张图在 PlantUML 1.2026.1 下均 exit 0 且 PNG 非空；全仓
+`bash scripts/check_diagrams.sh` 复核的 19 张图也全部通过。全仓 `typos`、
+`python3 scripts/check_docs_links.py`、`python3 scripts/check_secrets.py`、
+`python3 scripts/check_license_boundary.py` 与 `git diff --check` 均 exit 0。许可证门首次发现公开基线派生的
+`pii-local-ner.md` 缺混合 SPDX 标记，已补齐 Apache 来源与 Pro 修改声明后复验通过。
+未读取、上传或修改任何用户/客户资料，未调用 OCR/LLM，也未触发任何外部网络或账户状态。
+
+## 2026-08-24 · 移动连接范围三次确认：局域网优先，不建设中继
+
+**结论**：用户确认 R0/R1 先完成手机与本地服务处于同一局域网时的连接。公网协调、CGNAT/NAT 穿透、
+路由器自动端口映射和中继不进入首版；当前无法提供足够简单、可审计的一次性自助中继部署，不以
+复杂运维前置条件阻塞移动采集验证。手机离开配对服务所在局域网时，原图和 finalize 意图继续保存在 App
+加密队列，回到该局域网并重新验证同一服务身份后续传，禁止改投公网或云端。
+
+**设计落地**：
+
+- 配对档案和 CaptureSession 固定 `server_id`，不固定易受 DHCP 影响的 host/IP。R0 将 mDNS 纳入必做
+  发现能力，但广播只提供协议版本、`server_id` 和端口；候选地址必须再次通过 pinned identity 校验，
+  不能信任服务名或广播本身。
+- 撤回“二维码直接携带长期共享 device token”的候选。桌面端改为生成至少 128 bit 随机、五分钟过期、
+  单次使用的 pairing session；二维码携带服务身份指纹、初始 LAN 地址和一次性 secret。App 在系统安全
+  存储生成设备密钥，用户在桌面确认后由本地服务签发可独立撤销的逐设备客户端证书。
+- 移动 API 首版只开放 HTTPS/TLS 1.3，并以服务身份 pinning + mTLS 双向认证；非环回明文 HTTP、错误
+  指纹、过期/重放二维码、伪造同名 mDNS 和撤销设备证书都必须 fail-closed。内容哈希只用于幂等、断点
+  恢复和重复检测，不能代替 TLS 身份验证。
+- React Native 继续采用 Expo development build，不把 Expo Go 当生产运行时；mDNS、pinning、mTLS、
+  系统安全存储和可靠后台上传由受控原生模块承载。移动端资料库、搜索与问答在首版同样要求配对服务处于
+  同一局域网，离网不承诺完整资料库副本。
+- R0 验收新增无互联网局域网、DHCP 换址、Wi-Fi/蜂窝切换、客户端隔离、App/服务重启和错误身份负路径；
+  流量必须只到身份匹配的同一局域网服务。路线和决策记录新增 D9/Q9，入口文档不再暗示首版支持异地
+  访问。
+
+**实施门**：本轮只更新设计，不修改移动端或后端代码。下一步 R0 应先做真机技术 spike，验证 iOS/
+Android 的局域网权限、mDNS、逐设备证书、系统后台传输和加密队列，再冻结移动配对 API 与证书生命周期；
+不为未来中继预留会改变当前安全边界的暗通道。
+
+**验证**：个人产品文档 2 张图和 Pro 架构 4 张图均按 PlantUML 技能完成修改前编译、临时源修改编译、
+写回和全量再编译，固定 PlantUML 1.2026.1 下全部 exit 0 且 PNG 非空；`typos`、
+`python3 scripts/check_docs_links.py`、`python3 scripts/check_secrets.py` 与 `git diff --check` 均 exit 0。
+未读取、上传或修改任何用户/客户资料，未启动公网服务、NAT 穿透或中继，也未触发外部状态。
+
+## 2026-08-24 · 产品转型与移动链路二次确认：本地出文、显式入库
+
+**结论**：根据本轮用户调研与二次产品确认，目标产品从“一次性照片转 Markdown 工具”调整为移动优先
+的个人图书馆，但拍摄不直接产生手机端暂定文字，也不自动进入知识库。每次快门同时保存系统相册，并把
+同一拍摄单元持久化到 App 加密队列，后台只上传到本会话绑定的已配对本地服务端；用户结束拍摄且全部
+页面送达后，本地 Core 生成连续文档。用户预览后再明确选择录入个人知识库、仅导出或丢弃服务端副本。
+实验报告等保密内容全链本地处理，服务不可用或本地模型缺失时 fail-closed，禁止云端自动回退。
+
+**设计落地**：
+
+- 新增并修正 `personal-library-product.md` 作为目标产品事实源，明确“快门双路”“后台上传不等于上传页”
+  “先出暂存文档、再决定是否入库”“移动主链只连接本地服务”和“万能输入是适配器契约而非首版全格式
+  承诺”等原则。
+- 将拍摄暂存域与个人知识库域分开：`CaptureSession / CaptureUnit / StagedDocument /
+  AdmissionDecision` 先承接连拍、双路回执、后台续传和出文；只有显式 `library-import` 成功后才创建
+  `Library / Source / SourceUnit / ArtifactRevision / EvidenceAnchor / KnowledgeChunk`。录入前不得
+  建全文索引、embedding 或问答上下文。
+- 候选 API 改为无 Library 前缀的 capture session → unit → finalize → staged document，并单列录入、
+  仅导出和删除端点；当前 `/uploads → /tasks` 只允许作为 R1 内部适配且必须落 staging，不再是移动用户
+  旅程或长期产品契约。
+- 把课堂 PPT、实验报告、纸书/图书系统电子化收敛为共享摄取 Core 上的 `CaptureProfile`。实验数值、
+  单位和样品编号必须回到原图区域，禁止 LLM 静默猜测；`lab_report` 强制 `local_only`，问答无来源
+  证据时必须拒答。
+- 路线调整为 R0 真机相册/加密队列/本地配对与失败恢复 spike → R1 本地出文、staging 和三种用户处置
+  闭环 → R2 显式资料库录入/多源/全文检索 → R3 引用式问答 → R4 课堂与实验模板 → R5 纸书批量和
+  专业 API。Windows/WSL2 是本地计算节点；多租户 SaaS 和计费网关继续后移。
+- 同步更新根工作流、README、中英文文档入口、当前系统架构、Pro 多端架构、历史阻碍点评审和
+  Windows/WSL2 专项设计，持续区分“当前已实现”和“目标能力”，避免产品文案制造假交付。
+
+**实施门**：本轮只更新设计，不修改产品代码。移动本地处理、快门双路和显式入库已经确认；编码前仍需
+冻结暂存保留期、多台本地服务的会话绑定、首个场景顺序、收费假设与 SaaS 优先级。R0 只实测相册、队列、
+后台传输、配对/TLS、断网与重启恢复，不再调研手机 OCR provider。
+
+**验证**：个人产品文档 2 张图和 Pro 架构 4 张图均按 PlantUML 技能完成“修改前编译 → 提取修改 →
+写回 → 全量再编译”闭环，固定 PlantUML 1.2026.1 下全部 exit 0 且 PNG 非空；`typos`、
+`python3 scripts/check_docs_links.py`、`python3 scripts/check_secrets.py` 与 `git diff --check` 均 exit 0。
+未读取、上传或修改任何用户/客户资料，未运行 OCR、调用外部 LLM、创建发行物或触发外部状态。
+
+## 2026-08-24 · 全量功能回归与 W0 Linux VM 性能漂移复测
+
+**结论**：当前 `dev` 未发现功能回归；PaddleOCR-VL 20 页输出契约保持稳定，少量文本差异经原图复核是
+链接下划线格式与标点/空格识别更准确，不是内容丢失。热路径相对 2026-07-31 同机初始基线小幅变慢约
+3%～4%，两轮耗时区间仍重叠。冷初始化首个单样本慢 22.64%，后续同机提交级 A/B、阶段计时和页缓存
+干预已排除产品初始化代码回归：差异由未控制的首次进程文件页缓存、2 秒 readiness 轮询量化及其余不可复现
+的宿主 I/O/调度抖动叠加。仓库尚未定义同机 Linux 回归阈值，本轮不把 Windows/WSL 的 90% 吞吐、
+1.15 倍 P95 门禁挪作不同口径的正式判定，也不把这次 Linux VM 复测冒充 W0 发布认证。
+
+**环境与可比口径**：
+
+- 测试起点为干净 `dev`，HEAD `cdc90647ed1aaab8e5704cb24a30fafc0df7b645`；Ubuntu 24.04.3、
+  Linux 6.14.0-36、RTX 4070 SUPER 12 GB、驱动 580.95.05，与基线环境一致，启动前 GPU 为
+  15 MiB / 0%。
+- 20 张输入逐文件 SHA-256、`scripts/bench_ocr.py` SHA-256
+  `98c0c10e0fa763645f194142a2ccce461ba3fbc53b233c5113eb0b47f52ef456` 和 low-memory backend
+  YAML SHA-256 `ee87914e16c81c86fcade6734cdd605bfd9ca17bf744d8c248791a3bef71e571` 均与结构化基线
+  完全一致。PaddleOCR 3.7.0、PaddleX 3.7.2、PaddlePaddle 3.3.0、vLLM 0.10.2、torch 2.8.0、
+  transformers 4.57.6 等运行依赖版本也未变化。
+- 原基线命令首次启动在 production watchdog 处 fail-loud：本机 `docrestore` conda 环境的旧 editable
+  安装不含当前 `docrestore.supervisor`，而 watchdog 的 `python -I` 会忽略父进程 `PYTHONPATH`。确认
+  GPU、端口和进程均已清理后，复用测试认可的方式创建一次性 control venv，将当前
+  `backend/docrestore` 投影到其隔离 site-packages，再用该解释器完成测量；未改写全局 conda 环境。
+
+**功能回归**：
+
+- 沙箱外运行 `PYTHONPATH=backend bash scripts/check_quality.sh`，统一门禁 exit 0：strict mypy
+  360 个 source、Ruff、typos、前端 typecheck/lint、secret scan、文档链接和许可边界均通过；前端
+  `347 passed`，Python `2756 passed / 27 skipped / 3 warnings`。19 条 OCR fixture 缺失仍为
+  `19/19` 基线，未扩大零执行范围；两条 Fast Refresh warning 和三条第三方 deprecation warning 均为
+  既有告警。
+- 两轮各 20 页均产出非空 `result.mmd`，40/40 `coordinates.json` 可解析且 schema 完整，坐标空间均为
+  `input`，总版面项仍为 554。当前两轮 17/20 页字节完全一致，优于旧基线 15/20；其余三页的最低字符
+  相似度为 0.999221。
+- 当前 40 份 OCR 文本中，37 份字节命中旧基线两轮中的既有变体；三份新变体来自两张屏拍。逐原图核对：
+  一张把蓝色下划线的 `litellm` 恢复成下划线 LaTeX，另一张把 `api_base=` 空格及 `DedupConfig —` 的
+  破折号识别得更准确，未发现正文缺失或语义退化。
+
+**性能结果**（20 页、warmup 1、串行 batch=1、2 runs）：
+
+| 指标 | 2026-07-31 基线 | 2026-08-24 当前 | 相对变化 |
+|---|---:|---:|---:|
+| 冷初始化 | 58.702 s | 71.990 s | +22.64% |
+| 1 页 warmup | 11.017 s | 12.022 s | +9.12% |
+| 20 页平均耗时 | 73.078 s | 75.158 s | +2.85% |
+| 热吞吐 | 0.273679 页/s | 0.266108 页/s | -2.77% |
+| 单页 P95 | 6.7566 s | 7.0275 s | +4.01% |
+| GPU 峰值显存 | 8803 MiB | 8803 MiB | 0% |
+
+当前两轮分别为 77.732 / 72.583 秒，旧基线为 75.458 / 70.699 秒；P50 为 2.976 秒、屏拍 P95
+4.484 秒、PDF 页 P95 10.762 秒。GPU trace 共 483 个 500 ms 样本，利用率 mean/P95/max 为
+16.1% / 67% / 100%，峰值温度 77°C、峰值功耗 173.17 W。正常关闭后无 Python/OCR/vLLM/benchmark
+遗留进程，8119 端口未监听，GPU 回到 15 MiB / 0%。原始 OCR 与 trace 只保存在 Git ignore 的本机
+`output/bench/w0_linux_vm_regression_20260824_control/`，未提交、上传或触碰客户数据。
+
+**冷启动归因补测**：
+
+- `init_elapsed` 只包住 `EngineManager.ensure()`，不含首张 OCR。使用同一个 Python 3.12.13 control
+  interpreter，交替运行当前 HEAD 与原基线提交 `9b4ba2b26bb5fc3d0f2e8896cc4a618be544e35a` 各三次；
+  每次均从 15 MiB / 0% GPU、8119
+  未监听且无 OCR 进程开始。当前为 `63.291 / 63.261 / 61.191 s`（均值 `62.581 s`），原提交为
+  `60.865 / 60.996 / 60.720 s`（均值 `60.860 s`）。当前 Paddle worker/layout 阶段均值约
+  `6.16 s`，原提交约 `6.06 s`，没有出现十几秒的新 worker 初始化开销；差异集中在 server readiness。
+- 原提交只以 TCP 端口可连接作为 server ready；当前必须读取 `/v1/models` 并确认唯一模型身份。两者默认
+  都按 2 秒间隔轮询，完成时刻跨过一个轮询窗时会多记约 2 秒。仅在一次性配置中把轮询间隔缩到 0.1 秒，
+  当前为 `59.313 s`，原提交为 `59.688 s`；去除采样量化后当前没有变慢。模型身份校验是正确性/供应链
+  边界，不能为追求冷启动数字退回 TCP-only；若后续优化，应缩短或事件化等待并保留身份校验。
+- 对当前 0.1 秒轮询路径做只读 cache 干预：向内核提示回收两份模型共 `2,062,460,651` bytes 的干净
+  文件页后，初始化从 `59.313 s` 增至 `61.474 s`（`+2.161 s`）；再回收两个 OCR conda 环境中实际
+  相关的 vLLM/torch/Paddle/PaddleX 等包与模型共 `13,426,557,487` bytes 的干净文件页后，增至
+  `64.553 s`（`+5.240 s`）。文件内容未修改，实验后正常运行已重新填充所需页缓存。
+- 首个 `71.990 s` 样本的 GPU trace 相对随后稳定样本，首次达到 200 MiB 从 `21.019 s` 推迟到
+  `23.521 s`，首次达到 8 GiB 从 `47.536 s` 推迟到 `54.043 s`；延迟在 GPU 高负载前及模型/原生库
+  装载期间逐步累积，启动前后均无其它 GPU 进程。已直接证明其中至少 `5.240 s` 来自文件页缓存冷暖；
+  剩余一次性差异未能稳定复现，现有证据只能归到更广的宿主 I/O/调度状态，不能进一步编造单一代码根因。
+- 因此 2026-07-31 的 `58.702 s` 单样本和本轮首个 `71.990 s` 单样本不具备冷启动回归判定力：二者
+  readiness 契约不同，也都没有记录文件页缓存状态。后续 cold-start 基准至少要固定同一 readiness 契约，
+  分开报告 warm-page/cold-page 口径，记录 server/worker 阶段，并采用不少于三次独立进程启动的
+  median/range。全部诊断结束后 GPU 回到 15 MiB / 0%，8119 未监听且无 OCR/vLLM/benchmark 残留。
+
 ## 2026-08-24 · runtime review 六项补漏与二次减熵
 
 **结论**：首轮 review 的 6 项均为真实 gap；二次交叉审计没有停在“测试能过”，又清除了首版修复中的

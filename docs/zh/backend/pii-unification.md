@@ -27,7 +27,9 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 **目标**
 - 把分散在 producer / `_redact_code_pii` / 各云端边界 / `detect_pii_entities` 的脱敏逻辑收进**一个 `PIIGuard`**；模式分支（`_stream_process` / `_code_pipeline` / `_ppt_pipeline`）里**零脱敏代码**。
 - 结构化 PII（正则）在 **producer 一次脱完**，覆盖所有模式的所有文本载体（`cleaned_text` + `text_lines`），下游一律消费已脱敏文本。
-- 人名/机构名检测改为**本地 NER**，让「上云前全脱完」名副其实——对齐产品北极星「数据不出本机、云中继只做哑加密管道」（桌面服务 + 手机配对方向）。
+- 人名/机构名检测改为**本地 NER**，让「上云前全脱完」名副其实——对齐当前移动边界“同一局域网内
+  已配对本地服务 + `local_only` 保密处理”；DocRestore 不运营云中继，未来用户自建中继也按不可解密
+  的不可信基础设施设计。
 
 **非目标**
 - 不改 `patterns.py` 的结构化正则规则本身（手机/邮箱/证件/银行卡/凭据/host/内部 URL 不动）。
@@ -197,4 +199,5 @@ LocalEntityDetector(Protocol):
 
 - [privacy.md](privacy.md) - 现状 PII 脱敏层（§9 全链路实体脱敏、§10 #36 修复）
 - [pipeline.md](pipeline.md) - Pipeline 数据流
-- 产品北极星「数据不出本机」（桌面服务 + 手机配对 + 云中继哑加密管道）
+- 产品北极星“数据不出用户控制的处理边界”；移动 R0/R1 只连接同一局域网服务，未来远程仅使用用户
+  自管基础设施，见 [移动连接设计](../mobile-connectivity.md)

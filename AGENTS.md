@@ -20,10 +20,26 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 ## 项目上下文
 
 - 项目名：`docrestore`。
-- 核心目标：处理一组文档屏幕拍摄照片，还原为原文格式的 Markdown 文档。
+- 目标产品：把相机、文件和批量资料持续变成可搜索、可追溯、可问答的个人移动图书馆；产品设计事实源为
+  `docs/zh/personal-library-product.md`。
+- 当前核心资产：处理连续拍摄的文档照片、PDF/PPTX 等输入，还原为格式化 Markdown/结构化产物；批量
+  处理、跨页去重和连续内容归并仍是产品差异化能力。
 - OCR 引擎：PaddleOCR 为主，DeepSeek-OCR-2 作为备用。
-- LLM 整理：可配置接口，支持云端 API 和本地 LLM；当前 GPU 主要留给 OCR，LLM 默认走云端。
-- 开发优先级：先完成“文档照片 -> Markdown”，后续再迭代“IDE 代码照片 -> 源文件”。
+- LLM 整理：可配置接口，支持云端 API 和本地 LLM；当前通用任务默认可走云端，但移动采集主链只连接
+  与手机处于同一局域网的已配对本地服务端，`lab_report` 等保密 profile 必须锁定本地 OCR/LLM 且禁止
+  云端自动回退。
+- 产品开发优先级：先验证“每次快门同时保存系统相册与 App 加密队列 → 同一局域网后台同步已配对服务 →
+  结束拍摄后生成暂存文档 → 用户明确选择是否录入知识库”的垂直闭环，再建设个人资料库、全文检索和
+  带来源引用的智能问答，随后产品化课堂 PPT、实验报告和纸书批量电子化；现有代码模式作为已交付能力
+  维护，不再是下一阶段主线。R0/R1 不建设公网发现、NAT 穿透或中继；DocRestore 不运营中继，未来异地
+  接入只提供用户自有 VPN、公网网关或自建中继所需的安全接入与部署工具，专项事实源为
+  `docs/zh/mobile-connectivity.md`。
+- 移动平台范围：R0/R1 只实现和验收 Android。HarmonyOS 仅在后续真实需求成立后另做技术 spike，不
+  预先承诺 React Native、原生模块或安装包兼容；iOS 不进入当前路线、任务、代码和 CI。
+- 信任边界：用户确认录入前不得建立 Source、索引或 embedding；问答必须定位来源证据；实验数值、
+  单位与样品标识不得由 LLM 静默猜测；原图、暂存产物、索引与 embedding 均按用户内容保护。
+- 未决安全门：系统相册可能自动同步云端，与 `lab_report` 的严格本地承诺冲突；该 profile 编码前必须按
+  `docs/zh/personal-library-product.md` Q6 取得用户确认，不得只凭服务端 `local_only` 宣称全链零外流。
 - 商业边界：公开前身冻结在 `19ca6b1`；本仓采用全闭源商业后继，仓库级许可证和文件头已完成工程迁移，
   但对外发行 `C0` 仍受正式 EULA、依赖/模型审计、SBOM 与真实安装包复核阻塞。新功能开发或许可/发行
   改动前必须先读取 `docs/zh/commercial-boundary.md`；新文件默认使用
@@ -54,8 +70,8 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 - `codex-rules/global-AGENTS.md`：规则加载顺序、优先级和上下文控制。
 - `codex-rules/topics.md`：任务主题到专项规则与设计真相源的路由。
-- `codex-rules/rules/`：Codex 工作流、质量门禁、Python、TypeScript / 前端、Markdown / PlantUML、
-  测试数据和 Git 工作流等细则。
+- `codex-rules/rules/`：Codex 工作流、质量门禁、GitHub Issue、Python、TypeScript / 前端、
+  Markdown / PlantUML、测试数据和 Git 工作流等细则。
 - `CLAUDE.md` 仅为 Claude Code 兼容导航，不是独立规则真相源。
 
 ## Codex 技能
