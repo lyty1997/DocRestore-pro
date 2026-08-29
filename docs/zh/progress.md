@@ -9,6 +9,39 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-29 · GitHub #78 托管本地 LLM D0.1 schema/golden 契约落地
+
+**结论**：完成 #78 的本地实现与设计回写。新增 `managed_local_llm` 独立契约包，不接 production router、
+Task DB、registry、下载器或推理进程；28 个 schema root 覆盖四模式 intent/无 secret 持久投影、resolved
+snapshot、semantic/inference/operation 三层身份材料、cache v2、catalog、control registry 全表投影、
+generation/task lease、calibration、readiness 和管理 API。静态 bundle 同时冻结 51 个稳定错误的 HTTP/
+retry/action/params allowlist、状态迁移图、12 个摘要 domain、32 个数组的 set/sequence 排序语义和七代 legacy
+default table；exporter 的只读模式会对 checked-in schema/golden 逐字节核对。
+
+**关键收口**：所有新 identity 使用无 BOM/重复 member/float/非 NFC 的严格 UTF-8 JSON，以及
+`sha256(canonical-json({domain,payload}))`；小数改用定点整数，顺序型 message/sampler 数组不误排序。补回
+设计遗漏的 operation 非终态 `cleanup_required`，其持有稳定 cleanup error、owner 与冲突锁，不能提前投影
+为 failed。跨 DB reservation saga 只有 `promote/release/retain/invariant_error` 四值谓词；active lease 缺 task
+或 snapshot digest 不同均保留锁并失败关闭。legacy 只按完整原始字段 shape 唯一识别 `task-llm-config-v1..v7`，
+仅允许 #37 已删除 `api_key`；时间戳、当前默认或调用方断言不能替代版本证据，旧 secret 只转
+`credential_present`，且 snapshot 永远没有 managed identity。
+
+**fixture 与验证**：新增 286,345-byte 静态 schema、60,936-byte 合成 golden、4,467-byte 负向 corpus，以及
+截断 JSON、重复 member、BOM 三份原始坏字节 fixture；覆盖未知字段/版本、非法迁移、revision mismatch、
+幂等键复用、reservation digest 冲突、路径/endpoint/userinfo/credential 注入和 cache digest 篡改。Python
+3.12 与 3.13 定向契约测试均为 `30 passed`；exporter write 后只读核对通过；全量 strict mypy 为 367 source，
+Ruff、typos、secret scan、Markdown links、商业许可边界和 `git diff --check` 通过。完整质量脚本中的前端为
+42 files / 347 tests、移动端为 5 files / 19 tests，typecheck/lint/config 均通过；wheel 无 build isolation 构建
+成功并复核包含 `docrestore/managed_local_llm/schema/managed-local-llm-v1.schema.json`。
+
+**未覆盖与边界**：本机全量 Python 3.12 收集 2810 项（3 skip）后，既有
+`tests/api/test_code_mode_e2e.py` 首例长期不终止；单例 180 秒复现仍无终态，排除该文件后下一组既有 API
+ASGI 测试、排除全部 API 后既有 code-repair 异步段也出现同类停滞，均需手工中断。因此没有宣称全量 pytest
+通过；该阻塞未修改任何 #78 文件也能独立复现，后续应在隔离 CI/已知可用 runner 复核。首轮未显式
+`PYTHONPATH` 还会命中本机另一旧 editable checkout，最终所有有效证据均固定 `PYTHONPATH=backend`。本轮只用
+虚构标识和文本，不读取/迁移用户任务，不下载模型、不访问模型源、不启动 runtime，不修改 GitHub Issue
+状态，也不 commit/push；#79 的真实 corpus、token budget 数值和质量阈值仍是独立后续事项。
+
 ## 2026-08-29 · main 合并 CI watchdog PID 发布竞态收口
 
 **结论**：`dev → main` PR #105 的四项门禁全部通过并合并为 `995f553`；main push CI 随后两次在不同

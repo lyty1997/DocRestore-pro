@@ -437,6 +437,11 @@ class LLMConfig(BaseModel):
     enable_cache: bool = True
 ```
 
+该类仍是当前已实现的两 provider 配置，不是托管模型的持久身份。D0.1 已在
+`managed_local_llm/contracts.py` 冻结四模式 intent、resolved snapshot、两层 fingerprint、cache v2、registry
+row 与管理 schema；它们尚未接入当前 Task DB/Pipeline。legacy migration 只能消费原始 `tasks.llm` JSON 和
+七代历史字段/default table，不能先经本类当前默认值水合，也不得为旧任务合成 managed identity。
+
 ### 4.5 OutputConfig
 
 ```python

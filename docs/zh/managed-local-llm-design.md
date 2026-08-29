@@ -552,6 +552,37 @@ payload 同时保存 schema、两层 fingerprint、request body/input/output dig
 写入使用 operation-unique `O_EXCL` 临时文件、file `fsync`、no-replace/atomic rename 与 directory `fsync`，
 不复用当前固定 `.tmp` 文件名。旧 cache v1 对 managed mode 永远 miss，可由用户后续显式清理，不猜测迁移。
 
+### 7.6 D0 canonical JSON 与摘要域
+
+D0 的机器契约固定在 `backend/docrestore/managed_local_llm/contracts.py`，其可移植 JSON Schema bundle 固定为
+`backend/docrestore/managed_local_llm/schema/managed-local-llm-v1.schema.json`。Python 类型、静态 schema、
+golden vector 和负向 fixture 必须由同一导出器生成并逐字节互校，后续实现不得复制一份局部枚举或自行拼接
+摘要输入。
+
+所有新 D0 identity/ledger/cache 文档采用同一 canonical JSON 规则：
+
+1. 输入必须是无 BOM 的严格 UTF-8 JSON；拒绝重复 member、NaN/Infinity、float、孤立 surrogate、非 NFC
+   字符串、64-bit signed integer 以外数值和 schema 外字段；
+2. 小数语义使用字段名显式标注单位的定点整数，例如 `*_millionths`、`*_millis`，不依赖语言各自的
+   binary float/decimal 格式化；
+3. object key 按 Unicode code point 排序，编码为 UTF-8，`ensure_ascii=false`，分隔符固定为 `,` / `:`，
+   不带空白或末尾换行；数组默认保留语义顺序，只有 schema 明确声明为集合的数组才要求按指定 key 排序且
+   不重复，不能把 message、sampler order 等顺序型数组擅自排序；
+4. 复合摘要统一计算
+   `sha256(canonical-json({"domain": <versioned-domain>, "payload": <typed-object>}))`，输出 64 位小写 hex。
+   12 个 domain 固定区分 runtime build、semantic certification、allocation certification/snapshot、logical
+   artifact、blocklist、semantic identity、inference identity、operation fingerprint、request body、resolved
+   snapshot 和 cache v2；禁止继续使用含糊的 `a | b | c` 字符串拼接；
+5. catalog 的 `catalog_digest` 仍是经上述 strict parser 接受后的**精确文件 bytes** SHA-256。catalog 文件不
+   内嵌依赖该文件摘要的 `logical_artifact_id`；runtime 在取得 catalog digest 后，由 model/revision/blob、
+   catalog/quality/license、semantic 与有序 allocation digest 集合计算 logical ID，避免自引用摘要。
+
+所有契约 root 都有精确整数 `schema_version`；D0 v1 只接受已知 literal，cache payload 只接受 v2。字段、
+枚举、默认值或摘要语义改变都建立新版本和显式单向 migration，旧 reader 对未知版本 fail-closed；不得以
+`extra=ignore`、当前 Pydantic 默认或“尽量兼容”消费未来文档。历史任务 raw JSON 是唯一例外：它按原始 bytes
+计算摘要，由冻结的 legacy schema/default table 解释，再转换成不含 float/secret 的 typed snapshot；原始 JSON
+本身不进入新 identity canonicalization。
+
 ## 8. 状态机、幂等与恢复
 
 ### 8.1 状态分层
@@ -559,7 +590,7 @@ payload 同时保存 schema、两层 fingerprint、request body/input/output dig
 | 层 | 状态 | 说明 |
 |---|---|---|
 | blob/artifact | `ready / invalid / deleting` | 分别描述物理 GGUF 与逻辑认证身份；catalog 有条目但没有 artifact row 时派生为 `absent` |
-| operation | `pending / running / paused / succeeded / failed / cancelled` | `phase` 表示 download、verify、commit、drain、cleanup 等细阶段；`cancel_requested` 独立持久化 |
+| operation | `pending / running / paused / cleanup_required / succeeded / failed / cancelled` | `phase` 表示 download、verify、commit、drain、cleanup 等细阶段；`cancel_requested` 独立持久化；`cleanup_required` 是 §7.4 所述仍持有 owner/冲突锁的非终态，不得投影为 failed |
 | control | `stable / starting / switching / calibrating / stopping / failed` | 保护 selection 与 generation 的全局变更；不是进程健康布尔值 |
 | generation | `provisioning / validating / ready / draining / stopping / stopped / failed` | task admission 与 request acceptance 是两个 gate；已有 task lease 在 draining 时仍可请求 |
 | calibration | `staged / confirmed / invalid` | 只有用户确认的 profile 可用于 committed selection |
@@ -964,6 +995,26 @@ legacy backfill 必须从数据库里的**原始 JSON 和历史 schema/version t
 | 明确 `enable_refine=false` | 重建内部 `legacy_refine_disabled` 行为摘要，保留当时可能存在的辅助 LLM policy；不能冒充新 `no_refine`，也不能命中 managed cache v2 |
 | provider/enable_refine 缺省且历史版本不可证明、未知 provider、JSON 损坏 | 不走“非 local 即 cloud”或当前默认；稳定拒绝 legacy 错误 |
 
+历史表按 `LLMConfig` 实际落库 shape 固定为七代，后一代只增加下表所列字段；每代表都冻结该代全部默认值，
+不从当前 `LLMConfig` 反射：
+
+| default table | 相对上一代的字段/默认变化 |
+|---|---|
+| `task-llm-config-v1` | 初始 provider/model/endpoint、字符分段、600 秒 timeout、final/gap 与 truncation 配置 |
+| `task-llm-config-v2` | `max_concurrent_requests=3` |
+| `task-llm-config-v3` | `enable_cache=true` |
+| `task-llm-config-v4` | `final_refine_chunks=3`、`final_refine_min_chars=20000`、`enable_prediction=false` |
+| `task-llm-config-v5` | timeout 改为 60 秒，并增加 `timeout_per_1k_chars_s=3.0`、`timeout_max_s=180` |
+| `task-llm-config-v6` | `code_refine_mode=refine` |
+| `task-llm-config-v7` | `enable_refine=true` |
+
+旧 `TaskDatabase.insert_task` 使用完整 `model_dump_json()` 落库，因此 schema 代次只能由原始 object 的**完整字段
+集合**唯一识别；唯一允许缺失的字段是 #37 启动清洗已经删除的 `api_key`。`created_at` 可由调用方传入，不能
+充当 producer version。字段子集同时匹配多代、增加未知字段、调用方断言版本与 shape 不同，或缺失除
+`api_key` 外任一历史字段时均稳定拒绝，不能指定一个“看起来最像”的版本后补默认。legacy decimal 只按历史
+JSON 数值读取，再转换为 `*_millionths` / `*_millis`；secret 只转成 `credential_present`，原值不进入新
+snapshot、日志或 golden。
+
 可重建 row 由幂等 migration 写 `resolved_llm_execution.schema=legacy-v1`、原始 JSON digest、历史 default-table
 version 和明确 mode；不可重建 row 仍可查看旧结果，但 retry/resume 在创建任何新执行前失败。既有任务从未
 拥有 managed identity，因此 migration 绝不合成 artifact/fingerprint。用户若要改用当前 managed/cloud/
@@ -1010,6 +1061,20 @@ host 恢复在开放 gate 前逐个把 reserved lease 与主 task DB 对账：ex
 release，冲突行失败关闭；active lease 也必须对应待恢复 task，不能按 heartbeat TTL 抢占。这个小型 saga 保证
 切换不会穿过“task 已落库但 generation lease 尚未取得”的窗口，也保证 model artifact 下载不会穿过 local-only
 task 的 egress reservation。
+
+D0 将该跨库线性化谓词固定为机器枚举，任何调用方只能得到以下四种结果：
+
+| registry lease | 主 task DB 观察 | 唯一结果 |
+|---|---|---|
+| `reserved` | exact `task_id + resolved_snapshot_digest` 且 task 非终态 | `promote`；CAS 为 `active` 后才可调度 |
+| `reserved` | task 不存在 | `release`；确认释放后才可开放冲突资源 |
+| `active` | exact 非终态 task | `retain`；恢复 scheduler/token 后继续持有 |
+| `reserved/active` | digest 不同、task ID 冲突、未知 task 状态，或 active lease 对应终态/缺失 task | `invariant_error`；保留 lease 与冲突锁，禁止猜测 promote/release |
+
+主 DB insert 返回未知结果时必须先关闭原 DB worker/connection，再用新读事务取得上述观察；没有 `active`
+结果就不得把 task 交给 scheduler。selection revision、generation ID、policy epoch 和 snapshot digest 都是
+reservation 内容的一部分，但对账的最小跨库等价键固定为 task ID + snapshot digest；其余字段在 registry 内
+先通过当前 selection/generation/policy 不变量复核。
 
 创建/内部创建/retry/resume 先取得 §8.2 的 shared `ProcessingAdmissionGate` token，在 token 内解析 profile、
 intent 和完整 resolved snapshot，再耐久写入主 task DB并把 token 所有权交给受管 scheduler；校准先取得
@@ -1126,6 +1191,11 @@ SSE/WebSocket 第二套进度协议。
 混用。
 
 ### 11.3 核心 schema
+
+D0 schema bundle 是本节所有请求/响应、registry row、状态枚举和稳定错误的机器事实源；本节 JSON 仅作可读
+导航。bundle version 1、每个 root 的 `schema_version`、canonical 算法标识、状态迁移图、错误到 HTTP/action/
+参数 allowlist、legacy default table 与 saga 判定表都必须进入同一个可审计 bundle。静态文件与 Python 导出
+不一致即测试失败，不能以其中任一份“更新较新”为由继续运行。
 
 创建 operation 的 union 不接受自由参数字典。示意：
 

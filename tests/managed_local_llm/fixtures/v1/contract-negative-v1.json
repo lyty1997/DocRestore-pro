@@ -1,0 +1,144 @@
+{
+  "$comment": "SPDX-FileCopyrightText: 2026 lyty1997; SPDX-License-Identifier: LicenseRef-DocRestore-Commercial",
+  "cases": [
+    {
+      "contract": "llm_intent_v1",
+      "name": "unknown-field",
+      "payload": {
+        "future": true,
+        "mode": "managed_local",
+        "model_id": "fixture-model",
+        "schema_version": 1
+      }
+    },
+    {
+      "contract": "llm_intent_v1",
+      "name": "unknown-version",
+      "payload": {
+        "mode": "no_refine",
+        "schema_version": 2
+      }
+    },
+    {
+      "contract": "llm_intent_v1",
+      "name": "managed-path-injection",
+      "payload": {
+        "mode": "managed_local",
+        "model_path": "../fixture.gguf",
+        "schema_version": 1
+      }
+    },
+    {
+      "contract": "llm_intent_v1",
+      "name": "managed-endpoint-injection",
+      "payload": {
+        "api_base": "http://127.0.0.1:11434/v1",
+        "mode": "managed_local",
+        "schema_version": 1
+      }
+    },
+    {
+      "contract": "llm_intent_v1",
+      "name": "no-refine-credential-injection",
+      "payload": {
+        "api_key": null,
+        "mode": "no_refine",
+        "schema_version": 1
+      }
+    },
+    {
+      "contract": "llm_intent_v1",
+      "name": "endpoint-userinfo-injection",
+      "payload": {
+        "api_base": "http://user@127.0.0.1:11434/v1",
+        "mode": "external_local",
+        "model": "openai/local-fixture",
+        "schema_version": 1
+      }
+    },
+    {
+      "contract": "llm_intent_v1",
+      "name": "endpoint-dot-segment-injection",
+      "payload": {
+        "api_base": "http://127.0.0.1:11434/%2e%2e/admin",
+        "mode": "external_local",
+        "model": "openai/local-fixture",
+        "schema_version": 1
+      }
+    },
+    {
+      "contract": "stable_error_v1",
+      "name": "stable-error-exception-text",
+      "payload": {
+        "action": "repair",
+        "code": "LOCAL_LLM_STATE_INVARIANT",
+        "params": {
+          "exception": "not-allowed"
+        },
+        "retryable": false,
+        "schema_version": 1,
+        "stage": "registry"
+      }
+    },
+    {
+      "contract": "managed_cache_payload_v2",
+      "name": "cache-key-mismatch",
+      "payload": {
+        "cache_key": "1111111111111111111111111111111111111111111111111111111111111111",
+        "canonical_request_body_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "inference_identity_fingerprint": "1111111111111111111111111111111111111111111111111111111111111111",
+        "input_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "operation": "segment",
+        "operation_fingerprint": "1111111111111111111111111111111111111111111111111111111111111111",
+        "output_digest": "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+        "protection_validated": true,
+        "result_text": "fixture",
+        "schema_version": 2,
+        "structured_result_digest": null,
+        "structured_result_json": null,
+        "truncated": false
+      }
+    },
+    {
+      "contract": "runtime_readiness_capabilities_v2",
+      "name": "readiness-identity-leak-while-stopped",
+      "payload": {
+        "local_llm": {
+          "available": true,
+          "code": "LOCAL_LLM_STOPPED",
+          "model_id": "fixture-model",
+          "profile": null,
+          "quality_contract": null,
+          "revision": null,
+          "schema_version": 1,
+          "state": "stopped"
+        },
+        "schema_version": 2
+      }
+    }
+  ],
+  "decision_cases": {
+    "idempotency_key_reuse": {
+      "existing_request_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "expected_code": "LOCAL_LLM_IDEMPOTENCY_MISMATCH",
+      "reused_request_digest": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "illegal_state_transition": {
+      "after": "running",
+      "before": "succeeded",
+      "expected_code": "LOCAL_LLM_STATE_INVARIANT",
+      "layer": "operation"
+    },
+    "reservation_digest_mismatch": {
+      "expected_outcome": "invariant_error",
+      "lease_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "task_digest": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "revision_mismatch": {
+      "current_revision": 12,
+      "expected_code": "LOCAL_LLM_SELECTION_REVISION_MISMATCH",
+      "expected_revision": 11
+    }
+  },
+  "fixture_schema_version": 1
+}

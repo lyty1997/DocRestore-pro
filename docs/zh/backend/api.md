@@ -647,9 +647,11 @@ router，也不允许移动 gateway 代理。目标表面固定为 `/api/v1/loca
 SSE/WebSocket。
 
 精确路径、discriminated request/response、selection revision、取消边界、稳定错误和 HTTP 映射见
-[托管本地 LLM L1 详细设计 §11](../managed-local-llm-design.md#11-管理-api-契约)。这些 schema 尚未出现在
-`api/schemas.py`，不能把目标文档当作当前可调用接口。四种任务意图 `managed_local`、`external_local`、
-`cloud`、`no_refine` 同样属于目标 schema；现有 `provider=local` 只表示 BYO OpenAI 兼容端点。
+[托管本地 LLM L1 详细设计 §11](../managed-local-llm-design.md#11-管理-api-契约)。D0.1 已在
+`managed_local_llm/contracts.py` 和随包静态 schema bundle 中冻结这些 typed schema、错误与状态，但它们尚未
+接入 `api/schemas.py` 或任何 router，不能把机器契约当作当前可调用接口。四种任务意图 `managed_local`、
+`external_local`、`cloud`、`no_refine` 同样尚未替换当前创建任务 API；现有 `provider=local` 仍只表示 BYO
+OpenAI 兼容端点。
 
 ## 4. 依赖的接口
 

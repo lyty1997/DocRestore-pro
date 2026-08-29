@@ -2039,6 +2039,15 @@ Linux 发行候选始终继承既有八个可写根，MLLM 只占用其中 `cach
 “使用四根”误写成“运行时只有四根”。首次设置的校准确认与 selection 启用是两个决定点，因此完整流程
 固定为许可/下载、发起校准、确认 profile、显式启用四个决定点。
 
+**2026-08-29 D0.1 契约收口**：设计曾在持久化不变量中使用 operation 非终态 `cleanup_required`，状态表却
+遗漏该值；摘要公式也用 `a | b | c` 示意，未固定分隔/编码/float/数组顺序，跨语言实现仍可能产生不同身份。
+现已用唯一 typed enum/迁移图补入 `cleanup_required`，所有新摘要统一为版本化 domain + 无浮点 canonical
+JSON，并由静态 schema bundle 与 golden vector 逐字节互校。历史 `tasks.llm` 也不能靠 `created_at` 猜生产者
+版本：该时间可由调用方传入，只有完整原始字段集（允许 #37 已清洗掉 `api_key`）能唯一匹配七代历史表；
+子集、未知字段或断言版本不符均稳定拒绝，不读取当前 Pydantic 默认，也不合成 managed identity。可复用
+约束是：状态/摘要/迁移契约必须同时有机器枚举和负向 fixture；“历史默认已知”不等于“历史 row 的版本可
+证明”。
+
 **2026-08-24 后续递归清理复核**：Python 3.11/3.12 的 `shutil.rmtree()` 可能在同 UID 并发清理者先删除
 已枚举子项时向外抛出该子项的 `FileNotFoundError`。旧边界把任意层级的该异常都当作顶层目录已消失，会让
 materializer 私有树进入后续规范化和发布，也会令 package-lock scratch 或外层临时输出静默残留。现在两条
