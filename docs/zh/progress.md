@@ -9,6 +9,22 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-29 · main 合并 CI watchdog PID 发布竞态收口
+
+**结论**：`dev → main` PR #105 的四项门禁全部通过并合并为 `995f553`；main push CI 随后两次在不同
+watchdog 真进程测试中读取到空 PID 文件。两次失败都发生在 Python 3.11，Python 3.12 主质量门、Android
+API 36/37 和图表均通过，确认不是本轮 Android 代码回归，而是既有测试同步谓词的真实竞态。
+
+**根因与修复**：`1d7b8f1` 引入的 fixture 用 `Path.write_text()` 发布 PID，但 `_wait_path*` 只等待目录项
+存在；open/truncate 到内容写入之间的空文件窗口会让 `int(read_text())` 抛 `ValueError`。现在所有 PID
+消费者统一等待“内容可解析且对应存活进程身份”，缺失、空值、非法值和失效 PID 都继续等待；普通 ready
+marker 与 PID identity 的完成谓词分离。新增确定性空/非法占位回归，避免再依赖调度概率。
+
+**验证与边界**：Ruff 与 strict mypy 通过；确定性回归及两条同步 SIGKILL/进程组用例通过。本机 Python
+3.12 asyncio 子进程 waiter 仍可能在已有 returncode 后不唤醒，未把该机器局部噪声归因给此次测试修复；
+最终以 dev、PR 与 main 的 Python 3.11/3.12 CI 终态复核。未修改 production watchdog/supervisor、Android
+产品代码、用户数据或发行边界。
+
 ## 2026-08-29 · Android 六项 review 缺陷复核与最终产物门禁
 
 **结论**：逐条复核确认第二轮 review 的六项报告都是真实缺陷，并已完成修复。API 37 真机入口此前安装
