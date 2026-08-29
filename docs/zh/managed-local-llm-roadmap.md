@@ -5,7 +5,7 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
 # 托管本地 LLM：部署、模型生命周期与 Pipeline 内化路线
 
-> 状态：路线设计，2026-08-28 产品取舍已确认、L1 实现契约有条件冻结，尚未实现。本文定义托管本地 LLM
+> 状态：路线设计，2026-08-29 产品取舍已确认、L1 实现契约有条件冻结，尚未实现。本文定义托管本地 LLM
 > 的目标边界、阶段、验收门和工作量；F0 生产模型门与独立 `L1-START` 排期门通过前不得进入 L1-A，
 > W0 平台门通过前不得宣称 WSL2 兼容。当前可用能力仍以 [LLM 精修层](backend/llm.md)、
 > [部署指南](deployment.md) 和代码为准。L1 的组件、registry、事务、管理 API、Pipeline 身份和恢复契约
@@ -729,7 +729,7 @@ profile 的提示词变化，并满足：
 | D3 性能分配 | 用户在实际机器上手动发起合成 benchmark；系统联合测试参数并推荐，用户确认后保存 profile |
 | D4 模型切换 | 明确停机切换：阻止新任务、排空、停旧、启新、smoke、提交；失败重启旧版本，禁止双模型并行 |
 | D5 GPU 阶段 | L1 CPU-first；GPU 放到 L2 统一 OCR/LLM 资源协调之后 |
-| D6 版本保留 | 更新成功后保留当前与上一已验证 revision，其余按配额和用户显式清理 |
+| D6 版本保留 | L1 更新后保留全部已安装 revision，不按配额、磁盘水位或保留数量自动淘汰；仅用户显式删除可回收空间，自动 retention/quota 留到 L2 |
 | D7 管理入口 | Linux desktop entry 用 UDS/bootstrap code 换 HttpOnly session；Windows 后续由 Launcher 调用；Android 仅消费只读脱敏状态 |
 | D8 硬件不足 | 不降低模型质量门；普通任务建议用户显式选云端或 `no_refine`，严格本地只允许 `no_refine` 或阻塞 |
 | D9 身份与缓存 | 推理身份与 operation 指纹分层；任务/readiness/租约用前者，cache v2 再绑定后者与输入 |

@@ -5,7 +5,7 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
 # 托管本地 LLM L1 详细设计
 
-> 状态：2026-08-28 产品决策已冻结、L1 实现契约**有条件冻结**，尚未实现。本文定义 Linux x86_64
+> 状态：2026-08-29 产品决策已冻结、L1 实现契约**有条件冻结**，尚未实现。本文定义 Linux x86_64
 > CPU-first 的组件边界、持久化、管理 API、模型事务、用户触发校准、停机切换、Pipeline 接缝和故障恢复；
 > WSL2 只能在 §5.4 的平台 bootstrap 门通过后进入支持矩阵。阶段顺序、工作量与产品决策仍以
 > [托管本地 LLM 路线](managed-local-llm-roadmap.md)为准；当前可运行能力仍只有
@@ -31,8 +31,8 @@ L1 要把“用户自行安装并运行本地模型”变成 DocRestore 管理�
 还必须通过 W0 平台 bootstrap 门。任一门失败都应回到模型/产品范围或平台架构决策，不能先完成下载器、
 registry 和 UI 后再用不合格模型、不完整 sandbox 或 backlog 标签填空。
 
-“一键部署”在 L1 中表示**不需要终端和底层参数**，不表示只允许一个不可撤销按钮。首次设置仍保留三个
-独立用户确认：接受精确模型许可并下载、手动发起本机性能校准、确认推荐 profile 并启用。这样既满足
+“一键部署”在 L1 中表示**不需要终端和底层参数**，不表示只允许一个不可撤销按钮。首次设置仍保留四个
+明确决定点：接受精确模型许可并下载、手动发起本机性能校准、确认推荐 profile、显式启用服务。这样既满足
 用户手动下载/更新和手动测试的已确认决策，也不会用自动化隐藏数 GB 下载、停机或资源占用。
 
 ### 1.1 非目标
@@ -51,7 +51,7 @@ registry 和 UI 后再用不合格模型、不完整 sandbox 或 backlog 标签�
 | I1 | L1 首个可交付支持矩阵限定为 Linux x86_64 CPU-first；所需 CPU feature 由 release manifest 精确声明。WSL2 在 W0 前只记为待验证技术兼容目标，不进入支持声明 |
 | I2 | `llama-server` binary 与动态依赖进入不可变 prefix；模型只进入可写 `models-root`，可写目录中的文件永不作为可执行程序 |
 | I3 | L1 catalog 只随 DocRestore release 内置并由 release manifest/包签名保护；没有远程 catalog、在线验签链、撤销流或 `check_updates` operation，`GET catalog` 永不联网 |
-| I4 | 模型更新等价于安装新的 immutable revision；下载完成不自动校准、切换或删除旧 revision |
+| I4 | 模型更新等价于安装新的 immutable revision；下载完成不自动校准、切换或删除旧 revision。L1 不按配额或保留数量自动淘汰，已安装 revision 只由用户显式删除；自动 retention/quota 留到 L2 |
 | I5 | cache 下载目录与模型发布目录采用两级 staging，不假定 `cache-root` 与 `models-root` 位于同一文件系统 |
 | I6 | 运行选择、operation、generation、校准和租约只有一个控制 registry；配置文件或 UI 偏好不得成为第二份恢复授权 |
 | I7 | artifact 状态只描述已发布实体；`downloading` / `verifying` 等过程只存在于 operation，避免两套状态漂移 |
@@ -446,7 +446,8 @@ selection，先保持 task gate closed、停净旧 generation，再开放修复 
 release 升级后，已安装 artifact 只有在新 catalog 仍含**完全相同 logical identity**且未被 block 时才能继续
 启动；条目消失或 semantic/allocation/runtime identity 改变都使 selection 不可准入，并在 startup task gate
 仍关闭时停净旧 generation。物理 blob/artifact 可保留供审计或后续受信 release 恢复，但不得因“以前装过”
-绕过当前 release policy，也不自动删除用户已下载的字节。
+绕过当前 release policy，也不自动删除用户已下载的字节。L1 没有后台 retention/quota owner；更新、release
+升级、selection 变化或磁盘水位都不能隐式删除已安装 revision，空间回收只能来自用户显式发起的 delete。
 
 用户确认模型和精确许可 digest 后，`install/update` 才能访问内置条目的 artifact 来源。catalog 不能包含
 post-install script、动态 Python、`trust_remote_code` 或运行时插件。远程 catalog、即时撤销和目录密钥轮换
@@ -903,6 +904,9 @@ target/rollback profile。
 
 ### 9.5 启停、崩溃与删除
 
+- L1 不运行按配额、磁盘水位、revision 数量或更新时间触发的自动清理；每个已安装 revision 都保留到用户
+  显式发起 delete。管理面可以显示占用和空间不足，但不能替用户淘汰；自动 retention/quota 属于 L2，进入
+  实现前须另行冻结回滚保护、引用保护、清理 owner 和故障恢复契约；
 - `start` 先做不改变状态的本地 precheck，再以事务写
   `desired=enabled/control=starting/transition_op=<id>`，随后才 spawn 精确 committed selection；成功走统一
   `commit_and_publish_generation`。启动失败仍保留 desired enabled 并锁存 failed/crash-loop 供显式修复，不能
@@ -1213,7 +1217,8 @@ status 中的 `current_model` 只包含 model ID、revision、quality contract�
 “设置 → 本地 AI”固定为：
 
 1. **环境检查**：runtime build、CPU feature、两个磁盘预算、RAM/cgroup delegation、sandbox/bootstrap 和 registry；
-2. **选择合格模型**：只展示 catalog 合格项、用途、质量报告、下载/落盘/内存、许可与本机 eligibility；
+2. **选择合格模型**：展示所有进入 production catalog 的条目、用途、质量报告、下载/落盘/内存、许可与
+   本机 eligibility；`eligible=false` 的条目保留可见并说明不合格原因，但不提供安装动作；
 3. **用户确认下载**：显示精确 revision/license，支持暂停、继续、取消和失败重试；
 4. **安装完成**：只表示 artifact ready，提示“尚未校准”；
 5. **用户点击性能测试**：展示预计时长和期间停机，允许取消；不读取个人文档；

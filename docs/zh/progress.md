@@ -9,6 +9,32 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-29 · 托管本地 LLM 设计与 GitHub Issue 五项对齐修正
+
+**结论**：关闭一键部署设计与 GitHub WBS 的五处漂移。L1 首次设置统一为许可/下载、发起校准、确认
+profile、显式启用四个决定点；production catalog 的质量准入与本机 eligibility 分层，管理面展示全部
+production 条目及不合格原因，只有 `eligible=true` 可安装；许可审计属于 eligibility，用户
+`license_accepted` 只作为 install/import 的独立动作前置条件。
+
+**版本与运行时边界**：路线 D6 和详细设计统一为 L1 不做后台 retention/quota。更新、release 升级、
+selection 变化、磁盘水位或 revision 数量都不会自动淘汰已安装模型，空间只由用户显式 delete 回收；自动
+清理留到 L2 另行冻结引用保护、cleanup owner 和恢复契约。Linux 候选继续继承既有八个可写根，MLLM 只使用
+其中 `cache-root`、`models-root`、`tasks-root`、`logs-root` 四个命名空间，不缩减 runtime 边界。
+
+**Issue 与远端事实源**：同步修正 [#84](https://github.com/lyty1997/DocRestore-pro/issues/84) 的
+eligibility/许可分层、[#86](https://github.com/lyty1997/DocRestore-pro/issues/86) 的显式删除边界、
+[#100](https://github.com/lyty1997/DocRestore-pro/issues/100) 的 catalog 可见性与四步用户决定，以及
+[#102](https://github.com/lyty1997/DocRestore-pro/issues/102) 的八根继承契约。#77 继续以 `blob/dev` 链接
+设计事实源；此前本地领先的 DAG 修正与本轮文档一并同步到 `dev` 后，该链接不再落后一版。
+
+GitHub 写后复核确认 #77 仍精确包含 26 个 Linux Sub-issues；连同 #75 和独立 W0 #101，共 28 个 OPEN
+节点、35 条直接边、18 个拓扑波次，无环。四个被编辑 Issue 的唯一父项和原生 blocked-by 分别保持
+#84←#104、#86←#85、#100←#95/#99、#102←#100；#101 仍唯一归属 Windows Epic #13。
+
+**验证与边界**：文档 `typos`、Markdown 链接、密钥扫描、商业许可证边界、`git diff --check` 和全量
+pre-commit 通过。未实现、下载或启动模型/runtime，未改变 Pipeline、网络、用户数据或发行行为；外部状态
+只涉及私有仓库的上述 Issue 正文与 `dev` 分支，不创建 tag/Release，也不向客户或其他主体分发。
+
 ## 2026-08-29 · 托管本地 LLM Issue DAG 修正与 GitHub 原生关系落地
 
 **结论**：修正 #77 初次拆解中“正文有图、GitHub 原生关系为空”的执行缺口。新建独立开工门

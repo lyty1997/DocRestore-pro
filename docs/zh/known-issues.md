@@ -2030,6 +2030,15 @@ rename 后 source/destination parent 都要 fsync，trash 递归删除后也要 
 专项契约见
 [托管本地 LLM L1 详细设计](managed-local-llm-design.md)。
 
+**2026-08-29 设计/Issue 对齐复核**：production catalog 只收录通过质量门的模型，但管理面仍须返回其中
+全部条目及本机 eligibility；机器不兼容项保持可见并说明原因，只有 `eligible=true` 才能安装。许可审计
+结论属于 eligibility，用户 `license_accepted` 则是 install/import 的独立动作前置条件，不能靠隐藏条目
+代替许可确认。L1 不实现后台 retention/quota：更新、release 升级、selection 变化和磁盘水位都不自动删除
+已安装 revision，只有用户显式 delete 可以回收空间；自动淘汰留到 L2 重新冻结 owner、引用保护和恢复契约。
+Linux 发行候选始终继承既有八个可写根，MLLM 只占用其中 `cache/models/tasks/logs` 四个命名空间，不能把
+“使用四根”误写成“运行时只有四根”。首次设置的校准确认与 selection 启用是两个决定点，因此完整流程
+固定为许可/下载、发起校准、确认 profile、显式启用四个决定点。
+
 **2026-08-24 后续递归清理复核**：Python 3.11/3.12 的 `shutil.rmtree()` 可能在同 UID 并发清理者先删除
 已枚举子项时向外抛出该子项的 `FileNotFoundError`。旧边界把任意层级的该异常都当作顶层目录已消失，会让
 materializer 私有树进入后续规范化和发布，也会令 package-lock scratch 或外层临时输出静默残留。现在两条
