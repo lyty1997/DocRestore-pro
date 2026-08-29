@@ -2159,3 +2159,26 @@ MediaStore 现在重新打开 URI、读取字节并以 PNG signature、Bitmap de
 串成门禁。baseline/API 37 均须 clean prebuild，随后运行 Kotlin 单测、instrumentation APK 编译、严格
 Lint、完整 Debug APK 与两个 merged manifest verifier。当前没有登记真机，以上仍不能替代局域网权限
 授予/拒绝/撤销、相册 OEM 行为或前后台 FGS 的设备矩阵。
+
+## watchdog 真进程测试把 PID 路径存在误当成完整发布（已修复 2026-08-29）
+
+**现象与复核**：`dev` push 与 `dev → main` PR 的 Python 3.11/3.12 门均通过，但 merge commit 的 Python
+3.11 job 在 `test_target_exit_reaps_stubborn_descendant_then_mirrors_exit` 读取 PID 时得到空串；只重跑失败
+job 后，又在 `test_host_sigkill_after_target_fork_kills_whole_group` 的另一个 PID 文件复现同一
+`ValueError`。两次均是路径已经存在、内容仍为空，production watchdog 行为和其余 2744 条测试未失败。
+
+**历史与根因**：相关真实进程 fixture、`_wait_path*` 与直接 `int(path.read_text())` 均由 `1d7b8f1`
+首次引入，此前没有同路径修复，不是业务回归。辅助函数把这些文件称为“原子发布”，实际 fixture 使用
+`Path.write_text()`：open/truncate 会先让目录项可见，再写入 PID；等待方只轮询 `is_file()`，因此把
+“资源名称已出现”错误地当成“内容已提交”。调度较慢或 Python 3.11 runner 更容易命中这个 TOCTOU 窗口，
+重复运行通过不能证明同步契约正确。
+
+**修复与可复用约束**：新增统一的 published-identity reader，缺失、空值、非法整数或已经不存在的 PID
+都视为尚未发布；同步/异步等待必须拿到可解析且仍存活的 `(pid, start_time_ticks)` 身份才继续。四处 PID
+消费全部改用该原语，普通 ready marker 仍只表达“路径已出现”，不混用两种完成谓词。确定性回归先写入
+空文件和非法内容，再写当前进程 PID，锁住“存在不等于完成”；以后任何跨进程文件信号都必须按消费者真正
+需要的终态等待，不能用名称出现替代内容提交。
+
+**验证边界**：Ruff 与 strict mypy 通过；确定性空占位回归和两条同步 SIGKILL/进程组用例通过。本机
+Python 3.12 的 asyncio 子进程 watcher 仍有台账既有的 returncode 已到但 waiter 未唤醒噪声，因此异步
+watchdog 终态以独立 CI Python 3.11/3.12 门复核，不把本机整文件超时写成产品失败。

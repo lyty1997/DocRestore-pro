@@ -64,6 +64,16 @@ def _read_identity(pid: int) -> _Identity | None:
         return None
 
 
+def _read_published_identity(path: Path) -> _Identity | None:
+    """只接受已经完整写入且仍对应存活进程的 PID 文件。"""
+    try:
+        raw = path.read_text(encoding="ascii")
+        pid = int(raw)
+    except (OSError, ValueError):
+        return None
+    return _read_identity(pid)
+
+
 def _read_state(pid: int) -> str | None:
     """读取 procfs state，供 SIGSTOP 故障注入屏障使用。"""
     try:
@@ -93,6 +103,34 @@ async def _wait_path_async(
         if time.monotonic() >= deadline:
             raise TimeoutError(path.name)
         await asyncio.sleep(_WAIT_STEP_SECONDS)
+
+
+def _wait_published_identity(
+    path: Path,
+    *,
+    timeout: float = _PROCESS_TIMEOUT_SECONDS,
+) -> _Identity:
+    """同步等待 PID 文件完整发布并解析为仍存活的进程身份。"""
+    deadline = time.monotonic() + timeout
+    while (identity := _read_published_identity(path)) is None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(path.name)
+        time.sleep(_WAIT_STEP_SECONDS)
+    return identity
+
+
+async def _wait_published_identity_async(
+    path: Path,
+    *,
+    wait_seconds: float = _PROCESS_TIMEOUT_SECONDS,
+) -> _Identity:
+    """异步等待 PID 文件完整发布并解析为仍存活的进程身份。"""
+    deadline = time.monotonic() + wait_seconds
+    while (identity := _read_published_identity(path)) is None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(path.name)
+        await asyncio.sleep(_WAIT_STEP_SECONDS)
+    return identity
 
 
 def _wait_state(
@@ -177,6 +215,20 @@ def isolated_control_python(tmp_path_factory: pytest.TempPathFactory) -> Path:
     )
     assert str(site_packages / "docrestore") in probe.stdout
     return executable
+
+
+def test_published_identity_ignores_incomplete_pid_file(tmp_path: Path) -> None:
+    """路径已创建不代表 PID 已完整发布，空值/非法值必须继续等待。"""
+    pid_path = tmp_path / "published.pid"
+    pid_path.write_text("", encoding="ascii")
+    assert _read_published_identity(pid_path) is None
+    pid_path.write_text("not-a-pid", encoding="ascii")
+    assert _read_published_identity(pid_path) is None
+
+    expected = _read_identity(os.getpid())
+    assert expected is not None
+    pid_path.write_text(str(expected.pid), encoding="ascii")
+    assert _read_published_identity(pid_path) == expected
 
 
 async def _spawn(
@@ -346,11 +398,7 @@ raise SystemExit(23)
         ],
     )
     try:
-        await _wait_path_async(descendant_path)
-        descendant = _read_identity(
-            int(descendant_path.read_text(encoding="ascii")),
-        )
-        assert descendant is not None
+        descendant = await _wait_published_identity_async(descendant_path)
         assert (
             await asyncio.wait_for(
                 proc.wait(),
@@ -527,11 +575,7 @@ def test_pid_one_parent_starts_target_and_pipe_eof_kills_group(
     os.close(read_descriptor)
     target_identity: _Identity | None = None
     try:
-        _wait_path(target_pid_path)
-        target_identity = _read_identity(
-            int(target_pid_path.read_text(encoding="ascii")),
-        )
-        assert target_identity is not None
+        target_identity = _wait_published_identity(target_pid_path)
         os.close(write_descriptor)
         write_descriptor = -1
         assert proc.wait(timeout=2.0) == -signal.SIGKILL
@@ -593,10 +637,8 @@ def test_host_sigkill_before_target_fork_never_runs_target(
     )
     watchdog_pid = -1
     try:
-        _wait_path(watchdog_pid_path)
-        watchdog_pid = int(watchdog_pid_path.read_text(encoding="ascii"))
-        identity = _read_identity(watchdog_pid)
-        assert identity is not None
+        identity = _wait_published_identity(watchdog_pid_path)
+        watchdog_pid = identity.pid
         _wait_state(watchdog_pid, "T")
         os.kill(host.pid, signal.SIGKILL)
         assert host.wait(timeout=2.0) == -signal.SIGKILL
@@ -637,10 +679,7 @@ def test_host_sigkill_after_target_fork_kills_whole_group(
     identities: list[_Identity] = []
     try:
         for path in (watchdog_pid_path, target_pid_path, descendant_pid_path):
-            _wait_path(path)
-            identity = _read_identity(int(path.read_text(encoding="ascii")))
-            assert identity is not None
-            identities.append(identity)
+            identities.append(_wait_published_identity(path))
         watchdog_pid = identities[0].pid
         os.kill(host.pid, signal.SIGKILL)
         assert host.wait(timeout=2.0) == -signal.SIGKILL
