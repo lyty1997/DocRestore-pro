@@ -4,26 +4,26 @@
   "manifest_id": "managed-local-llm-d0-atomic-case-manifest-v1",
   "baseline_commit": "169d2bcfa59af66a0be7cb23e943ac320afc7acb",
   "source_matrix_id": "managed-local-llm-d0-independent-review-matrix-v1",
-  "manifest_status": "spec_frozen_runner_ready_pending_fixtures",
+  "manifest_status": "spec_frozen_fixtures_materialized_execution_red",
   "expansion_contract": {
     "atomic_id_format": "CASE-ID[DOMAIN-ID=MEMBER-ID,...]；无参数域时 atomic ID 等于 CASE-ID",
     "domain_order": "严格按 parameter_domain_refs 顺序做笛卡尔积；每个 domain 内严格按 members 顺序展开",
     "edge_coverage": "matrix 的 139 条 completion edge family 必须各被至少一个 case template 引用；一个 family 可拆成多个不同预期的 template",
-    "execution_claim": "本文件只冻结 WIT-01 case 规格；WIT-03 runner 已能完整路由，但 planned_wit_04 fixture 尚未物化，因此 438 个 atomic spec 仍为 0 executed，不得写成 passed 数。"
+    "execution_claim": "本文件冻结 WIT-01 case 规格；WIT-04 已物化 12 份独立 fixture。baseline 首次真实执行为 17 atomic executed / 15 passed / 421 blocked，仍不得声明 D0 green。"
   },
   "fixture_specs": [
-    {"id": "FIXTURE-STRICT-INPUT", "positive_flow_ref": "FLOW-STRICT-INPUT", "status": "planned_wit_04", "description": "手写 canonical typed/schema/CLI 正例 envelope。"},
-    {"id": "FIXTURE-LEGACY", "positive_flow_ref": "FLOW-LEGACY", "status": "planned_wit_04", "description": "七代独立 raw legacy rows 与 manifest。"},
-    {"id": "FIXTURE-NO-REFINE", "positive_flow_ref": "FLOW-NO-REFINE", "status": "planned_wit_04", "description": "普通与 strict-local no_refine 正例。"},
-    {"id": "FIXTURE-EMPTY-CATALOG", "positive_flow_ref": "FLOW-EMPTY-CATALOG", "status": "planned_wit_04", "description": "无合格模型的空 catalog/control/status 正例。"},
-    {"id": "FIXTURE-INSTALL", "positive_flow_ref": "FLOW-INSTALL", "status": "planned_wit_04", "description": "许可、下载、校验、发布、cleanup 的 install 历史。"},
-    {"id": "FIXTURE-IMPORT", "positive_flow_ref": "FLOW-IMPORT", "status": "planned_wit_04", "description": "initial token、invalid retry、consumed、publish 的 import 历史。"},
-    {"id": "FIXTURE-CALIBRATE-CONFIRM", "positive_flow_ref": "FLOW-CALIBRATE-CONFIRM", "status": "planned_wit_04", "description": "staged calibration 与独立 confirm operation 历史。"},
-    {"id": "FIXTURE-SELECT-START-STOP", "positive_flow_ref": "FLOW-SELECT-START-STOP", "status": "planned_wit_04", "description": "显式 selection、唯一 generation、停止后保留 selection。"},
-    {"id": "FIXTURE-SWITCH-ROLLBACK", "positive_flow_ref": "FLOW-SWITCH-ROLLBACK", "status": "planned_wit_04", "description": "停旧启新及失败 rollback 的 history。"},
-    {"id": "FIXTURE-MANAGED-TASK", "positive_flow_ref": "FLOW-MANAGED-TASK", "status": "planned_wit_04", "description": "当前 generation authority 下的 exact task reservation saga。"},
-    {"id": "FIXTURE-EGRESS-ONLY-TASK", "positive_flow_ref": "FLOW-EGRESS-ONLY-TASK", "status": "planned_wit_04", "description": "无 generation、只持 egress authority 的 task saga。"},
-    {"id": "FIXTURE-FAILURE-RECOVERY", "positive_flow_ref": "FLOW-FAILURE-RECOVERY", "status": "planned_wit_04", "description": "ownership/cleanup failure 与稳定公共投影。"}
+    {"id": "FIXTURE-STRICT-INPUT", "positive_flow_ref": "FLOW-STRICT-INPUT", "status": "materialized_wit_04", "description": "手写 canonical typed/schema/CLI 正例 envelope。"},
+    {"id": "FIXTURE-LEGACY", "positive_flow_ref": "FLOW-LEGACY", "status": "materialized_wit_04", "description": "七代独立 raw legacy rows 与 manifest。"},
+    {"id": "FIXTURE-NO-REFINE", "positive_flow_ref": "FLOW-NO-REFINE", "status": "materialized_wit_04", "description": "普通与 strict-local no_refine 正例。"},
+    {"id": "FIXTURE-EMPTY-CATALOG", "positive_flow_ref": "FLOW-EMPTY-CATALOG", "status": "materialized_wit_04", "description": "无合格模型的空 catalog/control/status 正例。"},
+    {"id": "FIXTURE-INSTALL", "positive_flow_ref": "FLOW-INSTALL", "status": "materialized_wit_04", "description": "许可、下载、校验、发布、cleanup 的 install 历史。"},
+    {"id": "FIXTURE-IMPORT", "positive_flow_ref": "FLOW-IMPORT", "status": "materialized_wit_04", "description": "initial token、invalid retry、consumed、publish 的 import 历史。"},
+    {"id": "FIXTURE-CALIBRATE-CONFIRM", "positive_flow_ref": "FLOW-CALIBRATE-CONFIRM", "status": "materialized_wit_04", "description": "staged calibration 与独立 confirm operation 历史。"},
+    {"id": "FIXTURE-SELECT-START-STOP", "positive_flow_ref": "FLOW-SELECT-START-STOP", "status": "materialized_wit_04", "description": "显式 selection、唯一 generation、停止后保留 selection。"},
+    {"id": "FIXTURE-SWITCH-ROLLBACK", "positive_flow_ref": "FLOW-SWITCH-ROLLBACK", "status": "materialized_wit_04", "description": "停旧启新及失败 rollback 的 history。"},
+    {"id": "FIXTURE-MANAGED-TASK", "positive_flow_ref": "FLOW-MANAGED-TASK", "status": "materialized_wit_04", "description": "当前 generation authority 下的 exact task reservation saga。"},
+    {"id": "FIXTURE-EGRESS-ONLY-TASK", "positive_flow_ref": "FLOW-EGRESS-ONLY-TASK", "status": "materialized_wit_04", "description": "无 generation、只持 egress authority 的 task saga。"},
+    {"id": "FIXTURE-FAILURE-RECOVERY", "positive_flow_ref": "FLOW-FAILURE-RECOVERY", "status": "materialized_wit_04", "description": "ownership/cleanup failure 与稳定公共投影。"}
   ],
   "entrypoints": [
     {"id": "ENTRY-PREPARSE", "validation_layer": "preparse", "description": "JSON 物化前的 byte/depth/node/integer/string 资源门。"},

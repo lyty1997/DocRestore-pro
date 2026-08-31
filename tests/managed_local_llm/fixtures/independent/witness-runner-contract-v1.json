@@ -6,14 +6,14 @@
   "source_matrix_id": "managed-local-llm-d0-independent-review-matrix-v1",
   "source_case_manifest_id": "managed-local-llm-d0-atomic-case-manifest-v1",
   "source_oracle_id": "managed-local-llm-d0-positive-policy-oracle-v1",
-  "runner_status": "runner_frozen_pending_wit_04_fixtures",
+  "runner_status": "runner_frozen_wit_04_materialized_execution_red",
   "independence_contract": {
     "oracle_and_manifest_read_only": true,
     "fixture_may_declare_expectations": false,
     "plan_mode_may_import_production": false,
     "production_import_phase": "execution_only",
     "missing_fixture_outcome": "MATERIALIZATION_INCOMPLETE",
-    "execution_claim": "WIT-03 只冻结分层 runner 与执行协议；WIT-04 的 12 份手写 fixture 尚未物化，438 个 atomic spec 仍为 0 executed，不得声明 D0 green。"
+    "execution_claim": "WIT-03 分层 runner 与执行协议保持冻结；WIT-04 的 12 份手写 fixture 已物化。baseline 首次执行因正例门失败仅运行 17 个 atomic case，15 passed、421 blocked，D0 仍不得声明 green。"
   },
   "fixture_protocol": {
     "schema_version": 1,

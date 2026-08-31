@@ -18,6 +18,7 @@ from scripts.check_managed_local_llm_review_matrix import (
     MATRIX_PATH,
     POSITIVE_ORACLE_PATH,
     REVIEW_EVIDENCE_PATH,
+    WIT04_MATERIALIZATION_PATH,
     WITNESS_RUNNER_CONTRACT_PATH,
     AtomicCaseSummary,
     MatrixSummary,
@@ -25,16 +26,19 @@ from scripts.check_managed_local_llm_review_matrix import (
     PositiveOracleSummary,
     ReviewEvidenceSummary,
     WitnessRunnerSummary,
+    Wit04MaterializationSummary,
     load_atomic_case_manifest,
     load_matrix,
     load_positive_policy_oracle,
     load_review_evidence,
     load_witness_runner_contract,
+    load_wit04_materialization,
     validate_atomic_case_manifest,
     validate_matrix,
     validate_positive_policy_oracle,
     validate_review_evidence,
     validate_witness_runner_contract,
+    validate_wit04_materialization,
 )
 
 
@@ -131,7 +135,7 @@ def test_wit_01_expands_every_edge_family_to_atomic_case_specs() -> None:
         case_templates=144,
         atomic_cases=438,
         parameter_domains=29,
-        planned_fixtures=12,
+        materialized_fixtures=12,
     )
 
 
@@ -441,6 +445,56 @@ def test_wit_03_error_surfaces_cover_every_expected_error_once() -> None:
         )
 
 
+def _validate_wit04(document: dict[str, object]) -> Wit04MaterializationSummary:
+    return validate_wit04_materialization(
+        document,
+        matrix=load_matrix(),
+        atomic_manifest=load_atomic_case_manifest(),
+        oracle=load_positive_policy_oracle(),
+        runner_contract=load_witness_runner_contract(),
+    )
+
+
+def test_wit_04_materializes_all_inputs_and_preserves_baseline_red_evidence() -> None:
+    summary = _validate_wit04(load_wit04_materialization())
+    assert WIT04_MATERIALIZATION_PATH.parent == MATRIX_PATH.parent
+    assert summary == Wit04MaterializationSummary(
+        materialized_fixtures=12,
+        positive_executed=16,
+        positive_passed=8,
+        atomic_executed=17,
+        atomic_passed=15,
+        atomic_blocked=421,
+    )
+
+
+def test_wit_04_fixture_digest_cannot_drift() -> None:
+    materialization = deepcopy(load_wit04_materialization())
+    fixture_files = cast(list[dict[str, object]], materialization["fixture_files"])
+    fixture_files[0]["sha256"] = "0" * 64
+
+    with pytest.raises(MatrixValidationError, match="内容摘要漂移"):
+        _validate_wit04(materialization)
+
+
+def test_wit_04_execution_cannot_be_promoted_to_green_by_metadata() -> None:
+    materialization = deepcopy(load_wit04_materialization())
+    execution = cast(dict[str, object], materialization["baseline_execution"])
+    execution["status"] = "GREEN"
+
+    with pytest.raises(MatrixValidationError, match="baseline 红态报告"):
+        _validate_wit04(materialization)
+
+
+def test_wit_04_execution_is_bound_to_the_exact_runner_bytes() -> None:
+    materialization = deepcopy(load_wit04_materialization())
+    execution = cast(dict[str, object], materialization["baseline_execution"])
+    execution["runner_sha256"] = "0" * 64
+
+    with pytest.raises(MatrixValidationError, match="runner 摘要漂移"):
+        _validate_wit04(materialization)
+
+
 def test_review_and_predicate_mapping_must_remain_bidirectional() -> None:
     document = deepcopy(load_matrix())
     findings = cast(list[dict[str, object]], document["review_findings"])
@@ -485,4 +539,5 @@ def test_exporter_does_not_own_the_independent_matrix() -> None:
     assert "atomic-case-manifest-v1.json" not in exporter
     assert "positive-policy-oracle-v1.json" not in exporter
     assert "witness-runner-contract-v1.json" not in exporter
+    assert "wit-04-materialization-v1.json" not in exporter
     assert "fixtures/independent" not in exporter

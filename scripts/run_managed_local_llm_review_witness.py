@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
 # SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
-"""编译并执行托管本地 LLM 的 WIT-03 独立分层 witness。"""
+"""编译、物化并执行托管本地 LLM 的 WIT-03/04 独立分层 witness。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import localcontext
+from functools import lru_cache
 import hashlib
 import importlib
 from itertools import product
@@ -45,11 +46,29 @@ from scripts.check_managed_local_llm_review_matrix import (  # noqa: E402
 
 REPORT_PROTOCOL = "docrestore-managed-local-llm-witness-report-v1"
 PLAN_STATUS = "RED_PLAN_ONLY"
+MATERIALIZED_STATUS = "WIT04_MATERIALIZED_RED"
 INCOMPLETE_STATUS = "MATERIALIZATION_INCOMPLETE"
 FAILED_STATUS = "CONFORMANCE_FAILED"
 GREEN_STATUS = "GREEN"
 HARNESS_SURFACE = "harness_error"
 SAFE_IDENTIFIER = re.compile(r"[A-Z0-9][A-Z0-9_-]*")
+_WIT04_ASSET_PATHS = {
+    "SCHEMA": (
+        ROOT
+        / "backend/docrestore/managed_local_llm/schema/managed-local-llm-v1.schema.json"
+    ),
+    "GOLDEN": (ROOT / "tests/managed_local_llm/fixtures/v1/contract-golden-v1.json"),
+    "NEGATIVE": (
+        ROOT / "tests/managed_local_llm/fixtures/v1/contract-negative-v1.json"
+    ),
+    "BOM": ROOT / "tests/managed_local_llm/fixtures/v1/bom.json.invalid",
+    "TRUNCATED": (
+        ROOT / "tests/managed_local_llm/fixtures/v1/corrupt-truncated.json.invalid"
+    ),
+    "DUPLICATE": (
+        ROOT / "tests/managed_local_llm/fixtures/v1/duplicate-member.json.invalid"
+    ),
+}
 
 
 class WitnessRunnerError(ValueError):
@@ -562,6 +581,56 @@ def plan_report(plan: ExecutionPlan) -> ExecutionReport:
         planned_templates=len({item.source_ref for item in plan.atomic_invocations}),
         planned_atomic=len(plan.atomic_invocations),
         materialized_fixtures=0,
+        positive_executed=0,
+        positive_passed=0,
+        atomic_executed=0,
+        atomic_passed=0,
+        atomic_blocked=0,
+        missing_fixtures=(),
+        failures=(),
+    )
+
+
+def materialization_report(
+    plan: ExecutionPlan,
+    materialization: Materialization,
+) -> ExecutionReport:
+    """只验证 12 份 fixture 与 476 个 prepared request，不调用 production。"""
+
+    if materialization.missing_paths:
+        return ExecutionReport(
+            mode="materialize",
+            status=INCOMPLETE_STATUS,
+            planned_flows=len(plan.fixture_locations),
+            planned_positive=len(plan.positive_invocations),
+            planned_templates=len(
+                {item.source_ref for item in plan.atomic_invocations}
+            ),
+            planned_atomic=len(plan.atomic_invocations),
+            materialized_fixtures=len(materialization.fixtures),
+            positive_executed=0,
+            positive_passed=0,
+            atomic_executed=0,
+            atomic_passed=0,
+            atomic_blocked=0,
+            missing_fixtures=materialization.missing_paths,
+            failures=(),
+        )
+    if set(materialization.fixtures) != {
+        location.fixture_ref for location in plan.fixture_locations
+    }:
+        raise WitnessRunnerError("materialization fixture 集合未与计划闭合")
+    prepared = _prepare_all_requests(plan, materialization)
+    if len(prepared) != len(plan.positive_invocations) + len(plan.atomic_invocations):
+        raise WitnessRunnerError("WIT-04 prepared request 数量未闭合")
+    return ExecutionReport(
+        mode="materialize",
+        status=MATERIALIZED_STATUS,
+        planned_flows=len(plan.fixture_locations),
+        planned_positive=len(plan.positive_invocations),
+        planned_templates=len({item.source_ref for item in plan.atomic_invocations}),
+        planned_atomic=len(plan.atomic_invocations),
+        materialized_fixtures=len(materialization.fixtures),
         positive_executed=0,
         positive_passed=0,
         atomic_executed=0,
@@ -1165,6 +1234,61 @@ def _request_bool(
     return value
 
 
+@lru_cache(maxsize=8)
+def _wit04_raw_case(case_id: str) -> bytes:
+    """紧凑物化 parser 边界，避免把几十 MiB 重复字节提交进 Git。"""
+
+    if case_id == "canonical-all-limits-at":
+        maximum_bytes = 16 * 1024 * 1024
+        maximum_string = 8 * 1024 * 1024
+        nested_depth = "[" * 63 + "0" + "]" * 63
+        # 词法/typed 统一计 root、6 个 key、depth subtree(64)、两整数、
+        # width array 与两字符串，因此 width 恰好保留 99,924 个 scalar。
+        width = "[" + ",".join(["null"] * 99_924) + "]"
+        prefix = (
+            '{"depth":'
+            + nested_depth
+            + ',"integer_max":9223372036854775807'
+            + ',"integer_min":-9223372036854775808'
+            + ',"nodes":'
+            + width
+            + ',"padding":"'
+        )
+        suffix = '","string":"' + "s" * maximum_string + '"}'
+        padding_size = maximum_bytes - len(prefix.encode()) - len(suffix.encode())
+        if not 0 <= padding_size <= maximum_string:
+            raise TargetHarnessError("WIT04_RAW_CASE_INVALID")
+        raw = (prefix + "p" * padding_size + suffix).encode()
+        if len(raw) != maximum_bytes:
+            raise TargetHarnessError("WIT04_RAW_CASE_INVALID")
+        return raw
+    if case_id == "canonical-byte-limit-plus-one":
+        return _wit04_raw_case("canonical-all-limits-at") + b" "
+    if case_id == "canonical-depth-limit-plus-one":
+        return ("[" * 65 + "0" + "]" * 65).encode()
+    if case_id == "canonical-node-limit-plus-one":
+        return ("[" + ",".join(["null"] * 100_000) + "]").encode()
+    if case_id == "canonical-integer-overflow":
+        return b"9223372036854775808"
+    if case_id == "canonical-invalid-utf8":
+        return b'"\xff"'
+    raise TargetHarnessError("WIT04_RAW_CASE_UNKNOWN")
+
+
+def _checked_asset(asset_id: object, *, mutated: bool) -> bytes:
+    if not isinstance(asset_id, str):
+        raise TargetHarnessError("WIT04_ASSET_ID_INVALID")
+    try:
+        raw = _WIT04_ASSET_PATHS[asset_id].read_bytes()
+    except KeyError as exc:
+        raise TargetHarnessError("WIT04_ASSET_ID_UNKNOWN") from exc
+    if not mutated:
+        return raw
+    if not raw:
+        raise TargetHarnessError("WIT04_ASSET_EMPTY")
+    return bytes((raw[0] ^ 1,)) + raw[1:]
+
+
 def _raw_bytes(value: object) -> bytes:
     envelope = _mapping(value, label="target raw envelope")
     _exact_keys(envelope, {"encoding", "value"}, label="target raw envelope")
@@ -1192,6 +1316,14 @@ def _raw_bytes(value: object) -> bytes:
             return base64.b64decode(raw_value, validate=True)
         except (ValueError, UnicodeError) as exc:
             raise TargetHarnessError("TARGET_RAW_BASE64_INVALID") from exc
+    if encoding == "witness_case":
+        if not isinstance(raw_value, str):
+            raise TargetHarnessError("WIT04_RAW_CASE_INVALID")
+        return _wit04_raw_case(raw_value)
+    if encoding == "checked_asset":
+        return _checked_asset(raw_value, mutated=False)
+    if encoding == "checked_asset_mutated":
+        return _checked_asset(raw_value, mutated=True)
     raise TargetHarnessError("TARGET_RAW_ENCODING_UNKNOWN")
 
 
@@ -1235,6 +1367,19 @@ def _model_type(module: ModuleType, name: str) -> type[object]:
 
 
 def _model_validate(model: type[object], value: object) -> object:
+    json_validator = getattr(model, "model_validate_json", None)
+    if callable(json_validator):
+        try:
+            raw = json.dumps(
+                value,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+        except (TypeError, ValueError, UnicodeError) as exc:
+            raise TargetHarnessError("TARGET_MODEL_INPUT_INVALID") from exc
+        return cast(Callable[..., object], json_validator)(raw, strict=True)
     validator = getattr(model, "model_validate", None)
     if not callable(validator):
         raise TargetHarnessError("TARGET_MODEL_VALIDATOR_MISSING")
@@ -1689,8 +1834,15 @@ class ProductionWitnessTarget:
     ) -> TargetObservation:
         from pydantic import ValidationError
 
-        _request_keys(request, {"observation"}, optional={"raw_task"})
-        _canonical, contracts, _schema = _production_modules()
+        _request_keys(
+            request,
+            {"mode", "observation", "registry"},
+            optional={"raw_task"},
+        )
+        mode = _request_string(request, "mode")
+        if mode not in {"managed_local", "external_local", "no_refine"}:
+            raise TargetHarnessError("SAGA_MODE_INVALID")
+        _canonical, contracts, schema = _production_modules()
         observation_type = _model_type(contracts, "ReservationSagaObservationV1")
         try:
             observation_payload = _mapping(
@@ -1715,9 +1867,19 @@ class ProductionWitnessTarget:
                 observation_type,
                 observation_payload,
             )
+            registry_model = _callable(schema, "validate_contract_document")(
+                "registry_snapshot_v1",
+                _raw_bytes(_request_value(request, "registry")),
+            )
+            authority_valid = _callable(
+                contracts,
+                "validate_reservation_authority",
+            )(observation, registry_model, mode=mode)
+            if authority_valid is not True:
+                return TargetObservation("INVARIANT_ERROR", "none")
             outcome = _callable(contracts, "reconcile_reservation_saga")(observation)
-        except ValidationError as exc:
-            raise TargetHarnessError("SAGA_INPUT_SHAPE_INVALID") from exc
+        except (ValidationError, ValueError):
+            return TargetObservation("INVARIANT_ERROR", "none")
         outcome_value = getattr(outcome, "value", outcome)
         if not isinstance(outcome_value, str):
             raise TargetHarnessError("SAGA_OUTCOME_INVALID")
@@ -1962,18 +2124,20 @@ class ProductionWitnessTarget:
         request: Mapping[str, object],
     ) -> TargetObservation:
         if operation == "oracle_ownership":
-            _request_keys(request, set())
-            exporter = (
-                ROOT / "scripts/export_managed_local_llm_contracts.py"
-            ).read_text(
-                encoding="utf-8",
-            )
+            _request_keys(request, {"candidate"})
+            try:
+                exporter = _raw_bytes(
+                    _request_value(request, "candidate"),
+                ).decode("utf-8", errors="strict")
+            except UnicodeError as exc:
+                raise TargetHarnessError("QUALITY_CANDIDATE_ENCODING_INVALID") from exc
             forbidden = (
                 "review-matrix-v1.json",
                 "review-witness-evidence-v1.json",
                 "atomic-case-manifest-v1.json",
                 "positive-policy-oracle-v1.json",
                 "witness-runner-contract-v1.json",
+                "wit-04-materialization-v1.json",
                 "fixtures/independent",
             )
             accepted = not any(value in exporter for value in forbidden)
@@ -2027,7 +2191,7 @@ class ProductionWitnessTarget:
 
 
 def _exit_code(report: ExecutionReport, plan: ExecutionPlan) -> int:
-    if report.status in {PLAN_STATUS, GREEN_STATUS}:
+    if report.status in {PLAN_STATUS, MATERIALIZED_STATUS, GREEN_STATUS}:
         return cast(int, plan.result_protocol["success_exit"])
     if report.status == INCOMPLETE_STATUS:
         return cast(int, plan.result_protocol["materialization_incomplete_exit"])
@@ -2045,6 +2209,15 @@ def _print_human(report: ExecutionReport) -> None:
             f"{counts['planned_atomic']} atomic specs，0 executed）",
         )
         return
+    if report.mode == "materialize":
+        print(
+            "managed-local-llm witness runner: WIT-04 物化通过，候选仍为 red "
+            f"（fixtures={counts['materialized_fixtures']}/"
+            f"{counts['planned_flows']}，"
+            f"prepared={counts['planned_positive']}+"
+            f"{counts['planned_atomic']}，0 executed）",
+        )
+        return
     print(
         "managed-local-llm witness runner: "
         f"{report.status}（fixtures={counts['materialized_fixtures']}/"
@@ -2055,11 +2228,16 @@ def _print_human(report: ExecutionReport) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI 默认只编译 plan；显式 --execute 才读取 WIT-04 fixture。"""
+    """CLI 默认编译 plan；物化与真实执行必须显式选择。"""
 
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--plan", action="store_true", help="只编译只读执行计划")
+    mode.add_argument(
+        "--materialize",
+        action="store_true",
+        help="验证 WIT-04 fixture 与全部 prepared request，不调用 production",
+    )
     mode.add_argument("--execute", action="store_true", help="执行已物化 fixture")
     parser.add_argument(
         "--fixture-root",
@@ -2070,15 +2248,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         plan = compile_execution_plan()
-        if args.execute:
+        if args.execute or args.materialize:
             materialization = materialize_fixtures(
                 plan,
                 fixture_root=args.fixture_root,
             )
-            report = execute_plan(
-                plan,
-                materialization=materialization,
-                target=ProductionWitnessTarget(),
+            report = (
+                execute_plan(
+                    plan,
+                    materialization=materialization,
+                    target=ProductionWitnessTarget(),
+                )
+                if args.execute
+                else materialization_report(plan, materialization)
             )
         else:
             report = plan_report(plan)

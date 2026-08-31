@@ -2074,7 +2074,7 @@ WIT-01 新增 `atomic-case-manifest-v1.json`，把 139 个 edge family 映射为
 entrypoint/expected layer、expected result/error、positive twin 和 review refs；94 条 operation 相邻合法
 transition、16 个 calibration identity 字段、9 类 ready resource、8 项 mandatory operation 和七代 legacy
 均逐成员冻结。检查器会拒绝 family 漏绑、量词域缩减、层级漂移、positive twin 不闭合或 exporter 接管独立
-文件。可复用约束是：**family 数不等于 case 数，case spec 数也不等于 passed 数**。当前 12 份 fixture 仍为
+文件。可复用约束是：**family 数不等于 case 数，case spec 数也不等于 passed 数**。WIT-01 收口时 12 份 fixture 仍为
 `planned_wit_04`、runner 尚属 WIT-03，因此准确状态是 `438 atomic specs, 0 executed`，D0 继续
 `red_matrix_only`；下一步不得跳过 WIT-02/WIT-03/WIT-04 去修改 production validator。
 
@@ -2090,7 +2090,7 @@ exporter 和同源 v1 fixture 目录都是 forbidden derivation。
 锁 checksum，还会直接拒绝 consumed attempt 的后继 token、错 parent 的 pause/resume、operation-owned
 reserved lease、强行绑定 generation 的 egress-only saga、缺 confirm/selection provenance、READY stopping
 投影和未进入 flow/predicate 的孤儿 oracle 行。可复用约束是：**正例说明不是正例 oracle，oracle
-结构通过也不是执行通过**。WIT-03 已于后续批次完成，但 WIT-04 fixture 仍未物化，所以口径仍为
+结构通过也不是执行通过**。WIT-03 完成而 WIT-04 尚未开始时，口径仍为
 `438 atomic specs, 0 executed`、D0 仍为 `red_matrix_only`。
 
 **2026-08-31 WIT-03 收口**：新增只读 `witness-runner-contract-v1.json` 和分层
@@ -2104,8 +2104,32 @@ fixture 中任何 `expected_result` / `expected_error` / `expected_layer` / `pol
 result 和 error surface。参数化 fixture 的 `$select` 必须覆盖整个冻结 domain，全部 document/parameter/select
 引用在首个 target call 前一次性预检；built-in adapter 拒绝 operation 字段集之外的未消费标记，避免用
 无效字段伪造“每个参数都产生不同 target request”；报告只保留稳定 ID/token，不收录 payload、exception text 或 secret。用虚构
-adapter 的 438-case 自测只证明 runner 编排能力，不是 production conformance 证据。当前真实状态仍是
+adapter 的 438-case 自测只证明 runner 编排能力，不是 production conformance 证据。WIT-03 收口时真实状态仍是
 `0 executed / red_matrix_only`；下一步是 WIT-04 手写 fixture，不是提前修改 production validator。
+
+**2026-08-31 WIT-04 收口**：12 份独立 flow fixture 已物化到
+`tests/managed_local_llm/fixtures/independent/flows/v1/`，另以
+`wit-04-materialization-v1.json` 固定路径、字节数、SHA-256、38 个 positive checkpoint、144 个 template、
+438 个 atomic case 的分 flow 计数和首次 baseline 执行报告。fixture 的语义输入只来自设计、WIT-00 evidence
+与 WIT-02 oracle；production module、exporter 和同源 v1 golden 继续是 forbidden semantic derivation。
+fixture 内不含 expected result/layer/error/policy，全部 `$select` 域和 document 引用可在零 production 调用下
+一次性解析为 476 个 request。
+
+物化阶段反向暴露了三个 runner 接缝：原样保存 16 MiB/10 万节点边界会让静态 JSON 无谓膨胀，且旧 saga
+adapter 只消费 task 四值对账，无法观察 generation/lease/policy authority。现在只允许封闭
+`witness_case` ID 确定性生成大边界，生成物 byte-drift 只读精确资产 allowlist；saga request 必须联合
+mode、observation 与 registry，并调用独立 authority capability。新增 `--materialize` 门会严格验证全部 fixture
+和 prepared request，但明确返回 `WIT04_MATERIALIZED_RED`、0 executed，不把结构成功冒充 conformance。
+另一个只在真实候选对照时暴露的接缝是：direct typed adapter 曾把 JSON 字符串枚举作为 Python dict 送入
+strict `model_validate`，Pydantic 会要求 enum instance 并误拒合法行；现在统一走
+`model_validate_json(..., strict=true)`，保持外部 JSON 边界。
+
+首次真实运行绑定生产候选 `169d2bcfa59af66a0be7cb23e943ac320afc7acb`：12/12 fixture 已物化，实际调用的
+positive checkpoint 为 `8/16 passed`；仅 legacy flow 放行 17 个 atomic case，其中 15 passed、2 个合法边界
+仍被旧契约拒绝，另外 421 个因所属 flow 的正例失败或 capability 缺失被阻断。准确口径因此是
+`17 atomic executed / 15 passed / 421 blocked`，D0 仍为 `red_matrix_only`。可复用约束是：**正例门失败要阻断
+twin case，不能为追求 executed 数绕过；blocked 也不能算 failed case 或 passed case**。下一步可以开始按矩阵
+实现 production contract，但只有 38 + 438 全绿才可重冻 D0。
 
 **WIT-03 完整质量入口复核**：`check_quality.sh` 的静态、前端、移动端和契约门都通过后，最后的裸
 `pytest` 从 `/personal_projects/test/DocRestore/backend` 导入同名旧 editable checkout，在收集阶段报

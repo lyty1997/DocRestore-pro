@@ -25,6 +25,7 @@ REVIEW_EVIDENCE_PATH = MATRIX_PATH.parent / "review-witness-evidence-v1.json"
 ATOMIC_CASE_PATH = MATRIX_PATH.parent / "atomic-case-manifest-v1.json"
 POSITIVE_ORACLE_PATH = MATRIX_PATH.parent / "positive-policy-oracle-v1.json"
 WITNESS_RUNNER_CONTRACT_PATH = MATRIX_PATH.parent / "witness-runner-contract-v1.json"
+WIT04_MATERIALIZATION_PATH = MATRIX_PATH.parent / "wit-04-materialization-v1.json"
 BASELINE_COMMIT = "169d2bcfa59af66a0be7cb23e943ac320afc7acb"
 
 EXPECTED_ROUNDS = {
@@ -219,7 +220,7 @@ EXPECTED_ORACLE_VALUE_SET_DIGEST = (
     "db5db9d56a4c71d78fe33fea2fb45babed216bf79b28658f0c3b3fd06e22199f"
 )
 EXPECTED_ORACLE_POLICY_TABLE_DIGEST = (
-    "fa07cab32ee3f2ef0e97e7cd84fb4ef4bc5225abe6ee2ce3af53ff797aa157c2"
+    "2e141487457d782675fe007592d7db17eeb95d26c038d84ac05cec4180b00844"
 )
 EXPECTED_ORACLE_PREDICATE_BINDING_DIGEST = (
     "a99efbebcd80c112b42f6c16a734bb8c24b24326057c980d1c5c65cc7003f335"
@@ -231,7 +232,10 @@ EXPECTED_ORACLE_FLOW_DIGEST = (
     "58c9391f66d6f21fd521f1292f649215ab392bc4cb4fdd61865e1b2fb9eb9bfd"
 )
 EXPECTED_RUNNER_CONTRACT_DIGEST = (
-    "495a9fb2560b370bcb8524d4c4ab091c60e1a26c88e04c7e738c387b47ecaba2"
+    "82867b358cfbaf0cb2d35b144b14d810c56239a8135936f77acc28b7a6767e1a"
+)
+EXPECTED_WIT04_MATERIALIZATION_DIGEST = (
+    "8b85c79b97360398b336bd60806094cc8603aacf576998957adccd7d292324d2"
 )
 EXPECTED_POSITIVE_TARGET_RESULTS = {
     "CHECK-MANAGED-TASK-02": "PROMOTE",
@@ -435,6 +439,60 @@ RUNNER_ENTRYPOINT_ROUTE_KEYS = {
 }
 RUNNER_POSITIVE_OBSERVATION_KEYS = {"checkpoint_ref", "target_result"}
 RUNNER_ERROR_SURFACE_KEYS = {"expected_errors", "surface"}
+WIT04_ROOT_KEYS = {
+    "$comment",
+    "baseline_commit",
+    "baseline_execution",
+    "fixture_files",
+    "independence_contract",
+    "materialization_id",
+    "materialization_status",
+    "schema_version",
+    "source_case_manifest_id",
+    "source_matrix_id",
+    "source_oracle_id",
+    "source_runner_id",
+}
+WIT04_INDEPENDENCE_KEYS = {
+    "coverage_inputs",
+    "fixture_may_declare_expectations",
+    "forbidden_semantic_derivations",
+    "generated_asset_access",
+    "large_boundary_materialization",
+    "semantic_authoritative_inputs",
+}
+WIT04_FIXTURE_FILE_KEYS = {
+    "atomic_cases",
+    "bytes",
+    "case_templates",
+    "fixture_ref",
+    "flow_ref",
+    "path",
+    "positive_checkpoints",
+    "sha256",
+}
+WIT04_EXECUTION_KEYS = {
+    "atomic_blocked",
+    "atomic_executed",
+    "atomic_passed",
+    "candidate_production_commit",
+    "command",
+    "execution_date",
+    "failures",
+    "materialized_fixtures",
+    "positive_executed",
+    "positive_passed",
+    "report_protocol",
+    "runner_sha256",
+    "status",
+}
+WIT04_FAILURE_KEYS = {
+    "invocation_id",
+    "kind",
+    "observed_result",
+    "observed_surface",
+    "reason",
+}
 
 ROUND_ID = re.compile(r"R[1-4]")
 FINDING_ID = re.compile(r"R[1-4]-[0-9]{2}")
@@ -488,7 +546,7 @@ class AtomicCaseSummary:
     case_templates: int
     atomic_cases: int
     parameter_domains: int
-    planned_fixtures: int
+    materialized_fixtures: int
 
 
 @dataclass(frozen=True)
@@ -512,6 +570,18 @@ class WitnessRunnerSummary:
     error_surface_bindings: int
     planned_atomic_cases: int
     executed_atomic_cases: int
+
+
+@dataclass(frozen=True)
+class Wit04MaterializationSummary:
+    """WIT-04 已物化 fixture 与 baseline 首次执行计数。"""
+
+    materialized_fixtures: int
+    positive_executed: int
+    positive_passed: int
+    atomic_executed: int
+    atomic_passed: int
+    atomic_blocked: int
 
 
 def _reject_duplicate_pairs(
@@ -715,6 +785,29 @@ def load_witness_runner_contract(
         ),
     )
     return _mapping(parsed, label="witness_runner_contract")
+
+
+def load_wit04_materialization(
+    path: Path = WIT04_MATERIALIZATION_PATH,
+) -> dict[str, object]:
+    """严格读取 WIT-04 物化与 baseline 执行证据。"""
+
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise MatrixValidationError("WIT-04 materialization 不得包含 UTF-8 BOM")
+    parsed = cast(
+        object,
+        json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=_reject_duplicate_pairs,
+            parse_constant=lambda value: (_ for _ in ()).throw(
+                MatrixValidationError(
+                    f"WIT-04 materialization 包含非法数值: {value}",
+                ),
+            ),
+        ),
+    )
+    return _mapping(parsed, label="wit04_materialization")
 
 
 def _matrix_finding_metadata(
@@ -1000,10 +1093,10 @@ def validate_atomic_case_manifest(
         raise MatrixValidationError("atomic case baseline_commit 不匹配")
     if document["source_matrix_id"] != matrix["matrix_id"]:
         raise MatrixValidationError("atomic case source_matrix_id 不匹配")
-    if document["manifest_status"] != "spec_frozen_runner_ready_pending_fixtures":
-        raise MatrixValidationError(
-            "WIT-01/03 状态不得宣称 case 已执行或 fixtures 已物化"
-        )
+    if document["manifest_status"] != (
+        "spec_frozen_fixtures_materialized_execution_red"
+    ):
+        raise MatrixValidationError("WIT-01/04 物化状态漂移")
     marker = _string(document["$comment"], label="atomic_case_manifest.$comment")
     if "LicenseRef-DocRestore-Commercial" not in marker:
         raise MatrixValidationError("atomic case manifest 缺商业 SPDX 标记")
@@ -1020,7 +1113,12 @@ def validate_atomic_case_manifest(
     for key in sorted(EXPANSION_CONTRACT_KEYS):
         _string(expansion[key], label=f"expansion_contract.{key}")
     execution_claim = cast(str, expansion["execution_claim"])
-    if "不得" not in execution_claim or "0 executed" not in execution_claim:
+    if (
+        "17 atomic executed" not in execution_claim
+        or "15 passed" not in execution_claim
+        or "421 blocked" not in execution_claim
+        or "不得" not in execution_claim
+    ):
         raise MatrixValidationError("WIT-01 execution claim 必须明确不宣称 passed")
 
     matrix_flows = {
@@ -1047,8 +1145,8 @@ def validate_atomic_case_manifest(
         )
         if flow_ref not in matrix_flows:
             raise MatrixValidationError(f"{fixture_id} 引用未知 positive flow")
-        if fixture["status"] != "planned_wit_04":
-            raise MatrixValidationError(f"{fixture_id} 在 WIT-01 不得冒充已物化")
+        if fixture["status"] != "materialized_wit_04":
+            raise MatrixValidationError(f"{fixture_id} WIT-04 状态不是已物化")
         _string(fixture["description"], label=f"{fixture_id}.description")
         fixtures[fixture_id] = flow_ref
     if fixtures != EXPECTED_FIXTURE_FLOWS:
@@ -1280,7 +1378,7 @@ def validate_atomic_case_manifest(
         case_templates=len(template_ids),
         atomic_cases=len(atomic_ids),
         parameter_domains=len(domains),
-        planned_fixtures=len(fixtures),
+        materialized_fixtures=len(fixtures),
     )
 
 
@@ -1304,9 +1402,9 @@ def validate_positive_policy_oracle(
     if document["source_case_manifest_id"] != atomic_manifest["manifest_id"]:
         raise MatrixValidationError("positive oracle source_case_manifest_id 不匹配")
     if document["oracle_status"] != (
-        "positive_policy_frozen_runner_ready_pending_fixtures"
+        "positive_policy_frozen_fixtures_materialized_execution_red"
     ):
-        raise MatrixValidationError("WIT-02/03 状态不得声明 fixture 已物化")
+        raise MatrixValidationError("WIT-02/04 oracle 状态漂移")
     marker = _string(document["$comment"], label="positive_oracle.$comment")
     if "LicenseRef-DocRestore-Commercial" not in marker:
         raise MatrixValidationError("positive oracle 缺商业 SPDX 标记")
@@ -1361,7 +1459,9 @@ def validate_positive_policy_oracle(
         label="positive_oracle.execution_claim",
     )
     if (
-        "0 executed" not in execution_claim
+        "17 atomic executed" not in execution_claim
+        or "15 passed" not in execution_claim
+        or "421 blocked" not in execution_claim
         or "不得声明 D0 green" not in execution_claim
     ):
         raise MatrixValidationError("WIT-02 execution claim 不诚实")
@@ -2072,8 +2172,8 @@ def validate_witness_runner_contract(
         raise MatrixValidationError("witness runner source_case_manifest_id 不匹配")
     if document["source_oracle_id"] != oracle["oracle_id"]:
         raise MatrixValidationError("witness runner source_oracle_id 不匹配")
-    if document["runner_status"] != "runner_frozen_pending_wit_04_fixtures":
-        raise MatrixValidationError("WIT-03 不得声明 WIT-04 fixture 已物化")
+    if document["runner_status"] != ("runner_frozen_wit_04_materialized_execution_red"):
+        raise MatrixValidationError("WIT-03/04 runner 状态漂移")
     marker = _string(document["$comment"], label="witness_runner.$comment")
     if "LicenseRef-DocRestore-Commercial" not in marker:
         raise MatrixValidationError("witness runner contract 缺商业 SPDX 标记")
@@ -2101,7 +2201,12 @@ def validate_witness_runner_contract(
         independence["execution_claim"],
         label="witness_runner.execution_claim",
     )
-    if "WIT-04" not in execution_claim or "0 executed" not in execution_claim:
+    if (
+        "WIT-04" not in execution_claim
+        or "17 个 atomic case" not in execution_claim
+        or "15 passed" not in execution_claim
+        or "421 blocked" not in execution_claim
+    ):
         raise MatrixValidationError("WIT-03 execution claim 不诚实")
 
     fixture_protocol = _mapping(
@@ -2454,6 +2559,363 @@ def validate_witness_runner_contract(
     )
 
 
+def _nested_forbidden_key(
+    value: object,
+    *,
+    forbidden: frozenset[str],
+) -> str | None:
+    if isinstance(value, dict):
+        mapping = cast(dict[object, object], value)
+        for key, nested in mapping.items():
+            if isinstance(key, str) and key in forbidden:
+                return key
+            found = _nested_forbidden_key(nested, forbidden=forbidden)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for nested in cast(list[object], value):
+            found = _nested_forbidden_key(nested, forbidden=forbidden)
+            if found is not None:
+                return found
+    return None
+
+
+def validate_wit04_materialization(
+    document: dict[str, object],
+    *,
+    matrix: dict[str, object],
+    atomic_manifest: dict[str, object],
+    oracle: dict[str, object],
+    runner_contract: dict[str, object],
+) -> Wit04MaterializationSummary:
+    """验证 12 份独立输入、内容摘要和 baseline 红态执行证据。"""
+
+    _exact_keys(document, WIT04_ROOT_KEYS, label="wit04_materialization")
+    if document["schema_version"] != 1:
+        raise MatrixValidationError("WIT-04 schema_version 必须为 1")
+    if document["materialization_id"] != (
+        "managed-local-llm-d0-wit-04-materialization-v1"
+    ):
+        raise MatrixValidationError("WIT-04 materialization_id 不匹配")
+    if document["materialization_status"] != (
+        "fixtures_materialized_baseline_execution_red"
+    ):
+        raise MatrixValidationError("WIT-04 不得冒充 conformance green")
+    if document["baseline_commit"] != BASELINE_COMMIT:
+        raise MatrixValidationError("WIT-04 baseline_commit 不匹配")
+    source_bindings = {
+        "source_matrix_id": matrix["matrix_id"],
+        "source_case_manifest_id": atomic_manifest["manifest_id"],
+        "source_oracle_id": oracle["oracle_id"],
+        "source_runner_id": runner_contract["runner_id"],
+    }
+    for key, expected in source_bindings.items():
+        if document[key] != expected:
+            raise MatrixValidationError(f"WIT-04 {key} 不匹配")
+    marker = _string(document["$comment"], label="wit04_materialization.$comment")
+    if "LicenseRef-DocRestore-Commercial" not in marker:
+        raise MatrixValidationError("WIT-04 materialization 缺商业 SPDX 标记")
+
+    independence = _mapping(
+        document["independence_contract"],
+        label="wit04_materialization.independence_contract",
+    )
+    _exact_keys(
+        independence,
+        WIT04_INDEPENDENCE_KEYS,
+        label="wit04_materialization.independence_contract",
+    )
+    if independence["fixture_may_declare_expectations"] is not False:
+        raise MatrixValidationError("WIT-04 fixture 不得声明期望")
+    if _strings(
+        independence["semantic_authoritative_inputs"],
+        label="wit04.semantic_authoritative_inputs",
+        require_sorted=False,
+    ) != (
+        "docs/zh/managed-local-llm-design.md",
+        "tests/managed_local_llm/fixtures/independent/review-witness-evidence-v1.json",
+        "tests/managed_local_llm/fixtures/independent/positive-policy-oracle-v1.json",
+    ):
+        raise MatrixValidationError("WIT-04 semantic authority 不独立")
+    if set(
+        _strings(
+            independence["coverage_inputs"],
+            label="wit04.coverage_inputs",
+            require_sorted=False,
+        ),
+    ) != {
+        "tests/managed_local_llm/fixtures/independent/atomic-case-manifest-v1.json",
+        "tests/managed_local_llm/fixtures/independent/witness-runner-contract-v1.json",
+    }:
+        raise MatrixValidationError("WIT-04 coverage inputs 不闭合")
+    if (
+        set(
+            _strings(
+                independence["forbidden_semantic_derivations"],
+                label="wit04.forbidden_semantic_derivations",
+            ),
+        )
+        != EXPECTED_ORACLE_FORBIDDEN_DERIVATIONS
+    ):
+        raise MatrixValidationError("WIT-04 未封锁同源 fixture derivation")
+    for key in ("large_boundary_materialization", "generated_asset_access"):
+        _string(independence[key], label=f"wit04.{key}")
+
+    runner_files = [
+        _mapping(raw, label="runner.fixture_file")
+        for raw in _sequence(
+            runner_contract["fixture_files"],
+            label="runner.fixture_files",
+        )
+    ]
+    manifest_templates = [
+        _mapping(raw, label="case_template")
+        for raw in _sequence(
+            atomic_manifest["case_templates"],
+            label="case_templates",
+        )
+    ]
+    domain_sizes = {
+        _string(domain["id"], label="domain.id"): len(
+            _sequence(domain["members"], label="domain.members")
+        )
+        for domain in (
+            _mapping(raw, label="domain")
+            for raw in _sequence(
+                atomic_manifest["parameter_domains"],
+                label="parameter_domains",
+            )
+        )
+    }
+    checkpoints = [
+        _mapping(raw, label="positive_checkpoint")
+        for raw in _sequence(
+            oracle["positive_checkpoints"],
+            label="positive_checkpoints",
+        )
+    ]
+    expected_root_keys = set(
+        _strings(
+            _mapping(
+                runner_contract["fixture_protocol"],
+                label="runner.fixture_protocol",
+            )["root_keys"],
+            label="runner.fixture_protocol.root_keys",
+            require_sorted=False,
+        ),
+    )
+    forbidden_fixture_keys = frozenset(
+        _strings(
+            _mapping(
+                runner_contract["fixture_protocol"],
+                label="runner.fixture_protocol",
+            )["forbidden_keys"],
+            label="runner.fixture_protocol.forbidden_keys",
+        ),
+    )
+
+    rows = [
+        _mapping(raw, label="wit04.fixture_file")
+        for raw in _sequence(document["fixture_files"], label="wit04.fixture_files")
+    ]
+    if len(rows) != len(runner_files) or not rows:
+        raise MatrixValidationError("WIT-04 fixture file 数量未闭合")
+    total_positive = 0
+    total_templates = 0
+    total_atomic = 0
+    for index, (row, runner_file) in enumerate(zip(rows, runner_files, strict=True)):
+        _exact_keys(row, WIT04_FIXTURE_FILE_KEYS, label=f"wit04.fixture_files[{index}]")
+        fixture_ref = _string(row["fixture_ref"], label="wit04.fixture_ref")
+        flow_ref = _string(row["flow_ref"], label=f"{fixture_ref}.flow_ref")
+        path_text = _string(row["path"], label=f"{fixture_ref}.path")
+        if (
+            fixture_ref != runner_file["fixture_ref"]
+            or flow_ref != runner_file["flow_ref"]
+            or path_text != runner_file["path"]
+        ):
+            raise MatrixValidationError(f"{fixture_ref} 未绑定 WIT-03 path/flow")
+        path = ROOT / path_text
+        if path.is_symlink() or not path.is_file():
+            raise MatrixValidationError(f"{fixture_ref} 必须为仓库内普通文件")
+        raw = path.read_bytes()
+        byte_count = _integer(row["bytes"], label=f"{fixture_ref}.bytes")
+        if byte_count <= 0 or byte_count != len(raw):
+            raise MatrixValidationError(f"{fixture_ref} byte count 漂移")
+        digest = _string(row["sha256"], label=f"{fixture_ref}.sha256")
+        if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise MatrixValidationError(f"{fixture_ref} sha256 非法")
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise MatrixValidationError(f"{fixture_ref} 内容摘要漂移")
+        fixture_document = load_matrix(path)
+        _exact_keys(fixture_document, expected_root_keys, label=fixture_ref)
+        if (
+            fixture_document["schema_version"] != 1
+            or fixture_document["fixture_id"] != fixture_ref
+            or fixture_document["flow_ref"] != flow_ref
+            or fixture_document["fixture_status"] != "materialized_wit_04"
+            or fixture_document["source_oracle_id"] != oracle["oracle_id"]
+        ):
+            raise MatrixValidationError(f"{fixture_ref} root binding 漂移")
+        fixture_marker = _string(
+            fixture_document["$comment"],
+            label=f"{fixture_ref}.$comment",
+        )
+        if (
+            "LicenseRef-DocRestore-Commercial" not in fixture_marker
+            or "independent hand-authored semantic input" not in fixture_marker
+            or "target candidate used only as execution interface" not in fixture_marker
+            or "no production/exporter/golden semantic-oracle derivation"
+            not in fixture_marker
+        ):
+            raise MatrixValidationError(f"{fixture_ref} provenance 标记不完整")
+        forbidden = _nested_forbidden_key(
+            fixture_document,
+            forbidden=forbidden_fixture_keys,
+        )
+        if forbidden is not None:
+            raise MatrixValidationError(f"{fixture_ref} 非法声明 {forbidden}")
+
+        fixture_templates = [
+            item for item in manifest_templates if item["fixture_ref"] == fixture_ref
+        ]
+        positive_count = sum(item["flow_ref"] == flow_ref for item in checkpoints)
+        atomic_count = 0
+        for template in fixture_templates:
+            cardinality = 1
+            for domain_ref in _strings_allow_empty(
+                template["parameter_domain_refs"],
+                label=f"{template['id']}.parameter_domain_refs",
+                require_sorted=False,
+            ):
+                cardinality *= domain_sizes[domain_ref]
+            atomic_count += cardinality
+        observed_positive = _integer(
+            row["positive_checkpoints"],
+            label=f"{fixture_ref}.positive_checkpoints",
+        )
+        observed_templates = _integer(
+            row["case_templates"],
+            label=f"{fixture_ref}.case_templates",
+        )
+        observed_atomic = _integer(
+            row["atomic_cases"],
+            label=f"{fixture_ref}.atomic_cases",
+        )
+        if (
+            observed_positive != positive_count
+            or observed_templates != len(fixture_templates)
+            or observed_atomic != atomic_count
+            or len(
+                _sequence(
+                    fixture_document["positive_checkpoint_invocations"],
+                    label=f"{fixture_ref}.positive_invocations",
+                ),
+            )
+            != positive_count
+            or len(
+                _sequence(
+                    fixture_document["case_template_invocations"],
+                    label=f"{fixture_ref}.case_invocations",
+                ),
+            )
+            != len(fixture_templates)
+        ):
+            raise MatrixValidationError(f"{fixture_ref} invocation/count 未闭合")
+        total_positive += positive_count
+        total_templates += len(fixture_templates)
+        total_atomic += atomic_count
+    if (total_positive, total_templates, total_atomic) != (38, 144, 438):
+        raise MatrixValidationError("WIT-04 物化计数未保持 38/144/438")
+
+    execution = _mapping(
+        document["baseline_execution"],
+        label="wit04.baseline_execution",
+    )
+    _exact_keys(execution, WIT04_EXECUTION_KEYS, label="wit04.baseline_execution")
+    if execution["execution_date"] != "2026-08-31":
+        raise MatrixValidationError("WIT-04 execution date 漂移")
+    if execution["candidate_production_commit"] != BASELINE_COMMIT:
+        raise MatrixValidationError("WIT-04 execution 未绑定 baseline candidate")
+    if execution["command"] != (
+        "PYTHONPATH=backend python scripts/run_managed_local_llm_review_witness.py "
+        "--execute --json"
+    ):
+        raise MatrixValidationError("WIT-04 execution command 漂移")
+    if (
+        execution["report_protocol"]
+        != ("docrestore-managed-local-llm-witness-report-v1")
+        or execution["status"] != "CONFORMANCE_FAILED"
+    ):
+        raise MatrixValidationError("WIT-04 baseline 红态报告协议漂移")
+    runner_sha256 = _string(
+        execution["runner_sha256"],
+        label="wit04.runner_sha256",
+    )
+    runner_path = ROOT / "scripts/run_managed_local_llm_review_witness.py"
+    if hashlib.sha256(runner_path.read_bytes()).hexdigest() != runner_sha256:
+        raise MatrixValidationError("WIT-04 execution runner 摘要漂移")
+    count_keys = {
+        "materialized_fixtures": 12,
+        "positive_executed": 16,
+        "positive_passed": 8,
+        "atomic_executed": 17,
+        "atomic_passed": 15,
+        "atomic_blocked": 421,
+    }
+    for key, expected in count_keys.items():
+        if _integer(execution[key], label=f"wit04.{key}") != expected:
+            raise MatrixValidationError(f"WIT-04 {key} 漂移")
+    failures = [
+        _mapping(raw, label="wit04.failure")
+        for raw in _sequence(execution["failures"], label="wit04.failures")
+    ]
+    expected_failure_ids = (
+        "CHECK-STRICT-INPUT-03",
+        "CASE-LEGACY-001-E02",
+        "CASE-LEGACY-001-E03-AT",
+        "CHECK-NO-REFINE-02",
+        "CHECK-EMPTY-CATALOG-03",
+        "CHECK-INSTALL-01",
+        "CHECK-IMPORT-01",
+        "CHECK-CALIBRATE-CONFIRM-01",
+        "CHECK-SELECT-START-STOP-01",
+        "CHECK-SWITCH-ROLLBACK-01",
+        "CHECK-MANAGED-TASK-01",
+        "CHECK-EGRESS-ONLY-TASK-01",
+        "CHECK-FAILURE-RECOVERY-01",
+    )
+    observed_failure_ids: list[str] = []
+    for index, failure in enumerate(failures):
+        _exact_keys(failure, WIT04_FAILURE_KEYS, label=f"wit04.failures[{index}]")
+        observed_failure_ids.append(
+            _string(failure["invocation_id"], label="wit04.failure.invocation_id")
+        )
+        if failure["kind"] not in {"positive", "atomic"}:
+            raise MatrixValidationError("WIT-04 failure kind 非法")
+        for key in ("reason", "observed_result", "observed_surface"):
+            _string(failure[key], label=f"wit04.failure.{key}")
+    if tuple(observed_failure_ids) != expected_failure_ids:
+        raise MatrixValidationError("WIT-04 baseline failure 顺序或集合漂移")
+    forbidden_report_field = _nested_forbidden_key(
+        execution,
+        forbidden=frozenset({"exception_text", "payload", "secret", "token"}),
+    )
+    if forbidden_report_field is not None:
+        raise MatrixValidationError(
+            f"WIT-04 execution report 泄露 {forbidden_report_field}",
+        )
+    if _stable_json_digest(document) != EXPECTED_WIT04_MATERIALIZATION_DIGEST:
+        raise MatrixValidationError("WIT-04 materialization 内容或顺序漂移")
+    return Wit04MaterializationSummary(
+        materialized_fixtures=12,
+        positive_executed=16,
+        positive_passed=8,
+        atomic_executed=17,
+        atomic_passed=15,
+        atomic_blocked=421,
+    )
+
+
 def validate_matrix(document: dict[str, object]) -> MatrixSummary:
     """验证四轮 finding、去重谓词、正例流程和反向映射全部闭合。"""
 
@@ -2734,11 +3196,19 @@ def main() -> int:
             matrix=matrix,
             atomic_manifest=atomic_manifest,
         )
+        runner_contract = load_witness_runner_contract()
         runner_summary = validate_witness_runner_contract(
-            load_witness_runner_contract(),
+            runner_contract,
             matrix=matrix,
             atomic_manifest=atomic_manifest,
             oracle=oracle,
+        )
+        wit04_summary = validate_wit04_materialization(
+            load_wit04_materialization(),
+            matrix=matrix,
+            atomic_manifest=atomic_manifest,
+            oracle=oracle,
+            runner_contract=runner_contract,
         )
     except (
         OSError,
@@ -2765,10 +3235,16 @@ def main() -> int:
         f"{oracle_summary.positive_checkpoints} positive checkpoints / "
         f"{oracle_summary.positive_flows} positive flows；"
         f"WIT-03 {runner_summary.entrypoint_routes} routes / "
-        f"{runner_summary.fixture_files} planned fixtures / "
+        f"{runner_summary.fixture_files} fixture routes / "
         f"{runner_summary.positive_observations} positive observations / "
         f"{runner_summary.planned_atomic_cases} routed atomic specs，"
-        f"{runner_summary.executed_atomic_cases} executed）",
+        f"{runner_summary.executed_atomic_cases} runner-contract executed；"
+        f"WIT-04 {wit04_summary.materialized_fixtures} materialized fixtures / "
+        f"positive {wit04_summary.positive_passed}/"
+        f"{wit04_summary.positive_executed} passed / "
+        f"atomic {wit04_summary.atomic_passed}/"
+        f"{wit04_summary.atomic_executed} passed / "
+        f"{wit04_summary.atomic_blocked} blocked）",
     )
     return 0
 

@@ -1,0 +1,181 @@
+{
+  "$comment": "SPDX-FileCopyrightText: 2026 lyty1997; SPDX-License-Identifier: LicenseRef-DocRestore-Commercial",
+  "schema_version": 1,
+  "materialization_id": "managed-local-llm-d0-wit-04-materialization-v1",
+  "materialization_status": "fixtures_materialized_baseline_execution_red",
+  "baseline_commit": "169d2bcfa59af66a0be7cb23e943ac320afc7acb",
+  "source_matrix_id": "managed-local-llm-d0-independent-review-matrix-v1",
+  "source_case_manifest_id": "managed-local-llm-d0-atomic-case-manifest-v1",
+  "source_oracle_id": "managed-local-llm-d0-positive-policy-oracle-v1",
+  "source_runner_id": "managed-local-llm-d0-witness-runner-v1",
+  "independence_contract": {
+    "fixture_may_declare_expectations": false,
+    "semantic_authoritative_inputs": [
+      "docs/zh/managed-local-llm-design.md",
+      "tests/managed_local_llm/fixtures/independent/review-witness-evidence-v1.json",
+      "tests/managed_local_llm/fixtures/independent/positive-policy-oracle-v1.json"
+    ],
+    "coverage_inputs": [
+      "tests/managed_local_llm/fixtures/independent/atomic-case-manifest-v1.json",
+      "tests/managed_local_llm/fixtures/independent/witness-runner-contract-v1.json"
+    ],
+    "forbidden_semantic_derivations": [
+      "backend/docrestore/managed_local_llm",
+      "scripts/export_managed_local_llm_contracts.py",
+      "tests/managed_local_llm/fixtures/v1"
+    ],
+    "large_boundary_materialization": "runner-owned closed witness_case allowlist",
+    "generated_asset_access": "read-only exact path allowlist for byte-drift observation only"
+  },
+  "fixture_files": [
+    {
+      "fixture_ref": "FIXTURE-STRICT-INPUT",
+      "flow_ref": "FLOW-STRICT-INPUT",
+      "path": "tests/managed_local_llm/fixtures/independent/flows/v1/strict-input-v1.json",
+      "bytes": 22393,
+      "sha256": "6477a9cf66693efd471b4fdf11052afe39db1cdca33a1e6f091e7e037222156e",
+      "positive_checkpoints": 3,
+      "case_templates": 11,
+      "atomic_cases": 38
+    },
+    {
+      "fixture_ref": "FIXTURE-LEGACY",
+      "flow_ref": "FLOW-LEGACY",
+      "path": "tests/managed_local_llm/fixtures/independent/flows/v1/legacy-v1.json",
+      "bytes": 23867,
+      "sha256": "4432c3bbce48eac78c2946bb0664a78ba00f320f9cb74169e1aabe7817ddd503",
+      "positive_checkpoints": 3,
+      "case_templates": 7,
+      "atomic_cases": 17
+    },
+    {
+      "fixture_ref": "FIXTURE-NO-REFINE",
+      "flow_ref": "FLOW-NO-REFINE",
+      "path": "tests/managed_local_llm/fixtures/independent/flows/v1/no-refine-v1.json",
+      "bytes": 12710,
+      "sha256": "f5460c11650efa7b67464a3db185dd652f440942c851efa2969bb1d3bb3c89be",
+      "positive_checkpoints": 3,
+      "case_templates": 5,
+      "atomic_cases": 8
+    },
+    {
+      "fixture_ref": "FIXTURE-EMPTY-CATALOG",
+      "flow_ref": "FLOW-EMPTY-CATALOG",
+      "path": "tests/managed_local_llm/fixtures/independent/flows/v1/empty-catalog-v1.json",
+      "bytes": 12849,
+      "sha256": "2492d4e75c017c11c8514b1d3350645e8c1ddec06b8a639f86c676c96cb0a2d8",
+      "positive_checkpoints": 3,
+      "case_templates": 3,
+      "atomic_cases": 3
+    },
+    {
+      "fixture_ref": "FIXTURE-INSTALL",
+      "flow_ref": "FLOW-INSTALL",
+      "path": "tests/managed_local_llm/fixtures/independent/flows/v1/install-v1.json",
+      "bytes": 749939,
+      "sha256": "6ef4bd6fd19c362f66c400a3cd984b1624f4a4b47ac410b64979aa7d6ae05922",
+      "positive_checkpoints": 4,
+      "case_templates": 38,
+      "atomic_cases": 192
+    },
+    {
+      "fixture_ref": "FIXTURE-IMPORT",
+      "flow_ref": "FLOW-IMPORT",
+      "path": "tests/managed_local_llm/fixtures/independent/flows/v1/import-v1.json",
+      "bytes": 226489,
+      "sha256": "9effb4eb01363bcda7e8e3812176090b45459f518e311b8eb584c9dd6a6399f0",
+      "positive_checkpoints": 4,
+      "case_templates": 17,
+      "atomic_cases": 27
+    },
+    {
+      "fixture_ref": "FIXTURE-CALIBRATE-CONFIRM",
+      "flow_ref": "FLOW-CALIBRATE-CONFIRM",
+      "path": "tests/managed_local_llm/fixtures/independent/flows/v1/calibrate-confirm-v1.json",
+      "bytes": 1609689,
+      "sha256": "1fb59410476066ad7fa9218c0592afda66e582e4086ca014b767c902f2e9f9b2",
+      "positive_checkpoints": 3,
+      "case_templates": 12,
+      "atomic_cases": 59
+    },
+    {
+      "fixture_ref": "FIXTURE-SELECT-START-STOP",
+      "flow_ref": "FLOW-SELECT-START-STOP",
+      "path": "tests/managed_local_llm/fixtures/independent/flows/v1/select-start-stop-v1.json",
+      "bytes": 983782,
+      "sha256": "ba1021de5aae817724b40b6b25240b8fe6788273fe24baf1f52733021c4485d9",
+      "positive_checkpoints": 3,
+      "case_templates": 17,
+      "atomic_cases": 33
+    },
+    {
+      "fixture_ref": "FIXTURE-SWITCH-ROLLBACK",
+      "flow_ref": "FLOW-SWITCH-ROLLBACK",
+      "path": "tests/managed_local_llm/fixtures/independent/flows/v1/switch-rollback-v1.json",
+      "bytes": 153572,
+      "sha256": "2dc1a1024e5f947918c503282efc5af991b5103deefe1ea079e8fbec88cf1b5a",
+      "positive_checkpoints": 3,
+      "case_templates": 3,
+      "atomic_cases": 3
+    },
+    {
+      "fixture_ref": "FIXTURE-MANAGED-TASK",
+      "flow_ref": "FLOW-MANAGED-TASK",
+      "path": "tests/managed_local_llm/fixtures/independent/flows/v1/managed-task-v1.json",
+      "bytes": 597892,
+      "sha256": "34ae0e875154ffbf0e15151671a66548275bfc53bf1951b0c7d25b8567ddc4cb",
+      "positive_checkpoints": 3,
+      "case_templates": 17,
+      "atomic_cases": 32
+    },
+    {
+      "fixture_ref": "FIXTURE-EGRESS-ONLY-TASK",
+      "flow_ref": "FLOW-EGRESS-ONLY-TASK",
+      "path": "tests/managed_local_llm/fixtures/independent/flows/v1/egress-only-task-v1.json",
+      "bytes": 28697,
+      "sha256": "a3f82fef338669a3148d99e3ac5904b1f330075bb0468c1b353f2e2712cca59c",
+      "positive_checkpoints": 3,
+      "case_templates": 5,
+      "atomic_cases": 5
+    },
+    {
+      "fixture_ref": "FIXTURE-FAILURE-RECOVERY",
+      "flow_ref": "FLOW-FAILURE-RECOVERY",
+      "path": "tests/managed_local_llm/fixtures/independent/flows/v1/failure-recovery-v1.json",
+      "bytes": 375606,
+      "sha256": "a33c2ee47c8a8f61879da48df5902f04c1da5cf29b4417fd56f299dd2e8a5f85",
+      "positive_checkpoints": 3,
+      "case_templates": 9,
+      "atomic_cases": 21
+    }
+  ],
+  "baseline_execution": {
+    "execution_date": "2026-08-31",
+    "candidate_production_commit": "169d2bcfa59af66a0be7cb23e943ac320afc7acb",
+    "runner_sha256": "cd7d03f5aa544ae97af9e3ea4634fb368535624b2f2627fda8149ce2df30daf0",
+    "command": "PYTHONPATH=backend python scripts/run_managed_local_llm_review_witness.py --execute --json",
+    "report_protocol": "docrestore-managed-local-llm-witness-report-v1",
+    "status": "CONFORMANCE_FAILED",
+    "materialized_fixtures": 12,
+    "positive_executed": 16,
+    "positive_passed": 8,
+    "atomic_executed": 17,
+    "atomic_passed": 15,
+    "atomic_blocked": 421,
+    "failures": [
+      {"invocation_id": "CHECK-STRICT-INPUT-03", "kind": "positive", "reason": "SEMANTIC_CLI_PROTOCOL_INVALID", "observed_result": "NONE", "observed_surface": "harness_error"},
+      {"invocation_id": "CASE-LEGACY-001-E02", "kind": "atomic", "reason": "ATOMIC_OBSERVATION_MISMATCH", "observed_result": "REJECT", "observed_surface": "contract_decision"},
+      {"invocation_id": "CASE-LEGACY-001-E03-AT", "kind": "atomic", "reason": "ATOMIC_OBSERVATION_MISMATCH", "observed_result": "REJECT", "observed_surface": "contract_decision"},
+      {"invocation_id": "CHECK-NO-REFINE-02", "kind": "positive", "reason": "POSITIVE_OBSERVATION_MISMATCH", "observed_result": "INVARIANT_ERROR", "observed_surface": "none"},
+      {"invocation_id": "CHECK-EMPTY-CATALOG-03", "kind": "positive", "reason": "TARGET_CAPABILITY_MISSING", "observed_result": "NONE", "observed_surface": "harness_error"},
+      {"invocation_id": "CHECK-INSTALL-01", "kind": "positive", "reason": "POSITIVE_OBSERVATION_MISMATCH", "observed_result": "REJECT", "observed_surface": "semantic_rejection"},
+      {"invocation_id": "CHECK-IMPORT-01", "kind": "positive", "reason": "TARGET_CAPABILITY_MISSING", "observed_result": "NONE", "observed_surface": "harness_error"},
+      {"invocation_id": "CHECK-CALIBRATE-CONFIRM-01", "kind": "positive", "reason": "POSITIVE_OBSERVATION_MISMATCH", "observed_result": "REJECT", "observed_surface": "semantic_rejection"},
+      {"invocation_id": "CHECK-SELECT-START-STOP-01", "kind": "positive", "reason": "POSITIVE_OBSERVATION_MISMATCH", "observed_result": "REJECT", "observed_surface": "semantic_rejection"},
+      {"invocation_id": "CHECK-SWITCH-ROLLBACK-01", "kind": "positive", "reason": "POSITIVE_OBSERVATION_MISMATCH", "observed_result": "REJECT", "observed_surface": "semantic_rejection"},
+      {"invocation_id": "CHECK-MANAGED-TASK-01", "kind": "positive", "reason": "POSITIVE_OBSERVATION_MISMATCH", "observed_result": "INVARIANT_ERROR", "observed_surface": "none"},
+      {"invocation_id": "CHECK-EGRESS-ONLY-TASK-01", "kind": "positive", "reason": "POSITIVE_OBSERVATION_MISMATCH", "observed_result": "INVARIANT_ERROR", "observed_surface": "none"},
+      {"invocation_id": "CHECK-FAILURE-RECOVERY-01", "kind": "positive", "reason": "POSITIVE_OBSERVATION_MISMATCH", "observed_result": "REJECT", "observed_surface": "semantic_rejection"}
+    ]
+  }
+}

@@ -38,6 +38,13 @@ repos:
         files: ^(backend/docrestore/managed_local_llm/|scripts/(check_managed_local_llm_review_matrix|export_managed_local_llm_contracts|run_managed_local_llm_review_witness)\.py$|tests/managed_local_llm/|docs/zh/managed-local-llm-design\.md$)
         pass_filenames: false
 
+      - id: managed-local-llm-witness-materialization
+        name: managed local LLM WIT-04 witness materialization
+        entry: python scripts/run_managed_local_llm_review_witness.py --materialize
+        language: system
+        files: ^(backend/docrestore/managed_local_llm/|scripts/(check_managed_local_llm_review_matrix|export_managed_local_llm_contracts|run_managed_local_llm_review_witness)\.py$|tests/managed_local_llm/|docs/zh/managed-local-llm-design\.md$)
+        pass_filenames: false
+
       - id: typos
         name: typos
         # 用 PATH 解析而非机器特定绝对路径（#28）：CI/cargo/brew 都把 typos 装成

@@ -1499,10 +1499,10 @@ WIT-01 的 case 机器源固定为
 
 `scripts/check_managed_local_llm_review_matrix.py` 只使用 Python 标准库，不导入 production contract；它证明
 矩阵、WIT-00 证据、WIT-01 case、WIT-02 oracle 与 WIT-03 runner contract 的结构、计数、provenance、
-参数域展开和双向映射没有漂移。12 份 fixture 仍标为 `planned_wit_04`，runner 只完成计划编译和
-执行协议，所以 438 的口径是 `atomic specs, 0 executed`，绝非 438 passed。当前
-`candidate_status=red_matrix_only` 是有意的：结构通过不代表 D0 conformance 通过。下一步是
-WIT-04 物化手写 registry/history/envelope；只有全部 required layer 变绿、且独立 oracle 未由
+参数域展开和双向映射没有漂移。WIT-04 已把 12 份 fixture 更新为 `materialized_wit_04`，并把首次 baseline
+执行固定为 `17 atomic executed / 15 passed / 421 blocked`，绝非 438 passed。当前
+`candidate_status=red_matrix_only` 是有意的：物化、摘要与部分执行通过都不代表 D0 conformance 通过。只有
+后续实现使 38 个正例 checkpoint 与 438 个 atomic case 在全部 required layer 变绿、且独立 oracle 未由
 exporter 改写时，才允许重新声明 D0 v1 frozen。测试数量、生成物 checksum 或“某个负例最终被拒绝”
 都不能替代该冻结门。
 
@@ -1527,7 +1527,7 @@ WIT-02 的机器源固定为
   正向关系表表达；表外组合不允许由 runner 自行推测或从 Pydantic 默认补齐。
 
 WIT-02 仅冻结 oracle，不读 production module、不调 exporter、不创建 registry fixture，也不将
-checkpoint 计为已执行 case。其结构门通过后仍须输出 `red_matrix_only` 和 `0 executed`；
+checkpoint 计为已执行 case。WIT-04 物化前其结构门通过时仍只能输出 `red_matrix_only` 和 `0 executed`；
 WIT-03 必须把本文件当只读 oracle，WIT-04 必须为每条 flow 提供手写 fixture 并使其 checkpoint
 全部成立，不得让 fixture 期望值反向覆盖 oracle。
 
@@ -1539,6 +1539,8 @@ production row；它将 11 个 entrypoint 路由到八层观测面，把 38 个�
 
 - `plan` 模式不导入 production package、不读 WIT-04 fixture，只证明 `12 flows / 38 positive
   checkpoints / 144 templates / 438 atomic specs / 11 entrypoint routes` 全部可路由；
+- `materialize` 模式严格读取 12 份 fixture、全局解析全部 document/parameter/select 引用并证明
+  38 + 438 个 prepared request 无量词坍缩，但不导入或调用 production；该模式成功仍明确返回红态物化状态；
 - `execute` 模式先严格校验 12 份 fixture 的完整性，每个 flow 必须先按序通过自己的全部
   positive checkpoint，才能执行以它为 positive twin 的 atomic case；正例失败、fixture
   缺失或 harness 异常不得被计为 contract rejection；
@@ -1552,8 +1554,25 @@ production row；它将 11 个 entrypoint 路由到八层观测面，把 38 个�
 - 缺少 WIT-04 资产的 `execute` 固定返回 `MATERIALIZATION_INCOMPLETE` 与独立 exit code 2；
   conformance 失败为 exit code 1，只有 38 个 checkpoint 和 438 个 atomic case 全部通过才能返回 0。
 
-WIT-03 只完成 runner 与执行协议，不会因“计划可编译”把 case 计为已执行。WIT-04 物化前
-候选状态继续是 `red_matrix_only`，准确口径是 `438 atomic specs, 0 executed`。
+WIT-03 只完成 runner 与执行协议，不会因“计划可编译”或“fixture 可物化”把 case 计为已执行。
+
+WIT-04 的机器源固定为 12 份
+`tests/managed_local_llm/fixtures/independent/flows/v1/*.json` 与
+`tests/managed_local_llm/fixtures/independent/wit-04-materialization-v1.json`。每份文件只保存手写输入；语义来源
+限定为本文、WIT-00 evidence 和 WIT-02 oracle，禁止从 production contract、exporter 或同源 v1 golden
+反向生成。物化 manifest 固定每个 flow 的路径、bytes、SHA-256、positive/template/atomic 计数和首次执行报告。
+16 MiB、10 万节点等边界由 runner 内封闭的 `witness_case` allowlist 确定性展开，避免把重复几十 MiB 字节
+提交进 Git；生成物漂移只通过精确只读路径 allowlist 读取，不成为 fixture 的语义来源。saga 调用同时携带
+observation、registry 和 mode，并要求 production 提供联合 authority 判定；只跑四值 task 对账不能冒充
+generation/lease/policy 已验证。直接调用 typed row 的 adapter 必须把 fixture 当 JSON 边界交给
+`model_validate_json(..., strict=true)`；把字符串枚举 Python dict 直接送入 strict `model_validate` 会误拒合法输入，
+属于 harness failure。
+
+首次真实执行绑定生产候选 `169d2bcfa59af66a0be7cb23e943ac320afc7acb`，结果为：12/12 fixture 已物化，
+8/16 个实际调用的 positive checkpoint 通过；legacy flow 放行后 17 个 atomic case 得以执行，其中 15 个通过、
+2 个合法 atomic 边界仍被旧契约拒绝；其余 421 个 atomic case 因各自 flow 正例或 capability 缺失被阻断。harness failure
+没有计入 executed，也没有被当成合格 rejection。候选因此继续是 `red_matrix_only`；下一步才允许按矩阵实现
+production contract，并持续以相同 fixture 重跑，直到 `38 positive + 438 atomic` 全绿。
 
 ## 15. 实施顺序与 WBS
 

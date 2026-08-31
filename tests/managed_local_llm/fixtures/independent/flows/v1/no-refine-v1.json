@@ -1,0 +1,346 @@
+{
+  "$comment": "SPDX-FileCopyrightText: 2026 lyty1997; SPDX-License-Identifier: LicenseRef-DocRestore-Commercial; WIT-04 independent hand-authored semantic input from design, WIT-00 evidence, and WIT-02 oracle; target candidate used only as execution interface; no production/exporter/golden semantic-oracle derivation",
+  "schema_version": 1,
+  "fixture_id": "FIXTURE-NO-REFINE",
+  "fixture_status": "materialized_wit_04",
+  "flow_ref": "FLOW-NO-REFINE",
+  "source_oracle_id": "managed-local-llm-d0-positive-policy-oracle-v1",
+  "documents": {
+    "no-refine-normal": {
+      "schema_version": 1,
+      "mode": "no_refine",
+      "strict_local": false,
+      "allow_local_draft": true,
+      "created_unix_ms": 7000
+    },
+    "model-documented": {
+      "schema_version": 1,
+      "mode": "external_local",
+      "model": "openai/Qwen/Qwen2.5-14B-Instruct",
+      "api_base": "http://127.0.0.1:8001/v1"
+    },
+    "model-boundary": {
+      "schema_version": 1,
+      "mode": "external_local",
+      "model": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB/CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC/DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+      "api_base": "http://127.0.0.1:8001/v1"
+    },
+    "model-boundary-plus": {
+      "schema_version": 1,
+      "mode": "external_local",
+      "model": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB/CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC/DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+      "api_base": "http://127.0.0.1:8001/v1"
+    },
+    "strict-draft-disabled": {
+      "schema_version": 1,
+      "mode": "no_refine",
+      "strict_local": true,
+      "allow_local_draft": false,
+      "created_unix_ms": 7000
+    }
+  },
+  "positive_checkpoint_invocations": [
+    {
+      "ref": "CHECK-NO-REFINE-01",
+      "operation": "contract_document",
+      "request": {
+        "root": "resolved_llm_execution_v1",
+        "raw": {
+          "encoding": "json",
+          "value": {
+            "$document": "no-refine-normal"
+          }
+        }
+      }
+    },
+    {
+      "ref": "CHECK-NO-REFINE-02",
+      "operation": "reservation_authority",
+      "request": {
+        "mode": "no_refine",
+        "observation": {
+          "schema_version": 1,
+          "reservation": {
+            "schema_version": 1,
+            "lease_id": "lease-task-0001",
+            "state": "reserved",
+            "task_id": "task-00000001",
+            "resolved_snapshot_digest": "d2fed0e2a6c04f06fceee1507a9f351e5205b3c954a63c8ab65556124da19112",
+            "generation_id": null,
+            "selection_revision": 0,
+            "policy_epoch": 7
+          },
+          "admission": {
+            "schema_version": 1,
+            "active_generation_id": null,
+            "selection_revision": 0,
+            "policy_epoch": 7,
+            "generation_state": null,
+            "task_admission_open": null,
+            "request_acceptance_open": null
+          },
+          "task": {
+            "schema_version": 1,
+            "task_id": "task-00000001",
+            "resolved_snapshot_digest": "d2fed0e2a6c04f06fceee1507a9f351e5205b3c954a63c8ab65556124da19112",
+            "state": "processing"
+          }
+        },
+        "registry": {
+          "encoding": "json",
+          "value": {
+            "schema_version": 1,
+            "control": {
+              "schema_version": 1,
+              "singleton_id": "managed-local-llm",
+              "control_epoch": 1,
+              "verified_release_id": "release-1",
+              "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+              "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+              "policy_epoch": 7,
+              "state": "stable",
+              "committed_artifact_id": null,
+              "committed_calibration_id": null,
+              "inference_identity_fingerprint": null,
+              "active_generation_id": null,
+              "transition_operation_id": null,
+              "selection_revision": 0,
+              "desired_service_state": "stopped",
+              "last_error": null
+            },
+            "blobs": [],
+            "artifacts": [],
+            "operations": [],
+            "idempotency_requests": [],
+            "upload_attempts": [],
+            "owned_resources": [],
+            "leases": [
+              {
+                "schema_version": 1,
+                "lease_id": "lease-task-0001",
+                "resource_kind": "egress_policy",
+                "resource_id": "managed-local-llm-egress-policy",
+                "mode": "shared",
+                "owner_kind": "task",
+                "owner_id": "task-00000001",
+                "state": "reserved",
+                "resolved_snapshot_digest": "d2fed0e2a6c04f06fceee1507a9f351e5205b3c954a63c8ab65556124da19112",
+                "generation_id": null,
+                "selection_revision": 0,
+                "policy_epoch": 7,
+                "created_unix_ms": 3000,
+                "updated_unix_ms": 3100
+              }
+            ],
+            "generations": [],
+            "calibrations": [],
+            "license_acceptances": [],
+            "release_policies": [
+              {
+                "schema_version": 1,
+                "policy_epoch": 7,
+                "verified_release_id": "release-1",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+                "manifest_digest": "80d271b7a073031c19bca0dee6399b6cd076429ebf3da03e10dcb03333cbd1ca",
+                "applied_unix_ms": 1007
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "ref": "CHECK-NO-REFINE-03",
+      "operation": "reservation_authority",
+      "request": {
+        "mode": "external_local",
+        "observation": {
+          "schema_version": 1,
+          "reservation": {
+            "schema_version": 1,
+            "lease_id": "lease-task-0001",
+            "state": "reserved",
+            "task_id": "task-00000001",
+            "resolved_snapshot_digest": "d2fed0e2a6c04f06fceee1507a9f351e5205b3c954a63c8ab65556124da19112",
+            "generation_id": null,
+            "selection_revision": 0,
+            "policy_epoch": 7
+          },
+          "admission": {
+            "schema_version": 1,
+            "active_generation_id": null,
+            "selection_revision": 0,
+            "policy_epoch": 7,
+            "generation_state": null,
+            "task_admission_open": null,
+            "request_acceptance_open": null
+          },
+          "task": {
+            "schema_version": 1,
+            "task_id": "task-00000001",
+            "resolved_snapshot_digest": "d2fed0e2a6c04f06fceee1507a9f351e5205b3c954a63c8ab65556124da19112",
+            "state": "processing"
+          }
+        },
+        "registry": {
+          "encoding": "json",
+          "value": {
+            "schema_version": 1,
+            "control": {
+              "schema_version": 1,
+              "singleton_id": "managed-local-llm",
+              "control_epoch": 1,
+              "verified_release_id": "release-1",
+              "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+              "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+              "policy_epoch": 7,
+              "state": "stable",
+              "committed_artifact_id": null,
+              "committed_calibration_id": null,
+              "inference_identity_fingerprint": null,
+              "active_generation_id": null,
+              "transition_operation_id": null,
+              "selection_revision": 0,
+              "desired_service_state": "stopped",
+              "last_error": null
+            },
+            "blobs": [],
+            "artifacts": [],
+            "operations": [],
+            "idempotency_requests": [],
+            "upload_attempts": [],
+            "owned_resources": [],
+            "leases": [
+              {
+                "schema_version": 1,
+                "lease_id": "lease-task-0001",
+                "resource_kind": "egress_policy",
+                "resource_id": "managed-local-llm-egress-policy",
+                "mode": "shared",
+                "owner_kind": "task",
+                "owner_id": "task-00000001",
+                "state": "reserved",
+                "resolved_snapshot_digest": "d2fed0e2a6c04f06fceee1507a9f351e5205b3c954a63c8ab65556124da19112",
+                "generation_id": null,
+                "selection_revision": 0,
+                "policy_epoch": 7,
+                "created_unix_ms": 3000,
+                "updated_unix_ms": 3100
+              }
+            ],
+            "generations": [],
+            "calibrations": [],
+            "license_acceptances": [],
+            "release_policies": [
+              {
+                "schema_version": 1,
+                "policy_epoch": 7,
+                "verified_release_id": "release-1",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+                "manifest_digest": "80d271b7a073031c19bca0dee6399b6cd076429ebf3da03e10dcb03333cbd1ca",
+                "applied_unix_ms": 1007
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "case_template_invocations": [
+    {
+      "ref": "CASE-MODEL-001-E01",
+      "operation": "contract_document",
+      "request": {
+        "root": "llm_intent_v1",
+        "raw": {
+          "encoding": "json",
+          "value": {
+            "$document": "model-documented"
+          }
+        }
+      }
+    },
+    {
+      "ref": "CASE-MODEL-001-E02-AT",
+      "operation": "contract_document",
+      "request": {
+        "root": "llm_intent_v1",
+        "raw": {
+          "encoding": "json",
+          "value": {
+            "$document": "model-boundary"
+          }
+        }
+      }
+    },
+    {
+      "ref": "CASE-MODEL-001-E02-PLUS",
+      "operation": "contract_document",
+      "request": {
+        "root": "llm_intent_v1",
+        "raw": {
+          "encoding": "json",
+          "value": {
+            "$document": "model-boundary-plus"
+          }
+        }
+      }
+    },
+    {
+      "ref": "CASE-MODEL-001-E03",
+      "operation": "contract_document",
+      "request": {
+        "root": "llm_intent_v1",
+        "raw": {
+          "encoding": "json",
+          "value": {
+            "$select": {
+              "domain": "DOMAIN-MODEL-INVALID-SEGMENT",
+              "cases": {
+                "LEADING-EMPTY": {
+                  "schema_version": 1,
+                  "mode": "external_local",
+                  "model": "/Qwen/model",
+                  "api_base": "http://127.0.0.1:8001/v1"
+                },
+                "MIDDLE-EMPTY": {
+                  "schema_version": 1,
+                  "mode": "external_local",
+                  "model": "openai//model",
+                  "api_base": "http://127.0.0.1:8001/v1"
+                },
+                "DOT": {
+                  "schema_version": 1,
+                  "mode": "external_local",
+                  "model": "openai/./model",
+                  "api_base": "http://127.0.0.1:8001/v1"
+                },
+                "DOTDOT": {
+                  "schema_version": 1,
+                  "mode": "external_local",
+                  "model": "openai/../model",
+                  "api_base": "http://127.0.0.1:8001/v1"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "ref": "CASE-RESOLVED-001-E03",
+      "operation": "contract_document",
+      "request": {
+        "root": "resolved_llm_execution_v1",
+        "raw": {
+          "encoding": "json",
+          "value": {
+            "$document": "strict-draft-disabled"
+          }
+        }
+      }
+    }
+  ]
+}

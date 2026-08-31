@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -18,6 +19,7 @@ from scripts.run_managed_local_llm_review_witness import (
     FAILED_STATUS,
     GREEN_STATUS,
     INCOMPLETE_STATUS,
+    MATERIALIZED_STATUS,
     PLAN_STATUS,
     ExecutionPlan,
     PlannedInvocation,
@@ -25,9 +27,13 @@ from scripts.run_managed_local_llm_review_witness import (
     TargetHarnessError,
     TargetObservation,
     WitnessRunnerError,
+    _model_validate,
+    _prepare_all_requests,
+    _wit04_raw_case,
     compile_execution_plan,
     execute_plan,
     materialize_fixtures,
+    materialization_report,
     plan_report,
 )
 
@@ -462,6 +468,139 @@ def test_wit_03_production_adapter_normalizes_preparse_surface() -> None:
     assert captured.value.reason == "TARGET_REQUEST_FIELDS_INVALID"
 
 
+def test_wit_04_compact_parser_cases_hit_the_exact_production_boundaries() -> None:
+    target = ProductionWitnessTarget()
+    boundary = _wit04_raw_case("canonical-all-limits-at")
+    assert len(boundary) == 16 * 1024 * 1024
+    assert boundary.count(b"null") == 99_924
+    assert b'"string":"' + b"s" * (8 * 1024 * 1024) + b'"}' in boundary
+    accepted = target.invoke(
+        adapter="preparse",
+        operation="strict_json",
+        request={
+            "raw": {
+                "encoding": "witness_case",
+                "value": "canonical-all-limits-at",
+            },
+        },
+    )
+    assert accepted == TargetObservation("ACCEPT", "none")
+    for case_id in (
+        "canonical-byte-limit-plus-one",
+        "canonical-depth-limit-plus-one",
+        "canonical-node-limit-plus-one",
+        "canonical-integer-overflow",
+        "canonical-invalid-utf8",
+    ):
+        rejected = target.invoke(
+            adapter="preparse",
+            operation="strict_json",
+            request={"raw": {"encoding": "witness_case", "value": case_id}},
+        )
+        assert rejected == TargetObservation("REJECT", "canonical_contract")
+
+
+def test_wit_04_asset_cases_bind_the_checked_in_bytes() -> None:
+    target = ProductionWitnessTarget()
+    for asset_id in ("SCHEMA", "GOLDEN", "NEGATIVE", "BOM", "TRUNCATED", "DUPLICATE"):
+        observed = target.invoke(
+            adapter="quality",
+            operation="asset_drift",
+            request={
+                "authoritative": {
+                    "encoding": "checked_asset",
+                    "value": asset_id,
+                },
+                "candidate": {
+                    "encoding": "checked_asset_mutated",
+                    "value": asset_id,
+                },
+            },
+        )
+        assert observed == TargetObservation("REJECT", "quality_rejection")
+
+
+def test_wit_04_saga_adapter_requires_joint_registry_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[object, object, str]] = []
+
+    class Observation:
+        @classmethod
+        def model_validate(cls, value: object) -> object:
+            return value
+
+    def validate_document(root: str, raw: bytes) -> object:
+        assert root == "registry_snapshot_v1"
+        assert raw == b'{"registry":true}'
+        return {"validated": True}
+
+    def validate_authority(
+        observation: object,
+        registry: object,
+        *,
+        mode: str,
+    ) -> bool:
+        calls.append((observation, registry, mode))
+        return True
+
+    contracts = SimpleNamespace(
+        ReservationSagaObservationV1=Observation,
+        validate_reservation_authority=validate_authority,
+        reconcile_reservation_saga=lambda _observation: "promote",
+    )
+    schema = SimpleNamespace(validate_contract_document=validate_document)
+    monkeypatch.setattr(
+        "scripts.run_managed_local_llm_review_witness._production_modules",
+        lambda: (SimpleNamespace(), contracts, schema),
+    )
+    observed = ProductionWitnessTarget().invoke(
+        adapter="saga",
+        operation="reservation_authority",
+        request={
+            "mode": "managed_local",
+            "observation": {"fixture": True},
+            "registry": {
+                "encoding": "json",
+                "value": {"registry": True},
+            },
+        },
+    )
+    assert observed == TargetObservation("ACCEPT", "none")
+    assert calls == [({"fixture": True}, {"validated": True}, "managed_local")]
+
+
+def test_wit_04_direct_typed_adapter_uses_the_json_boundary() -> None:
+    calls: list[tuple[bytes, bool]] = []
+
+    class JsonBoundaryModel:
+        @classmethod
+        def model_validate_json(cls, raw: bytes, *, strict: bool) -> object:
+            calls.append((raw, strict))
+            return {"validated": True}
+
+        @classmethod
+        def model_validate(cls, _value: object) -> object:
+            raise AssertionError("strict enum 输入不得走 Python object boundary")
+
+    observed = _model_validate(JsonBoundaryModel, {"state": "running"})
+    assert observed == {"validated": True}
+    assert calls == [(b'{"state":"running"}', True)]
+
+
+def test_wit_04_repository_fixtures_materialize_every_request() -> None:
+    plan = compile_execution_plan()
+    materialization = materialize_fixtures(plan)
+    prepared = _prepare_all_requests(plan, materialization)
+    report = materialization_report(plan, materialization)
+    assert len(materialization.fixtures) == 12
+    assert len(prepared) == 38 + 438
+    assert materialization.missing_paths == ()
+    assert report.status == MATERIALIZED_STATUS
+    assert report.materialized_fixtures == 12
+    assert report.atomic_executed == 0
+
+
 def test_wit_03_cli_plan_is_cwd_independent_and_execute_missing_is_two(
     tmp_path: Path,
 ) -> None:
@@ -476,6 +615,26 @@ def test_wit_03_cli_plan_is_cwd_independent_and_execute_missing_is_two(
     assert planned.returncode == 0
     assert plan_document["status"] == PLAN_STATUS
     assert cast(dict[str, object], plan_document["counts"])["atomic_executed"] == 0
+
+    materialized = subprocess.run(  # noqa: S603
+        [sys.executable, str(RUNNER_PATH), "--materialize", "--json"],
+        check=False,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    materialized_document = cast(
+        dict[str, object],
+        json.loads(materialized.stdout),
+    )
+    assert materialized.returncode == 0
+    assert materialized_document["status"] == MATERIALIZED_STATUS
+    materialized_counts = cast(
+        dict[str, object],
+        materialized_document["counts"],
+    )
+    assert materialized_counts["materialized_fixtures"] == 12
+    assert materialized_counts["atomic_executed"] == 0
 
     executed = subprocess.run(  # noqa: S603
         [

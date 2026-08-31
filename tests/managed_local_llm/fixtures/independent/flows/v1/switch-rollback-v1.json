@@ -1,0 +1,3341 @@
+{
+  "$comment": "SPDX-FileCopyrightText: 2026 lyty1997; SPDX-License-Identifier: LicenseRef-DocRestore-Commercial; WIT-04 independent hand-authored semantic input from design, WIT-00 evidence, and WIT-02 oracle; target candidate used only as execution interface; no production/exporter/golden semantic-oracle derivation",
+  "schema_version": 1,
+  "fixture_id": "FIXTURE-SWITCH-ROLLBACK",
+  "fixture_status": "materialized_wit_04",
+  "flow_ref": "FLOW-SWITCH-ROLLBACK",
+  "source_oracle_id": "managed-local-llm-d0-positive-policy-oracle-v1",
+  "documents": {},
+  "positive_checkpoint_invocations": [
+    {
+      "ref": "CHECK-SWITCH-ROLLBACK-01",
+      "operation": "operation_transition",
+      "request": {
+        "before": {
+          "schema_version": 1,
+          "operation_id": "operation-switch-history",
+          "kind": "switch",
+          "state": "running",
+          "phase": "drain",
+          "point_of_no_return_reached": false,
+          "created_policy_epoch": 7,
+          "policy_revalidated_epoch": null,
+          "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+          "progress": null,
+          "pause_requested": false,
+          "cancel_requested": false,
+          "owner_instance_id": "runtime-owner-0001",
+          "attempt": 1,
+          "heartbeat_unix_ms": 2100,
+          "error": null,
+          "result_ref": null,
+          "created_unix_ms": 2000,
+          "updated_unix_ms": 2100
+        },
+        "after": {
+          "schema_version": 1,
+          "operation_id": "operation-switch-history",
+          "kind": "switch",
+          "state": "running",
+          "phase": "stop",
+          "point_of_no_return_reached": true,
+          "created_policy_epoch": 7,
+          "policy_revalidated_epoch": 7,
+          "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+          "progress": null,
+          "pause_requested": false,
+          "cancel_requested": false,
+          "owner_instance_id": "runtime-owner-0001",
+          "attempt": 1,
+          "heartbeat_unix_ms": 2200,
+          "error": null,
+          "result_ref": null,
+          "created_unix_ms": 2000,
+          "updated_unix_ms": 2200
+        },
+        "current_policy_epoch": 7
+      }
+    },
+    {
+      "ref": "CHECK-SWITCH-ROLLBACK-02",
+      "operation": "registry_snapshot",
+      "request": {
+        "root": "registry_snapshot_v1",
+        "raw": {
+          "encoding": "json",
+          "value": {
+            "schema_version": 1,
+            "control": {
+              "schema_version": 1,
+              "singleton_id": "managed-local-llm",
+              "control_epoch": 1,
+              "verified_release_id": "release-1",
+              "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+              "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+              "policy_epoch": 7,
+              "state": "switching",
+              "committed_artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+              "committed_calibration_id": "calibration-0001",
+              "inference_identity_fingerprint": "b79782016a963fd133f9f1563284c8b9f28999eacd60e22469c8026303b7ace3",
+              "active_generation_id": null,
+              "transition_operation_id": "operation-switch-provisional",
+              "selection_revision": 1,
+              "desired_service_state": "running",
+              "last_error": null
+            },
+            "blobs": [
+              {
+                "schema_version": 1,
+                "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                "size_bytes": 4096,
+                "content_relative_id": "blob-fixture-0001",
+                "state": "ready",
+                "verified_unix_ms": 1100
+              }
+            ],
+            "artifacts": [
+              {
+                "schema_version": 1,
+                "logical_artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "model_id": "fixture-model",
+                "revision": "revision-1",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08",
+                "license_digest": "7dd3a6793f24545e3e6663dcf3b637decc2dcd778ea268edafb7724a82a2b942",
+                "semantic_identity": {
+                  "schema_version": 1,
+                  "model_id": "fixture-model",
+                  "revision": "revision-1",
+                  "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                  "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                  "openai_contract_digest": "a42ce330199933ac50148d2dd8375680c5cefebca1468c80ed5904a21d380311",
+                  "chat_template_digest": "cfda8d6efaf92a55ff3b4eecfb418a5de47c0ac1958ee9349bdf6ee42cf06154",
+                  "tokenizer_digest": "7df5945f421c928c84f149f9f211bdc46b614be9d471349c149a1f11c8568908",
+                  "special_token_digest": "a9eddf67f82fbfd9bbf2940597456d459ae48700d743234ffde7ffe89ff1ef62",
+                  "semantic_profile": "semantic-profile-1",
+                  "sampling": {
+                    "schema_version": 1,
+                    "temperature_millionths": 0,
+                    "top_p_millionths": 1000000,
+                    "top_k": 40,
+                    "min_p_millionths": 0,
+                    "seed": 7,
+                    "repeat_penalty_millionths": 1000000,
+                    "repeat_last_n": 64,
+                    "sampler_order": [
+                      "top_k",
+                      "top_p"
+                    ],
+                    "stop": [
+                      "END"
+                    ]
+                  },
+                  "token_budgets": [
+                    {
+                      "schema_version": 1,
+                      "operation": "code_audit",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_refine",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_repair",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_rewrite",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "final",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "gap",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "segment",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "slide",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    }
+                  ],
+                  "certified_operation_set_digest": "3bda7ba40c4347d8e4066d75644bc18a493841e848cc5a4828b5580c88532c21",
+                  "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08"
+                },
+                "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                "allocation_certification_digests": [
+                  "acf69abde27d4fd31ce0e5128e53b459e8a207c1ed6e4357f3be20d04fb398df"
+                ],
+                "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                "state": "ready",
+                "verified_unix_ms": 1200
+              }
+            ],
+            "operations": [
+              {
+                "schema_version": 1,
+                "operation_id": "operation-calibrate-0001",
+                "kind": "calibrate",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": {
+                  "schema_version": 1,
+                  "calibration_id": "calibration-0001",
+                  "calibration_revision": 1,
+                  "state": "staged"
+                },
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-confirm-0001",
+                "kind": "confirm_calibration",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "calibration-0001",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-switch-0001",
+                "kind": "switch",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-switch-provisional",
+                "kind": "switch",
+                "state": "running",
+                "phase": "start",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": "runtime-owner-0001",
+                "attempt": 1,
+                "heartbeat_unix_ms": 2100,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              }
+            ],
+            "idempotency_requests": [
+              {
+                "schema_version": 1,
+                "client_scope": "scope-calibrate-create-0001",
+                "idempotency_key_digest": "81adba76a6a222f005a20dd4d1c7e202ed482add2614aa99399292fc05853201",
+                "http_method": "POST",
+                "target": "operations",
+                "action": "calibrate",
+                "canonical_request_digest": "b6bf6d84db4992dac135207b023ca4b0af6e2ff3b5c38d930e701a5150bb4505",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-calibrate-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "1f60a7c328efbfafa6a8c2520dd6204865fbce1eb5010106fb3045802c03f7d5",
+                "response_digest": "92807b411b2da93eb886e7a471b2f0a1968023785c4ca06c9b1575b9afd6ac91"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-confirm-action-0001",
+                "idempotency_key_digest": "4ae46099585de1e8cb33710ed8cf1bae935524a0dbec07dee6765be686818f7e",
+                "http_method": "POST",
+                "target": "calibration_actions",
+                "action": "confirm",
+                "canonical_request_digest": "824c9ad558612c1ffea644e455362eba2d6b61b0cb2217113d558c19ac53a8e2",
+                "parent_resource_kind": "calibration",
+                "parent_resource_id": "calibration-0001",
+                "result_operation_id": "operation-confirm-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "9d51c93d13f19465a80e9153ac5d20096557b428268f92ee958798904d2f6011",
+                "response_digest": "5d6261c0b53d664122df4f53d146dd959fc5e4bef4f4e407de0ac0b667956b1b"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-switch-create-0001",
+                "idempotency_key_digest": "f1a668e50475d666452bdf56fb2748bcebc93dbbd9281446ab343097418f86b2",
+                "http_method": "POST",
+                "target": "selection",
+                "action": "switch",
+                "canonical_request_digest": "f2918d874ce9a9de914189aebff4b2b46893bbc648e5494d2071439db7eae4ed",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-switch-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "8b10946fc0d08b7ea9206a96ac7eded737bbb1a8299d46bb9463f66ccf4c04ed",
+                "response_digest": "0741f81941b84638878cfef0756d60d60008ba5acfb2cd8de58130314a80c5ba"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-switch-provisional-create",
+                "idempotency_key_digest": "dc24a6e3e6bf74109db534036cae5a03b0813073f8a4fcfd4168d1273c0968c5",
+                "http_method": "POST",
+                "target": "selection",
+                "action": "switch",
+                "canonical_request_digest": "948e1f5851104803d20d63607167a837967a10c3ad20469e040787c4e72ca88e",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-switch-provisional",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "cf452ed839ad207b6b41de5468e55c7f2c59f00c147dec5a37ff604d96e01763",
+                "response_digest": "604056c0fc6b90ce95f2d57f1b7cd0b3d2c059f7426d93fcd5d66459747ee500"
+              }
+            ],
+            "upload_attempts": [],
+            "owned_resources": [
+              {
+                "schema_version": 1,
+                "resource_id": "resource-switch-staging-handle",
+                "kind": "generation_handle",
+                "owner_kind": "operation",
+                "owner_id": "operation-switch-provisional",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              }
+            ],
+            "leases": [
+              {
+                "schema_version": 1,
+                "lease_id": "lease-switch-provisional-service",
+                "resource_kind": "service",
+                "resource_id": "managed-local-llm-service",
+                "mode": "exclusive",
+                "owner_kind": "operation",
+                "owner_id": "operation-switch-provisional",
+                "state": "active",
+                "resolved_snapshot_digest": null,
+                "generation_id": null,
+                "selection_revision": null,
+                "policy_epoch": null,
+                "created_unix_ms": 3000,
+                "updated_unix_ms": 3100
+              }
+            ],
+            "generations": [],
+            "calibrations": [
+              {
+                "schema_version": 1,
+                "calibration_id": "calibration-0001",
+                "revision": 2,
+                "staged_revision": 1,
+                "source_operation_id": "operation-calibrate-0001",
+                "hardware_digest": "84b00e1bf05b74170e44ff0e1333fd046bc37e79ab51832c71553d5db78d354a",
+                "artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                "suite_digest": "0ee3e0ba7d2112e368381afb781f23facafab6d819937342124ca062eabbdf29",
+                "selector_version": "selector-v1",
+                "selector_digest": "4249810afc17756b1e0c55498ea76da1c59bb829c0295ec42f38c5a70162fad4",
+                "allocation_certification_digest": "acf69abde27d4fd31ce0e5128e53b459e8a207c1ed6e4357f3be20d04fb398df",
+                "candidate_id": "candidate-1",
+                "allocation": {
+                  "schema_version": 1,
+                  "threads": 4,
+                  "batch_threads": 2,
+                  "batch": 64,
+                  "ubatch": 32,
+                  "slots": 1,
+                  "cpuset": [
+                    0,
+                    1,
+                    2,
+                    3
+                  ],
+                  "memory_budget_bytes": 2147483648
+                },
+                "allocation_digest": "87a38d3ee47f801d1e951efa678fdbaebdb76f780da7e404356704746ba6c733",
+                "inference_identity": {
+                  "schema_version": 1,
+                  "model_id": "fixture-model",
+                  "revision": "revision-1",
+                  "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                  "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                  "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08",
+                  "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                  "openai_contract_digest": "a42ce330199933ac50148d2dd8375680c5cefebca1468c80ed5904a21d380311",
+                  "chat_template_digest": "cfda8d6efaf92a55ff3b4eecfb418a5de47c0ac1958ee9349bdf6ee42cf06154",
+                  "stop_token_digest": "a9eddf67f82fbfd9bbf2940597456d459ae48700d743234ffde7ffe89ff1ef62",
+                  "sampling": {
+                    "schema_version": 1,
+                    "temperature_millionths": 0,
+                    "top_p_millionths": 1000000,
+                    "top_k": 40,
+                    "min_p_millionths": 0,
+                    "seed": 7,
+                    "repeat_penalty_millionths": 1000000,
+                    "repeat_last_n": 64,
+                    "sampler_order": [
+                      "top_k",
+                      "top_p"
+                    ],
+                    "stop": [
+                      "END"
+                    ]
+                  },
+                  "semantic_profile": "semantic-profile-1",
+                  "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                  "confirmed_allocation_profile_digest": "87a38d3ee47f801d1e951efa678fdbaebdb76f780da7e404356704746ba6c733",
+                  "slots": 1,
+                  "token_budgets": [
+                    {
+                      "schema_version": 1,
+                      "operation": "code_audit",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_refine",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_repair",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_rewrite",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "final",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "gap",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "segment",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "slide",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    }
+                  ],
+                  "certified_operation_set_digest": "3bda7ba40c4347d8e4066d75644bc18a493841e848cc5a4828b5580c88532c21"
+                },
+                "state": "confirmed",
+                "metrics": {
+                  "schema_version": 1,
+                  "startup_millis": 100,
+                  "p95_request_millis": 200,
+                  "peak_rss_bytes": 1073741824,
+                  "tokens_per_second_millis": 12500,
+                  "error_count": 0,
+                  "sample_count": 10
+                },
+                "confirmed_unix_ms": 6100,
+                "created_unix_ms": 6000
+              }
+            ],
+            "license_acceptances": [
+              {
+                "schema_version": 1,
+                "model_id": "fixture-model",
+                "license_digest": "7dd3a6793f24545e3e6663dcf3b637decc2dcd778ea268edafb7724a82a2b942",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "accepted_unix_ms": 900,
+                "ui_text_version": "license-ui-v1"
+              }
+            ],
+            "release_policies": [
+              {
+                "schema_version": 1,
+                "policy_epoch": 7,
+                "verified_release_id": "release-1",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+                "manifest_digest": "80d271b7a073031c19bca0dee6399b6cd076429ebf3da03e10dcb03333cbd1ca",
+                "applied_unix_ms": 1007
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "ref": "CHECK-SWITCH-ROLLBACK-03",
+      "operation": "registry_snapshot",
+      "request": {
+        "root": "registry_snapshot_v1",
+        "raw": {
+          "encoding": "json",
+          "value": {
+            "schema_version": 1,
+            "control": {
+              "schema_version": 1,
+              "singleton_id": "managed-local-llm",
+              "control_epoch": 1,
+              "verified_release_id": "release-1",
+              "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+              "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+              "policy_epoch": 7,
+              "state": "stable",
+              "committed_artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+              "committed_calibration_id": "calibration-0001",
+              "inference_identity_fingerprint": "b79782016a963fd133f9f1563284c8b9f28999eacd60e22469c8026303b7ace3",
+              "active_generation_id": "generation-0001",
+              "transition_operation_id": null,
+              "selection_revision": 1,
+              "desired_service_state": "running",
+              "last_error": null
+            },
+            "blobs": [
+              {
+                "schema_version": 1,
+                "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                "size_bytes": 4096,
+                "content_relative_id": "blob-fixture-0001",
+                "state": "ready",
+                "verified_unix_ms": 1100
+              }
+            ],
+            "artifacts": [
+              {
+                "schema_version": 1,
+                "logical_artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "model_id": "fixture-model",
+                "revision": "revision-1",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08",
+                "license_digest": "7dd3a6793f24545e3e6663dcf3b637decc2dcd778ea268edafb7724a82a2b942",
+                "semantic_identity": {
+                  "schema_version": 1,
+                  "model_id": "fixture-model",
+                  "revision": "revision-1",
+                  "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                  "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                  "openai_contract_digest": "a42ce330199933ac50148d2dd8375680c5cefebca1468c80ed5904a21d380311",
+                  "chat_template_digest": "cfda8d6efaf92a55ff3b4eecfb418a5de47c0ac1958ee9349bdf6ee42cf06154",
+                  "tokenizer_digest": "7df5945f421c928c84f149f9f211bdc46b614be9d471349c149a1f11c8568908",
+                  "special_token_digest": "a9eddf67f82fbfd9bbf2940597456d459ae48700d743234ffde7ffe89ff1ef62",
+                  "semantic_profile": "semantic-profile-1",
+                  "sampling": {
+                    "schema_version": 1,
+                    "temperature_millionths": 0,
+                    "top_p_millionths": 1000000,
+                    "top_k": 40,
+                    "min_p_millionths": 0,
+                    "seed": 7,
+                    "repeat_penalty_millionths": 1000000,
+                    "repeat_last_n": 64,
+                    "sampler_order": [
+                      "top_k",
+                      "top_p"
+                    ],
+                    "stop": [
+                      "END"
+                    ]
+                  },
+                  "token_budgets": [
+                    {
+                      "schema_version": 1,
+                      "operation": "code_audit",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_refine",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_repair",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_rewrite",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "final",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "gap",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "segment",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "slide",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    }
+                  ],
+                  "certified_operation_set_digest": "3bda7ba40c4347d8e4066d75644bc18a493841e848cc5a4828b5580c88532c21",
+                  "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08"
+                },
+                "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                "allocation_certification_digests": [
+                  "acf69abde27d4fd31ce0e5128e53b459e8a207c1ed6e4357f3be20d04fb398df"
+                ],
+                "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                "state": "ready",
+                "verified_unix_ms": 1200
+              }
+            ],
+            "operations": [
+              {
+                "schema_version": 1,
+                "operation_id": "operation-calibrate-0001",
+                "kind": "calibrate",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": {
+                  "schema_version": 1,
+                  "calibration_id": "calibration-0001",
+                  "calibration_revision": 1,
+                  "state": "staged"
+                },
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-confirm-0001",
+                "kind": "confirm_calibration",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "calibration-0001",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-rollback-0001",
+                "kind": "rollback",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-switch-0001",
+                "kind": "switch",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              }
+            ],
+            "idempotency_requests": [
+              {
+                "schema_version": 1,
+                "client_scope": "scope-calibrate-create-0001",
+                "idempotency_key_digest": "81adba76a6a222f005a20dd4d1c7e202ed482add2614aa99399292fc05853201",
+                "http_method": "POST",
+                "target": "operations",
+                "action": "calibrate",
+                "canonical_request_digest": "b6bf6d84db4992dac135207b023ca4b0af6e2ff3b5c38d930e701a5150bb4505",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-calibrate-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "1f60a7c328efbfafa6a8c2520dd6204865fbce1eb5010106fb3045802c03f7d5",
+                "response_digest": "92807b411b2da93eb886e7a471b2f0a1968023785c4ca06c9b1575b9afd6ac91"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-confirm-action-0001",
+                "idempotency_key_digest": "4ae46099585de1e8cb33710ed8cf1bae935524a0dbec07dee6765be686818f7e",
+                "http_method": "POST",
+                "target": "calibration_actions",
+                "action": "confirm",
+                "canonical_request_digest": "824c9ad558612c1ffea644e455362eba2d6b61b0cb2217113d558c19ac53a8e2",
+                "parent_resource_kind": "calibration",
+                "parent_resource_id": "calibration-0001",
+                "result_operation_id": "operation-confirm-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "9d51c93d13f19465a80e9153ac5d20096557b428268f92ee958798904d2f6011",
+                "response_digest": "5d6261c0b53d664122df4f53d146dd959fc5e4bef4f4e407de0ac0b667956b1b"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-rollback-create-0001",
+                "idempotency_key_digest": "6214b29cb002bb81e86cf3185c908c2a1fdceea871bbee9f8ccde6fbbf2f1b42",
+                "http_method": "POST",
+                "target": "selection",
+                "action": "rollback",
+                "canonical_request_digest": "df1251c82679d2442d487703cb9e83384932d0b9418efddd1349b4548f5690ae",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-rollback-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "ccf68cf586bb3cefd02302cb60406fad213f650b7f4dd9de1b13b6d4460cee4c",
+                "response_digest": "5b3d47b65d0bbb1b566f85a9200bc5bb2da879010f3de578cd9db40a179e00ce"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-switch-create-0001",
+                "idempotency_key_digest": "f1a668e50475d666452bdf56fb2748bcebc93dbbd9281446ab343097418f86b2",
+                "http_method": "POST",
+                "target": "selection",
+                "action": "switch",
+                "canonical_request_digest": "f2918d874ce9a9de914189aebff4b2b46893bbc648e5494d2071439db7eae4ed",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-switch-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "8b10946fc0d08b7ea9206a96ac7eded737bbb1a8299d46bb9463f66ccf4c04ed",
+                "response_digest": "0741f81941b84638878cfef0756d60d60008ba5acfb2cd8de58130314a80c5ba"
+              }
+            ],
+            "upload_attempts": [],
+            "owned_resources": [
+              {
+                "schema_version": 1,
+                "resource_id": "res-01-api-key",
+                "kind": "api_key",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-02-dirfd",
+                "kind": "dirfd",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-03-drain-obligation",
+                "kind": "drain_obligation",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-04-generation-cgroup",
+                "kind": "generation_cgroup",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-05-generation-handle",
+                "kind": "generation_handle",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-06-process-group",
+                "kind": "process_group",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-07-runtime-directory",
+                "kind": "runtime_directory",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-08-transport-session",
+                "kind": "transport_session",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-09-uds",
+                "kind": "uds",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              }
+            ],
+            "leases": [],
+            "generations": [
+              {
+                "schema_version": 1,
+                "generation_id": "generation-0001",
+                "sequence": 1,
+                "owner_instance_id": "owner-generation-0001",
+                "artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "calibration_id": "calibration-0001",
+                "inference_identity_fingerprint": "b79782016a963fd133f9f1563284c8b9f28999eacd60e22469c8026303b7ace3",
+                "slots": 1,
+                "state": "ready",
+                "task_admission_open": true,
+                "request_acceptance_open": true,
+                "ownership_unresolved": false,
+                "created_unix_ms": 5000,
+                "updated_unix_ms": 5100,
+                "error": null
+              }
+            ],
+            "calibrations": [
+              {
+                "schema_version": 1,
+                "calibration_id": "calibration-0001",
+                "revision": 2,
+                "staged_revision": 1,
+                "source_operation_id": "operation-calibrate-0001",
+                "hardware_digest": "84b00e1bf05b74170e44ff0e1333fd046bc37e79ab51832c71553d5db78d354a",
+                "artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                "suite_digest": "0ee3e0ba7d2112e368381afb781f23facafab6d819937342124ca062eabbdf29",
+                "selector_version": "selector-v1",
+                "selector_digest": "4249810afc17756b1e0c55498ea76da1c59bb829c0295ec42f38c5a70162fad4",
+                "allocation_certification_digest": "acf69abde27d4fd31ce0e5128e53b459e8a207c1ed6e4357f3be20d04fb398df",
+                "candidate_id": "candidate-1",
+                "allocation": {
+                  "schema_version": 1,
+                  "threads": 4,
+                  "batch_threads": 2,
+                  "batch": 64,
+                  "ubatch": 32,
+                  "slots": 1,
+                  "cpuset": [
+                    0,
+                    1,
+                    2,
+                    3
+                  ],
+                  "memory_budget_bytes": 2147483648
+                },
+                "allocation_digest": "87a38d3ee47f801d1e951efa678fdbaebdb76f780da7e404356704746ba6c733",
+                "inference_identity": {
+                  "schema_version": 1,
+                  "model_id": "fixture-model",
+                  "revision": "revision-1",
+                  "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                  "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                  "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08",
+                  "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                  "openai_contract_digest": "a42ce330199933ac50148d2dd8375680c5cefebca1468c80ed5904a21d380311",
+                  "chat_template_digest": "cfda8d6efaf92a55ff3b4eecfb418a5de47c0ac1958ee9349bdf6ee42cf06154",
+                  "stop_token_digest": "a9eddf67f82fbfd9bbf2940597456d459ae48700d743234ffde7ffe89ff1ef62",
+                  "sampling": {
+                    "schema_version": 1,
+                    "temperature_millionths": 0,
+                    "top_p_millionths": 1000000,
+                    "top_k": 40,
+                    "min_p_millionths": 0,
+                    "seed": 7,
+                    "repeat_penalty_millionths": 1000000,
+                    "repeat_last_n": 64,
+                    "sampler_order": [
+                      "top_k",
+                      "top_p"
+                    ],
+                    "stop": [
+                      "END"
+                    ]
+                  },
+                  "semantic_profile": "semantic-profile-1",
+                  "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                  "confirmed_allocation_profile_digest": "87a38d3ee47f801d1e951efa678fdbaebdb76f780da7e404356704746ba6c733",
+                  "slots": 1,
+                  "token_budgets": [
+                    {
+                      "schema_version": 1,
+                      "operation": "code_audit",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_refine",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_repair",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_rewrite",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "final",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "gap",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "segment",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "slide",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    }
+                  ],
+                  "certified_operation_set_digest": "3bda7ba40c4347d8e4066d75644bc18a493841e848cc5a4828b5580c88532c21"
+                },
+                "state": "confirmed",
+                "metrics": {
+                  "schema_version": 1,
+                  "startup_millis": 100,
+                  "p95_request_millis": 200,
+                  "peak_rss_bytes": 1073741824,
+                  "tokens_per_second_millis": 12500,
+                  "error_count": 0,
+                  "sample_count": 10
+                },
+                "confirmed_unix_ms": 6100,
+                "created_unix_ms": 6000
+              }
+            ],
+            "license_acceptances": [
+              {
+                "schema_version": 1,
+                "model_id": "fixture-model",
+                "license_digest": "7dd3a6793f24545e3e6663dcf3b637decc2dcd778ea268edafb7724a82a2b942",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "accepted_unix_ms": 900,
+                "ui_text_version": "license-ui-v1"
+              }
+            ],
+            "release_policies": [
+              {
+                "schema_version": 1,
+                "policy_epoch": 7,
+                "verified_release_id": "release-1",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+                "manifest_digest": "80d271b7a073031c19bca0dee6399b6cd076429ebf3da03e10dcb03333cbd1ca",
+                "applied_unix_ms": 1007
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "case_template_invocations": [
+    {
+      "ref": "CASE-SELECTION-001-E04",
+      "operation": "registry_history",
+      "request": {
+        "before": {
+          "encoding": "json",
+          "value": {
+            "schema_version": 1,
+            "control": {
+              "schema_version": 1,
+              "singleton_id": "managed-local-llm",
+              "control_epoch": 1,
+              "verified_release_id": "release-1",
+              "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+              "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+              "policy_epoch": 7,
+              "state": "stable",
+              "committed_artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+              "committed_calibration_id": "calibration-0001",
+              "inference_identity_fingerprint": "b79782016a963fd133f9f1563284c8b9f28999eacd60e22469c8026303b7ace3",
+              "active_generation_id": null,
+              "transition_operation_id": null,
+              "selection_revision": 1,
+              "desired_service_state": "stopped",
+              "last_error": null
+            },
+            "blobs": [
+              {
+                "schema_version": 1,
+                "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                "size_bytes": 4096,
+                "content_relative_id": "blob-fixture-0001",
+                "state": "ready",
+                "verified_unix_ms": 1100
+              }
+            ],
+            "artifacts": [
+              {
+                "schema_version": 1,
+                "logical_artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "model_id": "fixture-model",
+                "revision": "revision-1",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08",
+                "license_digest": "7dd3a6793f24545e3e6663dcf3b637decc2dcd778ea268edafb7724a82a2b942",
+                "semantic_identity": {
+                  "schema_version": 1,
+                  "model_id": "fixture-model",
+                  "revision": "revision-1",
+                  "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                  "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                  "openai_contract_digest": "a42ce330199933ac50148d2dd8375680c5cefebca1468c80ed5904a21d380311",
+                  "chat_template_digest": "cfda8d6efaf92a55ff3b4eecfb418a5de47c0ac1958ee9349bdf6ee42cf06154",
+                  "tokenizer_digest": "7df5945f421c928c84f149f9f211bdc46b614be9d471349c149a1f11c8568908",
+                  "special_token_digest": "a9eddf67f82fbfd9bbf2940597456d459ae48700d743234ffde7ffe89ff1ef62",
+                  "semantic_profile": "semantic-profile-1",
+                  "sampling": {
+                    "schema_version": 1,
+                    "temperature_millionths": 0,
+                    "top_p_millionths": 1000000,
+                    "top_k": 40,
+                    "min_p_millionths": 0,
+                    "seed": 7,
+                    "repeat_penalty_millionths": 1000000,
+                    "repeat_last_n": 64,
+                    "sampler_order": [
+                      "top_k",
+                      "top_p"
+                    ],
+                    "stop": [
+                      "END"
+                    ]
+                  },
+                  "token_budgets": [
+                    {
+                      "schema_version": 1,
+                      "operation": "code_audit",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_refine",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_repair",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_rewrite",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "final",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "gap",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "segment",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "slide",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    }
+                  ],
+                  "certified_operation_set_digest": "3bda7ba40c4347d8e4066d75644bc18a493841e848cc5a4828b5580c88532c21",
+                  "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08"
+                },
+                "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                "allocation_certification_digests": [
+                  "acf69abde27d4fd31ce0e5128e53b459e8a207c1ed6e4357f3be20d04fb398df"
+                ],
+                "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                "state": "ready",
+                "verified_unix_ms": 1200
+              }
+            ],
+            "operations": [
+              {
+                "schema_version": 1,
+                "operation_id": "operation-calibrate-0001",
+                "kind": "calibrate",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": {
+                  "schema_version": 1,
+                  "calibration_id": "calibration-0001",
+                  "calibration_revision": 1,
+                  "state": "staged"
+                },
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-confirm-0001",
+                "kind": "confirm_calibration",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "calibration-0001",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-switch-0001",
+                "kind": "switch",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              }
+            ],
+            "idempotency_requests": [
+              {
+                "schema_version": 1,
+                "client_scope": "scope-calibrate-create-0001",
+                "idempotency_key_digest": "81adba76a6a222f005a20dd4d1c7e202ed482add2614aa99399292fc05853201",
+                "http_method": "POST",
+                "target": "operations",
+                "action": "calibrate",
+                "canonical_request_digest": "b6bf6d84db4992dac135207b023ca4b0af6e2ff3b5c38d930e701a5150bb4505",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-calibrate-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "1f60a7c328efbfafa6a8c2520dd6204865fbce1eb5010106fb3045802c03f7d5",
+                "response_digest": "92807b411b2da93eb886e7a471b2f0a1968023785c4ca06c9b1575b9afd6ac91"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-confirm-action-0001",
+                "idempotency_key_digest": "4ae46099585de1e8cb33710ed8cf1bae935524a0dbec07dee6765be686818f7e",
+                "http_method": "POST",
+                "target": "calibration_actions",
+                "action": "confirm",
+                "canonical_request_digest": "824c9ad558612c1ffea644e455362eba2d6b61b0cb2217113d558c19ac53a8e2",
+                "parent_resource_kind": "calibration",
+                "parent_resource_id": "calibration-0001",
+                "result_operation_id": "operation-confirm-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "9d51c93d13f19465a80e9153ac5d20096557b428268f92ee958798904d2f6011",
+                "response_digest": "5d6261c0b53d664122df4f53d146dd959fc5e4bef4f4e407de0ac0b667956b1b"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-switch-create-0001",
+                "idempotency_key_digest": "f1a668e50475d666452bdf56fb2748bcebc93dbbd9281446ab343097418f86b2",
+                "http_method": "POST",
+                "target": "selection",
+                "action": "switch",
+                "canonical_request_digest": "f2918d874ce9a9de914189aebff4b2b46893bbc648e5494d2071439db7eae4ed",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-switch-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "8b10946fc0d08b7ea9206a96ac7eded737bbb1a8299d46bb9463f66ccf4c04ed",
+                "response_digest": "0741f81941b84638878cfef0756d60d60008ba5acfb2cd8de58130314a80c5ba"
+              }
+            ],
+            "upload_attempts": [],
+            "owned_resources": [],
+            "leases": [],
+            "generations": [],
+            "calibrations": [
+              {
+                "schema_version": 1,
+                "calibration_id": "calibration-0001",
+                "revision": 2,
+                "staged_revision": 1,
+                "source_operation_id": "operation-calibrate-0001",
+                "hardware_digest": "84b00e1bf05b74170e44ff0e1333fd046bc37e79ab51832c71553d5db78d354a",
+                "artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                "suite_digest": "0ee3e0ba7d2112e368381afb781f23facafab6d819937342124ca062eabbdf29",
+                "selector_version": "selector-v1",
+                "selector_digest": "4249810afc17756b1e0c55498ea76da1c59bb829c0295ec42f38c5a70162fad4",
+                "allocation_certification_digest": "acf69abde27d4fd31ce0e5128e53b459e8a207c1ed6e4357f3be20d04fb398df",
+                "candidate_id": "candidate-1",
+                "allocation": {
+                  "schema_version": 1,
+                  "threads": 4,
+                  "batch_threads": 2,
+                  "batch": 64,
+                  "ubatch": 32,
+                  "slots": 1,
+                  "cpuset": [
+                    0,
+                    1,
+                    2,
+                    3
+                  ],
+                  "memory_budget_bytes": 2147483648
+                },
+                "allocation_digest": "87a38d3ee47f801d1e951efa678fdbaebdb76f780da7e404356704746ba6c733",
+                "inference_identity": {
+                  "schema_version": 1,
+                  "model_id": "fixture-model",
+                  "revision": "revision-1",
+                  "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                  "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                  "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08",
+                  "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                  "openai_contract_digest": "a42ce330199933ac50148d2dd8375680c5cefebca1468c80ed5904a21d380311",
+                  "chat_template_digest": "cfda8d6efaf92a55ff3b4eecfb418a5de47c0ac1958ee9349bdf6ee42cf06154",
+                  "stop_token_digest": "a9eddf67f82fbfd9bbf2940597456d459ae48700d743234ffde7ffe89ff1ef62",
+                  "sampling": {
+                    "schema_version": 1,
+                    "temperature_millionths": 0,
+                    "top_p_millionths": 1000000,
+                    "top_k": 40,
+                    "min_p_millionths": 0,
+                    "seed": 7,
+                    "repeat_penalty_millionths": 1000000,
+                    "repeat_last_n": 64,
+                    "sampler_order": [
+                      "top_k",
+                      "top_p"
+                    ],
+                    "stop": [
+                      "END"
+                    ]
+                  },
+                  "semantic_profile": "semantic-profile-1",
+                  "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                  "confirmed_allocation_profile_digest": "87a38d3ee47f801d1e951efa678fdbaebdb76f780da7e404356704746ba6c733",
+                  "slots": 1,
+                  "token_budgets": [
+                    {
+                      "schema_version": 1,
+                      "operation": "code_audit",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_refine",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_repair",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_rewrite",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "final",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "gap",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "segment",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "slide",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    }
+                  ],
+                  "certified_operation_set_digest": "3bda7ba40c4347d8e4066d75644bc18a493841e848cc5a4828b5580c88532c21"
+                },
+                "state": "confirmed",
+                "metrics": {
+                  "schema_version": 1,
+                  "startup_millis": 100,
+                  "p95_request_millis": 200,
+                  "peak_rss_bytes": 1073741824,
+                  "tokens_per_second_millis": 12500,
+                  "error_count": 0,
+                  "sample_count": 10
+                },
+                "confirmed_unix_ms": 6100,
+                "created_unix_ms": 6000
+              }
+            ],
+            "license_acceptances": [
+              {
+                "schema_version": 1,
+                "model_id": "fixture-model",
+                "license_digest": "7dd3a6793f24545e3e6663dcf3b637decc2dcd778ea268edafb7724a82a2b942",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "accepted_unix_ms": 900,
+                "ui_text_version": "license-ui-v1"
+              }
+            ],
+            "release_policies": [
+              {
+                "schema_version": 1,
+                "policy_epoch": 7,
+                "verified_release_id": "release-1",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+                "manifest_digest": "80d271b7a073031c19bca0dee6399b6cd076429ebf3da03e10dcb03333cbd1ca",
+                "applied_unix_ms": 1007
+              }
+            ]
+          }
+        },
+        "after": {
+          "encoding": "json",
+          "value": {
+            "schema_version": 1,
+            "control": {
+              "schema_version": 1,
+              "singleton_id": "managed-local-llm",
+              "control_epoch": 1,
+              "verified_release_id": "release-1",
+              "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+              "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+              "policy_epoch": 7,
+              "state": "stable",
+              "committed_artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+              "committed_calibration_id": "calibration-0001",
+              "inference_identity_fingerprint": "1af8e763ddd3bf50d9a848b29d8d5848e902a8a9543d093f8c0737dd58febf2e",
+              "active_generation_id": "generation-0001",
+              "transition_operation_id": null,
+              "selection_revision": 1,
+              "desired_service_state": "running",
+              "last_error": null
+            },
+            "blobs": [
+              {
+                "schema_version": 1,
+                "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                "size_bytes": 4096,
+                "content_relative_id": "blob-fixture-0001",
+                "state": "ready",
+                "verified_unix_ms": 1100
+              }
+            ],
+            "artifacts": [
+              {
+                "schema_version": 1,
+                "logical_artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "model_id": "fixture-model",
+                "revision": "revision-1",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08",
+                "license_digest": "7dd3a6793f24545e3e6663dcf3b637decc2dcd778ea268edafb7724a82a2b942",
+                "semantic_identity": {
+                  "schema_version": 1,
+                  "model_id": "fixture-model",
+                  "revision": "revision-1",
+                  "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                  "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                  "openai_contract_digest": "a42ce330199933ac50148d2dd8375680c5cefebca1468c80ed5904a21d380311",
+                  "chat_template_digest": "cfda8d6efaf92a55ff3b4eecfb418a5de47c0ac1958ee9349bdf6ee42cf06154",
+                  "tokenizer_digest": "7df5945f421c928c84f149f9f211bdc46b614be9d471349c149a1f11c8568908",
+                  "special_token_digest": "a9eddf67f82fbfd9bbf2940597456d459ae48700d743234ffde7ffe89ff1ef62",
+                  "semantic_profile": "semantic-profile-1",
+                  "sampling": {
+                    "schema_version": 1,
+                    "temperature_millionths": 0,
+                    "top_p_millionths": 1000000,
+                    "top_k": 40,
+                    "min_p_millionths": 0,
+                    "seed": 7,
+                    "repeat_penalty_millionths": 1000000,
+                    "repeat_last_n": 64,
+                    "sampler_order": [
+                      "top_k",
+                      "top_p"
+                    ],
+                    "stop": [
+                      "END"
+                    ]
+                  },
+                  "token_budgets": [
+                    {
+                      "schema_version": 1,
+                      "operation": "code_audit",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_refine",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_repair",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_rewrite",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "final",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "gap",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "segment",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "slide",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    }
+                  ],
+                  "certified_operation_set_digest": "3bda7ba40c4347d8e4066d75644bc18a493841e848cc5a4828b5580c88532c21",
+                  "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08"
+                },
+                "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                "allocation_certification_digests": [
+                  "acf69abde27d4fd31ce0e5128e53b459e8a207c1ed6e4357f3be20d04fb398df"
+                ],
+                "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                "state": "ready",
+                "verified_unix_ms": 1200
+              }
+            ],
+            "operations": [
+              {
+                "schema_version": 1,
+                "operation_id": "operation-calibrate-0001",
+                "kind": "calibrate",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": {
+                  "schema_version": 1,
+                  "calibration_id": "calibration-0001",
+                  "calibration_revision": 1,
+                  "state": "staged"
+                },
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-confirm-0001",
+                "kind": "confirm_calibration",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "calibration-0001",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-rollback-0001",
+                "kind": "rollback",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-switch-0001",
+                "kind": "switch",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              }
+            ],
+            "idempotency_requests": [
+              {
+                "schema_version": 1,
+                "client_scope": "scope-calibrate-create-0001",
+                "idempotency_key_digest": "81adba76a6a222f005a20dd4d1c7e202ed482add2614aa99399292fc05853201",
+                "http_method": "POST",
+                "target": "operations",
+                "action": "calibrate",
+                "canonical_request_digest": "b6bf6d84db4992dac135207b023ca4b0af6e2ff3b5c38d930e701a5150bb4505",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-calibrate-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "1f60a7c328efbfafa6a8c2520dd6204865fbce1eb5010106fb3045802c03f7d5",
+                "response_digest": "92807b411b2da93eb886e7a471b2f0a1968023785c4ca06c9b1575b9afd6ac91"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-confirm-action-0001",
+                "idempotency_key_digest": "4ae46099585de1e8cb33710ed8cf1bae935524a0dbec07dee6765be686818f7e",
+                "http_method": "POST",
+                "target": "calibration_actions",
+                "action": "confirm",
+                "canonical_request_digest": "824c9ad558612c1ffea644e455362eba2d6b61b0cb2217113d558c19ac53a8e2",
+                "parent_resource_kind": "calibration",
+                "parent_resource_id": "calibration-0001",
+                "result_operation_id": "operation-confirm-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "9d51c93d13f19465a80e9153ac5d20096557b428268f92ee958798904d2f6011",
+                "response_digest": "5d6261c0b53d664122df4f53d146dd959fc5e4bef4f4e407de0ac0b667956b1b"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-rollback-create-0001",
+                "idempotency_key_digest": "6214b29cb002bb81e86cf3185c908c2a1fdceea871bbee9f8ccde6fbbf2f1b42",
+                "http_method": "POST",
+                "target": "selection",
+                "action": "rollback",
+                "canonical_request_digest": "df1251c82679d2442d487703cb9e83384932d0b9418efddd1349b4548f5690ae",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-rollback-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "ccf68cf586bb3cefd02302cb60406fad213f650b7f4dd9de1b13b6d4460cee4c",
+                "response_digest": "5b3d47b65d0bbb1b566f85a9200bc5bb2da879010f3de578cd9db40a179e00ce"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-switch-create-0001",
+                "idempotency_key_digest": "f1a668e50475d666452bdf56fb2748bcebc93dbbd9281446ab343097418f86b2",
+                "http_method": "POST",
+                "target": "selection",
+                "action": "switch",
+                "canonical_request_digest": "f2918d874ce9a9de914189aebff4b2b46893bbc648e5494d2071439db7eae4ed",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-switch-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "8b10946fc0d08b7ea9206a96ac7eded737bbb1a8299d46bb9463f66ccf4c04ed",
+                "response_digest": "0741f81941b84638878cfef0756d60d60008ba5acfb2cd8de58130314a80c5ba"
+              }
+            ],
+            "upload_attempts": [],
+            "owned_resources": [
+              {
+                "schema_version": 1,
+                "resource_id": "res-01-api-key",
+                "kind": "api_key",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-02-dirfd",
+                "kind": "dirfd",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-03-drain-obligation",
+                "kind": "drain_obligation",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-04-generation-cgroup",
+                "kind": "generation_cgroup",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-05-generation-handle",
+                "kind": "generation_handle",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-06-process-group",
+                "kind": "process_group",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-07-runtime-directory",
+                "kind": "runtime_directory",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-08-transport-session",
+                "kind": "transport_session",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-09-uds",
+                "kind": "uds",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              }
+            ],
+            "leases": [],
+            "generations": [
+              {
+                "schema_version": 1,
+                "generation_id": "generation-0001",
+                "sequence": 1,
+                "owner_instance_id": "owner-generation-0001",
+                "artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "calibration_id": "calibration-0001",
+                "inference_identity_fingerprint": "b79782016a963fd133f9f1563284c8b9f28999eacd60e22469c8026303b7ace3",
+                "slots": 1,
+                "state": "ready",
+                "task_admission_open": true,
+                "request_acceptance_open": true,
+                "ownership_unresolved": false,
+                "created_unix_ms": 5000,
+                "updated_unix_ms": 5100,
+                "error": null
+              }
+            ],
+            "calibrations": [
+              {
+                "schema_version": 1,
+                "calibration_id": "calibration-0001",
+                "revision": 2,
+                "staged_revision": 1,
+                "source_operation_id": "operation-calibrate-0001",
+                "hardware_digest": "84b00e1bf05b74170e44ff0e1333fd046bc37e79ab51832c71553d5db78d354a",
+                "artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                "suite_digest": "0ee3e0ba7d2112e368381afb781f23facafab6d819937342124ca062eabbdf29",
+                "selector_version": "selector-v1",
+                "selector_digest": "4249810afc17756b1e0c55498ea76da1c59bb829c0295ec42f38c5a70162fad4",
+                "allocation_certification_digest": "acf69abde27d4fd31ce0e5128e53b459e8a207c1ed6e4357f3be20d04fb398df",
+                "candidate_id": "candidate-1",
+                "allocation": {
+                  "schema_version": 1,
+                  "threads": 4,
+                  "batch_threads": 2,
+                  "batch": 64,
+                  "ubatch": 32,
+                  "slots": 1,
+                  "cpuset": [
+                    0,
+                    1,
+                    2,
+                    3
+                  ],
+                  "memory_budget_bytes": 2147483648
+                },
+                "allocation_digest": "87a38d3ee47f801d1e951efa678fdbaebdb76f780da7e404356704746ba6c733",
+                "inference_identity": {
+                  "schema_version": 1,
+                  "model_id": "fixture-model",
+                  "revision": "revision-1",
+                  "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                  "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                  "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08",
+                  "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                  "openai_contract_digest": "a42ce330199933ac50148d2dd8375680c5cefebca1468c80ed5904a21d380311",
+                  "chat_template_digest": "cfda8d6efaf92a55ff3b4eecfb418a5de47c0ac1958ee9349bdf6ee42cf06154",
+                  "stop_token_digest": "a9eddf67f82fbfd9bbf2940597456d459ae48700d743234ffde7ffe89ff1ef62",
+                  "sampling": {
+                    "schema_version": 1,
+                    "temperature_millionths": 0,
+                    "top_p_millionths": 1000000,
+                    "top_k": 40,
+                    "min_p_millionths": 0,
+                    "seed": 7,
+                    "repeat_penalty_millionths": 1000000,
+                    "repeat_last_n": 64,
+                    "sampler_order": [
+                      "top_k",
+                      "top_p"
+                    ],
+                    "stop": [
+                      "END"
+                    ]
+                  },
+                  "semantic_profile": "semantic-profile-1",
+                  "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                  "confirmed_allocation_profile_digest": "87a38d3ee47f801d1e951efa678fdbaebdb76f780da7e404356704746ba6c733",
+                  "slots": 1,
+                  "token_budgets": [
+                    {
+                      "schema_version": 1,
+                      "operation": "code_audit",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_refine",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_repair",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_rewrite",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "final",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "gap",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "segment",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "slide",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    }
+                  ],
+                  "certified_operation_set_digest": "3bda7ba40c4347d8e4066d75644bc18a493841e848cc5a4828b5580c88532c21"
+                },
+                "state": "confirmed",
+                "metrics": {
+                  "schema_version": 1,
+                  "startup_millis": 100,
+                  "p95_request_millis": 200,
+                  "peak_rss_bytes": 1073741824,
+                  "tokens_per_second_millis": 12500,
+                  "error_count": 0,
+                  "sample_count": 10
+                },
+                "confirmed_unix_ms": 6100,
+                "created_unix_ms": 6000
+              }
+            ],
+            "license_acceptances": [
+              {
+                "schema_version": 1,
+                "model_id": "fixture-model",
+                "license_digest": "7dd3a6793f24545e3e6663dcf3b637decc2dcd778ea268edafb7724a82a2b942",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "accepted_unix_ms": 900,
+                "ui_text_version": "license-ui-v1"
+              }
+            ],
+            "release_policies": [
+              {
+                "schema_version": 1,
+                "policy_epoch": 7,
+                "verified_release_id": "release-1",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+                "manifest_digest": "80d271b7a073031c19bca0dee6399b6cd076429ebf3da03e10dcb03333cbd1ca",
+                "applied_unix_ms": 1007
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "ref": "CASE-RESOURCE-001-E03",
+      "operation": "registry_snapshot",
+      "request": {
+        "root": "registry_snapshot_v1",
+        "raw": {
+          "encoding": "json",
+          "value": {
+            "schema_version": 1,
+            "control": {
+              "schema_version": 1,
+              "singleton_id": "managed-local-llm",
+              "control_epoch": 1,
+              "verified_release_id": "release-1",
+              "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+              "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+              "policy_epoch": 7,
+              "state": "switching",
+              "committed_artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+              "committed_calibration_id": "calibration-0001",
+              "inference_identity_fingerprint": "b79782016a963fd133f9f1563284c8b9f28999eacd60e22469c8026303b7ace3",
+              "active_generation_id": "generation-0001",
+              "transition_operation_id": "operation-switch-provisional",
+              "selection_revision": 1,
+              "desired_service_state": "running",
+              "last_error": null
+            },
+            "blobs": [
+              {
+                "schema_version": 1,
+                "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                "size_bytes": 4096,
+                "content_relative_id": "blob-fixture-0001",
+                "state": "ready",
+                "verified_unix_ms": 1100
+              }
+            ],
+            "artifacts": [
+              {
+                "schema_version": 1,
+                "logical_artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "model_id": "fixture-model",
+                "revision": "revision-1",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08",
+                "license_digest": "7dd3a6793f24545e3e6663dcf3b637decc2dcd778ea268edafb7724a82a2b942",
+                "semantic_identity": {
+                  "schema_version": 1,
+                  "model_id": "fixture-model",
+                  "revision": "revision-1",
+                  "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                  "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                  "openai_contract_digest": "a42ce330199933ac50148d2dd8375680c5cefebca1468c80ed5904a21d380311",
+                  "chat_template_digest": "cfda8d6efaf92a55ff3b4eecfb418a5de47c0ac1958ee9349bdf6ee42cf06154",
+                  "tokenizer_digest": "7df5945f421c928c84f149f9f211bdc46b614be9d471349c149a1f11c8568908",
+                  "special_token_digest": "a9eddf67f82fbfd9bbf2940597456d459ae48700d743234ffde7ffe89ff1ef62",
+                  "semantic_profile": "semantic-profile-1",
+                  "sampling": {
+                    "schema_version": 1,
+                    "temperature_millionths": 0,
+                    "top_p_millionths": 1000000,
+                    "top_k": 40,
+                    "min_p_millionths": 0,
+                    "seed": 7,
+                    "repeat_penalty_millionths": 1000000,
+                    "repeat_last_n": 64,
+                    "sampler_order": [
+                      "top_k",
+                      "top_p"
+                    ],
+                    "stop": [
+                      "END"
+                    ]
+                  },
+                  "token_budgets": [
+                    {
+                      "schema_version": 1,
+                      "operation": "code_audit",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_refine",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_repair",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_rewrite",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "final",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "gap",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "segment",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "slide",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    }
+                  ],
+                  "certified_operation_set_digest": "3bda7ba40c4347d8e4066d75644bc18a493841e848cc5a4828b5580c88532c21",
+                  "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08"
+                },
+                "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                "allocation_certification_digests": [
+                  "acf69abde27d4fd31ce0e5128e53b459e8a207c1ed6e4357f3be20d04fb398df"
+                ],
+                "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                "state": "ready",
+                "verified_unix_ms": 1200
+              }
+            ],
+            "operations": [
+              {
+                "schema_version": 1,
+                "operation_id": "operation-calibrate-0001",
+                "kind": "calibrate",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": {
+                  "schema_version": 1,
+                  "calibration_id": "calibration-0001",
+                  "calibration_revision": 1,
+                  "state": "staged"
+                },
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-confirm-0001",
+                "kind": "confirm_calibration",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "calibration-0001",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-switch-0001",
+                "kind": "switch",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-switch-provisional",
+                "kind": "switch",
+                "state": "running",
+                "phase": "start",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": "runtime-owner-0001",
+                "attempt": 1,
+                "heartbeat_unix_ms": 2100,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              }
+            ],
+            "idempotency_requests": [
+              {
+                "schema_version": 1,
+                "client_scope": "scope-calibrate-create-0001",
+                "idempotency_key_digest": "81adba76a6a222f005a20dd4d1c7e202ed482add2614aa99399292fc05853201",
+                "http_method": "POST",
+                "target": "operations",
+                "action": "calibrate",
+                "canonical_request_digest": "b6bf6d84db4992dac135207b023ca4b0af6e2ff3b5c38d930e701a5150bb4505",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-calibrate-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "1f60a7c328efbfafa6a8c2520dd6204865fbce1eb5010106fb3045802c03f7d5",
+                "response_digest": "92807b411b2da93eb886e7a471b2f0a1968023785c4ca06c9b1575b9afd6ac91"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-confirm-action-0001",
+                "idempotency_key_digest": "4ae46099585de1e8cb33710ed8cf1bae935524a0dbec07dee6765be686818f7e",
+                "http_method": "POST",
+                "target": "calibration_actions",
+                "action": "confirm",
+                "canonical_request_digest": "824c9ad558612c1ffea644e455362eba2d6b61b0cb2217113d558c19ac53a8e2",
+                "parent_resource_kind": "calibration",
+                "parent_resource_id": "calibration-0001",
+                "result_operation_id": "operation-confirm-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "9d51c93d13f19465a80e9153ac5d20096557b428268f92ee958798904d2f6011",
+                "response_digest": "5d6261c0b53d664122df4f53d146dd959fc5e4bef4f4e407de0ac0b667956b1b"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-switch-create-0001",
+                "idempotency_key_digest": "f1a668e50475d666452bdf56fb2748bcebc93dbbd9281446ab343097418f86b2",
+                "http_method": "POST",
+                "target": "selection",
+                "action": "switch",
+                "canonical_request_digest": "f2918d874ce9a9de914189aebff4b2b46893bbc648e5494d2071439db7eae4ed",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-switch-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "8b10946fc0d08b7ea9206a96ac7eded737bbb1a8299d46bb9463f66ccf4c04ed",
+                "response_digest": "0741f81941b84638878cfef0756d60d60008ba5acfb2cd8de58130314a80c5ba"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-switch-provisional-create",
+                "idempotency_key_digest": "dc24a6e3e6bf74109db534036cae5a03b0813073f8a4fcfd4168d1273c0968c5",
+                "http_method": "POST",
+                "target": "selection",
+                "action": "switch",
+                "canonical_request_digest": "948e1f5851104803d20d63607167a837967a10c3ad20469e040787c4e72ca88e",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-switch-provisional",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "cf452ed839ad207b6b41de5468e55c7f2c59f00c147dec5a37ff604d96e01763",
+                "response_digest": "604056c0fc6b90ce95f2d57f1b7cd0b3d2c059f7426d93fcd5d66459747ee500"
+              }
+            ],
+            "upload_attempts": [],
+            "owned_resources": [
+              {
+                "schema_version": 1,
+                "resource_id": "res-01-api-key",
+                "kind": "api_key",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-02-dirfd",
+                "kind": "dirfd",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-03-drain-obligation",
+                "kind": "drain_obligation",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-04-generation-cgroup",
+                "kind": "generation_cgroup",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-05-generation-handle",
+                "kind": "generation_handle",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-06-process-group",
+                "kind": "process_group",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-07-runtime-directory",
+                "kind": "runtime_directory",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-08-transport-session",
+                "kind": "transport_session",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "res-09-uds",
+                "kind": "uds",
+                "owner_kind": "generation",
+                "owner_id": "generation-0001",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "resource-switch-provisional-process",
+                "kind": "process_group",
+                "owner_kind": "operation",
+                "owner_id": "operation-switch-provisional",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              },
+              {
+                "schema_version": 1,
+                "resource_id": "resource-switch-staging-handle",
+                "kind": "generation_handle",
+                "owner_kind": "operation",
+                "owner_id": "operation-switch-provisional",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              }
+            ],
+            "leases": [
+              {
+                "schema_version": 1,
+                "lease_id": "lease-switch-provisional-service",
+                "resource_kind": "service",
+                "resource_id": "managed-local-llm-service",
+                "mode": "exclusive",
+                "owner_kind": "operation",
+                "owner_id": "operation-switch-provisional",
+                "state": "active",
+                "resolved_snapshot_digest": null,
+                "generation_id": null,
+                "selection_revision": null,
+                "policy_epoch": null,
+                "created_unix_ms": 3000,
+                "updated_unix_ms": 3100
+              }
+            ],
+            "generations": [
+              {
+                "schema_version": 1,
+                "generation_id": "generation-0001",
+                "sequence": 1,
+                "owner_instance_id": "owner-generation-0001",
+                "artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "calibration_id": "calibration-0001",
+                "inference_identity_fingerprint": "b79782016a963fd133f9f1563284c8b9f28999eacd60e22469c8026303b7ace3",
+                "slots": 1,
+                "state": "ready",
+                "task_admission_open": true,
+                "request_acceptance_open": true,
+                "ownership_unresolved": false,
+                "created_unix_ms": 5000,
+                "updated_unix_ms": 5100,
+                "error": null
+              }
+            ],
+            "calibrations": [
+              {
+                "schema_version": 1,
+                "calibration_id": "calibration-0001",
+                "revision": 2,
+                "staged_revision": 1,
+                "source_operation_id": "operation-calibrate-0001",
+                "hardware_digest": "84b00e1bf05b74170e44ff0e1333fd046bc37e79ab51832c71553d5db78d354a",
+                "artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                "suite_digest": "0ee3e0ba7d2112e368381afb781f23facafab6d819937342124ca062eabbdf29",
+                "selector_version": "selector-v1",
+                "selector_digest": "4249810afc17756b1e0c55498ea76da1c59bb829c0295ec42f38c5a70162fad4",
+                "allocation_certification_digest": "acf69abde27d4fd31ce0e5128e53b459e8a207c1ed6e4357f3be20d04fb398df",
+                "candidate_id": "candidate-1",
+                "allocation": {
+                  "schema_version": 1,
+                  "threads": 4,
+                  "batch_threads": 2,
+                  "batch": 64,
+                  "ubatch": 32,
+                  "slots": 1,
+                  "cpuset": [
+                    0,
+                    1,
+                    2,
+                    3
+                  ],
+                  "memory_budget_bytes": 2147483648
+                },
+                "allocation_digest": "87a38d3ee47f801d1e951efa678fdbaebdb76f780da7e404356704746ba6c733",
+                "inference_identity": {
+                  "schema_version": 1,
+                  "model_id": "fixture-model",
+                  "revision": "revision-1",
+                  "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                  "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                  "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08",
+                  "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                  "openai_contract_digest": "a42ce330199933ac50148d2dd8375680c5cefebca1468c80ed5904a21d380311",
+                  "chat_template_digest": "cfda8d6efaf92a55ff3b4eecfb418a5de47c0ac1958ee9349bdf6ee42cf06154",
+                  "stop_token_digest": "a9eddf67f82fbfd9bbf2940597456d459ae48700d743234ffde7ffe89ff1ef62",
+                  "sampling": {
+                    "schema_version": 1,
+                    "temperature_millionths": 0,
+                    "top_p_millionths": 1000000,
+                    "top_k": 40,
+                    "min_p_millionths": 0,
+                    "seed": 7,
+                    "repeat_penalty_millionths": 1000000,
+                    "repeat_last_n": 64,
+                    "sampler_order": [
+                      "top_k",
+                      "top_p"
+                    ],
+                    "stop": [
+                      "END"
+                    ]
+                  },
+                  "semantic_profile": "semantic-profile-1",
+                  "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                  "confirmed_allocation_profile_digest": "87a38d3ee47f801d1e951efa678fdbaebdb76f780da7e404356704746ba6c733",
+                  "slots": 1,
+                  "token_budgets": [
+                    {
+                      "schema_version": 1,
+                      "operation": "code_audit",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_refine",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_repair",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_rewrite",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "final",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "gap",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "segment",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "slide",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    }
+                  ],
+                  "certified_operation_set_digest": "3bda7ba40c4347d8e4066d75644bc18a493841e848cc5a4828b5580c88532c21"
+                },
+                "state": "confirmed",
+                "metrics": {
+                  "schema_version": 1,
+                  "startup_millis": 100,
+                  "p95_request_millis": 200,
+                  "peak_rss_bytes": 1073741824,
+                  "tokens_per_second_millis": 12500,
+                  "error_count": 0,
+                  "sample_count": 10
+                },
+                "confirmed_unix_ms": 6100,
+                "created_unix_ms": 6000
+              }
+            ],
+            "license_acceptances": [
+              {
+                "schema_version": 1,
+                "model_id": "fixture-model",
+                "license_digest": "7dd3a6793f24545e3e6663dcf3b637decc2dcd778ea268edafb7724a82a2b942",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "accepted_unix_ms": 900,
+                "ui_text_version": "license-ui-v1"
+              }
+            ],
+            "release_policies": [
+              {
+                "schema_version": 1,
+                "policy_epoch": 7,
+                "verified_release_id": "release-1",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+                "manifest_digest": "80d271b7a073031c19bca0dee6399b6cd076429ebf3da03e10dcb03333cbd1ca",
+                "applied_unix_ms": 1007
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "ref": "CASE-RESOURCE-001-E04",
+      "operation": "registry_snapshot",
+      "request": {
+        "root": "registry_snapshot_v1",
+        "raw": {
+          "encoding": "json",
+          "value": {
+            "schema_version": 1,
+            "control": {
+              "schema_version": 1,
+              "singleton_id": "managed-local-llm",
+              "control_epoch": 1,
+              "verified_release_id": "release-1",
+              "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+              "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+              "policy_epoch": 7,
+              "state": "switching",
+              "committed_artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+              "committed_calibration_id": "calibration-0001",
+              "inference_identity_fingerprint": "b79782016a963fd133f9f1563284c8b9f28999eacd60e22469c8026303b7ace3",
+              "active_generation_id": null,
+              "transition_operation_id": "operation-switch-provisional",
+              "selection_revision": 1,
+              "desired_service_state": "running",
+              "last_error": null
+            },
+            "blobs": [
+              {
+                "schema_version": 1,
+                "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                "size_bytes": 4096,
+                "content_relative_id": "blob-fixture-0001",
+                "state": "ready",
+                "verified_unix_ms": 1100
+              }
+            ],
+            "artifacts": [
+              {
+                "schema_version": 1,
+                "logical_artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "model_id": "fixture-model",
+                "revision": "revision-1",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08",
+                "license_digest": "7dd3a6793f24545e3e6663dcf3b637decc2dcd778ea268edafb7724a82a2b942",
+                "semantic_identity": {
+                  "schema_version": 1,
+                  "model_id": "fixture-model",
+                  "revision": "revision-1",
+                  "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                  "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                  "openai_contract_digest": "a42ce330199933ac50148d2dd8375680c5cefebca1468c80ed5904a21d380311",
+                  "chat_template_digest": "cfda8d6efaf92a55ff3b4eecfb418a5de47c0ac1958ee9349bdf6ee42cf06154",
+                  "tokenizer_digest": "7df5945f421c928c84f149f9f211bdc46b614be9d471349c149a1f11c8568908",
+                  "special_token_digest": "a9eddf67f82fbfd9bbf2940597456d459ae48700d743234ffde7ffe89ff1ef62",
+                  "semantic_profile": "semantic-profile-1",
+                  "sampling": {
+                    "schema_version": 1,
+                    "temperature_millionths": 0,
+                    "top_p_millionths": 1000000,
+                    "top_k": 40,
+                    "min_p_millionths": 0,
+                    "seed": 7,
+                    "repeat_penalty_millionths": 1000000,
+                    "repeat_last_n": 64,
+                    "sampler_order": [
+                      "top_k",
+                      "top_p"
+                    ],
+                    "stop": [
+                      "END"
+                    ]
+                  },
+                  "token_budgets": [
+                    {
+                      "schema_version": 1,
+                      "operation": "code_audit",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_refine",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_repair",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_rewrite",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "final",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "gap",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "segment",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "slide",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    }
+                  ],
+                  "certified_operation_set_digest": "3bda7ba40c4347d8e4066d75644bc18a493841e848cc5a4828b5580c88532c21",
+                  "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08"
+                },
+                "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                "allocation_certification_digests": [
+                  "acf69abde27d4fd31ce0e5128e53b459e8a207c1ed6e4357f3be20d04fb398df"
+                ],
+                "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                "state": "ready",
+                "verified_unix_ms": 1200
+              }
+            ],
+            "operations": [
+              {
+                "schema_version": 1,
+                "operation_id": "operation-calibrate-0001",
+                "kind": "calibrate",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": {
+                  "schema_version": 1,
+                  "calibration_id": "calibration-0001",
+                  "calibration_revision": 1,
+                  "state": "staged"
+                },
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-confirm-0001",
+                "kind": "confirm_calibration",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "calibration-0001",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-switch-0001",
+                "kind": "switch",
+                "state": "succeeded",
+                "phase": "complete",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": null,
+                "attempt": 1,
+                "heartbeat_unix_ms": null,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              },
+              {
+                "schema_version": 1,
+                "operation_id": "operation-switch-provisional",
+                "kind": "switch",
+                "state": "running",
+                "phase": "start",
+                "point_of_no_return_reached": true,
+                "created_policy_epoch": 7,
+                "policy_revalidated_epoch": 7,
+                "target_identity": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "progress": null,
+                "pause_requested": false,
+                "cancel_requested": false,
+                "owner_instance_id": "runtime-owner-0001",
+                "attempt": 1,
+                "heartbeat_unix_ms": 2100,
+                "error": null,
+                "result_ref": null,
+                "created_unix_ms": 2000,
+                "updated_unix_ms": 2100
+              }
+            ],
+            "idempotency_requests": [
+              {
+                "schema_version": 1,
+                "client_scope": "scope-calibrate-create-0001",
+                "idempotency_key_digest": "81adba76a6a222f005a20dd4d1c7e202ed482add2614aa99399292fc05853201",
+                "http_method": "POST",
+                "target": "operations",
+                "action": "calibrate",
+                "canonical_request_digest": "b6bf6d84db4992dac135207b023ca4b0af6e2ff3b5c38d930e701a5150bb4505",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-calibrate-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "1f60a7c328efbfafa6a8c2520dd6204865fbce1eb5010106fb3045802c03f7d5",
+                "response_digest": "92807b411b2da93eb886e7a471b2f0a1968023785c4ca06c9b1575b9afd6ac91"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-confirm-action-0001",
+                "idempotency_key_digest": "4ae46099585de1e8cb33710ed8cf1bae935524a0dbec07dee6765be686818f7e",
+                "http_method": "POST",
+                "target": "calibration_actions",
+                "action": "confirm",
+                "canonical_request_digest": "824c9ad558612c1ffea644e455362eba2d6b61b0cb2217113d558c19ac53a8e2",
+                "parent_resource_kind": "calibration",
+                "parent_resource_id": "calibration-0001",
+                "result_operation_id": "operation-confirm-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "9d51c93d13f19465a80e9153ac5d20096557b428268f92ee958798904d2f6011",
+                "response_digest": "5d6261c0b53d664122df4f53d146dd959fc5e4bef4f4e407de0ac0b667956b1b"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-switch-create-0001",
+                "idempotency_key_digest": "f1a668e50475d666452bdf56fb2748bcebc93dbbd9281446ab343097418f86b2",
+                "http_method": "POST",
+                "target": "selection",
+                "action": "switch",
+                "canonical_request_digest": "f2918d874ce9a9de914189aebff4b2b46893bbc648e5494d2071439db7eae4ed",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-switch-0001",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "8b10946fc0d08b7ea9206a96ac7eded737bbb1a8299d46bb9463f66ccf4c04ed",
+                "response_digest": "0741f81941b84638878cfef0756d60d60008ba5acfb2cd8de58130314a80c5ba"
+              },
+              {
+                "schema_version": 1,
+                "client_scope": "scope-switch-provisional-create",
+                "idempotency_key_digest": "dc24a6e3e6bf74109db534036cae5a03b0813073f8a4fcfd4168d1273c0968c5",
+                "http_method": "POST",
+                "target": "selection",
+                "action": "switch",
+                "canonical_request_digest": "948e1f5851104803d20d63607167a837967a10c3ad20469e040787c4e72ca88e",
+                "parent_resource_kind": null,
+                "parent_resource_id": null,
+                "result_operation_id": "operation-switch-provisional",
+                "created_policy_epoch": 7,
+                "created_unix_ms": 1900,
+                "ledger_digest": "cf452ed839ad207b6b41de5468e55c7f2c59f00c147dec5a37ff604d96e01763",
+                "response_digest": "604056c0fc6b90ce95f2d57f1b7cd0b3d2c059f7426d93fcd5d66459747ee500"
+              }
+            ],
+            "upload_attempts": [],
+            "owned_resources": [
+              {
+                "schema_version": 1,
+                "resource_id": "resource-switch-staging-handle",
+                "kind": "generation_handle",
+                "owner_kind": "operation",
+                "owner_id": "operation-switch-provisional",
+                "state": "owned",
+                "acquired_unix_ms": 4000,
+                "updated_unix_ms": 4100
+              }
+            ],
+            "leases": [
+              {
+                "schema_version": 1,
+                "lease_id": "lease-switch-provisional-service",
+                "resource_kind": "service",
+                "resource_id": "managed-local-llm-service",
+                "mode": "exclusive",
+                "owner_kind": "operation",
+                "owner_id": "operation-switch-provisional",
+                "state": "active",
+                "resolved_snapshot_digest": null,
+                "generation_id": null,
+                "selection_revision": null,
+                "policy_epoch": null,
+                "created_unix_ms": 3000,
+                "updated_unix_ms": 3100
+              }
+            ],
+            "generations": [],
+            "calibrations": [
+              {
+                "schema_version": 1,
+                "calibration_id": "calibration-0001",
+                "revision": 2,
+                "staged_revision": 1,
+                "source_operation_id": "operation-calibrate-0001",
+                "hardware_digest": "84b00e1bf05b74170e44ff0e1333fd046bc37e79ab51832c71553d5db78d354a",
+                "artifact_id": "9127e42d614124e1ac9a693bec46debfaf28b015fae3441b8bc065c3e9d764e8",
+                "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                "suite_digest": "0ee3e0ba7d2112e368381afb781f23facafab6d819937342124ca062eabbdf29",
+                "selector_version": "selector-v1",
+                "selector_digest": "4249810afc17756b1e0c55498ea76da1c59bb829c0295ec42f38c5a70162fad4",
+                "allocation_certification_digest": "acf69abde27d4fd31ce0e5128e53b459e8a207c1ed6e4357f3be20d04fb398df",
+                "candidate_id": "candidate-1",
+                "allocation": {
+                  "schema_version": 1,
+                  "threads": 4,
+                  "batch_threads": 2,
+                  "batch": 64,
+                  "ubatch": 32,
+                  "slots": 1,
+                  "cpuset": [
+                    0,
+                    1,
+                    2,
+                    3
+                  ],
+                  "memory_budget_bytes": 2147483648
+                },
+                "allocation_digest": "87a38d3ee47f801d1e951efa678fdbaebdb76f780da7e404356704746ba6c733",
+                "inference_identity": {
+                  "schema_version": 1,
+                  "model_id": "fixture-model",
+                  "revision": "revision-1",
+                  "blob_digest": "55ac507ecbd66329e998eaaeec91af681a0aaf8a8f80b860cab154b28686e245",
+                  "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                  "quality_contract_digest": "d11cacaafb264eba38d9acfb0785c1cc280e87a3695116dc36d7ceaae423ae08",
+                  "runtime_build_digest": "7f64fd945e7f259b0b2ae6c3e36a657ec3024befebb1eed7e60df40d1c5303a2",
+                  "openai_contract_digest": "a42ce330199933ac50148d2dd8375680c5cefebca1468c80ed5904a21d380311",
+                  "chat_template_digest": "cfda8d6efaf92a55ff3b4eecfb418a5de47c0ac1958ee9349bdf6ee42cf06154",
+                  "stop_token_digest": "a9eddf67f82fbfd9bbf2940597456d459ae48700d743234ffde7ffe89ff1ef62",
+                  "sampling": {
+                    "schema_version": 1,
+                    "temperature_millionths": 0,
+                    "top_p_millionths": 1000000,
+                    "top_k": 40,
+                    "min_p_millionths": 0,
+                    "seed": 7,
+                    "repeat_penalty_millionths": 1000000,
+                    "repeat_last_n": 64,
+                    "sampler_order": [
+                      "top_k",
+                      "top_p"
+                    ],
+                    "stop": [
+                      "END"
+                    ]
+                  },
+                  "semantic_profile": "semantic-profile-1",
+                  "semantic_certification_digest": "2517ec0add09f1f85c1d07e7aa98ba79de2e08248790157d40706133e6ba1bf2",
+                  "confirmed_allocation_profile_digest": "87a38d3ee47f801d1e951efa678fdbaebdb76f780da7e404356704746ba6c733",
+                  "slots": 1,
+                  "token_budgets": [
+                    {
+                      "schema_version": 1,
+                      "operation": "code_audit",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_refine",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_repair",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "code_rewrite",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "final",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "gap",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "segment",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    },
+                    {
+                      "schema_version": 1,
+                      "operation": "slide",
+                      "max_prompt_tokens": 1024,
+                      "max_output_tokens": 256,
+                      "protocol_guard_tokens": 16,
+                      "certified_context_tokens_per_slot": 2048
+                    }
+                  ],
+                  "certified_operation_set_digest": "3bda7ba40c4347d8e4066d75644bc18a493841e848cc5a4828b5580c88532c21"
+                },
+                "state": "confirmed",
+                "metrics": {
+                  "schema_version": 1,
+                  "startup_millis": 100,
+                  "p95_request_millis": 200,
+                  "peak_rss_bytes": 1073741824,
+                  "tokens_per_second_millis": 12500,
+                  "error_count": 0,
+                  "sample_count": 10
+                },
+                "confirmed_unix_ms": 6100,
+                "created_unix_ms": 6000
+              }
+            ],
+            "license_acceptances": [
+              {
+                "schema_version": 1,
+                "model_id": "fixture-model",
+                "license_digest": "7dd3a6793f24545e3e6663dcf3b637decc2dcd778ea268edafb7724a82a2b942",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "accepted_unix_ms": 900,
+                "ui_text_version": "license-ui-v1"
+              }
+            ],
+            "release_policies": [
+              {
+                "schema_version": 1,
+                "policy_epoch": 7,
+                "verified_release_id": "release-1",
+                "catalog_digest": "c9e674ab32e25afe67e6d0bf82a7f22573bd305d2468abaf8e038d2d0b59ef84",
+                "blocklist_digest": "ab877acb87aef83410c9ee2b91d8a6d92335adf7770b14d44e06783afd282bea",
+                "manifest_digest": "80d271b7a073031c19bca0dee6399b6cd076429ebf3da03e10dcb03333cbd1ca",
+                "applied_unix_ms": 1007
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

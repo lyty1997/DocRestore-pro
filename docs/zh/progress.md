@@ -9,6 +9,50 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-31 · D0.1 完成 WIT-04 独立 fixture 物化与 baseline 首次执行
+
+**结论**：WIT-04 已物化，但 production conformance 仍为红。新增 12 份
+`tests/managed_local_llm/fixtures/independent/flows/v1/*.json`，覆盖 strict input、七代 legacy、no-refine、
+空 catalog、install、import retry、calibrate/confirm、selection/start/stop、switch/rollback、managed task、
+egress-only task 与 failure recovery。每份 fixture 只包含手写输入和 invocation，不携带 result/layer/error/policy
+期望；语义来源只允许设计、WIT-00 evidence 与 WIT-02 oracle，禁止 production/exporter/golden 反向派生。
+
+**物化与门禁**：新增 `wit-04-materialization-v1.json`，逐 flow 固定路径、bytes、SHA-256、positive/template/
+atomic 计数和首次 baseline 报告。checker 现在核对实际文件摘要、root/flow/oracle 绑定、禁止期望字段、
+`38 positive / 144 templates / 438 atomic` 双向计数及 runner bytes；新增 runner `--materialize` 模式会在零
+production 调用下解析全部 document/parameter/`$select`，证明 12 份 fixture 可形成 38 + 438 个 request 且
+全称量词没有坍缩。该模式固定返回 `WIT04_MATERIALIZED_RED` 和 0 executed，并已接入 pre-commit 与完整
+质量脚本。
+
+WIT-04 还修正了三个执行器接缝：16 MiB、10 万节点等 parser 边界改由封闭 `witness_case` allowlist
+确定性展开，避免提交几十 MiB 重复字节；生成物漂移读取精确只读资产 allowlist。saga adapter 不再只看
+task 四值对账，request 必须同时携带 mode、observation 与 registry，并调用 production 的联合 reservation
+authority capability；capability 缺失属于 harness/正例失败，不能算合格 invariant rejection。
+direct typed adapter 也改为经 `model_validate_json(..., strict=true)` 消费 fixture，避免 strict Pydantic 把合法
+JSON 字符串枚举误当成必须预先构造的 Python enum instance。
+
+**首次真实证据**：对生产候选 `169d2bcfa59af66a0be7cb23e943ac320afc7acb` 执行 `--execute`，12/12 fixture
+全部物化；实际完成调用的 positive checkpoint 为 `8/16 passed`。只有 legacy flow 放行 17 个 atomic case，
+其中 `15 passed / 2 failed`，其余 421 个由所属 flow 的正例或 capability 门阻断；报告状态为
+`CONFORMANCE_FAILED`。harness failure 不计 executed，blocked 不冒充 failed/passed，D0 继续
+`red_matrix_only`。下一步可以按矩阵实现 production contract，但必须保持正例门，直到 38 + 438 全绿才可
+重新冻结。
+
+**当前验证**：checker、`--materialize` 与 checker/runner 聚焦回归通过（`54 passed`），合并首版 contract
+回归为 `84 passed`；真实 `--execute` 稳定复现上述红态计数。未修改
+`backend/docrestore/managed_local_llm/`，未读写用户数据、下载/启动模型或访问
+外部服务；本轮未提交、push、创建 tag/Release。
+另以保留的 review4 snapshot 作只读 target 对照（不参与 fixture/oracle 生成）：修正 JSON typed 边界后，
+15 个实际完成的 positive 调用全部通过，switch/rollback flow 也放行 3 个 atomic case；其余仍被 snapshot
+缺失的 history/status/authority capability 或已登记的 512 字符 model 上限缺口阻断。这项诊断用于区分 fixture
+形状错误与候选能力缺失，不替代 baseline 执行证据。
+
+全仓 `pre-commit run --all-files` 通过 strict mypy、Ruff、WIT-00–04、typos、前端 typecheck/eslint/
+347 tests、secret、文档链接与商业许可门。统一 `check_quality.sh` 也通过上述门及移动端 19 tests；前端只保留
+2 条既有 Fast Refresh warning。最后的当前 checkout 全量 pytest 正确收集 `2865 items / 3 skipped` 后再次
+停在已登记的 `tests/api/test_code_mode_e2e.py` 本机事件循环不终止点，连续 30 秒无输出后人工中断，因此不
+声称本地全量 pytest 通过。
+
 ## 2026-08-31 · D0.1 完成 WIT-03 分层 witness runner
 
 **结论**：WIT-03 已完成。新增手写
