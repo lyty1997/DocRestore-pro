@@ -96,6 +96,7 @@ def test_review_source_anchors_exist_in_each_reviewed_commit() -> None:
         completed = subprocess.run(  # noqa: S603
             ["git", "show", revision_path],  # noqa: S607
             check=True,
+            cwd=ROOT,
             stdout=subprocess.PIPE,
         )
         line_count = len(completed.stdout.splitlines())

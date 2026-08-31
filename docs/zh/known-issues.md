@@ -2093,6 +2093,14 @@ reserved lease、强行绑定 generation 的 egress-only saga、缺 confirm/sele
 结构通过也不是执行通过**。当前 runner/fixture 仍未实现，所以口径仍为 `438 atomic specs,
 0 executed`、D0 仍为 `red_matrix_only`；下一步是 WIT-03，不是修改 production contract。
 
+**首次远端 CI 复核**：WIT 证据锚点测试在本机定向运行通过，但 Python 3.11 全量 lane
+首次运行时 `git show <reviewed-commit>:<path>` 报“not a git repository”。根因有两个独立的
+未声明前置：测试进程的当前目录会受全量测试顺序影响，且 Python 3.11 checkout 保持
+Actions 默认 `fetch-depth: 1`，即使 cwd 正确也不具备四轮历史 object。修复后测试显式以仓库
+`ROOT` 执行 Git 命令，且只为会运行该回归的 Python 3.11 lane 补 `fetch-depth: 0`；主
+Quality lane 既有全历史配置保留并补充真实用途注释。可复用约束是：**读 Git 证据的测试
+必须同时显式声明 repository cwd 与 history depth；定向测试的启动目录不是可依赖的契约**。
+
 **2026-08-24 后续递归清理复核**：Python 3.11/3.12 的 `shutil.rmtree()` 可能在同 UID 并发清理者先删除
 已枚举子项时向外抛出该子项的 `FileNotFoundError`。旧边界把任意层级的该异常都当作顶层目录已消失，会让
 materializer 私有树进入后续规范化和发布，也会令 package-lock scratch 或外层临时输出静默残留。现在两条
