@@ -9,6 +9,39 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-31 · D0.1 完成 WIT-02 独立正向 oracle
+
+**结论**：WIT-02 已完成，新增手写
+`tests/managed_local_llm/fixtures/independent/positive-policy-oracle-v1.json`。它以 8 个 value set、
+34 张正向关系表、31 个 predicate binding、38 个有序 checkpoint 与 12 条 flow oracle 冻结
+合法域，只把设计 MUST 和 WIT-00 evidence 列为权威输入。WIT-01 仅用于双向核对
+31 个 predicate、12 条 positive flow 和 94 条 operation phase 相邻边；production contract/schema、
+exporter 和同源 v1 fixture 目录均不能成为 oracle derivation。
+
+**冻结内容**：除完整 identity/resource/mandatory-operation 全集外，正向关系表还固定
+canonical/legacy 在 JSON 物化前的精确资源上限、model name 的多 segment grammar、15 类
+operation phase/PONR/epoch latch、upload predecessor、confirm/selection 耐久 provenance、许可三元精确
+匹配、generation 资源/cardinality、lease owner/mode、mode × profile、managed/egress-only saga、
+service/capability/status 投影和 response/CLI registry envelope。`stopping` 的唯一公开组合固定为
+`available=false, code=LOCAL_LLM_STOPPING, identity absent`，不再留给 production 自选。
+
+**机器门**：扩展 `scripts/check_managed_local_llm_review_matrix.py`，以标准库严格解析新资产、锁定
+稳定摘要，并执行内容级交叉校验：94 条 phase edge 必须与 WIT-01 精确相等；
+consumed attempt 不得有后继；pause/resume 只允许 install/update；operation 租约不得
+reserved；egress-only 必须禁止 generation；confirmed/selection 必须有显式 operation provenance；
+ready 必须绑定开放双 gate；stopping 不得返回 READY。新增 11 个定向防自证回归，连同
+WIT-00/01 原有用例共 26 个 checker 测试。
+
+**验证与边界**：checker 输出为 `8 value sets / 34 policy tables / 31 predicate bindings /
+38 positive checkpoints / 12 positive flows, 0 executed`；checker 定向为 `26 passed`，与首版
+contract 合并回归为 `56 passed`。相关 Ruff、format check 和 strict mypy 通过；typos、Markdown
+链接、secret scan、商业许可边界与 `git diff --check` 通过；`pre-commit run --all-files`
+全绿，包括全量 strict mypy/Ruff、新 oracle hook、前端 typecheck/eslint/Vitest 与文档/安全门。
+没有运行已知会停在既有异步 API 用例的完整 `scripts/check_quality.sh`，不声称全量 pytest。
+本轮没有修改 `backend/docrestore/managed_local_llm/`、没有创建 WIT-03 runner 或 WIT-04 fixture，
+没有读写用户数据、下载/启动模型、commit、push 或改动远端。因此当前仍是
+`438 atomic specs, 0 executed` 与 `red_matrix_only`；合法下一步是 WIT-03 分层 runner。
+
 ## 2026-08-31 · D0.1 回退首版并完成 WIT-00/WIT-01
 
 **结论**：按用户决定把本地 `dev` 从 `1cda946` 精确回退到

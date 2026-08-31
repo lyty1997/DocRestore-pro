@@ -1505,6 +1505,31 @@ fixture 仍标为 `planned_wit_04`，WIT-03 runner 尚未实现，所以 438 的
 registry/history/envelope；只有全部 required layer 变绿、且独立 oracle 未由 exporter 改写时，才允许重新声明
 D0 v1 frozen。测试数量、生成物 checksum 或“某个负例最终被拒绝”都不能替代该冻结门。
 
+WIT-02 的机器源固定为
+`tests/managed_local_llm/fixtures/independent/positive-policy-oracle-v1.json`。它不复制 production row，
+而是用统一的 value set、关系表、predicate binding 和有序 positive checkpoint 表达“哪些组合
+才合法”。内容只能由本文 MUST 与 WIT-00 review evidence 手工整理；WIT-01 只用于双向核对
+31 个 predicate、12 条 positive flow 和 94 条 operation phase 相邻边，不能成为反向生成源。
+为避免 WIT-03/04 再从被测实现偷读值，v1 进一步冻结：
+
+- contract JSON 在物化前执行 `16 MiB` bytes、64 层 container、100,000 个 node/entry 与
+  8 MiB 单字符串上限，integer 仅允许 signed 64-bit；legacy raw JSON 另有 1 MiB 上限；
+- model name 为一个或多个 `/` 分隔的安全 segment，每段 1–128 个字符，总长 1–512；
+  segment 首字符为 ASCII 字母或数字，后续只允许 ASCII 字母、数字、`.`、`_`、`+`、
+  `:` 和 `-`，因而空段、`.` / `..` 段和路径字符均不在正向域；
+- `service.state=stopping` 的唯一 capability 是
+  `available=false, code=LOCAL_LLM_STOPPING, identity absent`；只有 `ready` 允许
+  `available=true, code=LOCAL_LLM_READY` 与公开模型身份，`failed` 必须投影同一 registry 的
+  稳定 `last_error.code`；
+- operation phase path、PONR epoch latch、upload predecessor、confirm/selection 耐久 provenance、许可匹配、
+  generation resource 全集、lease mode/owner、managed 与 egress-only saga、service/status/response 投影均以
+  正向关系表表达；表外组合不允许由 runner 自行推测或从 Pydantic 默认补齐。
+
+WIT-02 仅冻结 oracle，不读 production module、不调 exporter、不创建 registry fixture，也不将
+checkpoint 计为已执行 case。其结构门通过后仍须输出 `red_matrix_only` 和 `0 executed`；
+WIT-03 必须把本文件当只读 oracle，WIT-04 必须为每条 flow 提供手写 fixture 并使其 checkpoint
+全部成立，不得让 fixture 期望值反向覆盖 oracle。
+
 ## 15. 实施顺序与 WBS
 
 原 35–55 人日估算已撤回。以下是从当前代码基线到 Linux L1 内部候选的首版 WBS；人日含实现、契约测试、

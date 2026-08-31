@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
 # SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
-"""独立校验托管本地 LLM review 矩阵、证据与原子 case 规格。"""
+"""独立校验托管本地 LLM review 矩阵、证据、case 与正向 oracle。"""
 
 from __future__ import annotations
 
@@ -19,13 +19,11 @@ from typing import cast
 
 ROOT = Path(__file__).resolve().parent.parent
 MATRIX_PATH = (
-    ROOT
-    / "tests/managed_local_llm/fixtures/independent/review-matrix-v1.json"
+    ROOT / "tests/managed_local_llm/fixtures/independent/review-matrix-v1.json"
 )
-REVIEW_EVIDENCE_PATH = (
-    MATRIX_PATH.parent / "review-witness-evidence-v1.json"
-)
+REVIEW_EVIDENCE_PATH = MATRIX_PATH.parent / "review-witness-evidence-v1.json"
 ATOMIC_CASE_PATH = MATRIX_PATH.parent / "atomic-case-manifest-v1.json"
+POSITIVE_ORACLE_PATH = MATRIX_PATH.parent / "positive-policy-oracle-v1.json"
 BASELINE_COMMIT = "169d2bcfa59af66a0be7cb23e943ac320afc7acb"
 
 EXPECTED_ROUNDS = {
@@ -165,6 +163,72 @@ EXPECTED_CASE_TEMPLATE_DIGEST = (
 EXPECTED_ATOMIC_ID_DIGEST = (
     "08488232b3e52af986ba75b428cf3830becad990a093094abd0eec63a6019de8"
 )
+EXPECTED_ORACLE_SET_MEMBER_COUNTS = {
+    "SET-ARTIFACT-IDENTITY-FIELD": 8,
+    "SET-INFERENCE-IDENTITY-FIELD": 16,
+    "SET-LEGACY-VERSION": 7,
+    "SET-LLM-MODE": 4,
+    "SET-MANDATORY-OPERATION": 8,
+    "SET-OPERATION-KIND": 15,
+    "SET-READY-GENERATION-RESOURCE": 9,
+    "SET-TERMINAL-OPERATION-STATE": 3,
+}
+EXPECTED_ORACLE_TABLE_ROW_COUNTS = {
+    "POLICY-CANONICAL-RESOURCE-LIMIT": 7,
+    "POLICY-CANONICAL-SHAPE": 8,
+    "POLICY-MODEL-NAME-GRAMMAR": 2,
+    "POLICY-STATE-TRANSITION": 36,
+    "POLICY-OPERATION-PHASE-PATH": 15,
+    "POLICY-OPERATION-EPOCH": 3,
+    "POLICY-OPERATION-ACTION": 9,
+    "POLICY-UPLOAD-HISTORY": 5,
+    "POLICY-UPLOAD-SNAPSHOT": 3,
+    "POLICY-DURABLE-PROVENANCE": 6,
+    "POLICY-CALIBRATION-SNAPSHOT": 7,
+    "POLICY-IDEMPOTENCY-LEDGER": 3,
+    "POLICY-LICENSE-BINDING": 4,
+    "POLICY-IDENTITY-BINDING": 7,
+    "POLICY-SEMANTIC-BUDGET": 3,
+    "POLICY-CATALOG-AUTHORITY": 5,
+    "POLICY-GENERATION-OWNERSHIP": 7,
+    "POLICY-RESOURCE-LIFECYCLE": 6,
+    "POLICY-LEASE-AUTHORITY": 6,
+    "POLICY-LEASE-COMPATIBILITY": 5,
+    "POLICY-DOWNLOAD-OBLIGATION": 4,
+    "POLICY-MODE-PROFILE": 8,
+    "POLICY-SAGA-DECISION": 12,
+    "POLICY-SAGA-AUTHORITY": 4,
+    "POLICY-SERVICE-PROJECTION": 15,
+    "POLICY-CAPABILITY-PROJECTION": 5,
+    "POLICY-STATUS-PROJECTION": 5,
+    "POLICY-RESPONSE-BINDING": 3,
+    "POLICY-VALIDATION-ROOT": 6,
+    "POLICY-QUALITY-ASSET-OWNERSHIP": 11,
+    "POLICY-LEGACY-SHAPE": 7,
+    "POLICY-LEGACY-RESOLUTION": 5,
+    "POLICY-ERROR-NORMALIZATION": 4,
+    "POLICY-SELECTION-FINGERPRINT": 3,
+}
+EXPECTED_ORACLE_FORBIDDEN_DERIVATIONS = {
+    "backend/docrestore/managed_local_llm",
+    "scripts/export_managed_local_llm_contracts.py",
+    "tests/managed_local_llm/fixtures/v1",
+}
+EXPECTED_ORACLE_VALUE_SET_DIGEST = (
+    "db5db9d56a4c71d78fe33fea2fb45babed216bf79b28658f0c3b3fd06e22199f"
+)
+EXPECTED_ORACLE_POLICY_TABLE_DIGEST = (
+    "fa07cab32ee3f2ef0e97e7cd84fb4ef4bc5225abe6ee2ce3af53ff797aa157c2"
+)
+EXPECTED_ORACLE_PREDICATE_BINDING_DIGEST = (
+    "a99efbebcd80c112b42f6c16a734bb8c24b24326057c980d1c5c65cc7003f335"
+)
+EXPECTED_ORACLE_CHECKPOINT_DIGEST = (
+    "83a2689ca106862c6efc13974c026add0c138d6e2c6a804ee7c5da2f54a4cf3e"
+)
+EXPECTED_ORACLE_FLOW_DIGEST = (
+    "58c9391f66d6f21fd521f1292f649215ab392bc4cb4fdd61865e1b2fb9eb9bfd"
+)
 ROOT_KEYS = {
     "$comment",
     "baseline_commit",
@@ -266,6 +330,49 @@ CASE_TEMPLATE_KEYS = {
     "positive_twin_ref",
     "review_refs",
 }
+ORACLE_ROOT_KEYS = {
+    "$comment",
+    "baseline_commit",
+    "independence_contract",
+    "oracle_id",
+    "oracle_status",
+    "policy_tables",
+    "positive_checkpoints",
+    "positive_flow_oracles",
+    "predicate_bindings",
+    "schema_version",
+    "source_case_manifest_id",
+    "source_matrix_id",
+    "value_sets",
+}
+ORACLE_INDEPENDENCE_KEYS = {
+    "authoritative_inputs",
+    "checker_may_import_production",
+    "coverage_inputs",
+    "execution_claim",
+    "forbidden_derivations",
+    "oracle_may_be_generated",
+    "runner_may_override_oracle",
+}
+ORACLE_VALUE_SET_KEYS = {"authority_refs", "id", "members"}
+ORACLE_POLICY_TABLE_KEYS = {
+    "authority_refs",
+    "columns",
+    "id",
+    "rows",
+    "semantics",
+}
+ORACLE_PREDICATE_BINDING_KEYS = {"oracle_refs", "predicate_ref"}
+ORACLE_CHECKPOINT_KEYS = {
+    "entrypoint_ref",
+    "expected_result",
+    "flow_ref",
+    "id",
+    "policy_refs",
+    "sequence",
+    "statement",
+}
+ORACLE_FLOW_KEYS = {"checkpoint_refs", "fixture_ref", "flow_ref"}
 
 ROUND_ID = re.compile(r"R[1-4]")
 FINDING_ID = re.compile(r"R[1-4]-[0-9]{2}")
@@ -279,6 +386,13 @@ DOMAIN_MEMBER_ID = re.compile(r"[A-Z0-9-]+")
 CASE_ID = re.compile(r"CASE-[A-Z0-9-]+-E[0-9]{2}(?:-[A-Z0-9-]+)?")
 EDGE_REF = re.compile(r"CM-[A-Z0-9-]+-[0-9]{3}:E[0-9]{2}")
 EXPECTED_TOKEN = re.compile(r"[A-Z][A-Z0-9_]*")
+ORACLE_SET_ID = re.compile(r"SET-[A-Z0-9-]+")
+ORACLE_POLICY_ID = re.compile(r"POLICY-[A-Z0-9-]+")
+ORACLE_CHECKPOINT_ID = re.compile(r"CHECK-[A-Z0-9-]+-[0-9]{2}")
+ORACLE_COLUMN_ID = re.compile(r"[a-z][a-z0-9_]*")
+ORACLE_AUTHORITY_REF = re.compile(
+    r"(?:design:§[0-9]+(?:\.[0-9]+)?|review:R[1-4]-[0-9]{2})",
+)
 
 
 class MatrixValidationError(ValueError):
@@ -315,6 +429,17 @@ class AtomicCaseSummary:
     planned_fixtures: int
 
 
+@dataclass(frozen=True)
+class PositiveOracleSummary:
+    """WIT-02 独立正向 policy/oracle 的结构化计数。"""
+
+    value_sets: int
+    policy_tables: int
+    predicate_bindings: int
+    positive_checkpoints: int
+    positive_flows: int
+
+
 def _reject_duplicate_pairs(
     pairs: list[tuple[str, object]],
 ) -> dict[str, object]:
@@ -327,9 +452,7 @@ def _reject_duplicate_pairs(
 
 
 def _mapping(value: object, *, label: str) -> dict[str, object]:
-    if not isinstance(value, dict) or not all(
-        isinstance(key, str) for key in value
-    ):
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
         raise MatrixValidationError(f"{label} 必须为字符串键 object")
     return cast(dict[str, object], value)
 
@@ -474,6 +597,29 @@ def load_atomic_case_manifest(
     return _mapping(parsed, label="atomic_case_manifest")
 
 
+def load_positive_policy_oracle(
+    path: Path = POSITIVE_ORACLE_PATH,
+) -> dict[str, object]:
+    """严格读取 WIT-02 独立正向 policy/oracle。"""
+
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise MatrixValidationError("positive policy oracle 不得包含 UTF-8 BOM")
+    parsed = cast(
+        object,
+        json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=_reject_duplicate_pairs,
+            parse_constant=lambda value: (_ for _ in ()).throw(
+                MatrixValidationError(
+                    f"positive policy oracle 包含非法数值: {value}",
+                ),
+            ),
+        ),
+    )
+    return _mapping(parsed, label="positive_policy_oracle")
+
+
 def _matrix_finding_metadata(
     matrix: dict[str, object],
 ) -> dict[str, tuple[str, str]]:
@@ -500,9 +646,7 @@ def validate_review_evidence(
     _exact_keys(document, EVIDENCE_ROOT_KEYS, label="review_evidence")
     if document["schema_version"] != 1:
         raise MatrixValidationError("review evidence schema_version 必须为 1")
-    if document["evidence_id"] != (
-        "managed-local-llm-d0-review-witness-evidence-v1"
-    ):
+    if document["evidence_id"] != ("managed-local-llm-d0-review-witness-evidence-v1"):
         raise MatrixValidationError("review evidence_id 不匹配")
     if document["baseline_commit"] != BASELINE_COMMIT:
         raise MatrixValidationError("review evidence baseline_commit 不匹配")
@@ -662,11 +806,10 @@ def validate_review_evidence(
             finding["evidence_refs"],
             label=f"{finding_id}.evidence_refs",
         )
-        if any(
-            source_rounds.get(source_id) != round_id
-            for source_id in evidence_refs
-        ):
-            raise MatrixValidationError(f"{finding_id} 引用了错误轮次的 evidence source")
+        if any(source_rounds.get(source_id) != round_id for source_id in evidence_refs):
+            raise MatrixValidationError(
+                f"{finding_id} 引用了错误轮次的 evidence source"
+            )
         referenced_kinds = {source_kinds[source_id] for source_id in evidence_refs}
         expected_kinds = (
             {"accepted_review_output"}
@@ -936,8 +1079,13 @@ def validate_atomic_case_manifest(
             template["positive_twin_ref"],
             label=f"{case_id}.positive_twin_ref",
         )
-        if fixtures[fixture_ref] != positive_twin or positive_twin not in predicate_flows:
-            raise MatrixValidationError(f"{case_id} positive twin/fixture 未绑定 predicate")
+        if (
+            fixtures[fixture_ref] != positive_twin
+            or positive_twin not in predicate_flows
+        ):
+            raise MatrixValidationError(
+                f"{case_id} positive twin/fixture 未绑定 predicate"
+            )
         action = _string(template["action"], label=f"{case_id}.action")
         if len(action) < 12:
             raise MatrixValidationError(f"{case_id} mutation/action 描述不完整")
@@ -1037,6 +1185,772 @@ def validate_atomic_case_manifest(
     )
 
 
+def validate_positive_policy_oracle(
+    document: dict[str, object],
+    *,
+    matrix: dict[str, object],
+    atomic_manifest: dict[str, object],
+) -> PositiveOracleSummary:
+    """验证 WIT-02 正向 oracle 的独立性、关系表与双向覆盖。"""
+
+    _exact_keys(document, ORACLE_ROOT_KEYS, label="positive_policy_oracle")
+    if document["schema_version"] != 1:
+        raise MatrixValidationError("positive oracle schema_version 必须为 1")
+    if document["oracle_id"] != "managed-local-llm-d0-positive-policy-oracle-v1":
+        raise MatrixValidationError("positive oracle_id 不匹配")
+    if document["baseline_commit"] != BASELINE_COMMIT:
+        raise MatrixValidationError("positive oracle baseline_commit 不匹配")
+    if document["source_matrix_id"] != matrix["matrix_id"]:
+        raise MatrixValidationError("positive oracle source_matrix_id 不匹配")
+    if document["source_case_manifest_id"] != atomic_manifest["manifest_id"]:
+        raise MatrixValidationError("positive oracle source_case_manifest_id 不匹配")
+    if document["oracle_status"] != (
+        "positive_policy_frozen_pending_runner_and_fixtures"
+    ):
+        raise MatrixValidationError("WIT-02 不得声明 runner/fixture 已完成")
+    marker = _string(document["$comment"], label="positive_oracle.$comment")
+    if "LicenseRef-DocRestore-Commercial" not in marker:
+        raise MatrixValidationError("positive oracle 缺商业 SPDX 标记")
+
+    independence = _mapping(
+        document["independence_contract"],
+        label="positive_oracle.independence_contract",
+    )
+    _exact_keys(
+        independence,
+        ORACLE_INDEPENDENCE_KEYS,
+        label="positive_oracle.independence_contract",
+    )
+    if independence["oracle_may_be_generated"] is not False:
+        raise MatrixValidationError("WIT-02 oracle 不得由 exporter 生成")
+    if independence["checker_may_import_production"] is not False:
+        raise MatrixValidationError("WIT-02 checker 不得导入 production contract")
+    if independence["runner_may_override_oracle"] is not False:
+        raise MatrixValidationError("WIT-03 runner 不得反向覆盖 WIT-02 oracle")
+    authoritative_inputs = _strings(
+        independence["authoritative_inputs"],
+        label="positive_oracle.authoritative_inputs",
+        require_sorted=False,
+    )
+    if authoritative_inputs != (
+        "docs/zh/managed-local-llm-design.md",
+        "tests/managed_local_llm/fixtures/independent/review-witness-evidence-v1.json",
+    ):
+        raise MatrixValidationError("WIT-02 authoritative inputs 不独立")
+    coverage_inputs = set(
+        _strings(
+            independence["coverage_inputs"],
+            label="positive_oracle.coverage_inputs",
+            require_sorted=False,
+        ),
+    )
+    if coverage_inputs != {
+        "tests/managed_local_llm/fixtures/independent/review-matrix-v1.json",
+        "tests/managed_local_llm/fixtures/independent/atomic-case-manifest-v1.json",
+    }:
+        raise MatrixValidationError("WIT-02 coverage inputs 不闭合")
+    forbidden = set(
+        _strings(
+            independence["forbidden_derivations"],
+            label="positive_oracle.forbidden_derivations",
+        ),
+    )
+    if forbidden != EXPECTED_ORACLE_FORBIDDEN_DERIVATIONS:
+        raise MatrixValidationError("WIT-02 forbidden derivations 未封锁同源 oracle")
+    execution_claim = _string(
+        independence["execution_claim"],
+        label="positive_oracle.execution_claim",
+    )
+    if (
+        "0 executed" not in execution_claim
+        or "不得声明 D0 green" not in execution_claim
+    ):
+        raise MatrixValidationError("WIT-02 execution claim 不诚实")
+
+    matrix_review_ids = set(_matrix_finding_metadata(matrix))
+
+    def validate_authorities(value: object, *, label: str) -> tuple[str, ...]:
+        authorities = _strings(value, label=label, require_sorted=False)
+        if not any(item.startswith("design:") for item in authorities):
+            raise MatrixValidationError(f"{label} 必须至少引用一条设计 MUST")
+        for authority in authorities:
+            if ORACLE_AUTHORITY_REF.fullmatch(authority) is None:
+                raise MatrixValidationError(f"{label} 包含非法 authority: {authority}")
+            if (
+                authority.startswith("review:")
+                and authority[7:] not in matrix_review_ids
+            ):
+                raise MatrixValidationError(f"{label} 引用未知 review finding")
+        return authorities
+
+    value_set_rows = _sequence(document["value_sets"], label="oracle.value_sets")
+    value_sets: dict[str, tuple[str, ...]] = {}
+    observed_value_set_order: list[str] = []
+    for index, raw_value_set in enumerate(value_set_rows):
+        value_set = _mapping(raw_value_set, label=f"value_sets[{index}]")
+        _exact_keys(
+            value_set,
+            ORACLE_VALUE_SET_KEYS,
+            label=f"value_sets[{index}]",
+        )
+        value_set_id = _string(value_set["id"], label=f"value_sets[{index}].id")
+        if ORACLE_SET_ID.fullmatch(value_set_id) is None or value_set_id in value_sets:
+            raise MatrixValidationError(f"非法或重复 oracle value set: {value_set_id}")
+        validate_authorities(
+            value_set["authority_refs"],
+            label=f"{value_set_id}.authority_refs",
+        )
+        members = _strings(
+            value_set["members"],
+            label=f"{value_set_id}.members",
+            require_sorted=False,
+        )
+        value_sets[value_set_id] = members
+        observed_value_set_order.append(value_set_id)
+    if tuple(observed_value_set_order) != tuple(EXPECTED_ORACLE_SET_MEMBER_COUNTS):
+        raise MatrixValidationError("WIT-02 value set 顺序/集合漂移")
+    if {
+        value_set_id: len(members) for value_set_id, members in value_sets.items()
+    } != EXPECTED_ORACLE_SET_MEMBER_COUNTS:
+        raise MatrixValidationError("WIT-02 value set member 数量收缩或漂移")
+
+    table_rows = _sequence(document["policy_tables"], label="oracle.policy_tables")
+    table_columns: dict[str, tuple[str, ...]] = {}
+    policy_tables: dict[str, tuple[tuple[str, ...], ...]] = {}
+    observed_table_order: list[str] = []
+    for index, raw_table in enumerate(table_rows):
+        table = _mapping(raw_table, label=f"policy_tables[{index}]")
+        _exact_keys(
+            table,
+            ORACLE_POLICY_TABLE_KEYS,
+            label=f"policy_tables[{index}]",
+        )
+        table_id = _string(table["id"], label=f"policy_tables[{index}].id")
+        if ORACLE_POLICY_ID.fullmatch(table_id) is None or table_id in policy_tables:
+            raise MatrixValidationError(f"非法或重复 oracle policy table: {table_id}")
+        validate_authorities(
+            table["authority_refs"],
+            label=f"{table_id}.authority_refs",
+        )
+        semantics = _string(table["semantics"], label=f"{table_id}.semantics")
+        if len(semantics) < 24:
+            raise MatrixValidationError(f"{table_id} semantics 描述不完整")
+        columns = _strings(
+            table["columns"],
+            label=f"{table_id}.columns",
+            require_sorted=False,
+        )
+        if any(ORACLE_COLUMN_ID.fullmatch(column) is None for column in columns):
+            raise MatrixValidationError(f"{table_id} 包含非法 column ID")
+        rows: list[tuple[str, ...]] = []
+        for row_index, raw_row in enumerate(
+            _sequence(table["rows"], label=f"{table_id}.rows"),
+        ):
+            row_values = _sequence(raw_row, label=f"{table_id}.rows[{row_index}]")
+            if len(row_values) != len(columns):
+                raise MatrixValidationError(f"{table_id} row/column 数不一致")
+            row = tuple(
+                _string(value, label=f"{table_id}.rows[{row_index}][]")
+                for value in row_values
+            )
+            if row in rows:
+                raise MatrixValidationError(f"{table_id} 包含重复 relation row")
+            rows.append(row)
+        if not rows:
+            raise MatrixValidationError(f"{table_id} relation rows 不得为空")
+        table_columns[table_id] = columns
+        policy_tables[table_id] = tuple(rows)
+        observed_table_order.append(table_id)
+    if tuple(observed_table_order) != tuple(EXPECTED_ORACLE_TABLE_ROW_COUNTS):
+        raise MatrixValidationError("WIT-02 policy table 顺序/集合漂移")
+    if {
+        table_id: len(rows) for table_id, rows in policy_tables.items()
+    } != EXPECTED_ORACLE_TABLE_ROW_COUNTS:
+        raise MatrixValidationError("WIT-02 policy table row 数量收缩或漂移")
+
+    atomic_domains: dict[str, tuple[str, ...]] = {}
+    for index, raw_domain in enumerate(
+        _sequence(atomic_manifest["parameter_domains"], label="parameter_domains"),
+    ):
+        domain = _mapping(raw_domain, label=f"parameter_domains[{index}]")
+        domain_id = _string(domain["id"], label=f"parameter_domains[{index}].id")
+        values: list[str] = []
+        for member_index, raw_member in enumerate(
+            _sequence(domain["members"], label=f"{domain_id}.members"),
+        ):
+            member = _mapping(raw_member, label=f"{domain_id}.members[{member_index}]")
+            values.append(
+                _string(
+                    member["value"],
+                    label=f"{domain_id}.members[{member_index}].value",
+                ),
+            )
+        atomic_domains[domain_id] = tuple(values)
+
+    independent_set_pairs = {
+        "SET-ARTIFACT-IDENTITY-FIELD": "DOMAIN-ARTIFACT-IDENTITY-FIELD",
+        "SET-INFERENCE-IDENTITY-FIELD": "DOMAIN-CALIBRATION-INFERENCE-FIELD",
+        "SET-MANDATORY-OPERATION": "DOMAIN-MANDATORY-OPERATION",
+        "SET-OPERATION-KIND": "DOMAIN-PONR-OPERATION-KIND",
+        "SET-READY-GENERATION-RESOURCE": "DOMAIN-READY-RESOURCE-KIND",
+        "SET-TERMINAL-OPERATION-STATE": "DOMAIN-TERMINAL-OPERATION-STATE",
+    }
+    for set_id, domain_id in independent_set_pairs.items():
+        if value_sets[set_id] != atomic_domains.get(domain_id):
+            raise MatrixValidationError(
+                f"WIT-02 {set_id} 与 WIT-01 全称域不一致",
+            )
+
+    named_set_refs = {
+        cell
+        for rows in policy_tables.values()
+        for row in rows
+        for cell in row
+        if cell in value_sets
+    }
+    if named_set_refs != set(value_sets) - {
+        "SET-LEGACY-VERSION",
+        "SET-LLM-MODE",
+    }:
+        raise MatrixValidationError("WIT-02 value set 未被 policy table 完整反向引用")
+
+    phase_table = "POLICY-OPERATION-PHASE-PATH"
+    if table_columns[phase_table] != (
+        "operation_kind",
+        "path",
+        "ponr_phase",
+    ):
+        raise MatrixValidationError("operation phase path columns 漂移")
+    phase_edges: set[str] = set()
+    phase_kinds: list[str] = []
+    for operation_kind, path, ponr_phase in policy_tables[phase_table]:
+        phases = tuple(path.split("|"))
+        if (
+            len(phases) < 3
+            or phases[0] != "queued"
+            or phases[-1] != "complete"
+            or len(set(phases)) != len(phases)
+            or ponr_phase not in phases
+        ):
+            raise MatrixValidationError(
+                f"{operation_kind} operation phase path/PONR 不合法",
+            )
+        phase_kinds.append(operation_kind)
+        for before, after in zip(phases, phases[1:], strict=False):
+            edge = f"{operation_kind}:{before}->{after}"
+            if edge in phase_edges:
+                raise MatrixValidationError("重复 operation phase 相邻边")
+            phase_edges.add(edge)
+    if tuple(phase_kinds) != value_sets["SET-OPERATION-KIND"]:
+        raise MatrixValidationError("operation kind 与 phase path 未双向闭合")
+    expected_phase_edges = set(atomic_domains["DOMAIN-OPERATION-LEGAL-TRANSITION"])
+    if len(phase_edges) != 94 or phase_edges != expected_phase_edges:
+        raise MatrixValidationError(
+            "WIT-02 phase path 未精确展开 WIT-01 的 94 条相邻边"
+        )
+
+    def rows_as_dicts(table_id: str) -> list[dict[str, str]]:
+        columns = table_columns[table_id]
+        return [dict(zip(columns, row, strict=True)) for row in policy_tables[table_id]]
+
+    legacy_versions = tuple(
+        row["version"] for row in rows_as_dicts("POLICY-LEGACY-SHAPE")
+    )
+    if legacy_versions != value_sets["SET-LEGACY-VERSION"]:
+        raise MatrixValidationError("legacy version set 未被 shape policy 双向消费")
+    mode_policy_modes = {row["mode"] for row in rows_as_dicts("POLICY-MODE-PROFILE")}
+    if mode_policy_modes != set(value_sets["SET-LLM-MODE"]):
+        raise MatrixValidationError("LLM mode set 未被 profile policy 双向消费")
+
+    parser_limits = {
+        row["limit_id"]: row["maximum"]
+        for row in rows_as_dicts("POLICY-CANONICAL-RESOURCE-LIMIT")
+    }
+    if parser_limits != {
+        "contract_json_bytes": "16777216",
+        "canonical_container_depth": "64",
+        "canonical_nodes": "100000",
+        "canonical_string_characters": "8388608",
+        "canonical_integer_minimum": "-9223372036854775808",
+        "canonical_integer_maximum": "9223372036854775807",
+        "legacy_json_bytes": "1048576",
+    }:
+        raise MatrixValidationError("WIT-02 parser resource bounds 漂移")
+    if policy_tables["POLICY-MODEL-NAME-GRAMMAR"] != (
+        (
+            "segment",
+            "1",
+            "128",
+            "ascii_alphanumeric",
+            "ascii_alphanumeric_or_dot_underscore_plus_colon_hyphen",
+            "slash",
+            "true",
+        ),
+        ("complete_name", "1", "512", "segment_rule", "segment_rule", "slash", "true"),
+    ):
+        raise MatrixValidationError("WIT-02 model-name positive grammar 漂移")
+
+    action_rows = rows_as_dicts("POLICY-OPERATION-ACTION")
+    for action in ("pause", "resume"):
+        matching = [row for row in action_rows if row["action"] == action]
+        if len(matching) != 1 or matching[0]["parent_kinds"] != "install|update":
+            raise MatrixValidationError("pause/resume 必须只绑定 install/update")
+
+    download_rows = {
+        row["event"]: row for row in rows_as_dicts("POLICY-DOWNLOAD-OBLIGATION")
+    }
+    if set(download_rows) != {
+        "download_running",
+        "outside_download",
+        "pause_committed",
+        "resume_committed",
+    }:
+        raise MatrixValidationError("download obligation event 域不完整")
+    if (
+        download_rows["download_running"]["egress_lease"] != "active_exclusive"
+        or download_rows["download_running"]["network_producer"] != "owned"
+        or download_rows["pause_committed"]["egress_lease"] != "released"
+        or download_rows["pause_committed"]["network_producer"] != "absent"
+        or download_rows["resume_committed"]["ordering"]
+        != "lease_reacquired_before_producer"
+    ):
+        raise MatrixValidationError("download pause/resume obligation 顺序漂移")
+
+    upload_rows = rows_as_dicts("POLICY-UPLOAD-HISTORY")
+    new_attempt_rows = [row for row in upload_rows if row["event"] == "new_attempt"]
+    if (
+        len(new_attempt_rows) != 1
+        or new_attempt_rows[0]["predecessor_state"] != "invalid"
+    ):
+        raise MatrixValidationError("new upload attempt 必须只来自 invalid predecessor")
+    if any(row["predecessor_state"] == "consumed" for row in upload_rows):
+        raise MatrixValidationError("consumed attempt 不得产生后继 token")
+    upload_snapshot = {
+        row["scenario"]: (
+            row["active_attempt_count"],
+            row["active_attempt_position"],
+            row["creation_ledger_rule"],
+        )
+        for row in rows_as_dicts("POLICY-UPLOAD-SNAPSHOT")
+    }
+    if upload_snapshot != {
+        "nonterminal_import_with_active_attempt": (
+            "1",
+            "highest_revision",
+            "each_attempt_has_unique_ledger",
+        ),
+        "nonterminal_import_without_active_attempt": (
+            "0",
+            "NONE",
+            "each_attempt_has_unique_ledger",
+        ),
+        "terminal_import": (
+            "0",
+            "NONE",
+            "each_attempt_has_unique_ledger",
+        ),
+    }:
+        raise MatrixValidationError("upload active-attempt snapshot cardinality 漂移")
+
+    provenance_rows = rows_as_dicts("POLICY-DURABLE-PROVENANCE")
+    confirmed_rows = [
+        row
+        for row in provenance_rows
+        if row["durable_result"] == "calibration_confirmed"
+    ]
+    if len(confirmed_rows) != 1 or confirmed_rows[0]["required_operation_kind"] != (
+        "confirm_calibration"
+    ):
+        raise MatrixValidationError(
+            "confirmed calibration 缺显式 confirm operation provenance"
+        )
+    selection_kinds = {
+        row["required_operation_kind"]
+        for row in provenance_rows
+        if row["durable_result"] == "selection_committed"
+    }
+    if selection_kinds != {"switch", "rollback"}:
+        raise MatrixValidationError(
+            "committed selection 缺显式 switch/rollback provenance"
+        )
+
+    calibration_snapshot = {
+        row["invariant"]: row["required_value"]
+        for row in rows_as_dicts("POLICY-CALIBRATION-SNAPSHOT")
+    }
+    if (
+        calibration_snapshot.get("calibration_id") != "globally_unique"
+        or calibration_snapshot.get("source_operation_id") != "globally_unique"
+        or calibration_snapshot.get("confirmed_or_invalid_revision")
+        != "typed_parent_revision_plus_1"
+        or calibration_snapshot.get("inference_identity")
+        != "SET-INFERENCE-IDENTITY-FIELD"
+        or calibration_snapshot.get("identity_validation_trigger")
+        != "unconditional_without_generation"
+    ):
+        raise MatrixValidationError(
+            "calibration uniqueness/revision/identity oracle 漂移"
+        )
+
+    license_rows = rows_as_dicts("POLICY-LICENSE-BINDING")
+    if any(
+        (
+            row["model_id"],
+            row["license_digest"],
+            row["catalog_digest"],
+            row["acceptance_required"],
+        )
+        != ("exact", "exact", "exact", "true")
+        for row in license_rows
+    ):
+        raise MatrixValidationError("artifact/install/import 许可接受绑定不精确")
+
+    requested_identity_rows = [
+        row
+        for row in rows_as_dicts("POLICY-IDENTITY-BINDING")
+        if row["subject"] == "resolved_requested_model_id"
+    ]
+    if len(requested_identity_rows) != 1 or (
+        requested_identity_rows[0]["peer"],
+        requested_identity_rows[0]["direction"],
+        requested_identity_rows[0]["digest_rule"],
+    ) != ("user_intent_and_committed_selection", "bidirectional", "exact"):
+        raise MatrixValidationError(
+            "resolved requested model 未绑定 intent/current selection"
+        )
+
+    lease_rows = rows_as_dicts("POLICY-LEASE-AUTHORITY")
+    if any(
+        "operation" in row["owner_class"] and row["acquisition_state"] != "active"
+        for row in lease_rows
+    ):
+        raise MatrixValidationError("operation-owned 长租约不得 reserved")
+    lease_compatibility = {
+        (
+            row["existing_mode"],
+            row["requested_mode"],
+            row["owner_relation"],
+        ): row["result"]
+        for row in rows_as_dicts("POLICY-LEASE-COMPATIBILITY")
+    }
+    if lease_compatibility != {
+        ("shared", "shared", "different_owner"): "allow",
+        ("shared", "exclusive", "different_owner"): "conflict",
+        ("exclusive", "shared", "different_owner"): "conflict",
+        ("exclusive", "exclusive", "different_owner"): "conflict",
+        (
+            "shared_or_exclusive",
+            "same_mode",
+            "same_owner_and_resource",
+        ): "duplicate_conflict",
+    }:
+        raise MatrixValidationError("shared/exclusive lease compatibility 漂移")
+
+    saga_authority_rows = rows_as_dicts("POLICY-SAGA-AUTHORITY")
+    egress_only_rows = [
+        row
+        for row in saga_authority_rows
+        if row["authority_class"].startswith("egress_only_")
+    ]
+    if len(egress_only_rows) != 2 or any(
+        row["generation_id"] != "forbidden" or row["required_lease"] != "egress_policy"
+        for row in egress_only_rows
+    ):
+        raise MatrixValidationError(
+            "egress-only saga 必须无 generation 且只使用 egress authority"
+        )
+    managed_rows = [
+        row
+        for row in saga_authority_rows
+        if row["authority_class"] in {"managed", "managed_local_only"}
+    ]
+    if len(managed_rows) != 2 or any(
+        row["generation_id"] != "required_exact_active" for row in managed_rows
+    ):
+        raise MatrixValidationError("managed saga 必须绑定 exact active generation")
+
+    saga_decisions = {
+        (row["lease_state"], row["task_observation"]): row["decision"]
+        for row in rows_as_dicts("POLICY-SAGA-DECISION")
+    }
+    observations = {
+        "exact_nonterminal",
+        "missing",
+        "digest_mismatch",
+        "task_id_conflict",
+        "unknown_task_state",
+        "terminal",
+    }
+    if set(saga_decisions) != {
+        (lease_state, observation)
+        for lease_state in ("reserved", "active")
+        for observation in observations
+    }:
+        raise MatrixValidationError("saga decision 未覆盖完整 lease × DB 观察域")
+    if (
+        saga_decisions[("reserved", "exact_nonterminal")] != "promote"
+        or saga_decisions[("reserved", "missing")] != "release"
+        or saga_decisions[("active", "exact_nonterminal")] != "retain"
+        or any(
+            decision != "invariant_error"
+            for key, decision in saga_decisions.items()
+            if key
+            not in {
+                ("reserved", "exact_nonterminal"),
+                ("reserved", "missing"),
+                ("active", "exact_nonterminal"),
+            }
+        )
+    ):
+        raise MatrixValidationError("saga decision 唯一结果漂移")
+
+    capability_rows = rows_as_dicts("POLICY-CAPABILITY-PROJECTION")
+    stopping_capability = [
+        row for row in capability_rows if row["service_state"] == "stopping"
+    ]
+    if stopping_capability != [
+        {
+            "service_state": "stopping",
+            "available": "false",
+            "code": "LOCAL_LLM_STOPPING",
+            "model_identity": "absent",
+            "error_source": "NONE",
+        },
+    ]:
+        raise MatrixValidationError("stopping capability 必须使用唯一非 READY 投影")
+    ready_capability = [
+        row for row in capability_rows if row["service_state"] == "ready"
+    ]
+    if len(ready_capability) != 1 or (
+        ready_capability[0]["available"],
+        ready_capability[0]["code"],
+        ready_capability[0]["model_identity"],
+    ) != ("true", "LOCAL_LLM_READY", "required"):
+        raise MatrixValidationError("ready capability 唯一正向组合漂移")
+
+    service_rows = rows_as_dicts("POLICY-SERVICE-PROJECTION")
+    ready_service_rows = [
+        row for row in service_rows if row["service_state"] == "ready"
+    ]
+    if len(ready_service_rows) != 1 or (
+        ready_service_rows[0]["generation_state"],
+        ready_service_rows[0]["task_gate"],
+        ready_service_rows[0]["request_gate"],
+        ready_service_rows[0]["ownership_unresolved"],
+    ) != ("ready", "open", "open", "false"):
+        raise MatrixValidationError(
+            "service ready 必须绑定 ready generation 与开放双 gate"
+        )
+    failed_status_rows = [
+        row
+        for row in rows_as_dicts("POLICY-STATUS-PROJECTION")
+        if row["service_state"] == "failed"
+    ]
+    if len(failed_status_rows) != 1 or failed_status_rows[0]["last_error"] != (
+        "required"
+    ):
+        raise MatrixValidationError("failed management status 必须携带同源 last_error")
+
+    response_rows = rows_as_dicts("POLICY-RESPONSE-BINDING")
+    if {row["response_surface"] for row in response_rows} != {
+        "operation_poll",
+        "import_mutation",
+        "import_poll",
+    } or any("operation" not in row["required_bindings"] for row in response_rows):
+        raise MatrixValidationError("response binding 未绑定同一 registry operation")
+
+    oracle_asset_rows = [
+        row
+        for row in rows_as_dicts("POLICY-QUALITY-ASSET-OWNERSHIP")
+        if row["asset"] == "positive-policy-oracle-v1.json"
+    ]
+    if len(oracle_asset_rows) != 1 or (
+        oracle_asset_rows[0]["owner"],
+        oracle_asset_rows[0]["exporter_access"],
+    ) != ("handwritten_independent", "forbidden"):
+        raise MatrixValidationError("WIT-02 oracle 资产所有权漂移")
+
+    matrix_predicate_order = tuple(
+        _string(
+            _mapping(raw_predicate, label="predicate")["id"],
+            label="predicate.id",
+        )
+        for raw_predicate in _sequence(matrix["predicates"], label="predicates")
+    )
+    binding_rows = _sequence(
+        document["predicate_bindings"],
+        label="oracle.predicate_bindings",
+    )
+    predicate_bindings: dict[str, tuple[str, ...]] = {}
+    observed_binding_order: list[str] = []
+    referenced_tables: set[str] = set()
+    for index, raw_binding in enumerate(binding_rows):
+        binding = _mapping(raw_binding, label=f"predicate_bindings[{index}]")
+        _exact_keys(
+            binding,
+            ORACLE_PREDICATE_BINDING_KEYS,
+            label=f"predicate_bindings[{index}]",
+        )
+        predicate_ref = _string(
+            binding["predicate_ref"],
+            label=f"predicate_bindings[{index}].predicate_ref",
+        )
+        if predicate_ref in predicate_bindings:
+            raise MatrixValidationError(
+                f"重复 oracle predicate binding: {predicate_ref}"
+            )
+        oracle_refs = _strings(
+            binding["oracle_refs"],
+            label=f"{predicate_ref}.oracle_refs",
+        )
+        if any(oracle_ref not in policy_tables for oracle_ref in oracle_refs):
+            raise MatrixValidationError(f"{predicate_ref} 引用未知 oracle policy")
+        predicate_bindings[predicate_ref] = oracle_refs
+        observed_binding_order.append(predicate_ref)
+        referenced_tables.update(oracle_refs)
+    if tuple(observed_binding_order) != matrix_predicate_order:
+        raise MatrixValidationError("WIT-02 predicate binding 未按矩阵双向闭合")
+    if referenced_tables != set(policy_tables):
+        raise MatrixValidationError("WIT-02 存在未进入 predicate 的 policy table")
+
+    atomic_fixture_flows: dict[str, str] = {}
+    for index, raw_fixture in enumerate(
+        _sequence(atomic_manifest["fixture_specs"], label="fixture_specs"),
+    ):
+        fixture = _mapping(raw_fixture, label=f"fixture_specs[{index}]")
+        fixture_id = _string(fixture["id"], label=f"fixture_specs[{index}].id")
+        atomic_fixture_flows[fixture_id] = _string(
+            fixture["positive_flow_ref"],
+            label=f"{fixture_id}.positive_flow_ref",
+        )
+    atomic_entrypoints = {
+        _string(
+            _mapping(raw_entrypoint, label="entrypoint")["id"],
+            label="entrypoint.id",
+        )
+        for raw_entrypoint in _sequence(
+            atomic_manifest["entrypoints"],
+            label="entrypoints",
+        )
+    }
+
+    checkpoint_rows = _sequence(
+        document["positive_checkpoints"],
+        label="oracle.positive_checkpoints",
+    )
+    checkpoints: dict[str, tuple[str, int, str, tuple[str, ...]]] = {}
+    for index, raw_checkpoint in enumerate(checkpoint_rows):
+        checkpoint = _mapping(raw_checkpoint, label=f"positive_checkpoints[{index}]")
+        _exact_keys(
+            checkpoint,
+            ORACLE_CHECKPOINT_KEYS,
+            label=f"positive_checkpoints[{index}]",
+        )
+        checkpoint_id = _string(
+            checkpoint["id"],
+            label=f"positive_checkpoints[{index}].id",
+        )
+        if (
+            ORACLE_CHECKPOINT_ID.fullmatch(checkpoint_id) is None
+            or checkpoint_id in checkpoints
+        ):
+            raise MatrixValidationError(
+                f"非法或重复 positive checkpoint: {checkpoint_id}"
+            )
+        flow_ref = _string(checkpoint["flow_ref"], label=f"{checkpoint_id}.flow_ref")
+        sequence = _integer(checkpoint["sequence"], label=f"{checkpoint_id}.sequence")
+        if sequence < 1:
+            raise MatrixValidationError(f"{checkpoint_id} sequence 必须为正整数")
+        entrypoint_ref = _string(
+            checkpoint["entrypoint_ref"],
+            label=f"{checkpoint_id}.entrypoint_ref",
+        )
+        if entrypoint_ref not in atomic_entrypoints:
+            raise MatrixValidationError(f"{checkpoint_id} 引用未知 entrypoint")
+        policy_refs = _strings(
+            checkpoint["policy_refs"],
+            label=f"{checkpoint_id}.policy_refs",
+        )
+        if any(policy_ref not in policy_tables for policy_ref in policy_refs):
+            raise MatrixValidationError(f"{checkpoint_id} 引用未知 policy")
+        if checkpoint["expected_result"] != "ACCEPT":
+            raise MatrixValidationError("WIT-02 positive checkpoint 只能声明 ACCEPT")
+        statement = _string(
+            checkpoint["statement"],
+            label=f"{checkpoint_id}.statement",
+        )
+        if len(statement) < 24:
+            raise MatrixValidationError(f"{checkpoint_id} statement 不完整")
+        checkpoints[checkpoint_id] = (
+            flow_ref,
+            sequence,
+            entrypoint_ref,
+            policy_refs,
+        )
+
+    matrix_flow_order = tuple(
+        _string(_mapping(raw_flow, label="flow")["id"], label="flow.id")
+        for raw_flow in _sequence(matrix["positive_flows"], label="positive_flows")
+    )
+    flow_rows = _sequence(
+        document["positive_flow_oracles"],
+        label="oracle.positive_flow_oracles",
+    )
+    observed_flows: list[str] = []
+    used_checkpoints: set[str] = set()
+    for index, raw_flow in enumerate(flow_rows):
+        flow = _mapping(raw_flow, label=f"positive_flow_oracles[{index}]")
+        _exact_keys(flow, ORACLE_FLOW_KEYS, label=f"positive_flow_oracles[{index}]")
+        flow_ref = _string(
+            flow["flow_ref"], label=f"positive_flow_oracles[{index}].flow_ref"
+        )
+        if flow_ref in observed_flows:
+            raise MatrixValidationError(f"重复 positive flow oracle: {flow_ref}")
+        fixture_ref = _string(flow["fixture_ref"], label=f"{flow_ref}.fixture_ref")
+        if atomic_fixture_flows.get(fixture_ref) != flow_ref:
+            raise MatrixValidationError(f"{flow_ref} fixture 与 WIT-01 不一致")
+        checkpoint_refs = _strings(
+            flow["checkpoint_refs"],
+            label=f"{flow_ref}.checkpoint_refs",
+            require_sorted=False,
+        )
+        if len(checkpoint_refs) < 3:
+            raise MatrixValidationError(f"{flow_ref} 正向 checkpoint 不完整")
+        for expected_sequence, checkpoint_ref in enumerate(checkpoint_refs, start=1):
+            checkpoint_record = checkpoints.get(checkpoint_ref)
+            if checkpoint_record is None or checkpoint_record[0] != flow_ref:
+                raise MatrixValidationError(f"{flow_ref} 引用错误 checkpoint")
+            if checkpoint_record[1] != expected_sequence:
+                raise MatrixValidationError(f"{flow_ref} checkpoint sequence 不连续")
+            if checkpoint_ref in used_checkpoints:
+                raise MatrixValidationError(f"{checkpoint_ref} 被多个 flow 复用")
+            used_checkpoints.add(checkpoint_ref)
+        observed_flows.append(flow_ref)
+    if tuple(observed_flows) != matrix_flow_order:
+        raise MatrixValidationError("WIT-02 positive flow oracle 未与矩阵双向闭合")
+    if used_checkpoints != set(checkpoints):
+        raise MatrixValidationError("WIT-02 存在未进入 flow 的 checkpoint")
+
+    if _stable_json_digest(value_set_rows) != EXPECTED_ORACLE_VALUE_SET_DIGEST:
+        raise MatrixValidationError("WIT-02 value set 内容或稳定顺序漂移")
+    if _stable_json_digest(table_rows) != EXPECTED_ORACLE_POLICY_TABLE_DIGEST:
+        raise MatrixValidationError("WIT-02 policy table 内容或稳定顺序漂移")
+    if _stable_json_digest(binding_rows) != EXPECTED_ORACLE_PREDICATE_BINDING_DIGEST:
+        raise MatrixValidationError("WIT-02 predicate binding 内容漂移")
+    if _stable_json_digest(checkpoint_rows) != EXPECTED_ORACLE_CHECKPOINT_DIGEST:
+        raise MatrixValidationError("WIT-02 positive checkpoint 内容漂移")
+    if _stable_json_digest(flow_rows) != EXPECTED_ORACLE_FLOW_DIGEST:
+        raise MatrixValidationError("WIT-02 positive flow oracle 内容漂移")
+
+    return PositiveOracleSummary(
+        value_sets=len(value_sets),
+        policy_tables=len(policy_tables),
+        predicate_bindings=len(predicate_bindings),
+        positive_checkpoints=len(checkpoints),
+        positive_flows=len(observed_flows),
+    )
+
+
 def validate_matrix(document: dict[str, object]) -> MatrixSummary:
     """验证四轮 finding、去重谓词、正例流程和反向映射全部闭合。"""
 
@@ -1075,7 +1989,17 @@ def validate_matrix(document: dict[str, object]) -> MatrixSummary:
         label="independence_contract.authoritative_inputs",
         require_sorted=False,
     )
-    _string(independence["freeze_rule"], label="independence_contract.freeze_rule")
+    freeze_rule = _string(
+        independence["freeze_rule"],
+        label="independence_contract.freeze_rule",
+    )
+    if (
+        "WIT-00/WIT-01/WIT-02" not in freeze_rule
+        or "not contract conformance" not in freeze_rule
+    ):
+        raise MatrixValidationError(
+            "freeze rule 必须明示 WIT-02 结构通过不是 conformance"
+        )
 
     required_dimensions = set(
         _strings(document["required_dimensions"], label="required_dimensions"),
@@ -1297,9 +2221,15 @@ def main() -> int:
             load_review_evidence(),
             matrix=matrix,
         )
+        atomic_manifest = load_atomic_case_manifest()
         atomic_summary = validate_atomic_case_manifest(
-            load_atomic_case_manifest(),
+            atomic_manifest,
             matrix=matrix,
+        )
+        oracle_summary = validate_positive_policy_oracle(
+            load_positive_policy_oracle(),
+            matrix=matrix,
+            atomic_manifest=atomic_manifest,
         )
     except (
         OSError,
@@ -1319,7 +2249,12 @@ def main() -> int:
         f"{evidence_summary.reconstructed_findings} reconstructed；"
         f"{atomic_summary.edge_families} edge families → "
         f"{atomic_summary.case_templates} case templates → "
-        f"{atomic_summary.atomic_cases} atomic specs，0 executed）",
+        f"{atomic_summary.atomic_cases} atomic specs；"
+        f"WIT-02 {oracle_summary.value_sets} value sets / "
+        f"{oracle_summary.policy_tables} policy tables / "
+        f"{oracle_summary.predicate_bindings} predicate bindings / "
+        f"{oracle_summary.positive_checkpoints} positive checkpoints / "
+        f"{oracle_summary.positive_flows} positive flows，0 executed）",
     )
     return 0
 

@@ -2078,6 +2078,21 @@ transition、16 个 calibration identity 字段、9 类 ready resource、8 项 m
 `planned_wit_04`、runner 尚属 WIT-03，因此准确状态是 `438 atomic specs, 0 executed`，D0 继续
 `red_matrix_only`；下一步不得跳过 WIT-02/WIT-03/WIT-04 去修改 production validator。
 
+**2026-08-31 WIT-02 收口**：新增手写 `positive-policy-oracle-v1.json`，以 8 个 value set、34 张
+正向关系表、31 个 predicate binding、38 个有序 checkpoint 和 12 条 flow oracle 冻结“哪些
+组合才合法”。oracle 只把设计 MUST 和 WIT-00 evidence 列为权威输入；WIT-01 只作 31 个
+predicate、12 条 flow 和 94 条 operation phase 相邻边的双向覆盖核对，production module、
+exporter 和同源 v1 fixture 目录都是 forbidden derivation。
+
+本次还把之前会留给实现猜测的正向域明确化：contract/legacy 在 JSON 物化前的精确资源
+上限，model name 的 128 字符 segment / 512 字符总长多段 grammar，以及
+`stopping -> available=false + LOCAL_LLM_STOPPING + identity absent` 的唯一公共投影。检查器不只
+锁 checksum，还会直接拒绝 consumed attempt 的后继 token、错 parent 的 pause/resume、operation-owned
+reserved lease、强行绑定 generation 的 egress-only saga、缺 confirm/selection provenance、READY stopping
+投影和未进入 flow/predicate 的孤儿 oracle 行。可复用约束是：**正例说明不是正例 oracle，oracle
+结构通过也不是执行通过**。当前 runner/fixture 仍未实现，所以口径仍为 `438 atomic specs,
+0 executed`、D0 仍为 `red_matrix_only`；下一步是 WIT-03，不是修改 production contract。
+
 **2026-08-24 后续递归清理复核**：Python 3.11/3.12 的 `shutil.rmtree()` 可能在同 UID 并发清理者先删除
 已枚举子项时向外抛出该子项的 `FileNotFoundError`。旧边界把任意层级的该异常都当作顶层目录已消失，会让
 materializer 私有树进入后续规范化和发布，也会令 package-lock scratch 或外层临时输出静默残留。现在两条
