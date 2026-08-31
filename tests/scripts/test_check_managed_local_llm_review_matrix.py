@@ -18,25 +18,30 @@ from scripts.check_managed_local_llm_review_matrix import (
     MATRIX_PATH,
     POSITIVE_ORACLE_PATH,
     REVIEW_EVIDENCE_PATH,
+    WITNESS_RUNNER_CONTRACT_PATH,
     AtomicCaseSummary,
     MatrixSummary,
     MatrixValidationError,
     PositiveOracleSummary,
     ReviewEvidenceSummary,
+    WitnessRunnerSummary,
     load_atomic_case_manifest,
     load_matrix,
     load_positive_policy_oracle,
     load_review_evidence,
+    load_witness_runner_contract,
     validate_atomic_case_manifest,
     validate_matrix,
     validate_positive_policy_oracle,
     validate_review_evidence,
+    validate_witness_runner_contract,
 )
 
 
 ROOT = Path(__file__).parents[2]
 CHECKER_PATH = ROOT / "scripts/check_managed_local_llm_review_matrix.py"
 EXPORTER_PATH = ROOT / "scripts/export_managed_local_llm_contracts.py"
+RUNNER_PATH = ROOT / "scripts/run_managed_local_llm_review_witness.py"
 
 
 def test_four_review_rounds_map_to_independent_completion_predicates() -> None:
@@ -366,6 +371,76 @@ def test_wit_02_oracle_cannot_become_exporter_owned() -> None:
         )
 
 
+def test_wit_03_routes_every_checkpoint_and_atomic_spec_without_execution() -> None:
+    matrix = load_matrix()
+    atomic_manifest = load_atomic_case_manifest()
+    oracle = load_positive_policy_oracle()
+    summary = validate_witness_runner_contract(
+        load_witness_runner_contract(),
+        matrix=matrix,
+        atomic_manifest=atomic_manifest,
+        oracle=oracle,
+    )
+    assert WITNESS_RUNNER_CONTRACT_PATH.parent == MATRIX_PATH.parent
+    assert summary == WitnessRunnerSummary(
+        entrypoint_routes=11,
+        fixture_files=12,
+        positive_observations=38,
+        error_surface_bindings=84,
+        planned_atomic_cases=438,
+        executed_atomic_cases=0,
+    )
+
+
+def test_wit_03_fixture_cannot_declare_its_own_expectations() -> None:
+    contract = deepcopy(load_witness_runner_contract())
+    independence = cast(dict[str, object], contract["independence_contract"])
+    independence["fixture_may_declare_expectations"] = True
+
+    with pytest.raises(MatrixValidationError, match="不得反向声明期望"):
+        validate_witness_runner_contract(
+            contract,
+            matrix=load_matrix(),
+            atomic_manifest=load_atomic_case_manifest(),
+            oracle=load_positive_policy_oracle(),
+        )
+
+
+def test_wit_03_positive_saga_observation_cannot_be_weakened_to_accept() -> None:
+    contract = deepcopy(load_witness_runner_contract())
+    observations = cast(list[dict[str, object]], contract["positive_observations"])
+    observation = next(
+        item
+        for item in observations
+        if item["checkpoint_ref"] == "CHECK-EGRESS-ONLY-TASK-02"
+    )
+    observation["target_result"] = "ACCEPT"
+
+    with pytest.raises(MatrixValidationError, match="正例 target result 漂移"):
+        validate_witness_runner_contract(
+            contract,
+            matrix=load_matrix(),
+            atomic_manifest=load_atomic_case_manifest(),
+            oracle=load_positive_policy_oracle(),
+        )
+
+
+def test_wit_03_error_surfaces_cover_every_expected_error_once() -> None:
+    contract = deepcopy(load_witness_runner_contract())
+    groups = cast(list[dict[str, object]], contract["error_surface_groups"])
+    semantic = next(item for item in groups if item["surface"] == "semantic_rejection")
+    errors = cast(list[object], semantic["expected_errors"])
+    errors.pop()
+
+    with pytest.raises(MatrixValidationError, match="error surface 未覆盖"):
+        validate_witness_runner_contract(
+            contract,
+            matrix=load_matrix(),
+            atomic_manifest=load_atomic_case_manifest(),
+            oracle=load_positive_policy_oracle(),
+        )
+
+
 def test_review_and_predicate_mapping_must_remain_bidirectional() -> None:
     document = deepcopy(load_matrix())
     findings = cast(list[dict[str, object]], document["review_findings"])
@@ -389,6 +464,19 @@ def test_checker_has_no_production_contract_import() -> None:
     )
 
 
+def test_wit_03_plan_has_no_static_production_import() -> None:
+    tree = ast.parse(RUNNER_PATH.read_text(encoding="utf-8"))
+    imported_modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.add(node.module)
+    assert not any(
+        module.startswith("docrestore.managed_local_llm") for module in imported_modules
+    )
+
+
 def test_exporter_does_not_own_the_independent_matrix() -> None:
     exporter = EXPORTER_PATH.read_text(encoding="utf-8")
     assert MATRIX_PATH.parent.name == "independent"
@@ -396,4 +484,5 @@ def test_exporter_does_not_own_the_independent_matrix() -> None:
     assert "review-witness-evidence-v1.json" not in exporter
     assert "atomic-case-manifest-v1.json" not in exporter
     assert "positive-policy-oracle-v1.json" not in exporter
+    assert "witness-runner-contract-v1.json" not in exporter
     assert "fixtures/independent" not in exporter

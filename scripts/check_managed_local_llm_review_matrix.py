@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
 # SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
-"""独立校验托管本地 LLM review 矩阵、证据、case 与正向 oracle。"""
+"""独立校验托管本地 LLM review 矩阵、证据、case、oracle 与 runner。"""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ MATRIX_PATH = (
 REVIEW_EVIDENCE_PATH = MATRIX_PATH.parent / "review-witness-evidence-v1.json"
 ATOMIC_CASE_PATH = MATRIX_PATH.parent / "atomic-case-manifest-v1.json"
 POSITIVE_ORACLE_PATH = MATRIX_PATH.parent / "positive-policy-oracle-v1.json"
+WITNESS_RUNNER_CONTRACT_PATH = MATRIX_PATH.parent / "witness-runner-contract-v1.json"
 BASELINE_COMMIT = "169d2bcfa59af66a0be7cb23e943ac320afc7acb"
 
 EXPECTED_ROUNDS = {
@@ -229,6 +230,14 @@ EXPECTED_ORACLE_CHECKPOINT_DIGEST = (
 EXPECTED_ORACLE_FLOW_DIGEST = (
     "58c9391f66d6f21fd521f1292f649215ab392bc4cb4fdd61865e1b2fb9eb9bfd"
 )
+EXPECTED_RUNNER_CONTRACT_DIGEST = (
+    "495a9fb2560b370bcb8524d4c4ab091c60e1a26c88e04c7e738c387b47ecaba2"
+)
+EXPECTED_POSITIVE_TARGET_RESULTS = {
+    "CHECK-MANAGED-TASK-02": "PROMOTE",
+    "CHECK-MANAGED-TASK-03": "RETAIN",
+    "CHECK-EGRESS-ONLY-TASK-02": "PROMOTE",
+}
 ROOT_KEYS = {
     "$comment",
     "baseline_commit",
@@ -373,6 +382,59 @@ ORACLE_CHECKPOINT_KEYS = {
     "statement",
 }
 ORACLE_FLOW_KEYS = {"checkpoint_refs", "fixture_ref", "flow_ref"}
+RUNNER_ROOT_KEYS = {
+    "$comment",
+    "baseline_commit",
+    "entrypoint_routes",
+    "error_surface_groups",
+    "fixture_files",
+    "fixture_protocol",
+    "independence_contract",
+    "positive_observations",
+    "result_protocol",
+    "runner_id",
+    "runner_status",
+    "schema_version",
+    "source_case_manifest_id",
+    "source_matrix_id",
+    "source_oracle_id",
+}
+RUNNER_INDEPENDENCE_KEYS = {
+    "execution_claim",
+    "fixture_may_declare_expectations",
+    "missing_fixture_outcome",
+    "oracle_and_manifest_read_only",
+    "plan_mode_may_import_production",
+    "production_import_phase",
+}
+RUNNER_FIXTURE_PROTOCOL_KEYS = {
+    "derivation_placeholder_keys",
+    "document_placeholder_key",
+    "fixture_status",
+    "forbidden_keys",
+    "invocation_keys",
+    "parameter_placeholder_keys",
+    "root_keys",
+    "schema_version",
+}
+RUNNER_RESULT_PROTOCOL_KEYS = {
+    "atomic_execution_claim",
+    "conformance_failure_exit",
+    "materialization_incomplete_exit",
+    "positive_gate",
+    "report_forbidden_fields",
+    "success_exit",
+}
+RUNNER_FIXTURE_FILE_KEYS = {"fixture_ref", "flow_ref", "path"}
+RUNNER_ENTRYPOINT_ROUTE_KEYS = {
+    "adapter",
+    "allowed_operations",
+    "allowed_results",
+    "entrypoint_ref",
+    "validation_layer",
+}
+RUNNER_POSITIVE_OBSERVATION_KEYS = {"checkpoint_ref", "target_result"}
+RUNNER_ERROR_SURFACE_KEYS = {"expected_errors", "surface"}
 
 ROUND_ID = re.compile(r"R[1-4]")
 FINDING_ID = re.compile(r"R[1-4]-[0-9]{2}")
@@ -438,6 +500,18 @@ class PositiveOracleSummary:
     predicate_bindings: int
     positive_checkpoints: int
     positive_flows: int
+
+
+@dataclass(frozen=True)
+class WitnessRunnerSummary:
+    """WIT-03 分层 runner 的路由与计划计数。"""
+
+    entrypoint_routes: int
+    fixture_files: int
+    positive_observations: int
+    error_surface_bindings: int
+    planned_atomic_cases: int
+    executed_atomic_cases: int
 
 
 def _reject_duplicate_pairs(
@@ -618,6 +692,29 @@ def load_positive_policy_oracle(
         ),
     )
     return _mapping(parsed, label="positive_policy_oracle")
+
+
+def load_witness_runner_contract(
+    path: Path = WITNESS_RUNNER_CONTRACT_PATH,
+) -> dict[str, object]:
+    """严格读取 WIT-03 runner contract，不导入被测 production module。"""
+
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise MatrixValidationError("witness runner contract 不得包含 UTF-8 BOM")
+    parsed = cast(
+        object,
+        json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=_reject_duplicate_pairs,
+            parse_constant=lambda value: (_ for _ in ()).throw(
+                MatrixValidationError(
+                    f"witness runner contract 包含非法数值: {value}",
+                ),
+            ),
+        ),
+    )
+    return _mapping(parsed, label="witness_runner_contract")
 
 
 def _matrix_finding_metadata(
@@ -903,8 +1000,10 @@ def validate_atomic_case_manifest(
         raise MatrixValidationError("atomic case baseline_commit 不匹配")
     if document["source_matrix_id"] != matrix["matrix_id"]:
         raise MatrixValidationError("atomic case source_matrix_id 不匹配")
-    if document["manifest_status"] != "spec_only_pending_runner_and_fixtures":
-        raise MatrixValidationError("WIT-01 不得宣称 case 已执行或 fixtures 已物化")
+    if document["manifest_status"] != "spec_frozen_runner_ready_pending_fixtures":
+        raise MatrixValidationError(
+            "WIT-01/03 状态不得宣称 case 已执行或 fixtures 已物化"
+        )
     marker = _string(document["$comment"], label="atomic_case_manifest.$comment")
     if "LicenseRef-DocRestore-Commercial" not in marker:
         raise MatrixValidationError("atomic case manifest 缺商业 SPDX 标记")
@@ -921,7 +1020,7 @@ def validate_atomic_case_manifest(
     for key in sorted(EXPANSION_CONTRACT_KEYS):
         _string(expansion[key], label=f"expansion_contract.{key}")
     execution_claim = cast(str, expansion["execution_claim"])
-    if "不得" not in execution_claim or "尚未执行" not in execution_claim:
+    if "不得" not in execution_claim or "0 executed" not in execution_claim:
         raise MatrixValidationError("WIT-01 execution claim 必须明确不宣称 passed")
 
     matrix_flows = {
@@ -1205,9 +1304,9 @@ def validate_positive_policy_oracle(
     if document["source_case_manifest_id"] != atomic_manifest["manifest_id"]:
         raise MatrixValidationError("positive oracle source_case_manifest_id 不匹配")
     if document["oracle_status"] != (
-        "positive_policy_frozen_pending_runner_and_fixtures"
+        "positive_policy_frozen_runner_ready_pending_fixtures"
     ):
-        raise MatrixValidationError("WIT-02 不得声明 runner/fixture 已完成")
+        raise MatrixValidationError("WIT-02/03 状态不得声明 fixture 已物化")
     marker = _string(document["$comment"], label="positive_oracle.$comment")
     if "LicenseRef-DocRestore-Commercial" not in marker:
         raise MatrixValidationError("positive oracle 缺商业 SPDX 标记")
@@ -1951,6 +2050,410 @@ def validate_positive_policy_oracle(
     )
 
 
+def validate_witness_runner_contract(
+    document: dict[str, object],
+    *,
+    matrix: dict[str, object],
+    atomic_manifest: dict[str, object],
+    oracle: dict[str, object],
+) -> WitnessRunnerSummary:
+    """验证 WIT-03 只读执行协议与 WIT-01/02 稳定 ID 双向闭合。"""
+
+    _exact_keys(document, RUNNER_ROOT_KEYS, label="witness_runner_contract")
+    if document["schema_version"] != 1:
+        raise MatrixValidationError("witness runner schema_version 必须为 1")
+    if document["runner_id"] != "managed-local-llm-d0-witness-runner-v1":
+        raise MatrixValidationError("witness runner_id 不匹配")
+    if document["baseline_commit"] != BASELINE_COMMIT:
+        raise MatrixValidationError("witness runner baseline_commit 不匹配")
+    if document["source_matrix_id"] != matrix["matrix_id"]:
+        raise MatrixValidationError("witness runner source_matrix_id 不匹配")
+    if document["source_case_manifest_id"] != atomic_manifest["manifest_id"]:
+        raise MatrixValidationError("witness runner source_case_manifest_id 不匹配")
+    if document["source_oracle_id"] != oracle["oracle_id"]:
+        raise MatrixValidationError("witness runner source_oracle_id 不匹配")
+    if document["runner_status"] != "runner_frozen_pending_wit_04_fixtures":
+        raise MatrixValidationError("WIT-03 不得声明 WIT-04 fixture 已物化")
+    marker = _string(document["$comment"], label="witness_runner.$comment")
+    if "LicenseRef-DocRestore-Commercial" not in marker:
+        raise MatrixValidationError("witness runner contract 缺商业 SPDX 标记")
+
+    independence = _mapping(
+        document["independence_contract"],
+        label="witness_runner.independence_contract",
+    )
+    _exact_keys(
+        independence,
+        RUNNER_INDEPENDENCE_KEYS,
+        label="witness_runner.independence_contract",
+    )
+    if independence["oracle_and_manifest_read_only"] is not True:
+        raise MatrixValidationError("WIT-03 必须只读 WIT-01/02")
+    if independence["fixture_may_declare_expectations"] is not False:
+        raise MatrixValidationError("WIT-04 fixture 不得反向声明期望")
+    if independence["plan_mode_may_import_production"] is not False:
+        raise MatrixValidationError("WIT-03 plan 模式不得导入 production")
+    if independence["production_import_phase"] != "execution_only":
+        raise MatrixValidationError("production import 只能发生在 execution phase")
+    if independence["missing_fixture_outcome"] != "MATERIALIZATION_INCOMPLETE":
+        raise MatrixValidationError("fixture 缺失必须稳定失败")
+    execution_claim = _string(
+        independence["execution_claim"],
+        label="witness_runner.execution_claim",
+    )
+    if "WIT-04" not in execution_claim or "0 executed" not in execution_claim:
+        raise MatrixValidationError("WIT-03 execution claim 不诚实")
+
+    fixture_protocol = _mapping(
+        document["fixture_protocol"],
+        label="witness_runner.fixture_protocol",
+    )
+    _exact_keys(
+        fixture_protocol,
+        RUNNER_FIXTURE_PROTOCOL_KEYS,
+        label="witness_runner.fixture_protocol",
+    )
+    if fixture_protocol["schema_version"] != 1:
+        raise MatrixValidationError("WIT-04 fixture protocol 版本不匹配")
+    if fixture_protocol["fixture_status"] != "materialized_wit_04":
+        raise MatrixValidationError("WIT-04 materialized status 不匹配")
+    expected_fixture_root_keys = (
+        "$comment",
+        "case_template_invocations",
+        "documents",
+        "fixture_id",
+        "fixture_status",
+        "flow_ref",
+        "positive_checkpoint_invocations",
+        "schema_version",
+        "source_oracle_id",
+    )
+    if (
+        _strings(
+            fixture_protocol["root_keys"],
+            label="fixture_protocol.root_keys",
+        )
+        != expected_fixture_root_keys
+    ):
+        raise MatrixValidationError("WIT-04 fixture root 字段契约漂移")
+    if _strings(
+        fixture_protocol["invocation_keys"],
+        label="fixture_protocol.invocation_keys",
+    ) != ("operation", "ref", "request"):
+        raise MatrixValidationError("WIT-04 invocation 字段契约漂移")
+    if set(
+        _strings(
+            fixture_protocol["forbidden_keys"],
+            label="fixture_protocol.forbidden_keys",
+        ),
+    ) != {"expected_error", "expected_layer", "expected_result", "policy_refs"}:
+        raise MatrixValidationError("WIT-04 fixture 禁止期望字段不完整")
+    if _strings(
+        fixture_protocol["parameter_placeholder_keys"],
+        label="fixture_protocol.parameter_placeholder_keys",
+    ) != ("$parameter_id", "$parameter_value"):
+        raise MatrixValidationError("WIT-03 参数占位符漂移")
+    if fixture_protocol["document_placeholder_key"] != "$document":
+        raise MatrixValidationError("WIT-03 document 占位符漂移")
+    if _strings(
+        fixture_protocol["derivation_placeholder_keys"],
+        label="fixture_protocol.derivation_placeholder_keys",
+    ) != ("$select",):
+        raise MatrixValidationError("WIT-03 derivation 占位符漂移")
+
+    result_protocol = _mapping(
+        document["result_protocol"],
+        label="witness_runner.result_protocol",
+    )
+    _exact_keys(
+        result_protocol,
+        RUNNER_RESULT_PROTOCOL_KEYS,
+        label="witness_runner.result_protocol",
+    )
+    if (
+        result_protocol["success_exit"],
+        result_protocol["conformance_failure_exit"],
+        result_protocol["materialization_incomplete_exit"],
+    ) != (0, 1, 2):
+        raise MatrixValidationError("WIT-03 exit code 语义漂移")
+    for key in ("positive_gate", "atomic_execution_claim"):
+        if len(_string(result_protocol[key], label=f"result_protocol.{key}")) < 32:
+            raise MatrixValidationError(f"result_protocol.{key} 语义不完整")
+    if set(
+        _strings(
+            result_protocol["report_forbidden_fields"],
+            label="result_protocol.report_forbidden_fields",
+        ),
+    ) != {"exception_text", "payload", "secret", "token"}:
+        raise MatrixValidationError("WIT-03 report secret 禁止面不完整")
+
+    fixture_flows = {
+        _string(fixture["id"], label="fixture.id"): _string(
+            fixture["positive_flow_ref"],
+            label="fixture.positive_flow_ref",
+        )
+        for fixture in (
+            _mapping(raw, label="fixture")
+            for raw in _sequence(atomic_manifest["fixture_specs"], label="fixtures")
+        )
+    }
+    fixture_file_rows = _sequence(
+        document["fixture_files"],
+        label="witness_runner.fixture_files",
+    )
+    runner_fixture_flows: dict[str, str] = {}
+    observed_paths: set[str] = set()
+    for index, raw_file in enumerate(fixture_file_rows):
+        fixture_file = _mapping(raw_file, label=f"fixture_files[{index}]")
+        _exact_keys(
+            fixture_file,
+            RUNNER_FIXTURE_FILE_KEYS,
+            label=f"fixture_files[{index}]",
+        )
+        fixture_ref = _string(
+            fixture_file["fixture_ref"],
+            label=f"fixture_files[{index}].fixture_ref",
+        )
+        flow_ref = _string(
+            fixture_file["flow_ref"],
+            label=f"{fixture_ref}.flow_ref",
+        )
+        path_text = _string(fixture_file["path"], label=f"{fixture_ref}.path")
+        path = Path(path_text)
+        if (
+            path.is_absolute()
+            or ".." in path.parts
+            or path.parts[:5]
+            != (
+                "tests",
+                "managed_local_llm",
+                "fixtures",
+                "independent",
+                "flows",
+            )
+            or path.suffix != ".json"
+            or path_text in observed_paths
+        ):
+            raise MatrixValidationError(f"{fixture_ref} WIT-04 fixture path 非法")
+        if fixture_ref in runner_fixture_flows:
+            raise MatrixValidationError(f"重复 runner fixture: {fixture_ref}")
+        runner_fixture_flows[fixture_ref] = flow_ref
+        observed_paths.add(path_text)
+    if runner_fixture_flows != fixture_flows:
+        raise MatrixValidationError("WIT-03 fixture file/flow 未与 WIT-01 双向闭合")
+
+    manifest_entrypoints = {
+        _string(entrypoint["id"], label="entrypoint.id"): _string(
+            entrypoint["validation_layer"],
+            label="entrypoint.validation_layer",
+        )
+        for entrypoint in (
+            _mapping(raw, label="entrypoint")
+            for raw in _sequence(
+                atomic_manifest["entrypoints"],
+                label="entrypoints",
+            )
+        )
+    }
+    route_rows = _sequence(
+        document["entrypoint_routes"],
+        label="witness_runner.entrypoint_routes",
+    )
+    routes: dict[str, tuple[str, set[str]]] = {}
+    adapters: set[str] = set()
+    for index, raw_route in enumerate(route_rows):
+        route = _mapping(raw_route, label=f"entrypoint_routes[{index}]")
+        _exact_keys(
+            route,
+            RUNNER_ENTRYPOINT_ROUTE_KEYS,
+            label=f"entrypoint_routes[{index}]",
+        )
+        entrypoint_ref = _string(
+            route["entrypoint_ref"],
+            label=f"entrypoint_routes[{index}].entrypoint_ref",
+        )
+        layer = _string(route["validation_layer"], label=f"{entrypoint_ref}.layer")
+        adapter = _string(route["adapter"], label=f"{entrypoint_ref}.adapter")
+        operations = _strings(
+            route["allowed_operations"],
+            label=f"{entrypoint_ref}.allowed_operations",
+        )
+        results = set(
+            _strings(
+                route["allowed_results"],
+                label=f"{entrypoint_ref}.allowed_results",
+            ),
+        )
+        if entrypoint_ref in routes or adapter in adapters:
+            raise MatrixValidationError("WIT-03 entrypoint/adapter 必须一对一")
+        if manifest_entrypoints.get(entrypoint_ref) != layer:
+            raise MatrixValidationError(f"{entrypoint_ref} runner layer 漂移")
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", adapter):
+            raise MatrixValidationError(f"{entrypoint_ref} adapter token 非法")
+        if any(re.fullmatch(r"[a-z][a-z0-9_]*", item) is None for item in operations):
+            raise MatrixValidationError(f"{entrypoint_ref} operation token 非法")
+        if any(EXPECTED_TOKEN.fullmatch(item) is None for item in results):
+            raise MatrixValidationError(f"{entrypoint_ref} result token 非法")
+        routes[entrypoint_ref] = (layer, results)
+        adapters.add(adapter)
+    if set(routes) != set(manifest_entrypoints):
+        raise MatrixValidationError("WIT-03 entrypoint route 未双向闭合")
+
+    checkpoint_rows = [
+        _mapping(raw, label="positive_checkpoint")
+        for raw in _sequence(
+            oracle["positive_checkpoints"],
+            label="positive_checkpoints",
+        )
+    ]
+    checkpoints = {
+        _string(checkpoint["id"], label="checkpoint.id"): _string(
+            checkpoint["entrypoint_ref"],
+            label="checkpoint.entrypoint_ref",
+        )
+        for checkpoint in checkpoint_rows
+    }
+    observation_rows = _sequence(
+        document["positive_observations"],
+        label="witness_runner.positive_observations",
+    )
+    observations: dict[str, str] = {}
+    for index, raw_observation in enumerate(observation_rows):
+        observation = _mapping(
+            raw_observation,
+            label=f"positive_observations[{index}]",
+        )
+        _exact_keys(
+            observation,
+            RUNNER_POSITIVE_OBSERVATION_KEYS,
+            label=f"positive_observations[{index}]",
+        )
+        checkpoint_ref = _string(
+            observation["checkpoint_ref"],
+            label=f"positive_observations[{index}].checkpoint_ref",
+        )
+        target_result = _string(
+            observation["target_result"],
+            label=f"{checkpoint_ref}.target_result",
+        )
+        checkpoint_entrypoint = checkpoints.get(checkpoint_ref)
+        if checkpoint_entrypoint is None or checkpoint_ref in observations:
+            raise MatrixValidationError(
+                f"非法或重复 checkpoint observation: {checkpoint_ref}"
+            )
+        if target_result not in routes[checkpoint_entrypoint][1]:
+            raise MatrixValidationError(f"{checkpoint_ref} target result 超出 route")
+        expected_target = EXPECTED_POSITIVE_TARGET_RESULTS.get(
+            checkpoint_ref,
+            "ACCEPT",
+        )
+        if target_result != expected_target:
+            raise MatrixValidationError(f"{checkpoint_ref} 正例 target result 漂移")
+        observations[checkpoint_ref] = target_result
+    if tuple(observations) != tuple(checkpoints):
+        raise MatrixValidationError("WIT-03 positive observation 未按 oracle 双向闭合")
+
+    case_rows = [
+        _mapping(raw, label="case_template")
+        for raw in _sequence(
+            atomic_manifest["case_templates"],
+            label="case_templates",
+        )
+    ]
+    expected_results_by_entrypoint: dict[str, set[str]] = {
+        entrypoint: set() for entrypoint in routes
+    }
+    expected_errors = {
+        _string(case["expected_error"], label="case.expected_error")
+        for case in case_rows
+    }
+    for case in case_rows:
+        entrypoint = _string(case["entrypoint"], label="case.entrypoint")
+        expected_results_by_entrypoint[entrypoint].add(
+            _string(case["expected_result"], label="case.expected_result"),
+        )
+    for checkpoint_ref, target_result in observations.items():
+        expected_results_by_entrypoint[checkpoints[checkpoint_ref]].add(target_result)
+    for entrypoint, (_layer, allowed_results) in routes.items():
+        if allowed_results != expected_results_by_entrypoint[entrypoint]:
+            raise MatrixValidationError(f"{entrypoint} allowed result 过宽或缺失")
+
+    surface_rows = _sequence(
+        document["error_surface_groups"],
+        label="witness_runner.error_surface_groups",
+    )
+    bound_errors: dict[str, str] = {}
+    surfaces: set[str] = set()
+    for index, raw_surface in enumerate(surface_rows):
+        surface = _mapping(raw_surface, label=f"error_surface_groups[{index}]")
+        _exact_keys(
+            surface,
+            RUNNER_ERROR_SURFACE_KEYS,
+            label=f"error_surface_groups[{index}]",
+        )
+        surface_name = _string(
+            surface["surface"],
+            label=f"error_surface_groups[{index}].surface",
+        )
+        if (
+            re.fullmatch(r"[a-z][a-z0-9_]*", surface_name) is None
+            or surface_name in surfaces
+        ):
+            raise MatrixValidationError(f"非法或重复 error surface: {surface_name}")
+        errors = _strings(
+            surface["expected_errors"],
+            label=f"{surface_name}.expected_errors",
+        )
+        for error in errors:
+            if error in bound_errors:
+                raise MatrixValidationError(f"expected error 重复绑定: {error}")
+            bound_errors[error] = surface_name
+        surfaces.add(surface_name)
+    if set(bound_errors) != expected_errors:
+        raise MatrixValidationError("WIT-03 error surface 未覆盖全部 expected error")
+    if bound_errors.get("NONE") != "none" or any(
+        surface == "none" for error, surface in bound_errors.items() if error != "NONE"
+    ):
+        raise MatrixValidationError("WIT-03 NONE/error surface 语义不闭合")
+
+    domain_sizes = {
+        _string(domain["id"], label="domain.id"): len(
+            _sequence(domain["members"], label="domain.members"),
+        )
+        for domain in (
+            _mapping(raw, label="domain")
+            for raw in _sequence(
+                atomic_manifest["parameter_domains"],
+                label="parameter_domains",
+            )
+        )
+    }
+    planned_atomic_cases = 0
+    for case in case_rows:
+        domain_refs = _strings_allow_empty(
+            case["parameter_domain_refs"],
+            label="case.parameter_domain_refs",
+            require_sorted=False,
+        )
+        cardinality = 1
+        for domain_ref in domain_refs:
+            cardinality *= domain_sizes[domain_ref]
+        planned_atomic_cases += cardinality
+    if planned_atomic_cases != EXPECTED_ATOMIC_CASES:
+        raise MatrixValidationError("WIT-03 没有路由全部 438 atomic spec")
+    if _stable_json_digest(document) != EXPECTED_RUNNER_CONTRACT_DIGEST:
+        raise MatrixValidationError("WIT-03 runner contract 内容或稳定顺序漂移")
+
+    return WitnessRunnerSummary(
+        entrypoint_routes=len(routes),
+        fixture_files=len(runner_fixture_flows),
+        positive_observations=len(observations),
+        error_surface_bindings=len(bound_errors),
+        planned_atomic_cases=planned_atomic_cases,
+        executed_atomic_cases=0,
+    )
+
+
 def validate_matrix(document: dict[str, object]) -> MatrixSummary:
     """验证四轮 finding、去重谓词、正例流程和反向映射全部闭合。"""
 
@@ -2227,9 +2730,15 @@ def main() -> int:
             matrix=matrix,
         )
         oracle_summary = validate_positive_policy_oracle(
-            load_positive_policy_oracle(),
+            (oracle := load_positive_policy_oracle()),
             matrix=matrix,
             atomic_manifest=atomic_manifest,
+        )
+        runner_summary = validate_witness_runner_contract(
+            load_witness_runner_contract(),
+            matrix=matrix,
+            atomic_manifest=atomic_manifest,
+            oracle=oracle,
         )
     except (
         OSError,
@@ -2254,7 +2763,12 @@ def main() -> int:
         f"{oracle_summary.policy_tables} policy tables / "
         f"{oracle_summary.predicate_bindings} predicate bindings / "
         f"{oracle_summary.positive_checkpoints} positive checkpoints / "
-        f"{oracle_summary.positive_flows} positive flows，0 executed）",
+        f"{oracle_summary.positive_flows} positive flows；"
+        f"WIT-03 {runner_summary.entrypoint_routes} routes / "
+        f"{runner_summary.fixture_files} planned fixtures / "
+        f"{runner_summary.positive_observations} positive observations / "
+        f"{runner_summary.planned_atomic_cases} routed atomic specs，"
+        f"{runner_summary.executed_atomic_cases} executed）",
     )
     return 0
 

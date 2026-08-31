@@ -47,6 +47,7 @@ runtime-host = "docrestore.runtime.host:main"
 [project.optional-dependencies]
 dev = [
     "httpx>=0.27",
+    "jsonschema>=4.23",
     "mypy>=1.13",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
@@ -129,6 +130,10 @@ module = [
     "weasyprint", "weasyprint.*",
     "openpyxl", "openpyxl.*",
 ]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["jsonschema", "jsonschema.*"]
 ignore_missing_imports = true
 
 # python-pptx 装了 py.typed 但函数多半无标注（如 RGBColor）：whole-project 模式会

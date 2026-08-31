@@ -2090,8 +2090,29 @@ exporter 和同源 v1 fixture 目录都是 forbidden derivation。
 锁 checksum，还会直接拒绝 consumed attempt 的后继 token、错 parent 的 pause/resume、operation-owned
 reserved lease、强行绑定 generation 的 egress-only saga、缺 confirm/selection provenance、READY stopping
 投影和未进入 flow/predicate 的孤儿 oracle 行。可复用约束是：**正例说明不是正例 oracle，oracle
-结构通过也不是执行通过**。当前 runner/fixture 仍未实现，所以口径仍为 `438 atomic specs,
-0 executed`、D0 仍为 `red_matrix_only`；下一步是 WIT-03，不是修改 production contract。
+结构通过也不是执行通过**。WIT-03 已于后续批次完成，但 WIT-04 fixture 仍未物化，所以口径仍为
+`438 atomic specs, 0 executed`、D0 仍为 `red_matrix_only`。
+
+**2026-08-31 WIT-03 收口**：新增只读 `witness-runner-contract-v1.json` 和分层
+`run_managed_local_llm_review_witness.py`，把 11 个 entrypoint、38 个 positive checkpoint、144 个 case
+template 与 438 个 atomic spec 编译为稳定计划。`plan` 模式不导入 production；`execute`
+模式在任何 target 调用前必须全局物化 12 份 fixture，并按 flow 先执行有序正例门。正例失败
+只阻断它自己的 twin cases，缺失 fixture 则全局零调用并以独立 exit code 2 返回。
+
+可复用约束是：**fixture 只提供输入，不提供期望；harness failure 不是合格 rejection**。runner 会拒绝
+fixture 中任何 `expected_result` / `expected_error` / `expected_layer` / `policy_refs`，并同时核对目标层、
+result 和 error surface。参数化 fixture 的 `$select` 必须覆盖整个冻结 domain，全部 document/parameter/select
+引用在首个 target call 前一次性预检；built-in adapter 拒绝 operation 字段集之外的未消费标记，避免用
+无效字段伪造“每个参数都产生不同 target request”；报告只保留稳定 ID/token，不收录 payload、exception text 或 secret。用虚构
+adapter 的 438-case 自测只证明 runner 编排能力，不是 production conformance 证据。当前真实状态仍是
+`0 executed / red_matrix_only`；下一步是 WIT-04 手写 fixture，不是提前修改 production validator。
+
+**WIT-03 完整质量入口复核**：`check_quality.sh` 的静态、前端、移动端和契约门都通过后，最后的裸
+`pytest` 从 `/personal_projects/test/DocRestore/backend` 导入同名旧 editable checkout，在收集阶段报
+`UploadRuntime` ImportError。这不是测试失败，而是统一门禁未声明“必须测当前 checkout”的
+长期环境缺口。现在质量脚本使用当前 `python3 -m pytest`，并把 `$ROOT/backend` 放在既有
+`PYTHONPATH` 之前；不修改全局 editable install，也不吞收集错误。可复用约束是：**checkout 内质量入口必须
+显式绑定当前源树；开发机上同名 editable package 的解析结果不能作为隐式前置**。
 
 **首次远端 CI 复核**：WIT 证据锚点测试在本机定向运行通过，但 Python 3.11 全量 lane
 首次运行时 `git show <reviewed-commit>:<path>` 报“not a git repository”。根因有两个独立的

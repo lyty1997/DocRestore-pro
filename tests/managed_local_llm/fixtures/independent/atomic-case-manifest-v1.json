@@ -4,12 +4,12 @@
   "manifest_id": "managed-local-llm-d0-atomic-case-manifest-v1",
   "baseline_commit": "169d2bcfa59af66a0be7cb23e943ac320afc7acb",
   "source_matrix_id": "managed-local-llm-d0-independent-review-matrix-v1",
-  "manifest_status": "spec_only_pending_runner_and_fixtures",
+  "manifest_status": "spec_frozen_runner_ready_pending_fixtures",
   "expansion_contract": {
     "atomic_id_format": "CASE-ID[DOMAIN-ID=MEMBER-ID,...]；无参数域时 atomic ID 等于 CASE-ID",
     "domain_order": "严格按 parameter_domain_refs 顺序做笛卡尔积；每个 domain 内严格按 members 顺序展开",
     "edge_coverage": "matrix 的 139 条 completion edge family 必须各被至少一个 case template 引用；一个 family 可拆成多个不同预期的 template",
-    "execution_claim": "本文件只冻结 WIT-01 case 规格；planned_wit_04 fixture 尚未物化，WIT-03 runner 尚未执行，因此不得把原子 case 数写成 passed 数。"
+    "execution_claim": "本文件只冻结 WIT-01 case 规格；WIT-03 runner 已能完整路由，但 planned_wit_04 fixture 尚未物化，因此 438 个 atomic spec 仍为 0 executed，不得写成 passed 数。"
   },
   "fixture_specs": [
     {"id": "FIXTURE-STRICT-INPUT", "positive_flow_ref": "FLOW-STRICT-INPUT", "status": "planned_wit_04", "description": "手写 canonical typed/schema/CLI 正例 envelope。"},

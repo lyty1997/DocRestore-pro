@@ -5,7 +5,7 @@
   "baseline_commit": "169d2bcfa59af66a0be7cb23e943ac320afc7acb",
   "source_matrix_id": "managed-local-llm-d0-independent-review-matrix-v1",
   "source_case_manifest_id": "managed-local-llm-d0-atomic-case-manifest-v1",
-  "oracle_status": "positive_policy_frozen_pending_runner_and_fixtures",
+  "oracle_status": "positive_policy_frozen_runner_ready_pending_fixtures",
   "independence_contract": {
     "oracle_may_be_generated": false,
     "checker_may_import_production": false,
@@ -23,7 +23,7 @@
       "scripts/export_managed_local_llm_contracts.py",
       "tests/managed_local_llm/fixtures/v1"
     ],
-    "execution_claim": "WIT-02 只冻结独立正向 oracle；WIT-03 runner 和 WIT-04 fixture 尚未实现，所有 checkpoint 均为 0 executed，不得声明 D0 green。"
+    "execution_claim": "WIT-02 只冻结独立正向 oracle；WIT-03 runner 已能完整路由，WIT-04 fixture 尚未物化，所有 checkpoint 与 atomic case 均为 0 executed，不得声明 D0 green。"
   },
   "value_sets": [
     {

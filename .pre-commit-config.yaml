@@ -28,7 +28,14 @@ repos:
         name: managed local LLM independent review matrix
         entry: python scripts/check_managed_local_llm_review_matrix.py
         language: system
-        files: ^(backend/docrestore/managed_local_llm/|scripts/(check_managed_local_llm_review_matrix|export_managed_local_llm_contracts)\.py$|tests/managed_local_llm/|docs/zh/managed-local-llm-design\.md$)
+        files: ^(backend/docrestore/managed_local_llm/|scripts/(check_managed_local_llm_review_matrix|export_managed_local_llm_contracts|run_managed_local_llm_review_witness)\.py$|tests/managed_local_llm/|docs/zh/managed-local-llm-design\.md$)
+        pass_filenames: false
+
+      - id: managed-local-llm-witness-plan
+        name: managed local LLM WIT-03 witness plan
+        entry: python scripts/run_managed_local_llm_review_witness.py --plan
+        language: system
+        files: ^(backend/docrestore/managed_local_llm/|scripts/(check_managed_local_llm_review_matrix|export_managed_local_llm_contracts|run_managed_local_llm_review_witness)\.py$|tests/managed_local_llm/|docs/zh/managed-local-llm-design\.md$)
         pass_filenames: false
 
       - id: typos

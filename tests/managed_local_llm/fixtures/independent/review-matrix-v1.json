@@ -39,7 +39,7 @@
       "scripts/export_managed_local_llm_contracts.py",
       "tests/managed_local_llm/fixtures/v1/contract-golden-v1.json"
     ],
-    "freeze_rule": "Only executable green positive flows plus every archived review witness and every atomic case expanded from the 139 completion edge families may freeze D0; structurally valid WIT-00/WIT-01/WIT-02 files are not contract conformance."
+    "freeze_rule": "Only executable green positive flows plus every archived review witness and every atomic case expanded from the 139 completion edge families may freeze D0; structurally valid WIT-00/WIT-01/WIT-02/WIT-03 files are not contract conformance."
   },
   "required_dimensions": [
     "allocation_boundary",

@@ -81,13 +81,18 @@ fi
 
 if require_tool python3; then
   run_required python3 scripts/check_managed_local_llm_review_matrix.py
+  run_required python3 scripts/run_managed_local_llm_review_witness.py --plan
   run_required python3 scripts/check_secrets.py
   run_required python3 scripts/check_docs_links.py
   run_required python3 scripts/check_license_boundary.py
 fi
 
-if require_tool pytest; then
-  run_required pytest --tb=short
+if require_tool python3; then
+  # 质量脚本必须验证当前 checkout；本机历史 editable install 不得把裸 pytest
+  # 静默导向另一个同名仓库。CI 的 clean install 与本地入口保持相同 import 优先级。
+  run_required env \
+    PYTHONPATH="$ROOT/backend${PYTHONPATH:+:$PYTHONPATH}" \
+    python3 -m pytest --tb=short
 fi
 
 exit "$fail"

@@ -9,6 +9,47 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-31 · D0.1 完成 WIT-03 分层 witness runner
+
+**结论**：WIT-03 已完成。新增手写
+`tests/managed_local_llm/fixtures/independent/witness-runner-contract-v1.json` 与
+`scripts/run_managed_local_llm_review_witness.py`，把 WIT-01/02 的 11 个 entrypoint、38 个有序正例
+checkpoint、144 个 case template 和 438 个 atomic spec 编译为确定计划。`plan` 模式只读
+matrix/manifest/oracle/runner contract，不导入 production package；相关门已同时接入
+pre-commit 与完整质量脚本。
+
+**执行与归因协议**：12 份 WIT-04 fixture 必须在任何 target call 前全局物化并通过严格
+JSON/ID/flow/invocation 双向核对；缺任一份固定为 `MATERIALIZATION_INCOMPLETE` / exit 2 /
+0 target calls。每条 flow 先按 sequence 执行全部 positive checkpoint，再放行自己的 twin cases。
+fixture 不得携带 `expected_result` / `expected_error` / `expected_layer` / `policy_refs`；期望值只
+来自冻结的 WIT-01/02。参数化 `$select` 必须覆盖完整 domain，全部 document/parameter/select 引用在首个
+target call 前预解析。target 结果必须同时命中 result 和 error surface，未分类异常、缺失
+capability 或非法输出均是 harness failure，不会被算作“负例成功被拒绝”。报告只保留稳定
+ID/token，不包含 payload、exception text 或 secret。
+
+**实现边界**：runner 已提供 preparse、typed、独立 Draft 2020-12、registry、legacy、history、
+saga、response/CLI、projection 和 quality 的只读 target adapter；`jsonschema>=4.23` 只加入 dev extra，
+不进入 runtime 依赖或对外发行物。新增的虚构 adapter 438-case 自测只证明计划展开、参数替换、
+正例门、失败归因与计数没有漏路，不是 production contract 通过证据。
+
+**验证与剩余门**：独立 checker 输出已扩展为 `11 routes / 12 planned fixtures /
+38 positive observations / 438 routed atomic specs / 0 executed`；checker + runner 定向回归为
+`45 passed`，与首版 contract 合并为 `75 passed`。虚构 adapter 能跑完 38 + 438 调用；真实
+`--execute` 因 12 份 fixture 尚未存在而稳定返回 exit 2 与 0 executed。全仓
+`pre-commit run --all-files` 全绿，包括 strict mypy 371 个 source、Ruff、两个 WIT 门、前端/移动端、
+typos、secret、文档链接与商业许可边界。
+
+完整 `check_quality.sh` 首次运行在最后的裸 `pytest` 导入了另一个 checkout，收集期以
+`UploadRuntime` ImportError 终止；脚本现已显式把当前 `$ROOT/backend` 置于 `PYTHONPATH` 最前并用
+`python3 -m pytest`。复跑证明导入污染已消失，正确收集 `2852 items / 3 skipped`；但随后停在已登记的
+`tests/api/test_code_mode_e2e.py` 异步不终止点，连续 60 秒无输出后人工中断，因此不声称本地全量
+pytest 通过。该脚本在此前的所有静态、前端 347 tests、移动端 19 tests、WIT、文档、安全与许可门
+均通过，仅保留两条既有 Fast Refresh warning。
+
+本轮没有修改 `backend/docrestore/managed_local_llm/`，没有读写用户数据、下载/启动模型或访问外部服务；
+D0 仍为 `red_matrix_only`，准确口径仍是 `438 atomic specs, 0 executed`，合法下一步是 WIT-04 手写
+fixture。
+
 ## 2026-08-31 · D0.1 完成 WIT-02 独立正向 oracle
 
 **结论**：WIT-02 已完成，新增手写

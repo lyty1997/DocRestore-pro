@@ -86,6 +86,15 @@ spaCy 的中英文模型不是仅凭“spaCy 代码是 MIT”推导得出结论�
 `easydict` 并不会因为 LGPL 自动要求整个 DocRestore 开源，但它会显著增加冻结式 Windows 安装包的
 合规设计。首版更稳妥的选择是删除/替换该依赖，或先不把 DeepSeek OCR 环境随包交付。
 
+### 3.3 开发与契约测试依赖
+
+| 组件 | 许可 | 决策 |
+|---|---|---|
+| `jsonschema` | MIT | A；仅用于 WIT-03 的独立 Draft 2020-12 契约观测，放在 `dev` extra，不加入产品 runtime 依赖或客户发行物 |
+
+本项在开发环境核对的版本为 `4.23.0`，package metadata 声明 MIT；它仍遵循 `C0` 的精确版本/
+hash 规则，且不因当前是 dev dependency 而允许将整个本机开发环境打入发行物。
+
 ## 4. OCR、模型与 GPU 栈
 
 ### 4.1 主体许可
