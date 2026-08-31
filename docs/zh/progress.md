@@ -9,6 +9,46 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-08-31 · D0.1 回退首版并完成 WIT-00/WIT-01
+
+**结论**：按用户决定把本地 `dev` 从 `1cda946` 精确回退到
+`169d2bcfa59af66a0be7cb23e943ac320afc7acb`。回退前以本地安全分支
+`codex/managed-llm-review4-snapshot` 保留三笔修复提交及其完整台账，`origin/dev` 未修改、未 force-push。
+当前 D0.1 不再声明 frozen，状态固定为 `red_matrix_only`；本轮不重新实现四轮修复。
+
+**独立矩阵**：新增手写
+`tests/managed_local_llm/fixtures/independent/review-matrix-v1.json`，保留四轮 `15/16/13/14` 共 58 条 finding，
+双向映射为 31 个完成谓词。矩阵另列 12 条合法端到端流程和 139 条 completion edge，覆盖 14 个 workflow、
+13 个验证维度与 typed/Draft/preparse/semantic/transition/response/CLI/quality 八层门禁。矩阵明确禁止从
+production contract、schema、exporter 或合成 golden 派生，避免实现给自己出题。
+
+**WIT-00 review evidence**：新增
+`tests/managed_local_llm/fixtures/independent/review-witness-evidence-v1.json`，58 条 finding 均保存 reviewed
+commit、原始候选 path/line、完整 comment、设计章节与 provenance。R4 的 14 条 accepted report 正文逐字
+归档；R1–R3 的原始对话载体未入 Git，44 条按 accepted `known-issues` ledger + repair diff 重建并由 checker
+强制标为 `reconstructed`，没有把缺失来源冒充 verbatim。
+
+**WIT-01 atomic case manifest**：新增
+`tests/managed_local_llm/fixtures/independent/atomic-case-manifest-v1.json`，139 个 completion edge family 全部
+映射到 144 个 case template；29 个手写参数域确定性展开为 438 个 atomic spec。每个 template 冻结 planned
+fixture、mutation/action、entrypoint、expected layer/result/error、positive twin 与 review refs；其中 operation
+合法相邻 transition 94 条、calibration inference identity 16 字段、ready resource 9 类、mandatory operation
+8 项、legacy 7 代均逐成员列出，消除“一个字符串/一次参数调用代表所有值”的量词坍缩。
+
+**门禁与边界**：新增只依赖标准库的 `scripts/check_managed_local_llm_review_matrix.py`，并接入 pre-commit
+与完整质量脚本；检查器只验证矩阵、证据、case 规格的结构、计数、provenance、参数域展开和双向映射，不把
+结构通过冒充 contract conformance。WIT-01 的 12 份 fixture 仍明确标为 `planned_wit_04`，分层 runner 属于
+WIT-03，因此当前准确口径是 `438 atomic specs, 0 executed`，不是 438 passed。
+WIT-00 落盘后先独立通过 checker、8 个定向测试、Ruff 与 strict mypy，随后才开始 WIT-01。最终 checker
+输出固定为 `58 evidence (14 verbatim / 44 reconstructed); 139 families → 144 templates → 438 atomic specs,
+0 executed`；checker 自身 15 个回归测试与首版 contract 合集为 `45 passed`。全量
+`pre-commit run --all-files` 通过 strict mypy、Ruff、独立矩阵、typos、前端 typecheck/eslint/Vitest、secret、
+文档链接与商业许可边界；另行 `git diff --check` 通过。首次未固定 `PYTHONPATH` 的历史 pytest 失败仍不计作
+证据；本轮没有运行已知会停在既有异步 API 测试的全量 pytest，也未宣称完整质量脚本通过。
+本轮没有接入 router、SQLite、runtime 或 Pipeline，没有读取/迁移用户数据、下载/启动模型，也没有提交、
+push 或修改远端 Issue。后续必须先实现独立正例 registry/history/envelope，再让全部 witness 变绿后重新申请
+D0 freeze。
+
 ## 2026-08-29 · GitHub #78 托管本地 LLM D0.1 schema/golden 契约落地
 
 **结论**：完成 #78 的本地实现与设计回写。新增 `managed_local_llm` 独立契约包，不接 production router、

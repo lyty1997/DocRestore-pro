@@ -56,8 +56,8 @@ DocRestore 不运营中继，后续远程接入只使用用户自管基础设施
 - `docs/zh/android-platform-baseline.md` defines the Android-only toolchain, native boundary, transport, and device-probe gate.
 - `docs/zh/managed-local-llm-roadmap.md` defines the planned managed local-LLM runtime, model lifecycle, rollout
   stages, and acceptance gates; it does not claim the one-click deployment feature is implemented.
-- `docs/zh/managed-local-llm-design.md` freezes the unimplemented L1 component, registry, transaction, sandbox,
-  management API, pipeline identity, and recovery contracts.
+- `docs/zh/managed-local-llm-design.md` defines the unimplemented L1 component, registry, transaction, sandbox,
+  management API, pipeline identity, recovery contracts, and the independent matrix gate required before D0 freezes.
 - `docs/zh/progress.md` is the iteration log, not a design contract. Before coding, prefer `architecture.md` and the relevant module docs.
 - AGE documents and `references/` are historical design notes unless the Chinese index explicitly links them as current.
 
@@ -66,8 +66,8 @@ DocRestore 不运营中继，后续远程接入只使用用户自管基础设施
 - `docs/zh/mobile-connectivity.md` 定义局域网配对/传输安全及未来用户自管远程接入边界。
 - `docs/zh/managed-local-llm-roadmap.md` 定义托管本地 LLM 的目标运行时、模型生命周期、分期路线与
   验收门；一键部署当前尚未实现。
-- `docs/zh/managed-local-llm-design.md` 冻结尚未实现的 L1 组件、registry、事务、sandbox、管理 API、
-  Pipeline 身份与恢复契约。
+- `docs/zh/managed-local-llm-design.md` 定义尚未实现的 L1 组件、registry、事务、sandbox、管理 API、
+  Pipeline 身份、恢复契约，以及 D0 重新冻结前必须通过的独立矩阵门。
 - `docs/zh/progress.md` 是迭代流水，不是接口契约。旧进度条目可能已被后续实现覆盖。
 - AGE 文档和 `references/` 目录默认视为历史设计记录；只有中文索引明确列为当前事实源时才按当前实现使用。
 

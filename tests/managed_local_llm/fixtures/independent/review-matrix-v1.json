@@ -1,0 +1,522 @@
+{
+  "$comment": "SPDX-FileCopyrightText: 2026 lyty1997; SPDX-License-Identifier: LicenseRef-DocRestore-Commercial",
+  "schema_version": 1,
+  "matrix_id": "managed-local-llm-d0-independent-review-matrix-v1",
+  "baseline_commit": "169d2bcfa59af66a0be7cb23e943ac320afc7acb",
+  "candidate_status": "red_matrix_only",
+  "review_rounds": [
+    {
+      "id": "R1",
+      "reviewed_commit": "169d2bcfa59af66a0be7cb23e943ac320afc7acb",
+      "finding_count": 15
+    },
+    {
+      "id": "R2",
+      "reviewed_commit": "a882d5f15aee551d2639dd44b29f20e8cfbfea0b",
+      "finding_count": 16
+    },
+    {
+      "id": "R3",
+      "reviewed_commit": "9c59acbb448ed9be16e3b11012e4e1796175f0db",
+      "finding_count": 13
+    },
+    {
+      "id": "R4",
+      "reviewed_commit": "1cda9463ab55f2800ae450349c97684594c09f49",
+      "finding_count": 14
+    }
+  ],
+  "independence_contract": {
+    "matrix_may_be_generated": false,
+    "checker_may_import_production": false,
+    "authoritative_inputs": [
+      "docs/zh/managed-local-llm-design.md",
+      "tests/managed_local_llm/fixtures/independent/review-witness-evidence-v1.json"
+    ],
+    "forbidden_derivations": [
+      "backend/docrestore/managed_local_llm/contracts.py",
+      "backend/docrestore/managed_local_llm/schema.py",
+      "scripts/export_managed_local_llm_contracts.py",
+      "tests/managed_local_llm/fixtures/v1/contract-golden-v1.json"
+    ],
+    "freeze_rule": "Only executable green positive flows plus every archived review witness and every atomic case expanded from the 139 completion edge families may freeze D0; structurally valid WIT-00/WIT-01 files are not contract conformance."
+  },
+  "required_dimensions": [
+    "allocation_boundary",
+    "authority",
+    "forward_fk",
+    "global_cardinality",
+    "parser_resource_bound",
+    "portable_schema",
+    "public_projection",
+    "recovery",
+    "resource_lifecycle",
+    "reverse_fk",
+    "secret_lifecycle",
+    "shape",
+    "transition"
+  ],
+  "required_validation_layers": [
+    "cli_envelope",
+    "draft_2020_12",
+    "preparse",
+    "quality_gate",
+    "response_envelope",
+    "semantic_snapshot",
+    "transition_history",
+    "typed_shape"
+  ],
+  "required_workflows": [
+    "calibration",
+    "canonical_input",
+    "catalog_artifact",
+    "conformance_gate",
+    "idempotency_ledger",
+    "import_upload",
+    "lease_admission",
+    "legacy_migration",
+    "operation_lifecycle",
+    "ownership_resource",
+    "policy_resolution",
+    "public_projection",
+    "selection_generation",
+    "task_saga"
+  ],
+  "positive_flows": [
+    {
+      "id": "FLOW-STRICT-INPUT",
+      "description": "合法 canonical 文档分别通过 typed、标准 schema、semantic 与 CLI envelope；资源门在解析分配前执行。",
+      "workflow_refs": ["canonical_input", "conformance_gate"]
+    },
+    {
+      "id": "FLOW-LEGACY",
+      "description": "独立保存的七代原始 row 覆盖 cloud、external_local 与 refine-disabled，并且从不合成 managed identity。",
+      "workflow_refs": ["legacy_migration"]
+    },
+    {
+      "id": "FLOW-NO-REFINE",
+      "description": "普通与 strict-local 的 no_refine 准入分别遵守显式 allow_local_draft 和 egress policy。",
+      "workflow_refs": ["policy_resolution"]
+    },
+    {
+      "id": "FLOW-EMPTY-CATALOG",
+      "description": "没有合格模型时空 catalog 合法，管理面和能力投影稳定且不伪造 ready。",
+      "workflow_refs": ["catalog_artifact", "public_projection"]
+    },
+    {
+      "id": "FLOW-INSTALL",
+      "description": "许可接受、install 创建、下载 pause/resume、双重校验、发布与 cleanup 形成一条完整合法流程。",
+      "workflow_refs": ["catalog_artifact", "idempotency_ledger", "lease_admission", "operation_lifecycle"]
+    },
+    {
+      "id": "FLOW-IMPORT",
+      "description": "import 首次 token、invalid 后新 attempt、consumed、verify 与 publish 形成严格相邻的合法 ledger。",
+      "workflow_refs": ["idempotency_ledger", "import_upload", "operation_lifecycle"]
+    },
+    {
+      "id": "FLOW-CALIBRATE-CONFIRM",
+      "description": "calibrate 产生 staged row，独立 confirm operation 成功后推进 revision，尚不自动启用服务。",
+      "workflow_refs": ["calibration", "idempotency_ledger"]
+    },
+    {
+      "id": "FLOW-SELECT-START-STOP",
+      "description": "显式 selection 后启动唯一 generation；停止后保留 committed selection，并继续从 calibration 重算 fingerprint。",
+      "workflow_refs": ["ownership_resource", "public_projection", "selection_generation"]
+    },
+    {
+      "id": "FLOW-SWITCH-ROLLBACK",
+      "description": "switch/rollback 关闭 gate、排空、停旧、启新或恢复旧 generation，任一时刻只有一个进程组。",
+      "workflow_refs": ["operation_lifecycle", "ownership_resource", "selection_generation"]
+    },
+    {
+      "id": "FLOW-MANAGED-TASK",
+      "description": "managed task reservation 绑定当前 generation、selection、policy 与开放 gate，主 DB exact 后才能 promote。",
+      "workflow_refs": ["lease_admission", "task_saga"]
+    },
+    {
+      "id": "FLOW-EGRESS-ONLY-TASK",
+      "description": "strict-local no_refine 或 external_local 只持 egress 长租约，generation_id 为空仍可按 exact snapshot promote。",
+      "workflow_refs": ["lease_admission", "policy_resolution", "task_saga"]
+    },
+    {
+      "id": "FLOW-FAILURE-RECOVERY",
+      "description": "failed/cleanup_required 保留真实 owner 和稳定错误，恢复完成前不得投影 ready 或启动第二套资源。",
+      "workflow_refs": ["operation_lifecycle", "ownership_resource", "public_projection"]
+    }
+  ],
+  "predicates": [
+    {
+      "id": "CM-CANONICAL-001",
+      "workflow": "canonical_input",
+      "statement": "canonical 输入在 JSON 物化前执行 byte/depth/node/integer/string 上限，所有损坏输入只进入稳定受控拒绝。",
+      "dimensions": ["parser_resource_bound", "shape"],
+      "validation_layers": ["preparse", "typed_shape"],
+      "positive_flow_refs": ["FLOW-STRICT-INPUT"],
+      "completion_edges": ["边界值与边界加一", "深度与节点分别独立超限", "异常类型和输出协议稳定"],
+      "review_refs": ["R1-11", "R2-13", "R3-13"]
+    },
+    {
+      "id": "CM-ERROR-001",
+      "workflow": "operation_lifecycle",
+      "statement": "稳定错误参数不可变且不接收原始未知状态、路径、异常文本或超限字符串；未知迁移返回 ContractDecisionError。",
+      "dimensions": ["public_projection", "recovery", "shape", "transition"],
+      "validation_layers": ["transition_history", "typed_shape"],
+      "positive_flow_refs": ["FLOW-FAILURE-RECOVERY"],
+      "completion_edges": ["未知 before", "未知 after", "空白/路径字符/超长状态", "构造后不可变"],
+      "review_refs": ["R1-09", "R1-11", "R2-01", "R4-12"]
+    },
+    {
+      "id": "CM-LEGACY-001",
+      "workflow": "legacy_migration",
+      "statement": "legacy oracle 使用独立原始 bytes/commit/length/digest，按完整历史 shape 与精确数值转换解析，不读取当前默认。",
+      "dimensions": ["parser_resource_bound", "recovery", "shape"],
+      "validation_layers": ["preparse", "quality_gate", "semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-LEGACY"],
+      "completion_edges": ["七代原始 row", "disabled 空 model", "总长上限", "Decimal 精确舍入", "未知/子集/超集拒绝"],
+      "review_refs": ["R1-10", "R1-11", "R2-14", "R2-15", "R3-12"]
+    },
+    {
+      "id": "CM-MODEL-001",
+      "workflow": "policy_resolution",
+      "statement": "ModelName 接受多个安全 segment，同时对 segment、总长、空段和注入字符执行同一 grammar。",
+      "dimensions": ["shape"],
+      "validation_layers": ["draft_2020_12", "typed_shape"],
+      "positive_flow_refs": ["FLOW-LEGACY", "FLOW-NO-REFINE"],
+      "completion_edges": ["openai/Qwen/Qwen2.5-14B-Instruct 正例", "总长边界", "空段和 dot segment 反例"],
+      "review_refs": ["R1-01", "R2-14"]
+    },
+    {
+      "id": "CM-RESOLVED-001",
+      "workflow": "policy_resolution",
+      "statement": "resolved snapshot 的 requested identity、完整 inference identity、operation budgets 与 strict-local 决策逐项一致。",
+      "dimensions": ["allocation_boundary", "authority", "forward_fk", "shape"],
+      "validation_layers": ["semantic_snapshot", "typed_shape"],
+      "positive_flow_refs": ["FLOW-MANAGED-TASK", "FLOW-NO-REFINE"],
+      "completion_edges": ["requested model 双向一致", "八项 budget 精确相等", "strict-local no_refine 必须显式允许 draft"],
+      "review_refs": ["R1-02", "R1-03", "R3-07"]
+    },
+    {
+      "id": "CM-ARTIFACT-001",
+      "workflow": "catalog_artifact",
+      "statement": "artifact 从完整语义身份重算 logical ID，并与 blob、catalog、quality、runtime 及 calibration 身份双向一致。",
+      "dimensions": ["authority", "forward_fk", "reverse_fk", "shape"],
+      "validation_layers": ["semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-CALIBRATE-CONFIRM", "FLOW-INSTALL"],
+      "completion_edges": ["任一 identity material 单变量篡改", "ready artifact/ready blob", "有无 generation 均校验 calibration identity"],
+      "review_refs": ["R1-04", "R2-04", "R4-03", "R4-06"]
+    },
+    {
+      "id": "CM-LICENSE-001",
+      "workflow": "catalog_artifact",
+      "statement": "每个可安装、导入或 ready artifact 必须绑定精确 model/license/catalog digest 的持久许可接受记录。",
+      "dimensions": ["authority", "forward_fk", "reverse_fk"],
+      "validation_layers": ["semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-IMPORT", "FLOW-INSTALL"],
+      "completion_edges": ["缺 acceptance", "错误 model", "错误 license digest", "错误 catalog digest"],
+      "review_refs": ["R4-06"]
+    },
+    {
+      "id": "CM-CATALOG-001",
+      "workflow": "catalog_artifact",
+      "statement": "stable/ready 实体绑定当前 catalog 与最新 release policy；空 catalog 是合法且失败关闭的产品状态。",
+      "dimensions": ["authority", "public_projection", "recovery"],
+      "validation_layers": ["semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-EMPTY-CATALOG", "FLOW-INSTALL"],
+      "completion_edges": ["旧 catalog", "旧 policy epoch", "空 catalog", "catalog 更新后的 installed 历史状态"],
+      "review_refs": ["R2-04", "R2-05", "R2-12"]
+    },
+    {
+      "id": "CM-CALIBRATION-001",
+      "workflow": "calibration",
+      "statement": "calibration ID/source 唯一，完整 inference identity 与 artifact/allocation/slots 双向一致，confirmed/invalid revision 严格推进。",
+      "dimensions": ["allocation_boundary", "authority", "forward_fk", "reverse_fk", "transition"],
+      "validation_layers": ["semantic_snapshot", "transition_history"],
+      "positive_flow_refs": ["FLOW-CALIBRATE-CONFIRM"],
+      "completion_edges": ["staged 无 generation", "confirmed 无 generation", "重复 ID/source", "artifact 任一身份字段漂移", "revision CAS"],
+      "review_refs": ["R1-06", "R2-11", "R4-03"]
+    },
+    {
+      "id": "CM-CALIBRATION-ACTION-001",
+      "workflow": "calibration",
+      "statement": "confirmed/invalid calibration 必须有对应成功短 operation 与 typed parent ledger，路径 parent、target 和 revision 完全一致。",
+      "dimensions": ["authority", "forward_fk", "reverse_fk", "transition"],
+      "validation_layers": ["semantic_snapshot", "transition_history"],
+      "positive_flow_refs": ["FLOW-CALIBRATE-CONFIRM"],
+      "completion_edges": ["缺 confirm operation", "失败 confirm", "错误 parent calibration", "错误 expected revision", "反向孤儿 operation"],
+      "review_refs": ["R3-10", "R4-07"]
+    },
+    {
+      "id": "CM-SELECTION-001",
+      "workflow": "selection_generation",
+      "statement": "committed selection 只能来自成功 switch/rollback/clear operation，并绑定 artifact、calibration、selection revision 与耐久 fingerprint。",
+      "dimensions": ["authority", "forward_fk", "reverse_fk", "transition"],
+      "validation_layers": ["semantic_snapshot", "transition_history"],
+      "positive_flow_refs": ["FLOW-SELECT-START-STOP", "FLOW-SWITCH-ROLLBACK"],
+      "completion_edges": ["缺 selection operation", "错误 selection revision", "停止服务仍重算 fingerprint", "rollback 绑定旧 committed identity"],
+      "review_refs": ["R3-06", "R4-04", "R4-08"]
+    },
+    {
+      "id": "CM-GENERATION-001",
+      "workflow": "selection_generation",
+      "statement": "generation 的 artifact、calibration、slots 和 fingerprint 与 committed selection 及 durable calibration 精确一致。",
+      "dimensions": ["allocation_boundary", "authority", "forward_fk", "reverse_fk"],
+      "validation_layers": ["semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-SELECT-START-STOP", "FLOW-SWITCH-ROLLBACK"],
+      "completion_edges": ["artifact mismatch", "calibration mismatch", "slots mismatch", "两处共同伪造 fingerprint", "stopped committed selection"],
+      "review_refs": ["R1-06", "R3-06", "R4-04"]
+    },
+    {
+      "id": "CM-GENERATION-OWNERSHIP-001",
+      "workflow": "ownership_resource",
+      "statement": "generation ID/sequence 各自唯一；ready/draining 拥有完整唯一资源集；全局最多一个 live generation/process group。",
+      "dimensions": ["global_cardinality", "recovery", "resource_lifecycle"],
+      "validation_layers": ["semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-FAILURE-RECOVERY", "FLOW-SELECT-START-STOP"],
+      "completion_edges": ["重复 ID", "重复 sequence", "缺任一 required resource", "releasing 伪 owned", "两个完整 generation", "两个 process group"],
+      "review_refs": ["R1-05", "R2-03", "R2-07", "R2-16", "R3-05"]
+    },
+    {
+      "id": "CM-RESOURCE-001",
+      "workflow": "ownership_resource",
+      "statement": "terminal/stopped owner 必须物理收口；operation provisional process group 不得与 active generation 并存，合法无-generation provisional 非进程资源保留。",
+      "dimensions": ["global_cardinality", "recovery", "resource_lifecycle"],
+      "validation_layers": ["semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-FAILURE-RECOVERY", "FLOW-SWITCH-ROLLBACK"],
+      "completion_edges": ["terminal operation live resource", "stopped generation live resource", "provisional process group 冲突", "合法 staging owner-transfer"],
+      "review_refs": ["R1-08", "R3-05"]
+    },
+    {
+      "id": "CM-UPLOAD-LIFECYCLE-001",
+      "workflow": "import_upload",
+      "statement": "attempt revision 从 initial ledger 开始严格递增，只有 invalid 可产生后继；consumed 后永久不得签发新 token。",
+      "dimensions": ["global_cardinality", "secret_lifecycle", "transition"],
+      "validation_layers": ["semantic_snapshot", "transition_history"],
+      "positive_flow_refs": ["FLOW-IMPORT"],
+      "completion_edges": ["多个 active", "active 非最高 revision", "issued 后继", "consuming 后继", "consumed 后继", "terminal import active attempt"],
+      "review_refs": ["R1-07", "R1-08", "R1-13", "R4-05"]
+    },
+    {
+      "id": "CM-UPLOAD-TOKEN-001",
+      "workflow": "import_upload",
+      "statement": "upload attempt、创建 ledger、response digest 与唯一 token mutation response 四向绑定，轮询 response 永不含 secret。",
+      "dimensions": ["authority", "forward_fk", "reverse_fk", "secret_lifecycle"],
+      "validation_layers": ["response_envelope", "semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-IMPORT"],
+      "completion_edges": ["缺 creation ledger", "复用 ledger", "错误 response digest", "token 仅 mutation root", "幂等重建相同 token"],
+      "review_refs": ["R2-10", "R3-01"]
+    },
+    {
+      "id": "CM-OPERATION-LIFECYCLE-001",
+      "workflow": "operation_lifecycle",
+      "statement": "每个 operation kind 使用完整正向 phase/action/transition 表；PONR 后 phase 不回退且永不重新广告 cancel。",
+      "dimensions": ["recovery", "resource_lifecycle", "transition"],
+      "validation_layers": ["draft_2020_12", "semantic_snapshot", "transition_history"],
+      "positive_flow_refs": ["FLOW-IMPORT", "FLOW-INSTALL", "FLOW-SWITCH-ROLLBACK"],
+      "completion_edges": ["每个 kind 的每条合法 transition", "未知 phase", "cleanup 回退", "post-PONR cancel", "pause/resume 仅 download"],
+      "review_refs": ["R1-12", "R3-09", "R4-11", "R4-12"]
+    },
+    {
+      "id": "CM-OPERATION-POLICY-001",
+      "workflow": "operation_lifecycle",
+      "statement": "operation 创建 epoch 不变，首次跨 PONR 同事务锁存当前 revalidated epoch，此后该提交历史不可改写。",
+      "dimensions": ["authority", "recovery", "transition"],
+      "validation_layers": ["semantic_snapshot", "transition_history"],
+      "positive_flow_refs": ["FLOW-INSTALL", "FLOW-SWITCH-ROLLBACK"],
+      "completion_edges": ["创建 epoch 漂移", "跨 PONR 缺 epoch", "跨 PONR 使用旧 epoch", "PONR 后增加/降低 epoch"],
+      "review_refs": ["R3-08", "R4-10"]
+    },
+    {
+      "id": "CM-OPERATION-OWNER-001",
+      "workflow": "operation_lifecycle",
+      "statement": "operation 长租约从取得时直接 active，reserved 仅属于 task saga；终态不得保留任何 lease/resource/upload obligation。",
+      "dimensions": ["authority", "resource_lifecycle", "transition"],
+      "validation_layers": ["semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-IMPORT", "FLOW-INSTALL"],
+      "completion_edges": ["operation-owned reserved lease", "terminal active/reserved lease", "terminal live resource", "terminal import active attempt"],
+      "review_refs": ["R1-08", "R4-09"]
+    },
+    {
+      "id": "CM-LEDGER-001",
+      "workflow": "idempotency_ledger",
+      "statement": "每个 operation 恰有一个创建 ledger；action ledger 的 typed/path parent 与 result operation 双向闭合，不能跨 parent replay。",
+      "dimensions": ["authority", "forward_fk", "reverse_fk", "transition"],
+      "validation_layers": ["draft_2020_12", "semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-CALIBRATE-CONFIRM", "FLOW-IMPORT", "FLOW-INSTALL"],
+      "completion_edges": ["缺创建 ledger", "重复创建 ledger", "跨 parent replay", "孤儿 result operation", "pause/resume 错 parent kind"],
+      "review_refs": ["R2-09", "R3-10", "R3-11", "R4-11"]
+    },
+    {
+      "id": "CM-LEASE-GLOBAL-001",
+      "workflow": "lease_admission",
+      "statement": "service/egress/processing 使用固定 singleton ID、owner/mode/state policy，并在全局资源键上执行 shared/exclusive 冲突。",
+      "dimensions": ["authority", "global_cardinality", "resource_lifecycle"],
+      "validation_layers": ["draft_2020_12", "semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-EGRESS-ONLY-TASK", "FLOW-INSTALL", "FLOW-MANAGED-TASK"],
+      "completion_edges": ["伪 resource ID", "错误 shared/exclusive mode", "跨 owner 冲突", "operation reserved", "重复 owner/resource"],
+      "review_refs": ["R2-06", "R3-03", "R4-09"]
+    },
+    {
+      "id": "CM-LEASE-DOWNLOAD-001",
+      "workflow": "lease_admission",
+      "statement": "network producer 与 egress lease 只在 running install/update download 存活，pause/resume 前后严格取得和收口。",
+      "dimensions": ["authority", "resource_lifecycle", "transition"],
+      "validation_layers": ["semantic_snapshot", "transition_history"],
+      "positive_flow_refs": ["FLOW-INSTALL"],
+      "completion_edges": ["paused producer", "paused egress", "非 download phase", "calibrate/delete parent", "resume 后重新 active"],
+      "review_refs": ["R3-02", "R4-11"]
+    },
+    {
+      "id": "CM-SAGA-EXACT-001",
+      "workflow": "task_saga",
+      "statement": "未知主任务状态先规范化；只有 task/intent/snapshot exact 才 promote，缺失 release，未知结果 retain，矛盾稳定 invariant_error。",
+      "dimensions": ["recovery", "transition"],
+      "validation_layers": ["semantic_snapshot", "transition_history"],
+      "positive_flow_refs": ["FLOW-EGRESS-ONLY-TASK", "FLOW-MANAGED-TASK"],
+      "completion_edges": ["未知状态", "active 无 task", "digest mismatch", "DB 结果未知", "task 不存在"],
+      "review_refs": ["R1-09"]
+    },
+    {
+      "id": "CM-SAGA-AUTHORITY-001",
+      "workflow": "task_saga",
+      "statement": "managed reservation/promote 同时绑定 active generation、当前 selection revision、policy epoch、generation state 与双 gate。",
+      "dimensions": ["authority", "forward_fk", "recovery"],
+      "validation_layers": ["semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-MANAGED-TASK"],
+      "completion_edges": ["旧 generation", "旧 selection", "旧 policy", "关闭 task gate", "关闭 request gate", "provisioning/validating/stopped"],
+      "review_refs": ["R2-05", "R3-04"]
+    },
+    {
+      "id": "CM-SAGA-EGRESS-001",
+      "workflow": "task_saga",
+      "statement": "只需要 local-only egress 长租约的 exact 非终态任务允许 generation_id 为空，并以 egress authority 独立完成 promote。",
+      "dimensions": ["authority", "recovery", "resource_lifecycle"],
+      "validation_layers": ["semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-EGRESS-ONLY-TASK"],
+      "completion_edges": ["strict-local no_refine", "external_local", "缺 egress lease", "错误 policy epoch", "误绑定 generation"],
+      "review_refs": ["R4-02"]
+    },
+    {
+      "id": "CM-RESPONSE-001",
+      "workflow": "conformance_gate",
+      "statement": "operation/import response 必须与同一 registry envelope 的 operation、calibration、attempt、ledger 和 token material 绑定。",
+      "dimensions": ["authority", "forward_fk", "reverse_fk", "secret_lifecycle"],
+      "validation_layers": ["cli_envelope", "response_envelope", "semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-CALIBRATE-CONFIRM", "FLOW-IMPORT", "FLOW-STRICT-INPUT"],
+      "completion_edges": ["不存在 calibration ID", "任意 43 字符 token", "错误 attempt revision", "错误 response digest", "轮询 response 泄露 token"],
+      "review_refs": ["R1-14", "R3-01", "R4-01"]
+    },
+    {
+      "id": "CM-PROJECTION-001",
+      "workflow": "public_projection",
+      "statement": "service/capability 只由 control、generation、ownership 与双 gate 固定投影；只有 ready 可 available+READY。",
+      "dimensions": ["authority", "public_projection", "recovery"],
+      "validation_layers": ["draft_2020_12", "semantic_snapshot", "typed_shape"],
+      "positive_flow_refs": ["FLOW-EMPTY-CATALOG", "FLOW-FAILURE-RECOVERY", "FLOW-SELECT-START-STOP"],
+      "completion_edges": ["stopping 不能 READY", "ownership unresolved 固定失败", "无 generation stopped", "gate closed 离开 ready"],
+      "review_refs": ["R1-05", "R2-16", "R4-13", "R4-14"]
+    },
+    {
+      "id": "CM-STATUS-001",
+      "workflow": "public_projection",
+      "statement": "management status 的 control_state、service、current_model 与 last_error 必须来自同一 registry 投影且互不矛盾。",
+      "dimensions": ["authority", "public_projection", "reverse_fk"],
+      "validation_layers": ["response_envelope", "semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-EMPTY-CATALOG", "FLOW-FAILURE-RECOVERY", "FLOW-SELECT-START-STOP"],
+      "completion_edges": ["failed control + ready service", "failed 无 last_error", "ready 无 current model", "stopped 泄露 active model"],
+      "review_refs": ["R4-14"]
+    },
+    {
+      "id": "CM-SCHEMA-001",
+      "workflow": "conformance_gate",
+      "statement": "标准 Draft 2020-12 执行可表达断言；跨 row 语义使用强制 executable validator；CLI root 明示所需 envelope。",
+      "dimensions": ["portable_schema", "shape"],
+      "validation_layers": ["cli_envelope", "draft_2020_12", "semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-STRICT-INPUT"],
+      "completion_edges": ["每个 negative 声明拒绝层", "标准引擎独立运行", "semantic CLI 独立运行", "response root 不得退化为 shape-only"],
+      "review_refs": ["R2-02", "R2-13", "R3-13", "R4-01"]
+    },
+    {
+      "id": "CM-QUALITY-001",
+      "workflow": "conformance_gate",
+      "statement": "schema、golden、negative、raw invalid、legacy manifest 与独立矩阵分别逐字节核对，exporter 不得生成自己的 oracle。",
+      "dimensions": ["portable_schema", "recovery"],
+      "validation_layers": ["quality_gate"],
+      "positive_flow_refs": ["FLOW-LEGACY", "FLOW-STRICT-INPUT"],
+      "completion_edges": ["任一生成物单独漂移", "legacy manifest 独立", "matrix 不在 exporter 输出集", "hook 与质量脚本都执行"],
+      "review_refs": ["R1-15", "R3-12"]
+    },
+    {
+      "id": "CM-SEMANTIC-001",
+      "workflow": "catalog_artifact",
+      "statement": "mandatory operation set 恰好覆盖冻结全集并进入 semantic/inference identity；每项 token budget 精确绑定。",
+      "dimensions": ["allocation_boundary", "authority", "shape"],
+      "validation_layers": ["draft_2020_12", "semantic_snapshot"],
+      "positive_flow_refs": ["FLOW-INSTALL", "FLOW-SELECT-START-STOP"],
+      "completion_edges": ["缺 operation", "重复 operation", "任意额外 operation", "只保留名称不保 budget", "单项 budget 漂移"],
+      "review_refs": ["R2-08", "R3-07"]
+    }
+  ],
+  "review_findings": [
+    {"id": "R1-01", "priority": "unranked", "summary": "ModelName 只允许一个斜杠，拒绝已文档化的多 segment 模型名。", "oracle": "多安全 segment 接受；空段、注入和总长超限拒绝。", "predicate_refs": ["CM-MODEL-001"]},
+    {"id": "R1-02", "priority": "unranked", "summary": "managed resolved snapshot 未绑定 requested_model_id 与 inference identity。", "oracle": "两者不一致时 semantic reject。", "predicate_refs": ["CM-RESOLVED-001"]},
+    {"id": "R1-03", "priority": "unranked", "summary": "strict_local no_refine 可绕过 allow_local_draft=false。", "oracle": "未显式允许本地草稿时拒绝。", "predicate_refs": ["CM-RESOLVED-001"]},
+    {"id": "R1-04", "priority": "unranked", "summary": "artifact 不重算 logical_artifact_id。", "oracle": "任一 identity material 改变而 ID 不变时拒绝。", "predicate_refs": ["CM-ARTIFACT-001"]},
+    {"id": "R1-05", "priority": "unranked", "summary": "ownership_unresolved 可与 ready generation 和开放 gate 并存。", "oracle": "固定失败投影并关闭 gate。", "predicate_refs": ["CM-GENERATION-OWNERSHIP-001", "CM-PROJECTION-001"]},
+    {"id": "R1-06", "priority": "unranked", "summary": "generation 未绑定 calibration 的 artifact/slots，calibration ID 也不唯一。", "oracle": "唯一 ID/source 且 generation/calibration/artifact/allocation 双向一致。", "predicate_refs": ["CM-CALIBRATION-001", "CM-GENERATION-001"]},
+    {"id": "R1-07", "priority": "unranked", "summary": "同一 import 可有多个 active attempt，且 active 不必是最高 revision。", "oracle": "至多一个 active 且只能是最高 revision。", "predicate_refs": ["CM-UPLOAD-LIFECYCLE-001"]},
+    {"id": "R1-08", "priority": "unranked", "summary": "terminal operation 可保留 resource/lease，terminal import 可保留 active upload。", "oracle": "所有耐久 obligation 收口后才允许终态。", "predicate_refs": ["CM-OPERATION-OWNER-001", "CM-RESOURCE-001", "CM-UPLOAD-LIFECYCLE-001"]},
+    {"id": "R1-09", "priority": "unranked", "summary": "未知主任务状态在 saga 前被 Pydantic 拒绝，不能稳定保留锁。", "oracle": "先规范化 unknown，再返回稳定 invariant_error。", "predicate_refs": ["CM-ERROR-001", "CM-SAGA-EXACT-001"]},
+    {"id": "R1-10", "priority": "unranked", "summary": "legacy enable_refine=false 且 model 为空被误报 unresolved。", "oracle": "先识别 disabled mode，再解析 model。", "predicate_refs": ["CM-LEGACY-001"]},
+    {"id": "R1-11", "priority": "unranked", "summary": "canonical/legacy 超限输入泄漏 ValueError、RecursionError、Decimal 或 ValidationError。", "oracle": "分配前有界并统一稳定拒绝。", "predicate_refs": ["CM-CANONICAL-001", "CM-ERROR-001", "CM-LEGACY-001"]},
+    {"id": "R1-12", "priority": "unranked", "summary": "operation 越过 publish/rename PONR 后重新广告 cancel。", "oracle": "PONR 后永久无 cancel。", "predicate_refs": ["CM-OPERATION-LIFECYCLE-001"]},
+    {"id": "R1-13", "priority": "unranked", "summary": "issued/consuming import 仍广告 new_upload_attempt。", "oracle": "只有最高 attempt=invalid 才允许。", "predicate_refs": ["CM-UPLOAD-LIFECYCLE-001"]},
+    {"id": "R1-14", "priority": "unranked", "summary": "calibrate response 的 result_ref 未绑定 kind/state 真值表和 durable calibration。", "oracle": "仅 succeeded calibrate 返回 staged ref，并绑定同一 registry。", "predicate_refs": ["CM-RESPONSE-001"]},
+    {"id": "R1-15", "priority": "unranked", "summary": "质量门只核 schema，其他生成 fixture 漂移仍全绿。", "oracle": "所有声明资产逐字节独立核对。", "predicate_refs": ["CM-QUALITY-001"]},
+
+    {"id": "R2-01", "priority": "unranked", "summary": "StableErrorV1.params 校验后仍可变。", "oracle": "构造后不可变。", "predicate_refs": ["CM-ERROR-001"]},
+    {"id": "R2-02", "priority": "unranked", "summary": "标准 Draft 2020-12 schema 接受 Python validator 才拒绝的负例。", "oracle": "可表达断言进入标准 schema，不可表达语义有强制 executable validator。", "predicate_refs": ["CM-SCHEMA-001"]},
+    {"id": "R2-03", "priority": "unranked", "summary": "generation ID/sequence 只做复合去重。", "oracle": "ID 与 sequence 分别全局唯一。", "predicate_refs": ["CM-GENERATION-OWNERSHIP-001"]},
+    {"id": "R2-04", "priority": "unranked", "summary": "stable/ready 可绑定旧 catalog artifact。", "oracle": "当前实体绑定当前 catalog，历史实体按明确状态保留。", "predicate_refs": ["CM-ARTIFACT-001", "CM-CATALOG-001"]},
+    {"id": "R2-05", "priority": "unranked", "summary": "control/lease/reservation 可使用陈旧 policy epoch。", "oracle": "当前 authority 必须匹配最新 epoch；历史 PONR epoch 单独锁存。", "predicate_refs": ["CM-CATALOG-001", "CM-SAGA-AUTHORITY-001"]},
+    {"id": "R2-06", "priority": "unranked", "summary": "同资源 shared/exclusive lease 冲突未执行。", "oracle": "按全局 singleton resource key 执行兼容矩阵。", "predicate_refs": ["CM-LEASE-GLOBAL-001"]},
+    {"id": "R2-07", "priority": "unranked", "summary": "ready generation 可以没有完整 owned resource。", "oracle": "每种 required resource 恰好一条 owned。", "predicate_refs": ["CM-GENERATION-OWNERSHIP-001"]},
+    {"id": "R2-08", "priority": "unranked", "summary": "semantic identity 只保存部分 mandatory operation 名称或任意摘要。", "oracle": "完整冻结全集与 budget 进入可重算 identity。", "predicate_refs": ["CM-SEMANTIC-001"]},
+    {"id": "R2-09", "priority": "unranked", "summary": "幂等 action 可跨 parent operation replay。", "oracle": "ledger identity 与 typed/path parent 双向一致。", "predicate_refs": ["CM-LEDGER-001"]},
+    {"id": "R2-10", "priority": "unranked", "summary": "upload attempt 不要求唯一 creation ledger FK。", "oracle": "attempt 与 initial/new-attempt ledger 一一绑定。", "predicate_refs": ["CM-UPLOAD-TOKEN-001"]},
+    {"id": "R2-11", "priority": "unranked", "summary": "confirmed/invalid calibration revision 未严格推进 staged revision。", "oracle": "状态推进与 CAS revision 同步且严格增加。", "predicate_refs": ["CM-CALIBRATION-001"]},
+    {"id": "R2-12", "priority": "unranked", "summary": "空 catalog 被当成 schema 错误。", "oracle": "空 catalog 合法并稳定表示没有合格模型。", "predicate_refs": ["CM-CATALOG-001"]},
+    {"id": "R2-13", "priority": "unranked", "summary": "超宽 JSON 在节点上限检查前已由 json.loads 全量物化。", "oracle": "词法预扫描在物化前拒绝。", "predicate_refs": ["CM-CANONICAL-001", "CM-SCHEMA-001"]},
+    {"id": "R2-14", "priority": "unranked", "summary": "ModelName 只限 segment，未限制总长且 legacy grammar 漂移。", "oracle": "单一 adapter 同时限制完整长度。", "predicate_refs": ["CM-LEGACY-001", "CM-MODEL-001"]},
+    {"id": "R2-15", "priority": "unranked", "summary": "legacy Decimal 转换受默认 28 位 context 舍入。", "oracle": "用精确整数比例转换定点。", "predicate_refs": ["CM-LEGACY-001"]},
+    {"id": "R2-16", "priority": "unranked", "summary": "ownership error 的正反归因不闭合。", "oracle": "有 unresolved 必须固定错误，无 unresolved 不得伪报该错误。", "predicate_refs": ["CM-GENERATION-OWNERSHIP-001", "CM-PROJECTION-001"]},
+
+    {"id": "R3-01", "priority": "unranked", "summary": "import 没有唯一、可幂等重建 token 的 mutation response。", "oracle": "独立 secret response 与 attempt/ledger/digest 绑定。", "predicate_refs": ["CM-RESPONSE-001", "CM-UPLOAD-TOKEN-001"]},
+    {"id": "R3-02", "priority": "unranked", "summary": "paused download 可保留 network producer 或 egress lease。", "oracle": "pause 提交前两者都已收口。", "predicate_refs": ["CM-LEASE-DOWNLOAD-001"]},
+    {"id": "R3-03", "priority": "unranked", "summary": "global lease 可替换 singleton ID 或把 exclusive 降成 shared。", "oracle": "资源 ID 与 mode 由正向 policy 固定。", "predicate_refs": ["CM-LEASE-GLOBAL-001"]},
+    {"id": "R3-04", "priority": "unranked", "summary": "generation reservation 可绑定旧 selection/policy 或关闭 gate。", "oracle": "promote 自身重验全部当前 authority。", "predicate_refs": ["CM-SAGA-AUTHORITY-001"]},
+    {"id": "R3-05", "priority": "unranked", "summary": "两个各自完整的 ready generation/process group 可同时存在。", "oracle": "全局 cardinality 至多一套。", "predicate_refs": ["CM-GENERATION-OWNERSHIP-001", "CM-RESOURCE-001"]},
+    {"id": "R3-06", "priority": "unranked", "summary": "control 与 generation 可共同携带伪造 fingerprint。", "oracle": "每次从 durable calibration identity 重算。", "predicate_refs": ["CM-GENERATION-001", "CM-SELECTION-001"]},
+    {"id": "R3-07", "priority": "unranked", "summary": "resolved token budget 可在 inference identity 不变时放大。", "oracle": "完整 budget 进入 identity 且逐项相等。", "predicate_refs": ["CM-RESOLVED-001", "CM-SEMANTIC-001"]},
+    {"id": "R3-08", "priority": "unranked", "summary": "operation 未保存不可变 created policy epoch。", "oracle": "创建 ledger 与 operation epoch 双向一致且不可改。", "predicate_refs": ["CM-OPERATION-POLICY-001"]},
+    {"id": "R3-09", "priority": "unranked", "summary": "operation phase 在 cleanup 后可回退。", "oracle": "per-kind phase order 单调。", "predicate_refs": ["CM-OPERATION-LIFECYCLE-001"]},
+    {"id": "R3-10", "priority": "unranked", "summary": "calibration action ledger 没有 typed/path parent。", "oracle": "parent calibration、target 与 result operation 闭合。", "predicate_refs": ["CM-CALIBRATION-ACTION-001", "CM-LEDGER-001"]},
+    {"id": "R3-11", "priority": "unranked", "summary": "ledger 到 result operation 只有单向 FK。", "oracle": "每个 operation 反向要求唯一合法创建/action ledger。", "predicate_refs": ["CM-LEDGER-001"]},
+    {"id": "R3-12", "priority": "unranked", "summary": "七代 legacy oracle 从被测默认表生成。", "oracle": "独立原始历史 manifest 不得由 exporter 合成。", "predicate_refs": ["CM-LEGACY-001", "CM-QUALITY-001"]},
+    {"id": "R3-13", "priority": "unranked", "summary": "semantic validator 在有界 parser 前无界读取 stdin。", "oracle": "最多读取 byte limit+1 后立即拒绝。", "predicate_refs": ["CM-CANONICAL-001", "CM-SCHEMA-001"]},
+
+    {"id": "R4-01", "priority": "P1", "summary": "CLI 对 operation/import response 只做单文档 Pydantic 校验，未执行 registry binding。", "oracle": "response root 必须携带或引用同一 registry envelope 并执行绑定校验。", "predicate_refs": ["CM-RESPONSE-001", "CM-SCHEMA-001"]},
+    {"id": "R4-02", "priority": "P1", "summary": "reservation saga 无条件要求 generation，阻断合法 egress-only task。", "oracle": "无 generation、但 egress authority exact 的非终态任务必须 promote。", "predicate_refs": ["CM-SAGA-EGRESS-001"]},
+    {"id": "R4-03", "priority": "P1", "summary": "calibration 与 artifact 完整身份只在 generation 循环内核对。", "oracle": "staged/confirmed 且无 generation 时同样无条件交叉校验。", "predicate_refs": ["CM-ARTIFACT-001", "CM-CALIBRATION-001"]},
+    {"id": "R4-04", "priority": "P1", "summary": "服务 stopped 时不重算 committed fingerprint。", "oracle": "只要保留 committed selection 就从 calibration 重算。", "predicate_refs": ["CM-GENERATION-001", "CM-SELECTION-001"]},
+    {"id": "R4-05", "priority": "P1", "summary": "consumed attempt 后仍可追加 issued attempt。", "oracle": "只有 invalid 最高 revision 能产生后继。", "predicate_refs": ["CM-UPLOAD-LIFECYCLE-001"]},
+    {"id": "R4-06", "priority": "P1", "summary": "ready artifact 不要求匹配持久 license acceptance。", "oracle": "精确 model/license/catalog acceptance 是独立前置条件。", "predicate_refs": ["CM-ARTIFACT-001", "CM-LICENSE-001"]},
+    {"id": "R4-07", "priority": "P1", "summary": "confirmed calibration 不要求成功 CONFIRM_CALIBRATION operation。", "oracle": "confirmed 状态与成功 action operation/parent ledger 双向绑定。", "predicate_refs": ["CM-CALIBRATION-ACTION-001"]},
+    {"id": "R4-08", "priority": "P1", "summary": "committed selection 不要求显式 switch/rollback operation。", "oracle": "artifact/calibration/revision 必须绑定耐久 selection 结果。", "predicate_refs": ["CM-SELECTION-001"]},
+    {"id": "R4-09", "priority": "P2", "summary": "operation-owned reserved lease 被当成 live required lease。", "oracle": "operation 长租约只能 active；reserved 只用于 task saga。", "predicate_refs": ["CM-LEASE-GLOBAL-001", "CM-OPERATION-OWNER-001"]},
+    {"id": "R4-10", "priority": "P2", "summary": "PONR 后 policy_revalidated_epoch 只要求不下降，仍可被改写。", "oracle": "首次 PONR 锁存后必须永久相等。", "predicate_refs": ["CM-OPERATION-POLICY-001"]},
+    {"id": "R4-11", "priority": "P2", "summary": "pause/resume ledger 未限制 parent kind 为 install/update download。", "oracle": "action policy 同时限制 parent kind、state、phase 与 lease/resource。", "predicate_refs": ["CM-LEASE-DOWNLOAD-001", "CM-LEDGER-001", "CM-OPERATION-LIFECYCLE-001"]},
+    {"id": "R4-12", "priority": "P2", "summary": "未知状态原文进入 stable error phase，可能触发二次 ValidationError。", "oracle": "先映射固定 reason code，绝不回显未知原文。", "predicate_refs": ["CM-ERROR-001", "CM-OPERATION-LIFECYCLE-001"]},
+    {"id": "R4-13", "priority": "P2", "summary": "stopping capability 可以 available=true 且返回 LOCAL_LLM_READY。", "oracle": "stopping 具有唯一非 READY 组合。", "predicate_refs": ["CM-PROJECTION-001"]},
+    {"id": "R4-14", "priority": "P2", "summary": "management status 未绑定 control、service 与 last_error 投影。", "oracle": "公共字段来自同一 registry snapshot 且矛盾组合拒绝。", "predicate_refs": ["CM-PROJECTION-001", "CM-STATUS-001"]}
+  ]
+}

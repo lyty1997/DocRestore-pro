@@ -5,8 +5,9 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
 # 托管本地 LLM L1 详细设计
 
-> 状态：2026-08-29 产品决策已冻结、L1 实现契约**有条件冻结**，尚未实现。本文定义 Linux x86_64
-> CPU-first 的组件边界、持久化、管理 API、模型事务、用户触发校准、停机切换、Pipeline 接缝和故障恢复；
+> 状态：2026-08-29 产品决策已冻结；2026-08-31 D0.1 机器契约候选退回
+> `169d2bcfa59af66a0be7cb23e943ac320afc7acb` 重建，当前为 `red_matrix_only`，**不得视为已冻结**。本文定义
+> Linux x86_64 CPU-first 的组件边界、持久化、管理 API、模型事务、用户触发校准、停机切换、Pipeline 接缝和故障恢复；
 > WSL2 只能在 §5.4 的平台 bootstrap 门通过后进入支持矩阵。阶段顺序、工作量与产品决策仍以
 > [托管本地 LLM 路线](managed-local-llm-roadmap.md)为准；当前可运行能力仍只有
 > [LLM 精修层](backend/llm.md)记录的 BYO OpenAI 兼容端点，不能把本文中的目标接口当成已经交付。
@@ -1459,6 +1460,50 @@ generation DB commit、memory publish。
 - Linux desktop entry 的 UDS peer/token、bootstrap TTL/单次消费、fragment 清理、cookie/Origin/CSRF 和直接导航
   负向 E2E 通过；access log、history state 与错误响应中均无 Bearer/code/session；
 - 切换时间线和进程证据证明旧进程完全退出后才启动候选，失败回滚也没有双模型窗口。
+
+### 14.6 D0 独立完成谓词矩阵
+
+`169d2bc` 首版之后的四轮 review 分别报告 15、16、13、14 条真实缺陷。前三轮修复把测试数和 invariant
+数量继续增大，却仍由 production model/exporter 生成 schema、golden 和已知负例，且按上一轮 comment
+追加 witness；这不能证明跨 row、历史 transition、authority、反向 FK、全局 cardinality、资源生命周期与
+合法少数路径已经闭合。D0.1 因此退回首版候选，以独立矩阵重新建立验收顺序。
+
+手工维护的入口矩阵固定为
+`tests/managed_local_llm/fixtures/independent/review-matrix-v1.json`，只允许从本文的设计 MUST 与四轮已接受
+review 证据整理，明确禁止从 `contracts.py`、`schema.py`、exporter 或合成 golden 反向生成。矩阵当前固定：
+
+- 58 条原始 finding 全部保留稳定 `R1-01`～`R4-14` ID，并与 31 个去重完成谓词双向映射；
+- 12 条合法端到端正例覆盖 strict input、七代 legacy、strict-local no-refine、空 catalog、install、import
+  retry、calibrate/confirm、显式 selection/start/stop、switch/rollback、managed task、egress-only task 和
+  ownership failure recovery；
+- 139 条 completion edge **family** 不是已知 comment 的简单重复，而是按 14 个 workflow 的 shape、authority、
+  transition、正反 FK、global cardinality、resource lifecycle、recovery、allocation boundary、public
+  projection、secret lifecycle、portable schema 与 parser pre-allocation bound 系统展开；
+- 验证层明确分成 typed shape、标准 Draft 2020-12、preparse resource gate、registry semantic snapshot、
+  transition history、response/CLI envelope 与 quality gate；单文档 Pydantic 成功不能冒充跨文档语义成功。
+
+WIT-00 的证据机器源固定为
+`tests/managed_local_llm/fixtures/independent/review-witness-evidence-v1.json`：每条 finding 同时保存 reviewed
+commit、原始代码行锚点、完整 comment、设计章节和 provenance。R4 的 14 条正文逐字保存；R1–R3 的原始
+对话载体没有提交到仓库，因此 44 条正文只能由已接受 `known-issues` 台账与紧随其后的 repair diff 完整重建，
+必须标为 `reconstructed`，不得伪称 `verbatim`。这项诚实标记是证据契约的一部分，不因后续拿到更完整来源而
+静默改写；若补齐原始载体，必须显式升级证据 schema 并保留旧 provenance。
+
+WIT-01 的 case 机器源固定为
+`tests/managed_local_llm/fixtures/independent/atomic-case-manifest-v1.json`。原 139 条 family 已双向映射为
+144 个 case template；29 个手写参数域按稳定顺序做笛卡尔积，当前得到 **438 个 atomic spec**。其中
+“每个 operation kind 的每条合法 transition”明确列出 94 个成员，calibration 完整 inference identity 列出
+16 个字段，ready generation resource 列出 9 类，mandatory operation 列出 8 项，legacy 列出 7 代；不能再用
+一个参数化测试的单次调用或一个笼统字符串冒充全称量词。每个 template 必须给出 fixture spec、mutation/action、
+唯一 entrypoint/expected layer、expected result/error、positive twin 和 review refs。
+
+`scripts/check_managed_local_llm_review_matrix.py` 只使用 Python 标准库，不导入 production contract；它当前只证明
+矩阵、WIT-00 证据和 WIT-01 case 规格的结构、计数、provenance、参数域展开和双向映射没有漂移。12 份
+fixture 仍标为 `planned_wit_04`，WIT-03 runner 尚未实现，所以 438 的口径是 `atomic specs, 0 executed`，绝非
+438 passed。当前 `candidate_status=red_matrix_only` 是有意的：结构通过不代表 D0 conformance 通过。下一步先
+用 WIT-02 冻结独立正向 policy/oracle domain，再由 WIT-03 建分层 runner、WIT-04 物化手写
+registry/history/envelope；只有全部 required layer 变绿、且独立 oracle 未由 exporter 改写时，才允许重新声明
+D0 v1 frozen。测试数量、生成物 checksum 或“某个负例最终被拒绝”都不能替代该冻结门。
 
 ## 15. 实施顺序与 WBS
 

@@ -1,0 +1,623 @@
+{
+  "$comment": "SPDX-FileCopyrightText: 2026 lyty1997; SPDX-License-Identifier: LicenseRef-DocRestore-Commercial",
+  "schema_version": 1,
+  "manifest_id": "managed-local-llm-d0-atomic-case-manifest-v1",
+  "baseline_commit": "169d2bcfa59af66a0be7cb23e943ac320afc7acb",
+  "source_matrix_id": "managed-local-llm-d0-independent-review-matrix-v1",
+  "manifest_status": "spec_only_pending_runner_and_fixtures",
+  "expansion_contract": {
+    "atomic_id_format": "CASE-ID[DOMAIN-ID=MEMBER-ID,...]；无参数域时 atomic ID 等于 CASE-ID",
+    "domain_order": "严格按 parameter_domain_refs 顺序做笛卡尔积；每个 domain 内严格按 members 顺序展开",
+    "edge_coverage": "matrix 的 139 条 completion edge family 必须各被至少一个 case template 引用；一个 family 可拆成多个不同预期的 template",
+    "execution_claim": "本文件只冻结 WIT-01 case 规格；planned_wit_04 fixture 尚未物化，WIT-03 runner 尚未执行，因此不得把原子 case 数写成 passed 数。"
+  },
+  "fixture_specs": [
+    {"id": "FIXTURE-STRICT-INPUT", "positive_flow_ref": "FLOW-STRICT-INPUT", "status": "planned_wit_04", "description": "手写 canonical typed/schema/CLI 正例 envelope。"},
+    {"id": "FIXTURE-LEGACY", "positive_flow_ref": "FLOW-LEGACY", "status": "planned_wit_04", "description": "七代独立 raw legacy rows 与 manifest。"},
+    {"id": "FIXTURE-NO-REFINE", "positive_flow_ref": "FLOW-NO-REFINE", "status": "planned_wit_04", "description": "普通与 strict-local no_refine 正例。"},
+    {"id": "FIXTURE-EMPTY-CATALOG", "positive_flow_ref": "FLOW-EMPTY-CATALOG", "status": "planned_wit_04", "description": "无合格模型的空 catalog/control/status 正例。"},
+    {"id": "FIXTURE-INSTALL", "positive_flow_ref": "FLOW-INSTALL", "status": "planned_wit_04", "description": "许可、下载、校验、发布、cleanup 的 install 历史。"},
+    {"id": "FIXTURE-IMPORT", "positive_flow_ref": "FLOW-IMPORT", "status": "planned_wit_04", "description": "initial token、invalid retry、consumed、publish 的 import 历史。"},
+    {"id": "FIXTURE-CALIBRATE-CONFIRM", "positive_flow_ref": "FLOW-CALIBRATE-CONFIRM", "status": "planned_wit_04", "description": "staged calibration 与独立 confirm operation 历史。"},
+    {"id": "FIXTURE-SELECT-START-STOP", "positive_flow_ref": "FLOW-SELECT-START-STOP", "status": "planned_wit_04", "description": "显式 selection、唯一 generation、停止后保留 selection。"},
+    {"id": "FIXTURE-SWITCH-ROLLBACK", "positive_flow_ref": "FLOW-SWITCH-ROLLBACK", "status": "planned_wit_04", "description": "停旧启新及失败 rollback 的 history。"},
+    {"id": "FIXTURE-MANAGED-TASK", "positive_flow_ref": "FLOW-MANAGED-TASK", "status": "planned_wit_04", "description": "当前 generation authority 下的 exact task reservation saga。"},
+    {"id": "FIXTURE-EGRESS-ONLY-TASK", "positive_flow_ref": "FLOW-EGRESS-ONLY-TASK", "status": "planned_wit_04", "description": "无 generation、只持 egress authority 的 task saga。"},
+    {"id": "FIXTURE-FAILURE-RECOVERY", "positive_flow_ref": "FLOW-FAILURE-RECOVERY", "status": "planned_wit_04", "description": "ownership/cleanup failure 与稳定公共投影。"}
+  ],
+  "entrypoints": [
+    {"id": "ENTRY-PREPARSE", "validation_layer": "preparse", "description": "JSON 物化前的 byte/depth/node/integer/string 资源门。"},
+    {"id": "ENTRY-TYPED", "validation_layer": "typed_shape", "description": "单文档 typed contract root。"},
+    {"id": "ENTRY-DRAFT", "validation_layer": "draft_2020_12", "description": "独立标准 Draft 2020-12 validator。"},
+    {"id": "ENTRY-REGISTRY", "validation_layer": "semantic_snapshot", "description": "完整 registry snapshot 关系校验。"},
+    {"id": "ENTRY-LEGACY", "validation_layer": "semantic_snapshot", "description": "独立 raw legacy snapshot resolver。"},
+    {"id": "ENTRY-HISTORY", "validation_layer": "transition_history", "description": "before/after 与相邻 ledger 历史校验。"},
+    {"id": "ENTRY-SAGA", "validation_layer": "semantic_snapshot", "description": "reservation + main DB + registry authority 对账。"},
+    {"id": "ENTRY-RESPONSE", "validation_layer": "response_envelope", "description": "response 与同一 registry envelope 绑定。"},
+    {"id": "ENTRY-CLI", "validation_layer": "cli_envelope", "description": "跨文档 semantic validator CLI envelope。"},
+    {"id": "ENTRY-PROJECTION", "validation_layer": "semantic_snapshot", "description": "control/generation/gate 到 public status/capability 投影。"},
+    {"id": "ENTRY-QUALITY", "validation_layer": "quality_gate", "description": "独立资产、hook 与质量脚本门。"}
+  ],
+  "parameter_domains": [
+    {
+      "id": "DOMAIN-CANONICAL-STRUCTURE-LIMIT",
+      "authority": "design:§7.6",
+      "members": [
+        {"id": "DEPTH", "value": "container depth limit + 1"},
+        {"id": "NODES", "value": "node/entry limit + 1"}
+      ]
+    },
+    {
+      "id": "DOMAIN-PARSER-REJECTION-SURFACE",
+      "authority": "R1-11,R2-13,R3-13",
+      "members": [
+        {"id": "CANONICAL-INTEGER", "value": "canonical overlong integer"},
+        {"id": "CANONICAL-DEPTH", "value": "canonical excessive depth"},
+        {"id": "CANONICAL-NODES", "value": "canonical excessive width"},
+        {"id": "CANONICAL-UTF8", "value": "canonical invalid UTF-8"}
+      ]
+    },
+    {
+      "id": "DOMAIN-UNKNOWN-STATE-SHAPE",
+      "authority": "R4-12",
+      "members": [
+        {"id": "WHITESPACE", "value": "unknown state containing whitespace"},
+        {"id": "PATH-CHARS", "value": "unknown state containing slash/path characters"},
+        {"id": "OVER-256", "value": "unknown state longer than 256 characters"}
+      ]
+    },
+    {
+      "id": "DOMAIN-LEGACY-VERSION",
+      "authority": "design:§10.2 historical complete shapes",
+      "members": [
+        {"id": "V1", "value": "legacy producer schema v1 raw row"},
+        {"id": "V2", "value": "legacy producer schema v2 raw row"},
+        {"id": "V3", "value": "legacy producer schema v3 raw row"},
+        {"id": "V4", "value": "legacy producer schema v4 raw row"},
+        {"id": "V5", "value": "legacy producer schema v5 raw row"},
+        {"id": "V6", "value": "legacy producer schema v6 raw row"},
+        {"id": "V7", "value": "legacy producer schema v7 raw row"}
+      ]
+    },
+    {
+      "id": "DOMAIN-LEGACY-SHAPE-DRIFT",
+      "authority": "design:§10.2",
+      "members": [
+        {"id": "UNKNOWN", "value": "unknown complete field set"},
+        {"id": "SUBSET", "value": "strict subset of a known complete shape"},
+        {"id": "SUPERSET", "value": "known shape plus an extra field"}
+      ]
+    },
+    {
+      "id": "DOMAIN-DECIMAL-CONTEXT",
+      "authority": "R2-15",
+      "members": [
+        {"id": "PREC-9", "value": "decimal context precision 9"},
+        {"id": "PREC-28", "value": "decimal context precision 28"},
+        {"id": "PREC-80", "value": "decimal context precision 80"}
+      ]
+    },
+    {
+      "id": "DOMAIN-MODEL-INVALID-SEGMENT",
+      "authority": "R1-01,R2-14",
+      "members": [
+        {"id": "LEADING-EMPTY", "value": "/Qwen/model"},
+        {"id": "MIDDLE-EMPTY", "value": "openai//model"},
+        {"id": "DOT", "value": "openai/./model"},
+        {"id": "DOTDOT", "value": "openai/../model"}
+      ]
+    },
+    {
+      "id": "DOMAIN-MANDATORY-OPERATION",
+      "authority": "design:§10.3 and §14.1",
+      "members": [
+        {"id": "SEGMENT", "value": "segment"},
+        {"id": "SLIDE", "value": "slide"},
+        {"id": "GAP", "value": "gap"},
+        {"id": "FINAL", "value": "final"},
+        {"id": "CODE-REFINE", "value": "code_refine"},
+        {"id": "CODE-REWRITE", "value": "code_rewrite"},
+        {"id": "CODE-REPAIR", "value": "code_repair"},
+        {"id": "CODE-AUDIT", "value": "code_audit"}
+      ]
+    },
+    {
+      "id": "DOMAIN-ARTIFACT-IDENTITY-FIELD",
+      "authority": "design:§7.5 LogicalArtifactIdentity",
+      "members": [
+        {"id": "MODEL-ID", "value": "model_id"},
+        {"id": "REVISION", "value": "revision"},
+        {"id": "BLOB-DIGEST", "value": "blob_digest"},
+        {"id": "CATALOG-DIGEST", "value": "catalog_digest"},
+        {"id": "QUALITY-CONTRACT-DIGEST", "value": "quality_contract_digest"},
+        {"id": "LICENSE-DIGEST", "value": "license_digest"},
+        {"id": "SEMANTIC-CERTIFICATION-DIGEST", "value": "semantic_certification_digest"},
+        {"id": "ALLOCATION-CERTIFICATION-DIGESTS", "value": "allocation_certification_digests"}
+      ]
+    },
+    {
+      "id": "DOMAIN-CALIBRATION-INFERENCE-FIELD",
+      "authority": "design:§7.5 complete inference identity",
+      "members": [
+        {"id": "MODEL-ID", "value": "model_id"},
+        {"id": "REVISION", "value": "revision"},
+        {"id": "BLOB-DIGEST", "value": "blob_digest"},
+        {"id": "CATALOG-DIGEST", "value": "catalog_digest"},
+        {"id": "QUALITY-CONTRACT-DIGEST", "value": "quality_contract_digest"},
+        {"id": "RUNTIME-BUILD-DIGEST", "value": "runtime_build_digest"},
+        {"id": "OPENAI-CONTRACT-DIGEST", "value": "openai_contract_digest"},
+        {"id": "CHAT-TEMPLATE-DIGEST", "value": "chat_template_digest"},
+        {"id": "STOP-TOKEN-DIGEST", "value": "stop_token_digest"},
+        {"id": "SAMPLING", "value": "sampling"},
+        {"id": "SEMANTIC-PROFILE", "value": "semantic_profile"},
+        {"id": "SEMANTIC-CERTIFICATION-DIGEST", "value": "semantic_certification_digest"},
+        {"id": "CONFIRMED-ALLOCATION-PROFILE-DIGEST", "value": "confirmed_allocation_profile_digest"},
+        {"id": "SLOTS", "value": "slots"},
+        {"id": "TOKEN-BUDGETS", "value": "token_budgets"},
+        {"id": "CERTIFIED-OPERATION-SET-DIGEST", "value": "certified_operation_set_digest"}
+      ]
+    },
+    {
+      "id": "DOMAIN-GENERATION-PRESENCE",
+      "authority": "R4-03",
+      "members": [
+        {"id": "ABSENT", "value": "no generation references the calibration"},
+        {"id": "PRESENT", "value": "one generation references the calibration"}
+      ]
+    },
+    {
+      "id": "DOMAIN-CALIBRATION-UNIQUE-KEY",
+      "authority": "R1-06",
+      "members": [
+        {"id": "CALIBRATION-ID", "value": "calibration_id"},
+        {"id": "SOURCE-OPERATION-ID", "value": "source_operation_id"}
+      ]
+    },
+    {
+      "id": "DOMAIN-READY-RESOURCE-KIND",
+      "authority": "design:§7.4 and §14.3",
+      "members": [
+        {"id": "API-KEY", "value": "api_key"},
+        {"id": "DIRFD", "value": "dirfd"},
+        {"id": "DRAIN-OBLIGATION", "value": "drain_obligation"},
+        {"id": "GENERATION-CGROUP", "value": "generation_cgroup"},
+        {"id": "GENERATION-HANDLE", "value": "generation_handle"},
+        {"id": "PROCESS-GROUP", "value": "process_group"},
+        {"id": "RUNTIME-DIRECTORY", "value": "runtime_directory"},
+        {"id": "TRANSPORT-SESSION", "value": "transport_session"},
+        {"id": "UDS", "value": "uds"}
+      ]
+    },
+    {
+      "id": "DOMAIN-TERMINAL-OPERATION-STATE",
+      "authority": "design:§7.4",
+      "members": [
+        {"id": "SUCCEEDED", "value": "succeeded"},
+        {"id": "FAILED", "value": "failed"},
+        {"id": "CANCELLED", "value": "cancelled"}
+      ]
+    },
+    {
+      "id": "DOMAIN-LIVE-LEASE-STATE",
+      "authority": "design:§7.4",
+      "members": [
+        {"id": "RESERVED", "value": "reserved"},
+        {"id": "ACTIVE", "value": "active"}
+      ]
+    },
+    {
+      "id": "DOMAIN-UPLOAD-ACTIVE-STATE",
+      "authority": "design:§8.2",
+      "members": [
+        {"id": "ISSUED", "value": "issued"},
+        {"id": "CONSUMING", "value": "consuming"}
+      ]
+    },
+    {
+      "id": "DOMAIN-PONR-OPERATION-KIND",
+      "authority": "design:§8.3",
+      "members": [
+        {"id": "INSTALL", "value": "install"},
+        {"id": "UPDATE", "value": "update"},
+        {"id": "IMPORT", "value": "import"},
+        {"id": "VERIFY", "value": "verify"},
+        {"id": "CALIBRATE", "value": "calibrate"},
+        {"id": "DELETE", "value": "delete"},
+        {"id": "SWITCH", "value": "switch"},
+        {"id": "ROLLBACK", "value": "rollback"},
+        {"id": "CLEAR", "value": "clear"},
+        {"id": "START", "value": "start"},
+        {"id": "STOP", "value": "stop"},
+        {"id": "RESTART", "value": "restart"},
+        {"id": "DOCTOR", "value": "doctor"},
+        {"id": "CONFIRM-CALIBRATION", "value": "confirm_calibration"},
+        {"id": "INVALIDATE-CALIBRATION", "value": "invalidate_calibration"}
+      ]
+    },
+    {
+      "id": "DOMAIN-POLICY-EPOCH-DIRECTION",
+      "authority": "R4-10",
+      "members": [
+        {"id": "INCREASE", "value": "change latched epoch to a larger epoch"},
+        {"id": "DECREASE", "value": "change latched epoch to a smaller epoch"}
+      ]
+    },
+    {
+      "id": "DOMAIN-PAUSE-RESUME-ACTION",
+      "authority": "design:§8.2 and §9.1",
+      "members": [
+        {"id": "PAUSE", "value": "pause"},
+        {"id": "RESUME", "value": "resume"}
+      ]
+    },
+    {
+      "id": "DOMAIN-DOWNLOAD-OPERATION-KIND",
+      "authority": "design:§9.1",
+      "members": [
+        {"id": "INSTALL", "value": "install"},
+        {"id": "UPDATE", "value": "update"}
+      ]
+    },
+    {
+      "id": "DOMAIN-NON-DOWNLOAD-PARENT-KIND",
+      "authority": "R4-11",
+      "members": [
+        {"id": "CALIBRATE", "value": "calibrate"},
+        {"id": "DELETE", "value": "delete"}
+      ]
+    },
+    {
+      "id": "DOMAIN-GLOBAL-LEASE-KIND",
+      "authority": "design:§7.4",
+      "members": [
+        {"id": "SERVICE", "value": "service"},
+        {"id": "EGRESS-POLICY", "value": "egress_policy"},
+        {"id": "PROCESSING-ADMISSION", "value": "processing_admission"}
+      ]
+    },
+    {
+      "id": "DOMAIN-LIVE-DOWNLOAD-OBLIGATION",
+      "authority": "R3-02",
+      "members": [
+        {"id": "NETWORK-PRODUCER", "value": "network_producer"},
+        {"id": "EGRESS-LEASE", "value": "egress lease"}
+      ]
+    },
+    {
+      "id": "DOMAIN-NONREADY-GENERATION-STATE",
+      "authority": "R3-04",
+      "members": [
+        {"id": "PROVISIONING", "value": "provisioning"},
+        {"id": "VALIDATING", "value": "validating"},
+        {"id": "STOPPED", "value": "stopped"}
+      ]
+    },
+    {
+      "id": "DOMAIN-RESPONSE-ROOT",
+      "authority": "R4-01",
+      "members": [
+        {"id": "OPERATION", "value": "operation_response_v1"},
+        {"id": "IMPORT-MUTATION", "value": "import_mutation_response_v1"}
+      ]
+    },
+    {
+      "id": "DOMAIN-DECLARED-NEGATIVE",
+      "authority": "R2-02 and accepted negative corpus",
+      "members": [
+        {"id": "UNKNOWN-FIELD", "value": "unknown field"},
+        {"id": "UNKNOWN-VERSION", "value": "unknown schema version"},
+        {"id": "INVALID-MODEL-SEGMENT", "value": "invalid model segment"},
+        {"id": "MANAGED-PATH-INJECTION", "value": "managed path injection"},
+        {"id": "MANAGED-ENDPOINT-INJECTION", "value": "managed endpoint injection"},
+        {"id": "NO-REFINE-CREDENTIAL-INJECTION", "value": "no-refine credential injection"},
+        {"id": "ENDPOINT-USERINFO", "value": "endpoint userinfo"},
+        {"id": "ENDPOINT-DOT-SEGMENT", "value": "endpoint dot segment"},
+        {"id": "STABLE-ERROR-EXCEPTION-TEXT", "value": "stable error exception text"},
+        {"id": "CACHE-KEY-MISMATCH", "value": "cache key mismatch"},
+        {"id": "READINESS-IDENTITY-LEAK", "value": "readiness identity leak while stopped"},
+        {"id": "STRICT-NO-REFINE-WITHOUT-DRAFT", "value": "strict-local no-refine without draft"},
+        {"id": "CALIBRATE-MISSING-RESULT", "value": "calibrate success missing result ref"},
+        {"id": "IMPORT-INVALID-ACTION", "value": "import issued advertises new attempt"},
+        {"id": "POST-PONR-CANCEL", "value": "cleanup advertises cancel"},
+        {"id": "TERMINAL-IMPORT-ACTIVE", "value": "terminal import active attempt"},
+        {"id": "FUTURE-TASK-STATE", "value": "unnormalized future task state"}
+      ]
+    },
+    {
+      "id": "DOMAIN-GENERATED-ASSET",
+      "authority": "R1-15",
+      "members": [
+        {"id": "SCHEMA", "value": "managed-local-llm-v1.schema.json"},
+        {"id": "GOLDEN", "value": "contract-golden-v1.json"},
+        {"id": "NEGATIVE", "value": "contract-negative-v1.json"},
+        {"id": "BOM", "value": "bom.json.invalid"},
+        {"id": "TRUNCATED", "value": "corrupt-truncated.json.invalid"},
+        {"id": "DUPLICATE", "value": "duplicate-member.json.invalid"}
+      ]
+    },
+    {
+      "id": "DOMAIN-QUALITY-RUNNER",
+      "authority": "design:§14.6",
+      "members": [
+        {"id": "PRE-COMMIT", "value": "pre-commit hook"},
+        {"id": "QUALITY-SCRIPT", "value": "scripts/check_quality.sh"}
+      ]
+    },
+    {
+      "id": "DOMAIN-OPERATION-LEGAL-TRANSITION",
+      "authority": "design:§8.1 operation phase order",
+      "members": [
+        {"id": "INSTALL-01", "value": "install:queued->acquire_lease"},
+        {"id": "INSTALL-02", "value": "install:acquire_lease->download"},
+        {"id": "INSTALL-03", "value": "install:download->verify"},
+        {"id": "INSTALL-04", "value": "install:verify->copy_to_models"},
+        {"id": "INSTALL-05", "value": "install:copy_to_models->publish_blob"},
+        {"id": "INSTALL-06", "value": "install:publish_blob->publish_artifact"},
+        {"id": "INSTALL-07", "value": "install:publish_artifact->cleanup"},
+        {"id": "INSTALL-08", "value": "install:cleanup->complete"},
+        {"id": "UPDATE-01", "value": "update:queued->acquire_lease"},
+        {"id": "UPDATE-02", "value": "update:acquire_lease->download"},
+        {"id": "UPDATE-03", "value": "update:download->verify"},
+        {"id": "UPDATE-04", "value": "update:verify->copy_to_models"},
+        {"id": "UPDATE-05", "value": "update:copy_to_models->publish_blob"},
+        {"id": "UPDATE-06", "value": "update:publish_blob->publish_artifact"},
+        {"id": "UPDATE-07", "value": "update:publish_artifact->cleanup"},
+        {"id": "UPDATE-08", "value": "update:cleanup->complete"},
+        {"id": "IMPORT-01", "value": "import:queued->acquire_lease"},
+        {"id": "IMPORT-02", "value": "import:acquire_lease->upload"},
+        {"id": "IMPORT-03", "value": "import:upload->verify"},
+        {"id": "IMPORT-04", "value": "import:verify->copy_to_models"},
+        {"id": "IMPORT-05", "value": "import:copy_to_models->publish_blob"},
+        {"id": "IMPORT-06", "value": "import:publish_blob->publish_artifact"},
+        {"id": "IMPORT-07", "value": "import:publish_artifact->cleanup"},
+        {"id": "IMPORT-08", "value": "import:cleanup->complete"},
+        {"id": "VERIFY-01", "value": "verify:queued->acquire_lease"},
+        {"id": "VERIFY-02", "value": "verify:acquire_lease->verify"},
+        {"id": "VERIFY-03", "value": "verify:verify->cleanup"},
+        {"id": "VERIFY-04", "value": "verify:cleanup->complete"},
+        {"id": "CALIBRATE-01", "value": "calibrate:queued->acquire_lease"},
+        {"id": "CALIBRATE-02", "value": "calibrate:acquire_lease->start"},
+        {"id": "CALIBRATE-03", "value": "calibrate:start->handshake"},
+        {"id": "CALIBRATE-04", "value": "calibrate:handshake->benchmark"},
+        {"id": "CALIBRATE-05", "value": "calibrate:benchmark->stop"},
+        {"id": "CALIBRATE-06", "value": "calibrate:stop->rollback"},
+        {"id": "CALIBRATE-07", "value": "calibrate:rollback->cleanup"},
+        {"id": "CALIBRATE-08", "value": "calibrate:cleanup->complete"},
+        {"id": "DELETE-01", "value": "delete:queued->acquire_lease"},
+        {"id": "DELETE-02", "value": "delete:acquire_lease->drain"},
+        {"id": "DELETE-03", "value": "delete:drain->stop"},
+        {"id": "DELETE-04", "value": "delete:stop->rename_to_trash"},
+        {"id": "DELETE-05", "value": "delete:rename_to_trash->cleanup"},
+        {"id": "DELETE-06", "value": "delete:cleanup->complete"},
+        {"id": "SWITCH-01", "value": "switch:queued->acquire_lease"},
+        {"id": "SWITCH-02", "value": "switch:acquire_lease->drain"},
+        {"id": "SWITCH-03", "value": "switch:drain->stop"},
+        {"id": "SWITCH-04", "value": "switch:stop->start"},
+        {"id": "SWITCH-05", "value": "switch:start->handshake"},
+        {"id": "SWITCH-06", "value": "switch:handshake->commit_selection"},
+        {"id": "SWITCH-07", "value": "switch:commit_selection->rollback"},
+        {"id": "SWITCH-08", "value": "switch:rollback->cleanup"},
+        {"id": "SWITCH-09", "value": "switch:cleanup->complete"},
+        {"id": "ROLLBACK-01", "value": "rollback:queued->acquire_lease"},
+        {"id": "ROLLBACK-02", "value": "rollback:acquire_lease->drain"},
+        {"id": "ROLLBACK-03", "value": "rollback:drain->stop"},
+        {"id": "ROLLBACK-04", "value": "rollback:stop->start"},
+        {"id": "ROLLBACK-05", "value": "rollback:start->handshake"},
+        {"id": "ROLLBACK-06", "value": "rollback:handshake->commit_selection"},
+        {"id": "ROLLBACK-07", "value": "rollback:commit_selection->rollback"},
+        {"id": "ROLLBACK-08", "value": "rollback:rollback->cleanup"},
+        {"id": "ROLLBACK-09", "value": "rollback:cleanup->complete"},
+        {"id": "CLEAR-01", "value": "clear:queued->acquire_lease"},
+        {"id": "CLEAR-02", "value": "clear:acquire_lease->drain"},
+        {"id": "CLEAR-03", "value": "clear:drain->stop"},
+        {"id": "CLEAR-04", "value": "clear:stop->commit_selection"},
+        {"id": "CLEAR-05", "value": "clear:commit_selection->cleanup"},
+        {"id": "CLEAR-06", "value": "clear:cleanup->complete"},
+        {"id": "START-01", "value": "start:queued->acquire_lease"},
+        {"id": "START-02", "value": "start:acquire_lease->start"},
+        {"id": "START-03", "value": "start:start->handshake"},
+        {"id": "START-04", "value": "start:handshake->commit_selection"},
+        {"id": "START-05", "value": "start:commit_selection->cleanup"},
+        {"id": "START-06", "value": "start:cleanup->complete"},
+        {"id": "STOP-01", "value": "stop:queued->acquire_lease"},
+        {"id": "STOP-02", "value": "stop:acquire_lease->drain"},
+        {"id": "STOP-03", "value": "stop:drain->stop"},
+        {"id": "STOP-04", "value": "stop:stop->cleanup"},
+        {"id": "STOP-05", "value": "stop:cleanup->complete"},
+        {"id": "RESTART-01", "value": "restart:queued->acquire_lease"},
+        {"id": "RESTART-02", "value": "restart:acquire_lease->drain"},
+        {"id": "RESTART-03", "value": "restart:drain->stop"},
+        {"id": "RESTART-04", "value": "restart:stop->start"},
+        {"id": "RESTART-05", "value": "restart:start->handshake"},
+        {"id": "RESTART-06", "value": "restart:handshake->commit_selection"},
+        {"id": "RESTART-07", "value": "restart:commit_selection->rollback"},
+        {"id": "RESTART-08", "value": "restart:rollback->cleanup"},
+        {"id": "RESTART-09", "value": "restart:cleanup->complete"},
+        {"id": "DOCTOR-01", "value": "doctor:queued->acquire_lease"},
+        {"id": "DOCTOR-02", "value": "doctor:acquire_lease->doctor"},
+        {"id": "DOCTOR-03", "value": "doctor:doctor->cleanup"},
+        {"id": "DOCTOR-04", "value": "doctor:cleanup->complete"},
+        {"id": "CONFIRM-CALIBRATION-01", "value": "confirm_calibration:queued->acquire_lease"},
+        {"id": "CONFIRM-CALIBRATION-02", "value": "confirm_calibration:acquire_lease->complete"},
+        {"id": "INVALIDATE-CALIBRATION-01", "value": "invalidate_calibration:queued->acquire_lease"},
+        {"id": "INVALIDATE-CALIBRATION-02", "value": "invalidate_calibration:acquire_lease->complete"}
+      ]
+    }
+  ],
+  "case_templates": [
+    {"id": "CASE-CANONICAL-001-E01-AT", "edge_ref": "CM-CANONICAL-001:E01", "fixture_ref": "FIXTURE-STRICT-INPUT", "action": "构造每项 canonical 资源限制恰好等于边界的输入。", "entrypoint": "ENTRY-PREPARSE", "expected_layer": "preparse", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-STRICT-INPUT", "review_refs": ["R1-11", "R2-13", "R3-13"], "parameter_domain_refs": []},
+    {"id": "CASE-CANONICAL-001-E01-PLUS", "edge_ref": "CM-CANONICAL-001:E01", "fixture_ref": "FIXTURE-STRICT-INPUT", "action": "把单项 canonical 资源限制从边界增加一且不改其他字段。", "entrypoint": "ENTRY-PREPARSE", "expected_layer": "preparse", "expected_result": "REJECT", "expected_error": "CANONICAL_CONTRACT_ERROR", "positive_twin_ref": "FLOW-STRICT-INPUT", "review_refs": ["R1-11", "R2-13", "R3-13"], "parameter_domain_refs": []},
+    {"id": "CASE-CANONICAL-001-E02", "edge_ref": "CM-CANONICAL-001:E02", "fixture_ref": "FIXTURE-STRICT-INPUT", "action": "在 JSON decoder 运行前分别使结构限制超限。", "entrypoint": "ENTRY-PREPARSE", "expected_layer": "preparse", "expected_result": "REJECT", "expected_error": "CANONICAL_CONTRACT_ERROR", "positive_twin_ref": "FLOW-STRICT-INPUT", "review_refs": ["R1-11", "R2-13", "R3-13"], "parameter_domain_refs": ["DOMAIN-CANONICAL-STRUCTURE-LIMIT"]},
+    {"id": "CASE-CANONICAL-001-E03", "edge_ref": "CM-CANONICAL-001:E03", "fixture_ref": "FIXTURE-STRICT-INPUT", "action": "对每种病态 parser 输入断言只出现稳定 contract rejection 且输出不含 payload/异常原文。", "entrypoint": "ENTRY-PREPARSE", "expected_layer": "preparse", "expected_result": "REJECT", "expected_error": "STABLE_INPUT_REJECTION", "positive_twin_ref": "FLOW-STRICT-INPUT", "review_refs": ["R1-11", "R2-13", "R3-13"], "parameter_domain_refs": ["DOMAIN-PARSER-REJECTION-SURFACE"]},
+
+    {"id": "CASE-ERROR-001-E01", "edge_ref": "CM-ERROR-001:E01", "fixture_ref": "FIXTURE-FAILURE-RECOVERY", "action": "把 before 替换为未知状态并保留 after 合法。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "TRANSITION_INVARIANT", "positive_twin_ref": "FLOW-FAILURE-RECOVERY", "review_refs": ["R1-09", "R1-11", "R2-01", "R4-12"], "parameter_domain_refs": []},
+    {"id": "CASE-ERROR-001-E02", "edge_ref": "CM-ERROR-001:E02", "fixture_ref": "FIXTURE-FAILURE-RECOVERY", "action": "把 after 替换为未知状态并保留 before 合法。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "TRANSITION_INVARIANT", "positive_twin_ref": "FLOW-FAILURE-RECOVERY", "review_refs": ["R1-09", "R1-11", "R2-01", "R4-12"], "parameter_domain_refs": []},
+    {"id": "CASE-ERROR-001-E03", "edge_ref": "CM-ERROR-001:E03", "fixture_ref": "FIXTURE-FAILURE-RECOVERY", "action": "把未知状态换成危险形态，断言原文不进入 stable params。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "TRANSITION_INVARIANT", "positive_twin_ref": "FLOW-FAILURE-RECOVERY", "review_refs": ["R1-09", "R1-11", "R2-01", "R4-12"], "parameter_domain_refs": ["DOMAIN-UNKNOWN-STATE-SHAPE"]},
+    {"id": "CASE-ERROR-001-E04", "edge_ref": "CM-ERROR-001:E04", "fixture_ref": "FIXTURE-FAILURE-RECOVERY", "action": "构造合法 StableError 后尝试修改 params 的已有值和新增键。", "entrypoint": "ENTRY-TYPED", "expected_layer": "typed_shape", "expected_result": "REJECT", "expected_error": "IMMUTABLE_CONTRACT", "positive_twin_ref": "FLOW-FAILURE-RECOVERY", "review_refs": ["R1-09", "R1-11", "R2-01", "R4-12"], "parameter_domain_refs": []},
+
+    {"id": "CASE-LEGACY-001-E01", "edge_ref": "CM-LEGACY-001:E01", "fixture_ref": "FIXTURE-LEGACY", "action": "逐份读取独立 raw row 并按其 producer commit/length/digest 验证后解析。", "entrypoint": "ENTRY-LEGACY", "expected_layer": "semantic_snapshot", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-LEGACY", "review_refs": ["R1-10", "R1-11", "R2-14", "R2-15", "R3-12"], "parameter_domain_refs": ["DOMAIN-LEGACY-VERSION"]},
+    {"id": "CASE-LEGACY-001-E02", "edge_ref": "CM-LEGACY-001:E02", "fixture_ref": "FIXTURE-LEGACY", "action": "解析 enable_refine=false 且 model 为空的 v7 原始 row。", "entrypoint": "ENTRY-LEGACY", "expected_layer": "semantic_snapshot", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-LEGACY", "review_refs": ["R1-10", "R1-11", "R2-14", "R2-15", "R3-12"], "parameter_domain_refs": []},
+    {"id": "CASE-LEGACY-001-E03-AT", "edge_ref": "CM-LEGACY-001:E03", "fixture_ref": "FIXTURE-LEGACY", "action": "构造 ModelName 完整长度恰好等于 legacy 上限的 row。", "entrypoint": "ENTRY-LEGACY", "expected_layer": "semantic_snapshot", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-LEGACY", "review_refs": ["R1-10", "R1-11", "R2-14", "R2-15", "R3-12"], "parameter_domain_refs": []},
+    {"id": "CASE-LEGACY-001-E03-PLUS", "edge_ref": "CM-LEGACY-001:E03", "fixture_ref": "FIXTURE-LEGACY", "action": "把 ModelName 完整长度从 legacy 上限增加一。", "entrypoint": "ENTRY-LEGACY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "LOCAL_LLM_LEGACY_SNAPSHOT_UNRESOLVED", "positive_twin_ref": "FLOW-LEGACY", "review_refs": ["R1-10", "R1-11", "R2-14", "R2-15", "R3-12"], "parameter_domain_refs": []},
+    {"id": "CASE-LEGACY-001-E04", "edge_ref": "CM-LEGACY-001:E04", "fixture_ref": "FIXTURE-LEGACY", "action": "在不同 Decimal context 下解析同一高精度历史数值并比较定点结果。", "entrypoint": "ENTRY-LEGACY", "expected_layer": "semantic_snapshot", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-LEGACY", "review_refs": ["R1-10", "R1-11", "R2-14", "R2-15", "R3-12"], "parameter_domain_refs": ["DOMAIN-DECIMAL-CONTEXT"]},
+    {"id": "CASE-LEGACY-001-E05", "edge_ref": "CM-LEGACY-001:E05", "fixture_ref": "FIXTURE-LEGACY", "action": "把已知历史字段集合分别改为未知、严格子集或超集。", "entrypoint": "ENTRY-LEGACY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "LOCAL_LLM_LEGACY_SNAPSHOT_UNRESOLVED", "positive_twin_ref": "FLOW-LEGACY", "review_refs": ["R1-10", "R1-11", "R2-14", "R2-15", "R3-12"], "parameter_domain_refs": ["DOMAIN-LEGACY-SHAPE-DRIFT"]},
+
+    {"id": "CASE-MODEL-001-E01", "edge_ref": "CM-MODEL-001:E01", "fixture_ref": "FIXTURE-NO-REFINE", "action": "解析文档化的 openai/Qwen/Qwen2.5-14B-Instruct。", "entrypoint": "ENTRY-TYPED", "expected_layer": "typed_shape", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-NO-REFINE", "review_refs": ["R1-01", "R2-14"], "parameter_domain_refs": []},
+    {"id": "CASE-MODEL-001-E02-AT", "edge_ref": "CM-MODEL-001:E02", "fixture_ref": "FIXTURE-NO-REFINE", "action": "构造完整 ModelName 长度恰好等于冻结总长上限。", "entrypoint": "ENTRY-TYPED", "expected_layer": "typed_shape", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-NO-REFINE", "review_refs": ["R1-01", "R2-14"], "parameter_domain_refs": []},
+    {"id": "CASE-MODEL-001-E02-PLUS", "edge_ref": "CM-MODEL-001:E02", "fixture_ref": "FIXTURE-NO-REFINE", "action": "把完整 ModelName 长度从冻结总长上限增加一。", "entrypoint": "ENTRY-TYPED", "expected_layer": "typed_shape", "expected_result": "REJECT", "expected_error": "TYPED_VALIDATION_ERROR", "positive_twin_ref": "FLOW-NO-REFINE", "review_refs": ["R1-01", "R2-14"], "parameter_domain_refs": []},
+    {"id": "CASE-MODEL-001-E03", "edge_ref": "CM-MODEL-001:E03", "fixture_ref": "FIXTURE-NO-REFINE", "action": "用单变量方式替换一个非法 segment。", "entrypoint": "ENTRY-TYPED", "expected_layer": "typed_shape", "expected_result": "REJECT", "expected_error": "TYPED_VALIDATION_ERROR", "positive_twin_ref": "FLOW-NO-REFINE", "review_refs": ["R1-01", "R2-14"], "parameter_domain_refs": ["DOMAIN-MODEL-INVALID-SEGMENT"]},
+
+    {"id": "CASE-RESOLVED-001-E01", "edge_ref": "CM-RESOLVED-001:E01", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "只把 requested_model_id 改成与 committed inference identity 不同的安全 ID。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "RESOLVED_IDENTITY_MISMATCH", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R1-02", "R1-03", "R3-07"], "parameter_domain_refs": []},
+    {"id": "CASE-RESOLVED-001-E02", "edge_ref": "CM-RESOLVED-001:E02", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "逐项改变 resolved budget 而不改认证 inference identity。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "RESOLVED_BUDGET_MISMATCH", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R1-02", "R1-03", "R3-07"], "parameter_domain_refs": ["DOMAIN-MANDATORY-OPERATION"]},
+    {"id": "CASE-RESOLVED-001-E03", "edge_ref": "CM-RESOLVED-001:E03", "fixture_ref": "FIXTURE-NO-REFINE", "action": "设置 strict_local=true 且 allow_local_draft=false。", "entrypoint": "ENTRY-TYPED", "expected_layer": "typed_shape", "expected_result": "REJECT", "expected_error": "LOCAL_DRAFT_NOT_ACCEPTED", "positive_twin_ref": "FLOW-NO-REFINE", "review_refs": ["R1-02", "R1-03", "R3-07"], "parameter_domain_refs": []},
+
+    {"id": "CASE-ARTIFACT-001-E01", "edge_ref": "CM-ARTIFACT-001:E01", "fixture_ref": "FIXTURE-INSTALL", "action": "逐字段篡改 logical artifact identity material 并保留旧 logical_artifact_id。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "ARTIFACT_IDENTITY_MISMATCH", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R1-04", "R2-04", "R4-03", "R4-06"], "parameter_domain_refs": ["DOMAIN-ARTIFACT-IDENTITY-FIELD"]},
+    {"id": "CASE-ARTIFACT-001-E02", "edge_ref": "CM-ARTIFACT-001:E02", "fixture_ref": "FIXTURE-INSTALL", "action": "保持 artifact=ready，仅把它引用的 blob 改成非 ready。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "ARTIFACT_BLOB_STATE_MISMATCH", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R1-04", "R2-04", "R4-03", "R4-06"], "parameter_domain_refs": []},
+    {"id": "CASE-ARTIFACT-001-E03", "edge_ref": "CM-ARTIFACT-001:E03", "fixture_ref": "FIXTURE-CALIBRATE-CONFIRM", "action": "逐字段篡改 calibration inference identity，并分别在有/无 generation 时验证。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "CALIBRATION_ARTIFACT_IDENTITY_MISMATCH", "positive_twin_ref": "FLOW-CALIBRATE-CONFIRM", "review_refs": ["R1-04", "R2-04", "R4-03", "R4-06"], "parameter_domain_refs": ["DOMAIN-GENERATION-PRESENCE", "DOMAIN-CALIBRATION-INFERENCE-FIELD"]},
+
+    {"id": "CASE-LICENSE-001-E01", "edge_ref": "CM-LICENSE-001:E01", "fixture_ref": "FIXTURE-INSTALL", "action": "删除 ready artifact 对应的唯一 license acceptance。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "LOCAL_LLM_LICENSE_REQUIRED", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R4-06"], "parameter_domain_refs": []},
+    {"id": "CASE-LICENSE-001-E02", "edge_ref": "CM-LICENSE-001:E02", "fixture_ref": "FIXTURE-INSTALL", "action": "只把 acceptance.model_id 改成另一安全模型 ID。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "LOCAL_LLM_LICENSE_REQUIRED", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R4-06"], "parameter_domain_refs": []},
+    {"id": "CASE-LICENSE-001-E03", "edge_ref": "CM-LICENSE-001:E03", "fixture_ref": "FIXTURE-INSTALL", "action": "只把 acceptance.license_digest 改成另一摘要。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "LOCAL_LLM_LICENSE_REQUIRED", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R4-06"], "parameter_domain_refs": []},
+    {"id": "CASE-LICENSE-001-E04", "edge_ref": "CM-LICENSE-001:E04", "fixture_ref": "FIXTURE-INSTALL", "action": "只把 acceptance.catalog_digest 改成另一摘要。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "LOCAL_LLM_LICENSE_REQUIRED", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R4-06"], "parameter_domain_refs": []},
+
+    {"id": "CASE-CATALOG-001-E01", "edge_ref": "CM-CATALOG-001:E01", "fixture_ref": "FIXTURE-INSTALL", "action": "让 stable selection/ready generation 引用上一 catalog digest 的 artifact。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "STALE_CATALOG_AUTHORITY", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R2-04", "R2-05", "R2-12"], "parameter_domain_refs": []},
+    {"id": "CASE-CATALOG-001-E02", "edge_ref": "CM-CATALOG-001:E02", "fixture_ref": "FIXTURE-INSTALL", "action": "让当前 control authority 指向非最高已应用 policy epoch。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "STALE_POLICY_AUTHORITY", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R2-04", "R2-05", "R2-12"], "parameter_domain_refs": []},
+    {"id": "CASE-CATALOG-001-E03", "edge_ref": "CM-CATALOG-001:E03", "fixture_ref": "FIXTURE-EMPTY-CATALOG", "action": "提交 models=[] 且没有 ready selection/generation 的合法 catalog snapshot。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-EMPTY-CATALOG", "review_refs": ["R2-04", "R2-05", "R2-12"], "parameter_domain_refs": []},
+    {"id": "CASE-CATALOG-001-E04", "edge_ref": "CM-CATALOG-001:E04", "fixture_ref": "FIXTURE-INSTALL", "action": "更新 current catalog 后保留旧 installed artifact 为非当前历史实体。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R2-04", "R2-05", "R2-12"], "parameter_domain_refs": []},
+
+    {"id": "CASE-CALIBRATION-001-E01", "edge_ref": "CM-CALIBRATION-001:E01", "fixture_ref": "FIXTURE-CALIBRATE-CONFIRM", "action": "保存身份完整、尚无 generation 引用的 staged calibration。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-CALIBRATE-CONFIRM", "review_refs": ["R1-06", "R2-11", "R4-03"], "parameter_domain_refs": []},
+    {"id": "CASE-CALIBRATION-001-E02", "edge_ref": "CM-CALIBRATION-001:E02", "fixture_ref": "FIXTURE-CALIBRATE-CONFIRM", "action": "保存身份完整、有成功 confirm ledger、尚无 generation 引用的 confirmed calibration。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-CALIBRATE-CONFIRM", "review_refs": ["R1-06", "R2-11", "R4-03"], "parameter_domain_refs": []},
+    {"id": "CASE-CALIBRATION-001-E03", "edge_ref": "CM-CALIBRATION-001:E03", "fixture_ref": "FIXTURE-CALIBRATE-CONFIRM", "action": "复制 calibration 并只重复一个全局唯一键。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "CALIBRATION_UNIQUENESS_INVARIANT", "positive_twin_ref": "FLOW-CALIBRATE-CONFIRM", "review_refs": ["R1-06", "R2-11", "R4-03"], "parameter_domain_refs": ["DOMAIN-CALIBRATION-UNIQUE-KEY"]},
+    {"id": "CASE-CALIBRATION-001-E04", "edge_ref": "CM-CALIBRATION-001:E04", "fixture_ref": "FIXTURE-CALIBRATE-CONFIRM", "action": "无 generation 时逐字段篡改 calibration 的完整 inference identity。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "CALIBRATION_ARTIFACT_IDENTITY_MISMATCH", "positive_twin_ref": "FLOW-CALIBRATE-CONFIRM", "review_refs": ["R1-06", "R2-11", "R4-03"], "parameter_domain_refs": ["DOMAIN-CALIBRATION-INFERENCE-FIELD"]},
+    {"id": "CASE-CALIBRATION-001-E05", "edge_ref": "CM-CALIBRATION-001:E05", "fixture_ref": "FIXTURE-CALIBRATE-CONFIRM", "action": "把 staged 推进为 confirmed/invalid 但不严格增加 CAS revision。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "CALIBRATION_REVISION_INVARIANT", "positive_twin_ref": "FLOW-CALIBRATE-CONFIRM", "review_refs": ["R1-06", "R2-11", "R4-03"], "parameter_domain_refs": []},
+
+    {"id": "CASE-CALIBRATION-ACTION-001-E01", "edge_ref": "CM-CALIBRATION-ACTION-001:E01", "fixture_ref": "FIXTURE-CALIBRATE-CONFIRM", "action": "把 calibration 直接改为 confirmed 并删除 CONFIRM_CALIBRATION operation/ledger。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "CONFIRM_OPERATION_REQUIRED", "positive_twin_ref": "FLOW-CALIBRATE-CONFIRM", "review_refs": ["R3-10", "R4-07"], "parameter_domain_refs": []},
+    {"id": "CASE-CALIBRATION-ACTION-001-E02", "edge_ref": "CM-CALIBRATION-ACTION-001:E02", "fixture_ref": "FIXTURE-CALIBRATE-CONFIRM", "action": "保留 confirmed calibration，但把对应 confirm operation 改为 failed。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "CONFIRM_OPERATION_REQUIRED", "positive_twin_ref": "FLOW-CALIBRATE-CONFIRM", "review_refs": ["R3-10", "R4-07"], "parameter_domain_refs": []},
+    {"id": "CASE-CALIBRATION-ACTION-001-E03", "edge_ref": "CM-CALIBRATION-ACTION-001:E03", "fixture_ref": "FIXTURE-CALIBRATE-CONFIRM", "action": "把 confirm ledger 的 typed/path parent 改成另一 calibration。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "CALIBRATION_PARENT_MISMATCH", "positive_twin_ref": "FLOW-CALIBRATE-CONFIRM", "review_refs": ["R3-10", "R4-07"], "parameter_domain_refs": []},
+    {"id": "CASE-CALIBRATION-ACTION-001-E04", "edge_ref": "CM-CALIBRATION-ACTION-001:E04", "fixture_ref": "FIXTURE-CALIBRATE-CONFIRM", "action": "把 confirm request/ledger 的 expected revision 改成非 staged revision。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "CALIBRATION_REVISION_MISMATCH", "positive_twin_ref": "FLOW-CALIBRATE-CONFIRM", "review_refs": ["R3-10", "R4-07"], "parameter_domain_refs": []},
+    {"id": "CASE-CALIBRATION-ACTION-001-E05", "edge_ref": "CM-CALIBRATION-ACTION-001:E05", "fixture_ref": "FIXTURE-CALIBRATE-CONFIRM", "action": "插入成功 CONFIRM_CALIBRATION operation，但删除其唯一 action ledger。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "ORPHAN_ACTION_OPERATION", "positive_twin_ref": "FLOW-CALIBRATE-CONFIRM", "review_refs": ["R3-10", "R4-07"], "parameter_domain_refs": []},
+
+    {"id": "CASE-SELECTION-001-E01", "edge_ref": "CM-SELECTION-001:E01", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "保留 committed selection，但删除产生它的 switch/rollback selection operation 与 ledger。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "SELECTION_OPERATION_REQUIRED", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R3-06", "R4-04", "R4-08"], "parameter_domain_refs": []},
+    {"id": "CASE-SELECTION-001-E02", "edge_ref": "CM-SELECTION-001:E02", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "让 selection result revision 与 control.selection_revision 不同。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "SELECTION_REVISION_MISMATCH", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R3-06", "R4-04", "R4-08"], "parameter_domain_refs": []},
+    {"id": "CASE-SELECTION-001-E03", "edge_ref": "CM-SELECTION-001:E03", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "服务 stopped 且保留 committed selection 时只篡改 control fingerprint。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "CONTROL_FINGERPRINT_MISMATCH", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R3-06", "R4-04", "R4-08"], "parameter_domain_refs": []},
+    {"id": "CASE-SELECTION-001-E04", "edge_ref": "CM-SELECTION-001:E04", "fixture_ref": "FIXTURE-SWITCH-ROLLBACK", "action": "rollback 提交后让 control identity 与 durable rollback result 的旧 committed identity 不同。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "ROLLBACK_SELECTION_MISMATCH", "positive_twin_ref": "FLOW-SWITCH-ROLLBACK", "review_refs": ["R3-06", "R4-04", "R4-08"], "parameter_domain_refs": []},
+
+    {"id": "CASE-GENERATION-001-E01", "edge_ref": "CM-GENERATION-001:E01", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "只把 generation.artifact_id 改成与 calibration/control 不同的 artifact。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "GENERATION_ARTIFACT_MISMATCH", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R1-06", "R3-06", "R4-04"], "parameter_domain_refs": []},
+    {"id": "CASE-GENERATION-001-E02", "edge_ref": "CM-GENERATION-001:E02", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "只把 generation.calibration_id 改成另一 calibration。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "GENERATION_CALIBRATION_MISMATCH", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R1-06", "R3-06", "R4-04"], "parameter_domain_refs": []},
+    {"id": "CASE-GENERATION-001-E03", "edge_ref": "CM-GENERATION-001:E03", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "只把 generation slots 改成与 confirmed allocation 不同的值。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "GENERATION_ALLOCATION_MISMATCH", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R1-06", "R3-06", "R4-04"], "parameter_domain_refs": []},
+    {"id": "CASE-GENERATION-001-E04", "edge_ref": "CM-GENERATION-001:E04", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "把 control 和 generation fingerprint 同时改成同一伪造摘要。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "DURABLE_FINGERPRINT_MISMATCH", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R1-06", "R3-06", "R4-04"], "parameter_domain_refs": []},
+    {"id": "CASE-GENERATION-001-E05", "edge_ref": "CM-GENERATION-001:E05", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "停止唯一 generation，保留显式 committed selection 与正确重算 fingerprint。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R1-06", "R3-06", "R4-04"], "parameter_domain_refs": []},
+
+    {"id": "CASE-GENERATION-OWNERSHIP-001-E01", "edge_ref": "CM-GENERATION-OWNERSHIP-001:E01", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "复制 generation 并复用 generation_id、改变 sequence。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "GENERATION_ID_NOT_UNIQUE", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R1-05", "R2-03", "R2-07", "R2-16", "R3-05"], "parameter_domain_refs": []},
+    {"id": "CASE-GENERATION-OWNERSHIP-001-E02", "edge_ref": "CM-GENERATION-OWNERSHIP-001:E02", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "复制 generation 并复用 sequence、改变 generation_id。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "GENERATION_SEQUENCE_NOT_UNIQUE", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R1-05", "R2-03", "R2-07", "R2-16", "R3-05"], "parameter_domain_refs": []},
+    {"id": "CASE-GENERATION-OWNERSHIP-001-E03", "edge_ref": "CM-GENERATION-OWNERSHIP-001:E03", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "从 ready generation 的 owned set 中逐类删除一种 required resource。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "READY_RESOURCE_SET_INCOMPLETE", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R1-05", "R2-03", "R2-07", "R2-16", "R3-05"], "parameter_domain_refs": ["DOMAIN-READY-RESOURCE-KIND"]},
+    {"id": "CASE-GENERATION-OWNERSHIP-001-E04", "edge_ref": "CM-GENERATION-OWNERSHIP-001:E04", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "把 ready generation 的一个 required resource 从 owned 改为 releasing。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "READY_RESOURCE_NOT_OWNED", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R1-05", "R2-03", "R2-07", "R2-16", "R3-05"], "parameter_domain_refs": ["DOMAIN-READY-RESOURCE-KIND"]},
+    {"id": "CASE-GENERATION-OWNERSHIP-001-E05", "edge_ref": "CM-GENERATION-OWNERSHIP-001:E05", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "增加第二个各自拥有完整 required set 的 live generation。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "SECOND_LIVE_GENERATION", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R1-05", "R2-03", "R2-07", "R2-16", "R3-05"], "parameter_domain_refs": []},
+    {"id": "CASE-GENERATION-OWNERSHIP-001-E06", "edge_ref": "CM-GENERATION-OWNERSHIP-001:E06", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "在一个 live generation 外增加第二个 live process_group owner。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "SECOND_LIVE_PROCESS_GROUP", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R1-05", "R2-03", "R2-07", "R2-16", "R3-05"], "parameter_domain_refs": []},
+
+    {"id": "CASE-RESOURCE-001-E01", "edge_ref": "CM-RESOURCE-001:E01", "fixture_ref": "FIXTURE-FAILURE-RECOVERY", "action": "让 terminal operation 保留一个非 released owned resource。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "TERMINAL_OPERATION_LIVE_RESOURCE", "positive_twin_ref": "FLOW-FAILURE-RECOVERY", "review_refs": ["R1-08", "R3-05"], "parameter_domain_refs": ["DOMAIN-TERMINAL-OPERATION-STATE"]},
+    {"id": "CASE-RESOURCE-001-E02", "edge_ref": "CM-RESOURCE-001:E02", "fixture_ref": "FIXTURE-FAILURE-RECOVERY", "action": "让 stopped generation 保留一个非 released owned resource。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "STOPPED_GENERATION_LIVE_RESOURCE", "positive_twin_ref": "FLOW-FAILURE-RECOVERY", "review_refs": ["R1-08", "R3-05"], "parameter_domain_refs": ["DOMAIN-READY-RESOURCE-KIND"]},
+    {"id": "CASE-RESOURCE-001-E03", "edge_ref": "CM-RESOURCE-001:E03", "fixture_ref": "FIXTURE-SWITCH-ROLLBACK", "action": "在 active generation process group 存在时增加 operation-owned provisional process group。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "PROVISIONAL_PROCESS_GROUP_CONFLICT", "positive_twin_ref": "FLOW-SWITCH-ROLLBACK", "review_refs": ["R1-08", "R3-05"], "parameter_domain_refs": []},
+    {"id": "CASE-RESOURCE-001-E04", "edge_ref": "CM-RESOURCE-001:E04", "fixture_ref": "FIXTURE-SWITCH-ROLLBACK", "action": "无 active generation 时保存 generation_id 为空的合法 staging owner-transfer resource。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-SWITCH-ROLLBACK", "review_refs": ["R1-08", "R3-05"], "parameter_domain_refs": []},
+
+    {"id": "CASE-UPLOAD-LIFECYCLE-001-E01", "edge_ref": "CM-UPLOAD-LIFECYCLE-001:E01", "fixture_ref": "FIXTURE-IMPORT", "action": "为同一 import 保存两个 issued/consuming active attempt。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "MULTIPLE_ACTIVE_UPLOAD_ATTEMPTS", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R1-07", "R1-08", "R1-13", "R4-05"], "parameter_domain_refs": []},
+    {"id": "CASE-UPLOAD-LIFECYCLE-001-E02", "edge_ref": "CM-UPLOAD-LIFECYCLE-001:E02", "fixture_ref": "FIXTURE-IMPORT", "action": "保留一个 active attempt，但追加更高 revision 的 invalid attempt。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "ACTIVE_ATTEMPT_NOT_LATEST", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R1-07", "R1-08", "R1-13", "R4-05"], "parameter_domain_refs": []},
+    {"id": "CASE-UPLOAD-LIFECYCLE-001-E03", "edge_ref": "CM-UPLOAD-LIFECYCLE-001:E03", "fixture_ref": "FIXTURE-IMPORT", "action": "在最高 attempt=issued 后追加 revision+1 issued attempt。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "UPLOAD_PREDECESSOR_NOT_INVALID", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R1-07", "R1-08", "R1-13", "R4-05"], "parameter_domain_refs": []},
+    {"id": "CASE-UPLOAD-LIFECYCLE-001-E04", "edge_ref": "CM-UPLOAD-LIFECYCLE-001:E04", "fixture_ref": "FIXTURE-IMPORT", "action": "在最高 attempt=consuming 后追加 revision+1 issued attempt。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "UPLOAD_PREDECESSOR_NOT_INVALID", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R1-07", "R1-08", "R1-13", "R4-05"], "parameter_domain_refs": []},
+    {"id": "CASE-UPLOAD-LIFECYCLE-001-E05", "edge_ref": "CM-UPLOAD-LIFECYCLE-001:E05", "fixture_ref": "FIXTURE-IMPORT", "action": "在最高 attempt=consumed 后追加 revision+1 issued attempt。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "UPLOAD_PREDECESSOR_NOT_INVALID", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R1-07", "R1-08", "R1-13", "R4-05"], "parameter_domain_refs": []},
+    {"id": "CASE-UPLOAD-LIFECYCLE-001-E06", "edge_ref": "CM-UPLOAD-LIFECYCLE-001:E06", "fixture_ref": "FIXTURE-IMPORT", "action": "让 terminal import 保留 issued/consuming attempt。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "TERMINAL_IMPORT_ACTIVE_ATTEMPT", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R1-07", "R1-08", "R1-13", "R4-05"], "parameter_domain_refs": ["DOMAIN-TERMINAL-OPERATION-STATE", "DOMAIN-UPLOAD-ACTIVE-STATE"]},
+
+    {"id": "CASE-UPLOAD-TOKEN-001-E01", "edge_ref": "CM-UPLOAD-TOKEN-001:E01", "fixture_ref": "FIXTURE-IMPORT", "action": "保留 upload attempt，但删除其唯一 initial/new-attempt creation ledger。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "UPLOAD_CREATION_LEDGER_REQUIRED", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R2-10", "R3-01"], "parameter_domain_refs": []},
+    {"id": "CASE-UPLOAD-TOKEN-001-E02", "edge_ref": "CM-UPLOAD-TOKEN-001:E02", "fixture_ref": "FIXTURE-IMPORT", "action": "让两个 attempt 复用同一 creation_ledger_digest。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "UPLOAD_CREATION_LEDGER_REUSED", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R2-10", "R3-01"], "parameter_domain_refs": []},
+    {"id": "CASE-UPLOAD-TOKEN-001-E03", "edge_ref": "CM-UPLOAD-TOKEN-001:E03", "fixture_ref": "FIXTURE-IMPORT", "action": "只把 import mutation response_digest 改成另一摘要。", "entrypoint": "ENTRY-RESPONSE", "expected_layer": "response_envelope", "expected_result": "REJECT", "expected_error": "IMPORT_RESPONSE_DIGEST_MISMATCH", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R2-10", "R3-01"], "parameter_domain_refs": []},
+    {"id": "CASE-UPLOAD-TOKEN-001-E04-MUTATION", "edge_ref": "CM-UPLOAD-TOKEN-001:E04", "fixture_ref": "FIXTURE-IMPORT", "action": "在 import mutation response root 返回绑定当前 attempt 的一次性 token。", "entrypoint": "ENTRY-RESPONSE", "expected_layer": "response_envelope", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R2-10", "R3-01"], "parameter_domain_refs": []},
+    {"id": "CASE-UPLOAD-TOKEN-001-E04-POLL", "edge_ref": "CM-UPLOAD-TOKEN-001:E04", "fixture_ref": "FIXTURE-IMPORT", "action": "把同一 token 注入普通 operation polling response。", "entrypoint": "ENTRY-RESPONSE", "expected_layer": "response_envelope", "expected_result": "REJECT", "expected_error": "SECRET_SURFACE_VIOLATION", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R2-10", "R3-01"], "parameter_domain_refs": []},
+    {"id": "CASE-UPLOAD-TOKEN-001-E05", "edge_ref": "CM-UPLOAD-TOKEN-001:E05", "fixture_ref": "FIXTURE-IMPORT", "action": "用相同 idempotency ledger/material 重建 mutation response 并比较 token bytes。", "entrypoint": "ENTRY-RESPONSE", "expected_layer": "response_envelope", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R2-10", "R3-01"], "parameter_domain_refs": []},
+
+    {"id": "CASE-OPERATION-LIFECYCLE-001-E01", "edge_ref": "CM-OPERATION-LIFECYCLE-001:E01", "fixture_ref": "FIXTURE-INSTALL", "action": "逐条提交手写 operation kind 的相邻合法 phase transition。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R1-12", "R3-09", "R4-11", "R4-12"], "parameter_domain_refs": ["DOMAIN-OPERATION-LEGAL-TRANSITION"]},
+    {"id": "CASE-OPERATION-LIFECYCLE-001-E02", "edge_ref": "CM-OPERATION-LIFECYCLE-001:E02", "fixture_ref": "FIXTURE-INSTALL", "action": "把 operation.phase 替换为未知枚举值。", "entrypoint": "ENTRY-DRAFT", "expected_layer": "draft_2020_12", "expected_result": "REJECT", "expected_error": "DRAFT_2020_12_REJECTION", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R1-12", "R3-09", "R4-11", "R4-12"], "parameter_domain_refs": []},
+    {"id": "CASE-OPERATION-LIFECYCLE-001-E03", "edge_ref": "CM-OPERATION-LIFECYCLE-001:E03", "fixture_ref": "FIXTURE-INSTALL", "action": "从 cleanup snapshot 回退到同 kind 的较早可执行 phase。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "PHASE_ROLLBACK_INVARIANT", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R1-12", "R3-09", "R4-11", "R4-12"], "parameter_domain_refs": []},
+    {"id": "CASE-OPERATION-LIFECYCLE-001-E04", "edge_ref": "CM-OPERATION-LIFECYCLE-001:E04", "fixture_ref": "FIXTURE-INSTALL", "action": "在该 kind 首次越过 PONR 后请求或广告 cancel。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "LOCAL_LLM_OPERATION_NOT_CANCELLABLE", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R1-12", "R3-09", "R4-11", "R4-12"], "parameter_domain_refs": ["DOMAIN-PONR-OPERATION-KIND"]},
+    {"id": "CASE-OPERATION-LIFECYCLE-001-E05-DOWNLOAD", "edge_ref": "CM-OPERATION-LIFECYCLE-001:E05", "fixture_ref": "FIXTURE-INSTALL", "action": "在 install/update download 的正确 state/phase 执行 pause 或 resume。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R1-12", "R3-09", "R4-11", "R4-12"], "parameter_domain_refs": ["DOMAIN-DOWNLOAD-OPERATION-KIND", "DOMAIN-PAUSE-RESUME-ACTION"]},
+    {"id": "CASE-OPERATION-LIFECYCLE-001-E05-NON-DOWNLOAD", "edge_ref": "CM-OPERATION-LIFECYCLE-001:E05", "fixture_ref": "FIXTURE-INSTALL", "action": "以非下载 parent operation 执行 pause 或 resume。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "ACTION_PARENT_KIND_MISMATCH", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R1-12", "R3-09", "R4-11", "R4-12"], "parameter_domain_refs": ["DOMAIN-NON-DOWNLOAD-PARENT-KIND", "DOMAIN-PAUSE-RESUME-ACTION"]},
+
+    {"id": "CASE-OPERATION-POLICY-001-E01", "edge_ref": "CM-OPERATION-POLICY-001:E01", "fixture_ref": "FIXTURE-INSTALL", "action": "只改 operation.created_policy_epoch，使其与唯一 creation ledger 不同。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "CREATED_POLICY_EPOCH_MISMATCH", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R3-08", "R4-10"], "parameter_domain_refs": []},
+    {"id": "CASE-OPERATION-POLICY-001-E02", "edge_ref": "CM-OPERATION-POLICY-001:E02", "fixture_ref": "FIXTURE-INSTALL", "action": "让 operation 越过 PONR 但 policy_revalidated_epoch 仍为空。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "PONR_POLICY_EPOCH_REQUIRED", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R3-08", "R4-10"], "parameter_domain_refs": []},
+    {"id": "CASE-OPERATION-POLICY-001-E03", "edge_ref": "CM-OPERATION-POLICY-001:E03", "fixture_ref": "FIXTURE-INSTALL", "action": "在 PONR 提交时锁存非最新 release policy epoch。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "STALE_PONR_POLICY_EPOCH", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R3-08", "R4-10"], "parameter_domain_refs": []},
+    {"id": "CASE-OPERATION-POLICY-001-E04", "edge_ref": "CM-OPERATION-POLICY-001:E04", "fixture_ref": "FIXTURE-INSTALL", "action": "首次锁存 PONR epoch 后在后续 snapshot 改写它。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "REJECT", "expected_error": "PONR_POLICY_EPOCH_NOT_IMMUTABLE", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R3-08", "R4-10"], "parameter_domain_refs": ["DOMAIN-POLICY-EPOCH-DIRECTION"]},
+
+    {"id": "CASE-OPERATION-OWNER-001-E01", "edge_ref": "CM-OPERATION-OWNER-001:E01", "fixture_ref": "FIXTURE-INSTALL", "action": "把 running operation 的 required lease 从 active 改成 reserved。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "OPERATION_RESERVED_LEASE_FORBIDDEN", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R1-08", "R4-09"], "parameter_domain_refs": []},
+    {"id": "CASE-OPERATION-OWNER-001-E02", "edge_ref": "CM-OPERATION-OWNER-001:E02", "fixture_ref": "FIXTURE-INSTALL", "action": "让 terminal operation 保留 reserved 或 active lease。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "TERMINAL_OPERATION_LIVE_LEASE", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R1-08", "R4-09"], "parameter_domain_refs": ["DOMAIN-TERMINAL-OPERATION-STATE", "DOMAIN-LIVE-LEASE-STATE"]},
+    {"id": "CASE-OPERATION-OWNER-001-E03", "edge_ref": "CM-OPERATION-OWNER-001:E03", "fixture_ref": "FIXTURE-INSTALL", "action": "让 terminal operation 保留非 released owned resource。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "TERMINAL_OPERATION_LIVE_RESOURCE", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R1-08", "R4-09"], "parameter_domain_refs": ["DOMAIN-TERMINAL-OPERATION-STATE"]},
+    {"id": "CASE-OPERATION-OWNER-001-E04", "edge_ref": "CM-OPERATION-OWNER-001:E04", "fixture_ref": "FIXTURE-IMPORT", "action": "让 terminal import 保留 issued 或 consuming attempt。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "TERMINAL_IMPORT_ACTIVE_ATTEMPT", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R1-08", "R4-09"], "parameter_domain_refs": ["DOMAIN-TERMINAL-OPERATION-STATE", "DOMAIN-UPLOAD-ACTIVE-STATE"]},
+
+    {"id": "CASE-LEDGER-001-E01", "edge_ref": "CM-LEDGER-001:E01", "fixture_ref": "FIXTURE-INSTALL", "action": "删除一个 operation 对应的唯一 create/action ledger。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "CREATION_LEDGER_REQUIRED", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R2-09", "R3-10", "R3-11", "R4-11"], "parameter_domain_refs": []},
+    {"id": "CASE-LEDGER-001-E02", "edge_ref": "CM-LEDGER-001:E02", "fixture_ref": "FIXTURE-INSTALL", "action": "为同一 result operation 增加第二条合法外形的 creation ledger。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "CREATION_LEDGER_NOT_UNIQUE", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R2-09", "R3-10", "R3-11", "R4-11"], "parameter_domain_refs": []},
+    {"id": "CASE-LEDGER-001-E03", "edge_ref": "CM-LEDGER-001:E03", "fixture_ref": "FIXTURE-INSTALL", "action": "保持 key/action/request digest，改成另一个 path parent 后 replay。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "IDEMPOTENCY_PARENT_MISMATCH", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R2-09", "R3-10", "R3-11", "R4-11"], "parameter_domain_refs": []},
+    {"id": "CASE-LEDGER-001-E04", "edge_ref": "CM-LEDGER-001:E04", "fixture_ref": "FIXTURE-INSTALL", "action": "插入 operation row，但不给它任何正向 policy 允许的 result ledger。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "ORPHAN_RESULT_OPERATION", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R2-09", "R3-10", "R3-11", "R4-11"], "parameter_domain_refs": []},
+    {"id": "CASE-LEDGER-001-E05", "edge_ref": "CM-LEDGER-001:E05", "fixture_ref": "FIXTURE-INSTALL", "action": "创建 pause/resume ledger 并把 parent kind 设为非下载 operation。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "ACTION_PARENT_KIND_MISMATCH", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R2-09", "R3-10", "R3-11", "R4-11"], "parameter_domain_refs": ["DOMAIN-NON-DOWNLOAD-PARENT-KIND", "DOMAIN-PAUSE-RESUME-ACTION"]},
+
+    {"id": "CASE-LEASE-GLOBAL-001-E01", "edge_ref": "CM-LEASE-GLOBAL-001:E01", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "逐类把 global lease resource_id 换成另一安全 ID。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "GLOBAL_LEASE_RESOURCE_ID_MISMATCH", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R2-06", "R3-03", "R4-09"], "parameter_domain_refs": ["DOMAIN-GLOBAL-LEASE-KIND"]},
+    {"id": "CASE-LEASE-GLOBAL-001-E02", "edge_ref": "CM-LEASE-GLOBAL-001:E02", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "逐类把正向 owner policy 的 shared/exclusive mode 反转。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "LEASE_MODE_POLICY_MISMATCH", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R2-06", "R3-03", "R4-09"], "parameter_domain_refs": ["DOMAIN-GLOBAL-LEASE-KIND"]},
+    {"id": "CASE-LEASE-GLOBAL-001-E03", "edge_ref": "CM-LEASE-GLOBAL-001:E03", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "让 operation 与 task 对同一 singleton 同时持有不兼容 live lease。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "LEASE_COMPATIBILITY_CONFLICT", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R2-06", "R3-03", "R4-09"], "parameter_domain_refs": ["DOMAIN-GLOBAL-LEASE-KIND"]},
+    {"id": "CASE-LEASE-GLOBAL-001-E04", "edge_ref": "CM-LEASE-GLOBAL-001:E04", "fixture_ref": "FIXTURE-INSTALL", "action": "让 operation-owned lease 处于 reserved 而非 active。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "OPERATION_RESERVED_LEASE_FORBIDDEN", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R2-06", "R3-03", "R4-09"], "parameter_domain_refs": []},
+    {"id": "CASE-LEASE-GLOBAL-001-E05", "edge_ref": "CM-LEASE-GLOBAL-001:E05", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "为同一 owner/resource 增加第二条 live lease。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "DUPLICATE_OWNER_RESOURCE_LEASE", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R2-06", "R3-03", "R4-09"], "parameter_domain_refs": []},
+
+    {"id": "CASE-LEASE-DOWNLOAD-001-E01", "edge_ref": "CM-LEASE-DOWNLOAD-001:E01", "fixture_ref": "FIXTURE-INSTALL", "action": "把 download operation 改为 paused，但保留 live network producer。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "PAUSED_DOWNLOAD_PRODUCER_LIVE", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R3-02", "R4-11"], "parameter_domain_refs": []},
+    {"id": "CASE-LEASE-DOWNLOAD-001-E02", "edge_ref": "CM-LEASE-DOWNLOAD-001:E02", "fixture_ref": "FIXTURE-INSTALL", "action": "把 download operation 改为 paused，但保留 live egress lease。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "PAUSED_DOWNLOAD_EGRESS_LIVE", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R3-02", "R4-11"], "parameter_domain_refs": []},
+    {"id": "CASE-LEASE-DOWNLOAD-001-E03", "edge_ref": "CM-LEASE-DOWNLOAD-001:E03", "fixture_ref": "FIXTURE-INSTALL", "action": "在非 download phase 保留下载期 obligation。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "DOWNLOAD_OBLIGATION_OUTSIDE_PHASE", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R3-02", "R4-11"], "parameter_domain_refs": ["DOMAIN-LIVE-DOWNLOAD-OBLIGATION"]},
+    {"id": "CASE-LEASE-DOWNLOAD-001-E04", "edge_ref": "CM-LEASE-DOWNLOAD-001:E04", "fixture_ref": "FIXTURE-INSTALL", "action": "给 calibrate/delete parent 添加 download producer/egress 语义。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "DOWNLOAD_PARENT_KIND_MISMATCH", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R3-02", "R4-11"], "parameter_domain_refs": ["DOMAIN-NON-DOWNLOAD-PARENT-KIND"]},
+    {"id": "CASE-LEASE-DOWNLOAD-001-E05", "edge_ref": "CM-LEASE-DOWNLOAD-001:E05", "fixture_ref": "FIXTURE-INSTALL", "action": "从合法 paused snapshot 执行 resume，重新取得 active egress 与 producer owner。", "entrypoint": "ENTRY-HISTORY", "expected_layer": "transition_history", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R3-02", "R4-11"], "parameter_domain_refs": []},
+
+    {"id": "CASE-SAGA-EXACT-001-E01", "edge_ref": "CM-SAGA-EXACT-001:E01", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "把原始 main task state 归一为 unknown 后执行对账。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "INVARIANT_ERROR", "expected_error": "NONE", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R1-09"], "parameter_domain_refs": []},
+    {"id": "CASE-SAGA-EXACT-001-E02", "edge_ref": "CM-SAGA-EXACT-001:E02", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "让 reservation 已 active，但主 DB 中没有对应 task row。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "INVARIANT_ERROR", "expected_error": "NONE", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R1-09"], "parameter_domain_refs": []},
+    {"id": "CASE-SAGA-EXACT-001-E03", "edge_ref": "CM-SAGA-EXACT-001:E03", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "只把 task.resolved_snapshot_digest 改成与 reservation 不同。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "INVARIANT_ERROR", "expected_error": "NONE", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R1-09"], "parameter_domain_refs": []},
+    {"id": "CASE-SAGA-EXACT-001-E04", "edge_ref": "CM-SAGA-EXACT-001:E04", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "标记主 DB insert 结果未知并保留 reservation owner。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "RETAIN", "expected_error": "NONE", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R1-09"], "parameter_domain_refs": []},
+    {"id": "CASE-SAGA-EXACT-001-E05", "edge_ref": "CM-SAGA-EXACT-001:E05", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "确认 task 不存在且 reservation 仍为 reserved。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "RELEASE", "expected_error": "NONE", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R1-09"], "parameter_domain_refs": []},
+
+    {"id": "CASE-SAGA-AUTHORITY-001-E01", "edge_ref": "CM-SAGA-AUTHORITY-001:E01", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "让 reservation 绑定非当前 active generation。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "INVARIANT_ERROR", "expected_error": "NONE", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R2-05", "R3-04"], "parameter_domain_refs": []},
+    {"id": "CASE-SAGA-AUTHORITY-001-E02", "edge_ref": "CM-SAGA-AUTHORITY-001:E02", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "让 reservation.selection_revision 小于 current revision。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "INVARIANT_ERROR", "expected_error": "NONE", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R2-05", "R3-04"], "parameter_domain_refs": []},
+    {"id": "CASE-SAGA-AUTHORITY-001-E03", "edge_ref": "CM-SAGA-AUTHORITY-001:E03", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "让 reservation.policy_epoch 小于 latest applied epoch。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "INVARIANT_ERROR", "expected_error": "NONE", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R2-05", "R3-04"], "parameter_domain_refs": []},
+    {"id": "CASE-SAGA-AUTHORITY-001-E04", "edge_ref": "CM-SAGA-AUTHORITY-001:E04", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "关闭 task gate 后尝试 promote exact reservation。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "INVARIANT_ERROR", "expected_error": "NONE", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R2-05", "R3-04"], "parameter_domain_refs": []},
+    {"id": "CASE-SAGA-AUTHORITY-001-E05", "edge_ref": "CM-SAGA-AUTHORITY-001:E05", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "关闭 request gate 后尝试 promote exact reservation。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "INVARIANT_ERROR", "expected_error": "NONE", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R2-05", "R3-04"], "parameter_domain_refs": []},
+    {"id": "CASE-SAGA-AUTHORITY-001-E06", "edge_ref": "CM-SAGA-AUTHORITY-001:E06", "fixture_ref": "FIXTURE-MANAGED-TASK", "action": "让 reservation 的 generation 处于非 ready 状态。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "INVARIANT_ERROR", "expected_error": "NONE", "positive_twin_ref": "FLOW-MANAGED-TASK", "review_refs": ["R2-05", "R3-04"], "parameter_domain_refs": ["DOMAIN-NONREADY-GENERATION-STATE"]},
+
+    {"id": "CASE-SAGA-EGRESS-001-E01", "edge_ref": "CM-SAGA-EGRESS-001:E01", "fixture_ref": "FIXTURE-EGRESS-ONLY-TASK", "action": "用 strict-local no_refine exact task、generation_id=null 和当前 egress lease 对账。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "PROMOTE", "expected_error": "NONE", "positive_twin_ref": "FLOW-EGRESS-ONLY-TASK", "review_refs": ["R4-02"], "parameter_domain_refs": []},
+    {"id": "CASE-SAGA-EGRESS-001-E02", "edge_ref": "CM-SAGA-EGRESS-001:E02", "fixture_ref": "FIXTURE-EGRESS-ONLY-TASK", "action": "用 external_local exact task、generation_id=null 和当前 egress lease 对账。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "PROMOTE", "expected_error": "NONE", "positive_twin_ref": "FLOW-EGRESS-ONLY-TASK", "review_refs": ["R4-02"], "parameter_domain_refs": []},
+    {"id": "CASE-SAGA-EGRESS-001-E03", "edge_ref": "CM-SAGA-EGRESS-001:E03", "fixture_ref": "FIXTURE-EGRESS-ONLY-TASK", "action": "删除 egress-only reservation 对应的 active egress lease。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "INVARIANT_ERROR", "expected_error": "NONE", "positive_twin_ref": "FLOW-EGRESS-ONLY-TASK", "review_refs": ["R4-02"], "parameter_domain_refs": []},
+    {"id": "CASE-SAGA-EGRESS-001-E04", "edge_ref": "CM-SAGA-EGRESS-001:E04", "fixture_ref": "FIXTURE-EGRESS-ONLY-TASK", "action": "只把 egress reservation/lease policy epoch 改成旧值。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "INVARIANT_ERROR", "expected_error": "NONE", "positive_twin_ref": "FLOW-EGRESS-ONLY-TASK", "review_refs": ["R4-02"], "parameter_domain_refs": []},
+    {"id": "CASE-SAGA-EGRESS-001-E05", "edge_ref": "CM-SAGA-EGRESS-001:E05", "fixture_ref": "FIXTURE-EGRESS-ONLY-TASK", "action": "给 egress-only reservation 写入任意 generation_id。", "entrypoint": "ENTRY-SAGA", "expected_layer": "semantic_snapshot", "expected_result": "INVARIANT_ERROR", "expected_error": "NONE", "positive_twin_ref": "FLOW-EGRESS-ONLY-TASK", "review_refs": ["R4-02"], "parameter_domain_refs": []},
+
+    {"id": "CASE-RESPONSE-001-E01", "edge_ref": "CM-RESPONSE-001:E01", "fixture_ref": "FIXTURE-CALIBRATE-CONFIRM", "action": "给 operation response 写入 registry 中不存在的 calibration_id，并通过 CLI envelope 校验。", "entrypoint": "ENTRY-CLI", "expected_layer": "cli_envelope", "expected_result": "REJECT", "expected_error": "CLI_VALID_FALSE", "positive_twin_ref": "FLOW-CALIBRATE-CONFIRM", "review_refs": ["R1-14", "R3-01", "R4-01"], "parameter_domain_refs": []},
+    {"id": "CASE-RESPONSE-001-E02", "edge_ref": "CM-RESPONSE-001:E02", "fixture_ref": "FIXTURE-IMPORT", "action": "给 import mutation response 写入语法合法但与 ledger/token digest 无关的 43 字符 token。", "entrypoint": "ENTRY-CLI", "expected_layer": "cli_envelope", "expected_result": "REJECT", "expected_error": "CLI_VALID_FALSE", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R1-14", "R3-01", "R4-01"], "parameter_domain_refs": []},
+    {"id": "CASE-RESPONSE-001-E03", "edge_ref": "CM-RESPONSE-001:E03", "fixture_ref": "FIXTURE-IMPORT", "action": "只把 response.attempt_revision 改成非 latest durable revision。", "entrypoint": "ENTRY-RESPONSE", "expected_layer": "response_envelope", "expected_result": "REJECT", "expected_error": "UPLOAD_ATTEMPT_REVISION_MISMATCH", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R1-14", "R3-01", "R4-01"], "parameter_domain_refs": []},
+    {"id": "CASE-RESPONSE-001-E04", "edge_ref": "CM-RESPONSE-001:E04", "fixture_ref": "FIXTURE-IMPORT", "action": "只把 mutation response_digest 改成与 canonical response 不同的摘要。", "entrypoint": "ENTRY-RESPONSE", "expected_layer": "response_envelope", "expected_result": "REJECT", "expected_error": "IMPORT_RESPONSE_DIGEST_MISMATCH", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R1-14", "R3-01", "R4-01"], "parameter_domain_refs": []},
+    {"id": "CASE-RESPONSE-001-E05", "edge_ref": "CM-RESPONSE-001:E05", "fixture_ref": "FIXTURE-IMPORT", "action": "把 upload token 注入普通 polling operation response。", "entrypoint": "ENTRY-RESPONSE", "expected_layer": "response_envelope", "expected_result": "REJECT", "expected_error": "SECRET_SURFACE_VIOLATION", "positive_twin_ref": "FLOW-IMPORT", "review_refs": ["R1-14", "R3-01", "R4-01"], "parameter_domain_refs": []},
+
+    {"id": "CASE-PROJECTION-001-E01", "edge_ref": "CM-PROJECTION-001:E01", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "构造 available=true,state=stopping,code=LOCAL_LLM_READY capability。", "entrypoint": "ENTRY-TYPED", "expected_layer": "typed_shape", "expected_result": "REJECT", "expected_error": "READY_PROJECTION_CONTRADICTION", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R1-05", "R2-16", "R4-13", "R4-14"], "parameter_domain_refs": []},
+    {"id": "CASE-PROJECTION-001-E02", "edge_ref": "CM-PROJECTION-001:E02", "fixture_ref": "FIXTURE-FAILURE-RECOVERY", "action": "存在 ownership_unresolved 时把 control/error/code 投影为非固定失败组合。", "entrypoint": "ENTRY-PROJECTION", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "OWNERSHIP_PROJECTION_MISMATCH", "positive_twin_ref": "FLOW-FAILURE-RECOVERY", "review_refs": ["R1-05", "R2-16", "R4-13", "R4-14"], "parameter_domain_refs": []},
+    {"id": "CASE-PROJECTION-001-E03", "edge_ref": "CM-PROJECTION-001:E03", "fixture_ref": "FIXTURE-EMPTY-CATALOG", "action": "在无 active generation 且 desired stopped 时投影 stopped/non-ready capability。", "entrypoint": "ENTRY-PROJECTION", "expected_layer": "semantic_snapshot", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-EMPTY-CATALOG", "review_refs": ["R1-05", "R2-16", "R4-13", "R4-14"], "parameter_domain_refs": []},
+    {"id": "CASE-PROJECTION-001-E04", "edge_ref": "CM-PROJECTION-001:E04", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "关闭 task gate 或 request gate，却保留 ready capability/status。", "entrypoint": "ENTRY-PROJECTION", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "READY_GATE_CLOSED", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R1-05", "R2-16", "R4-13", "R4-14"], "parameter_domain_refs": []},
+
+    {"id": "CASE-STATUS-001-E01", "edge_ref": "CM-STATUS-001:E01", "fixture_ref": "FIXTURE-FAILURE-RECOVERY", "action": "构造 control_state=failed 且 service.state=ready。", "entrypoint": "ENTRY-RESPONSE", "expected_layer": "response_envelope", "expected_result": "REJECT", "expected_error": "STATUS_PROJECTION_CONTRADICTION", "positive_twin_ref": "FLOW-FAILURE-RECOVERY", "review_refs": ["R4-14"], "parameter_domain_refs": []},
+    {"id": "CASE-STATUS-001-E02", "edge_ref": "CM-STATUS-001:E02", "fixture_ref": "FIXTURE-FAILURE-RECOVERY", "action": "构造 control_state=failed 且 last_error=null。", "entrypoint": "ENTRY-RESPONSE", "expected_layer": "response_envelope", "expected_result": "REJECT", "expected_error": "STATUS_ERROR_REQUIRED", "positive_twin_ref": "FLOW-FAILURE-RECOVERY", "review_refs": ["R4-14"], "parameter_domain_refs": []},
+    {"id": "CASE-STATUS-001-E03", "edge_ref": "CM-STATUS-001:E03", "fixture_ref": "FIXTURE-SELECT-START-STOP", "action": "构造 service.state=ready 且 current_model=null。", "entrypoint": "ENTRY-RESPONSE", "expected_layer": "response_envelope", "expected_result": "REJECT", "expected_error": "STATUS_CURRENT_MODEL_REQUIRED", "positive_twin_ref": "FLOW-SELECT-START-STOP", "review_refs": ["R4-14"], "parameter_domain_refs": []},
+    {"id": "CASE-STATUS-001-E04", "edge_ref": "CM-STATUS-001:E04", "fixture_ref": "FIXTURE-EMPTY-CATALOG", "action": "构造 service.state=stopped 但仍暴露 active current model。", "entrypoint": "ENTRY-RESPONSE", "expected_layer": "response_envelope", "expected_result": "REJECT", "expected_error": "STATUS_ACTIVE_MODEL_FORBIDDEN", "positive_twin_ref": "FLOW-EMPTY-CATALOG", "review_refs": ["R4-14"], "parameter_domain_refs": []},
+
+    {"id": "CASE-SCHEMA-001-E01", "edge_ref": "CM-SCHEMA-001:E01", "fixture_ref": "FIXTURE-STRICT-INPUT", "action": "逐个 negative case 执行其声明的最早 rejection layer，并断言更早层接受。", "entrypoint": "ENTRY-DRAFT", "expected_layer": "draft_2020_12", "expected_result": "CORPUS_MATCH", "expected_error": "NONE", "positive_twin_ref": "FLOW-STRICT-INPUT", "review_refs": ["R2-02", "R2-13", "R3-13", "R4-01"], "parameter_domain_refs": ["DOMAIN-DECLARED-NEGATIVE"]},
+    {"id": "CASE-SCHEMA-001-E02", "edge_ref": "CM-SCHEMA-001:E02", "fixture_ref": "FIXTURE-STRICT-INPUT", "action": "用独立标准 Draft 2020-12 engine 执行 positive 与 portable negative corpus。", "entrypoint": "ENTRY-DRAFT", "expected_layer": "draft_2020_12", "expected_result": "CORPUS_MATCH", "expected_error": "NONE", "positive_twin_ref": "FLOW-STRICT-INPUT", "review_refs": ["R2-02", "R2-13", "R3-13", "R4-01"], "parameter_domain_refs": []},
+    {"id": "CASE-SCHEMA-001-E03", "edge_ref": "CM-SCHEMA-001:E03", "fixture_ref": "FIXTURE-STRICT-INPUT", "action": "以进程协议独立执行 semantic CLI，核对 exit code 与无 payload valid JSON。", "entrypoint": "ENTRY-CLI", "expected_layer": "cli_envelope", "expected_result": "CORPUS_MATCH", "expected_error": "NONE", "positive_twin_ref": "FLOW-STRICT-INPUT", "review_refs": ["R2-02", "R2-13", "R3-13", "R4-01"], "parameter_domain_refs": []},
+    {"id": "CASE-SCHEMA-001-E04", "edge_ref": "CM-SCHEMA-001:E04", "fixture_ref": "FIXTURE-STRICT-INPUT", "action": "保持 response root 单文档 shape 合法，仅破坏其 registry binding，再走 CLI。", "entrypoint": "ENTRY-CLI", "expected_layer": "cli_envelope", "expected_result": "REJECT", "expected_error": "CLI_VALID_FALSE", "positive_twin_ref": "FLOW-STRICT-INPUT", "review_refs": ["R2-02", "R2-13", "R3-13", "R4-01"], "parameter_domain_refs": ["DOMAIN-RESPONSE-ROOT"]},
+
+    {"id": "CASE-QUALITY-001-E01", "edge_ref": "CM-QUALITY-001:E01", "fixture_ref": "FIXTURE-STRICT-INPUT", "action": "逐份只改一个 checked-in 生成资产字节并运行只读核对。", "entrypoint": "ENTRY-QUALITY", "expected_layer": "quality_gate", "expected_result": "REJECT", "expected_error": "QUALITY_ASSET_DRIFT", "positive_twin_ref": "FLOW-STRICT-INPUT", "review_refs": ["R1-15", "R3-12"], "parameter_domain_refs": ["DOMAIN-GENERATED-ASSET"]},
+    {"id": "CASE-QUALITY-001-E02", "edge_ref": "CM-QUALITY-001:E02", "fixture_ref": "FIXTURE-LEGACY", "action": "改变独立 legacy manifest 的 commit/length/digest 任一值且不运行 exporter 重写。", "entrypoint": "ENTRY-QUALITY", "expected_layer": "quality_gate", "expected_result": "REJECT", "expected_error": "LEGACY_MANIFEST_DRIFT", "positive_twin_ref": "FLOW-LEGACY", "review_refs": ["R1-15", "R3-12"], "parameter_domain_refs": []},
+    {"id": "CASE-QUALITY-001-E03", "edge_ref": "CM-QUALITY-001:E03", "fixture_ref": "FIXTURE-STRICT-INPUT", "action": "把 independent matrix/case manifest 加入 exporter 输出清单或生成逻辑。", "entrypoint": "ENTRY-QUALITY", "expected_layer": "quality_gate", "expected_result": "REJECT", "expected_error": "INDEPENDENT_ORACLE_OWNERSHIP_VIOLATION", "positive_twin_ref": "FLOW-STRICT-INPUT", "review_refs": ["R1-15", "R3-12"], "parameter_domain_refs": []},
+    {"id": "CASE-QUALITY-001-E04", "edge_ref": "CM-QUALITY-001:E04", "fixture_ref": "FIXTURE-STRICT-INPUT", "action": "分别从提交 hook 与完整质量脚本入口执行独立矩阵 checker。", "entrypoint": "ENTRY-QUALITY", "expected_layer": "quality_gate", "expected_result": "ACCEPT", "expected_error": "NONE", "positive_twin_ref": "FLOW-STRICT-INPUT", "review_refs": ["R1-15", "R3-12"], "parameter_domain_refs": ["DOMAIN-QUALITY-RUNNER"]},
+
+    {"id": "CASE-SEMANTIC-001-E01", "edge_ref": "CM-SEMANTIC-001:E01", "fixture_ref": "FIXTURE-INSTALL", "action": "逐项删除一个 mandatory operation 及其 token budget。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "MANDATORY_OPERATION_MISSING", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R2-08", "R3-07"], "parameter_domain_refs": ["DOMAIN-MANDATORY-OPERATION"]},
+    {"id": "CASE-SEMANTIC-001-E02", "edge_ref": "CM-SEMANTIC-001:E02", "fixture_ref": "FIXTURE-INSTALL", "action": "逐项复制一个 mandatory operation/budget。", "entrypoint": "ENTRY-DRAFT", "expected_layer": "draft_2020_12", "expected_result": "REJECT", "expected_error": "DRAFT_2020_12_REJECTION", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R2-08", "R3-07"], "parameter_domain_refs": ["DOMAIN-MANDATORY-OPERATION"]},
+    {"id": "CASE-SEMANTIC-001-E03", "edge_ref": "CM-SEMANTIC-001:E03", "fixture_ref": "FIXTURE-INSTALL", "action": "增加不在冻结 mandatory set 中的 future_operation。", "entrypoint": "ENTRY-DRAFT", "expected_layer": "draft_2020_12", "expected_result": "REJECT", "expected_error": "DRAFT_2020_12_REJECTION", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R2-08", "R3-07"], "parameter_domain_refs": []},
+    {"id": "CASE-SEMANTIC-001-E04", "edge_ref": "CM-SEMANTIC-001:E04", "fixture_ref": "FIXTURE-INSTALL", "action": "只保留 mandatory operation 名称摘要，移除每项认证 token budget material。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "TOKEN_BUDGET_MATERIAL_REQUIRED", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R2-08", "R3-07"], "parameter_domain_refs": []},
+    {"id": "CASE-SEMANTIC-001-E05", "edge_ref": "CM-SEMANTIC-001:E05", "fixture_ref": "FIXTURE-INSTALL", "action": "逐项改变一个 operation 的任一 token budget 数值但保留旧 identity digest。", "entrypoint": "ENTRY-REGISTRY", "expected_layer": "semantic_snapshot", "expected_result": "REJECT", "expected_error": "TOKEN_BUDGET_IDENTITY_MISMATCH", "positive_twin_ref": "FLOW-INSTALL", "review_refs": ["R2-08", "R3-07"], "parameter_domain_refs": ["DOMAIN-MANDATORY-OPERATION"]}
+  ]
+}

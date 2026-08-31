@@ -2048,6 +2048,36 @@ JSON，并由静态 schema bundle 与 golden vector 逐字节互校。历史 `ta
 约束是：状态/摘要/迁移契约必须同时有机器枚举和负向 fixture；“历史默认已知”不等于“历史 row 的版本可
 证明”。
 
+**2026-08-31 D0.1 四轮 review 复盘与重建门**：`169d2bc`、`a882d5f`、`9c59acb`、`1cda946` 四个候选
+依次收到 15、16、13、14 条真实缺陷。产品决定没有在四轮间反向摆动，但机器契约一直按上一轮反例追加
+validator/witness：单对象或单方向修复没有同时闭合 authority、transition、正反 FK、全局 cardinality、
+resource lifecycle、合法 egress-only/stopped 路径和 response envelope。ruff、mypy、生成物逐字节一致只能
+证明类型、格式和同源资产没有漂移，不能证明 oracle 正确；第三轮加强 generation authority 还反向堵住了
+合法无-generation egress-only saga，说明修复本身也缺少正例约束。
+
+处理方式不再继续逐条补条件：D0.1 机器候选退回 `169d2bcfa59af66a0be7cb23e943ac320afc7acb`，四轮 58 条
+finding 全部保存在手工维护的
+`tests/managed_local_llm/fixtures/independent/review-matrix-v1.json`，双向映射到 31 个完成谓词，并增加 12 条
+合法端到端流程与 139 条系统性 completion edge。矩阵和检查器禁止从 production contract/schema/exporter/
+golden 生成；结构门通过仍只表示 `red_matrix_only`，不能重新关闭 D0 或声明 v1 frozen。以后必须先让独立
+正例流程成立，再逐层执行 Draft schema、preparse、semantic snapshot、transition history、response/CLI
+envelope 和 quality gate 的全部反例。
+
+**2026-08-31 WIT-00/WIT-01 收口**：原矩阵只有 58 条语义摘要和 139 个中文 edge 字符串，仍不能证明
+review 原证据未丢失，也不能区分“每个 kind/字段”的全称量词与一次示例。WIT-00 新增
+`review-witness-evidence-v1.json`，逐条冻结 reviewed SHA、候选代码行、完整 comment、设计章节和证据来源；
+R4 的 14 条为逐字归档，R1–R3 因原始对话载体未入 Git，只能从 accepted ledger + repair diff 重建 44 条，
+机器门强制保留 `reconstructed` 标记，避免伪造原文 provenance。
+
+WIT-01 新增 `atomic-case-manifest-v1.json`，把 139 个 edge family 映射为 144 个 case template，并通过 29 个
+手写参数域确定性展开为 438 个 atomic spec。每个 template 都具备 planned fixture、mutation/action、唯一
+entrypoint/expected layer、expected result/error、positive twin 和 review refs；94 条 operation 相邻合法
+transition、16 个 calibration identity 字段、9 类 ready resource、8 项 mandatory operation 和七代 legacy
+均逐成员冻结。检查器会拒绝 family 漏绑、量词域缩减、层级漂移、positive twin 不闭合或 exporter 接管独立
+文件。可复用约束是：**family 数不等于 case 数，case spec 数也不等于 passed 数**。当前 12 份 fixture 仍为
+`planned_wit_04`、runner 尚属 WIT-03，因此准确状态是 `438 atomic specs, 0 executed`，D0 继续
+`red_matrix_only`；下一步不得跳过 WIT-02/WIT-03/WIT-04 去修改 production validator。
+
 **2026-08-24 后续递归清理复核**：Python 3.11/3.12 的 `shutil.rmtree()` 可能在同 UID 并发清理者先删除
 已枚举子项时向外抛出该子项的 `FileNotFoundError`。旧边界把任意层级的该异常都当作顶层目录已消失，会让
 materializer 私有树进入后续规范化和发布，也会令 package-lock scratch 或外层临时输出静默残留。现在两条

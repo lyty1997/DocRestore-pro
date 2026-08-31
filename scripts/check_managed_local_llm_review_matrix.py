@@ -1,0 +1,1328 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+
+"""独立校验托管本地 LLM review 矩阵、证据与原子 case 规格。"""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+import hashlib
+from itertools import product
+import json
+from pathlib import Path
+import re
+import sys
+from typing import cast
+
+
+ROOT = Path(__file__).resolve().parent.parent
+MATRIX_PATH = (
+    ROOT
+    / "tests/managed_local_llm/fixtures/independent/review-matrix-v1.json"
+)
+REVIEW_EVIDENCE_PATH = (
+    MATRIX_PATH.parent / "review-witness-evidence-v1.json"
+)
+ATOMIC_CASE_PATH = MATRIX_PATH.parent / "atomic-case-manifest-v1.json"
+BASELINE_COMMIT = "169d2bcfa59af66a0be7cb23e943ac320afc7acb"
+
+EXPECTED_ROUNDS = {
+    "R1": ("169d2bcfa59af66a0be7cb23e943ac320afc7acb", 15),
+    "R2": ("a882d5f15aee551d2639dd44b29f20e8cfbfea0b", 16),
+    "R3": ("9c59acbb448ed9be16e3b11012e4e1796175f0db", 13),
+    "R4": ("1cda9463ab55f2800ae450349c97684594c09f49", 14),
+}
+EXPECTED_FORBIDDEN_DERIVATIONS = {
+    "backend/docrestore/managed_local_llm/contracts.py",
+    "backend/docrestore/managed_local_llm/schema.py",
+    "scripts/export_managed_local_llm_contracts.py",
+    "tests/managed_local_llm/fixtures/v1/contract-golden-v1.json",
+}
+EXPECTED_DIMENSIONS = {
+    "allocation_boundary",
+    "authority",
+    "forward_fk",
+    "global_cardinality",
+    "parser_resource_bound",
+    "portable_schema",
+    "public_projection",
+    "recovery",
+    "resource_lifecycle",
+    "reverse_fk",
+    "secret_lifecycle",
+    "shape",
+    "transition",
+}
+EXPECTED_VALIDATION_LAYERS = {
+    "cli_envelope",
+    "draft_2020_12",
+    "preparse",
+    "quality_gate",
+    "response_envelope",
+    "semantic_snapshot",
+    "transition_history",
+    "typed_shape",
+}
+EXPECTED_WORKFLOWS = {
+    "calibration",
+    "canonical_input",
+    "catalog_artifact",
+    "conformance_gate",
+    "idempotency_ledger",
+    "import_upload",
+    "lease_admission",
+    "legacy_migration",
+    "operation_lifecycle",
+    "ownership_resource",
+    "policy_resolution",
+    "public_projection",
+    "selection_generation",
+    "task_saga",
+}
+EXPECTED_FLOW_IDS = {
+    "FLOW-CALIBRATE-CONFIRM",
+    "FLOW-EGRESS-ONLY-TASK",
+    "FLOW-EMPTY-CATALOG",
+    "FLOW-FAILURE-RECOVERY",
+    "FLOW-IMPORT",
+    "FLOW-INSTALL",
+    "FLOW-LEGACY",
+    "FLOW-MANAGED-TASK",
+    "FLOW-NO-REFINE",
+    "FLOW-SELECT-START-STOP",
+    "FLOW-STRICT-INPUT",
+    "FLOW-SWITCH-ROLLBACK",
+}
+EXPECTED_FIXTURE_FLOWS = {
+    "FIXTURE-CALIBRATE-CONFIRM": "FLOW-CALIBRATE-CONFIRM",
+    "FIXTURE-EGRESS-ONLY-TASK": "FLOW-EGRESS-ONLY-TASK",
+    "FIXTURE-EMPTY-CATALOG": "FLOW-EMPTY-CATALOG",
+    "FIXTURE-FAILURE-RECOVERY": "FLOW-FAILURE-RECOVERY",
+    "FIXTURE-IMPORT": "FLOW-IMPORT",
+    "FIXTURE-INSTALL": "FLOW-INSTALL",
+    "FIXTURE-LEGACY": "FLOW-LEGACY",
+    "FIXTURE-MANAGED-TASK": "FLOW-MANAGED-TASK",
+    "FIXTURE-NO-REFINE": "FLOW-NO-REFINE",
+    "FIXTURE-SELECT-START-STOP": "FLOW-SELECT-START-STOP",
+    "FIXTURE-STRICT-INPUT": "FLOW-STRICT-INPUT",
+    "FIXTURE-SWITCH-ROLLBACK": "FLOW-SWITCH-ROLLBACK",
+}
+EXPECTED_ENTRYPOINT_LAYERS = {
+    "ENTRY-CLI": "cli_envelope",
+    "ENTRY-DRAFT": "draft_2020_12",
+    "ENTRY-HISTORY": "transition_history",
+    "ENTRY-LEGACY": "semantic_snapshot",
+    "ENTRY-PREPARSE": "preparse",
+    "ENTRY-PROJECTION": "semantic_snapshot",
+    "ENTRY-QUALITY": "quality_gate",
+    "ENTRY-REGISTRY": "semantic_snapshot",
+    "ENTRY-RESPONSE": "response_envelope",
+    "ENTRY-SAGA": "semantic_snapshot",
+    "ENTRY-TYPED": "typed_shape",
+}
+EXPECTED_DOMAIN_MEMBER_COUNTS = {
+    "DOMAIN-CANONICAL-STRUCTURE-LIMIT": 2,
+    "DOMAIN-PARSER-REJECTION-SURFACE": 4,
+    "DOMAIN-UNKNOWN-STATE-SHAPE": 3,
+    "DOMAIN-LEGACY-VERSION": 7,
+    "DOMAIN-LEGACY-SHAPE-DRIFT": 3,
+    "DOMAIN-DECIMAL-CONTEXT": 3,
+    "DOMAIN-MODEL-INVALID-SEGMENT": 4,
+    "DOMAIN-MANDATORY-OPERATION": 8,
+    "DOMAIN-ARTIFACT-IDENTITY-FIELD": 8,
+    "DOMAIN-CALIBRATION-INFERENCE-FIELD": 16,
+    "DOMAIN-GENERATION-PRESENCE": 2,
+    "DOMAIN-CALIBRATION-UNIQUE-KEY": 2,
+    "DOMAIN-READY-RESOURCE-KIND": 9,
+    "DOMAIN-TERMINAL-OPERATION-STATE": 3,
+    "DOMAIN-LIVE-LEASE-STATE": 2,
+    "DOMAIN-UPLOAD-ACTIVE-STATE": 2,
+    "DOMAIN-PONR-OPERATION-KIND": 15,
+    "DOMAIN-POLICY-EPOCH-DIRECTION": 2,
+    "DOMAIN-PAUSE-RESUME-ACTION": 2,
+    "DOMAIN-DOWNLOAD-OPERATION-KIND": 2,
+    "DOMAIN-NON-DOWNLOAD-PARENT-KIND": 2,
+    "DOMAIN-GLOBAL-LEASE-KIND": 3,
+    "DOMAIN-LIVE-DOWNLOAD-OBLIGATION": 2,
+    "DOMAIN-NONREADY-GENERATION-STATE": 3,
+    "DOMAIN-RESPONSE-ROOT": 2,
+    "DOMAIN-DECLARED-NEGATIVE": 17,
+    "DOMAIN-GENERATED-ASSET": 6,
+    "DOMAIN-QUALITY-RUNNER": 2,
+    "DOMAIN-OPERATION-LEGAL-TRANSITION": 94,
+}
+EXPECTED_EDGE_FAMILIES = 139
+EXPECTED_CASE_TEMPLATES = 144
+EXPECTED_ATOMIC_CASES = 438
+EXPECTED_PARAMETER_DOMAIN_DIGEST = (
+    "2298d64d15f086b18605117facad7921b9e7a8deba0dce0477e622a64833a3e4"
+)
+EXPECTED_CASE_TEMPLATE_DIGEST = (
+    "815c92b64be6bc334c1f57299768acbbd9092513d7f4eef5ed76e557cd47ad97"
+)
+EXPECTED_ATOMIC_ID_DIGEST = (
+    "08488232b3e52af986ba75b428cf3830becad990a093094abd0eec63a6019de8"
+)
+ROOT_KEYS = {
+    "$comment",
+    "baseline_commit",
+    "candidate_status",
+    "independence_contract",
+    "matrix_id",
+    "positive_flows",
+    "predicates",
+    "required_dimensions",
+    "required_validation_layers",
+    "required_workflows",
+    "review_findings",
+    "review_rounds",
+    "schema_version",
+}
+ROUND_KEYS = {"finding_count", "id", "reviewed_commit"}
+FLOW_KEYS = {"description", "id", "workflow_refs"}
+PREDICATE_KEYS = {
+    "completion_edges",
+    "dimensions",
+    "id",
+    "positive_flow_refs",
+    "review_refs",
+    "statement",
+    "validation_layers",
+    "workflow",
+}
+FINDING_KEYS = {"id", "oracle", "predicate_refs", "priority", "summary"}
+INDEPENDENCE_KEYS = {
+    "authoritative_inputs",
+    "checker_may_import_production",
+    "forbidden_derivations",
+    "freeze_rule",
+    "matrix_may_be_generated",
+}
+EVIDENCE_ROOT_KEYS = {
+    "$comment",
+    "baseline_commit",
+    "capture_policy",
+    "evidence_id",
+    "findings",
+    "review_rounds",
+    "schema_version",
+}
+CAPTURE_POLICY_KEYS = {
+    "comment_fidelity",
+    "design_ref_semantics",
+    "line_semantics",
+    "retention_rule",
+}
+EVIDENCE_ROUND_KEYS = {"finding_count", "id", "reviewed_commit", "sources"}
+EVIDENCE_SOURCE_KEYS = {"id", "kind", "reference"}
+EVIDENCE_FINDING_KEYS = {
+    "comment_fidelity",
+    "design_refs",
+    "evidence_refs",
+    "full_comment",
+    "id",
+    "priority",
+    "reviewed_commit",
+    "round_id",
+    "source_location",
+    "title",
+}
+SOURCE_LOCATION_KEYS = {"line_end", "line_start", "path"}
+ATOMIC_ROOT_KEYS = {
+    "$comment",
+    "baseline_commit",
+    "case_templates",
+    "entrypoints",
+    "expansion_contract",
+    "fixture_specs",
+    "manifest_id",
+    "manifest_status",
+    "parameter_domains",
+    "schema_version",
+    "source_matrix_id",
+}
+EXPANSION_CONTRACT_KEYS = {
+    "atomic_id_format",
+    "domain_order",
+    "edge_coverage",
+    "execution_claim",
+}
+FIXTURE_SPEC_KEYS = {"description", "id", "positive_flow_ref", "status"}
+ENTRYPOINT_KEYS = {"description", "id", "validation_layer"}
+PARAMETER_DOMAIN_KEYS = {"authority", "id", "members"}
+PARAMETER_MEMBER_KEYS = {"id", "value"}
+CASE_TEMPLATE_KEYS = {
+    "action",
+    "edge_ref",
+    "entrypoint",
+    "expected_error",
+    "expected_layer",
+    "expected_result",
+    "fixture_ref",
+    "id",
+    "parameter_domain_refs",
+    "positive_twin_ref",
+    "review_refs",
+}
+
+ROUND_ID = re.compile(r"R[1-4]")
+FINDING_ID = re.compile(r"R[1-4]-[0-9]{2}")
+FLOW_ID = re.compile(r"FLOW-[A-Z0-9-]+")
+PREDICATE_ID = re.compile(r"CM-[A-Z0-9-]+-[0-9]{3}")
+EVIDENCE_SOURCE_ID = re.compile(r"SRC-R[1-4]-[A-Z0-9-]+")
+FIXTURE_ID = re.compile(r"FIXTURE-[A-Z0-9-]+")
+ENTRYPOINT_ID = re.compile(r"ENTRY-[A-Z0-9-]+")
+DOMAIN_ID = re.compile(r"DOMAIN-[A-Z0-9-]+")
+DOMAIN_MEMBER_ID = re.compile(r"[A-Z0-9-]+")
+CASE_ID = re.compile(r"CASE-[A-Z0-9-]+-E[0-9]{2}(?:-[A-Z0-9-]+)?")
+EDGE_REF = re.compile(r"CM-[A-Z0-9-]+-[0-9]{3}:E[0-9]{2}")
+EXPECTED_TOKEN = re.compile(r"[A-Z][A-Z0-9_]*")
+
+
+class MatrixValidationError(ValueError):
+    """矩阵结构、覆盖关系或独立性契约不成立。"""
+
+
+@dataclass(frozen=True)
+class MatrixSummary:
+    """独立矩阵的结构化计数。"""
+
+    review_findings: int
+    predicates: int
+    positive_flows: int
+    completion_edges: int
+
+
+@dataclass(frozen=True)
+class ReviewEvidenceSummary:
+    """四轮 review 原始/重建证据归档计数。"""
+
+    findings: int
+    verbatim_findings: int
+    reconstructed_findings: int
+
+
+@dataclass(frozen=True)
+class AtomicCaseSummary:
+    """WIT-01 case template 与参数域展开计数。"""
+
+    edge_families: int
+    case_templates: int
+    atomic_cases: int
+    parameter_domains: int
+    planned_fixtures: int
+
+
+def _reject_duplicate_pairs(
+    pairs: list[tuple[str, object]],
+) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise MatrixValidationError(f"JSON 存在重复 member: {key}")
+        result[key] = value
+    return result
+
+
+def _mapping(value: object, *, label: str) -> dict[str, object]:
+    if not isinstance(value, dict) or not all(
+        isinstance(key, str) for key in value
+    ):
+        raise MatrixValidationError(f"{label} 必须为字符串键 object")
+    return cast(dict[str, object], value)
+
+
+def _sequence(value: object, *, label: str) -> list[object]:
+    if not isinstance(value, list):
+        raise MatrixValidationError(f"{label} 必须为 array")
+    return cast(list[object], value)
+
+
+def _string(value: object, *, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise MatrixValidationError(f"{label} 必须为非空字符串")
+    return value
+
+
+def _integer(value: object, *, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise MatrixValidationError(f"{label} 必须为整数")
+    return value
+
+
+def _strings(
+    value: object,
+    *,
+    label: str,
+    require_sorted: bool = True,
+) -> tuple[str, ...]:
+    items = _sequence(value, label=label)
+    result = tuple(_string(item, label=f"{label}[]") for item in items)
+    if not result:
+        raise MatrixValidationError(f"{label} 不得为空")
+    if len(set(result)) != len(result):
+        raise MatrixValidationError(f"{label} 存在重复值")
+    if require_sorted and result != tuple(sorted(result)):
+        raise MatrixValidationError(f"{label} 必须按字节序排序")
+    return result
+
+
+def _strings_allow_empty(
+    value: object,
+    *,
+    label: str,
+    require_sorted: bool = True,
+) -> tuple[str, ...]:
+    items = _sequence(value, label=label)
+    result = tuple(_string(item, label=f"{label}[]") for item in items)
+    if len(set(result)) != len(result):
+        raise MatrixValidationError(f"{label} 存在重复值")
+    if require_sorted and result != tuple(sorted(result)):
+        raise MatrixValidationError(f"{label} 必须按字节序排序")
+    return result
+
+
+def _exact_keys(
+    value: dict[str, object],
+    expected: set[str],
+    *,
+    label: str,
+) -> None:
+    actual = set(value)
+    if actual != expected:
+        missing = sorted(expected - actual)
+        extra = sorted(actual - expected)
+        raise MatrixValidationError(
+            f"{label} 字段不闭合；missing={missing}, extra={extra}",
+        )
+
+
+def _stable_json_digest(value: object) -> str:
+    encoded = json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def load_matrix(path: Path = MATRIX_PATH) -> dict[str, object]:
+    """严格读取独立矩阵，不允许 BOM、重复 member 或非 object 根。"""
+
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise MatrixValidationError("矩阵不得包含 UTF-8 BOM")
+    parsed = cast(
+        object,
+        json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=_reject_duplicate_pairs,
+            parse_constant=lambda value: (_ for _ in ()).throw(
+                MatrixValidationError(f"矩阵包含非法数值: {value}"),
+            ),
+        ),
+    )
+    return _mapping(parsed, label="matrix")
+
+
+def load_review_evidence(
+    path: Path = REVIEW_EVIDENCE_PATH,
+) -> dict[str, object]:
+    """严格读取 review witness 证据归档。"""
+
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise MatrixValidationError("review evidence 不得包含 UTF-8 BOM")
+    parsed = cast(
+        object,
+        json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=_reject_duplicate_pairs,
+            parse_constant=lambda value: (_ for _ in ()).throw(
+                MatrixValidationError(
+                    f"review evidence 包含非法数值: {value}",
+                ),
+            ),
+        ),
+    )
+    return _mapping(parsed, label="review_evidence")
+
+
+def load_atomic_case_manifest(
+    path: Path = ATOMIC_CASE_PATH,
+) -> dict[str, object]:
+    """严格读取 WIT-01 原子 case manifest。"""
+
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise MatrixValidationError("atomic case manifest 不得包含 UTF-8 BOM")
+    parsed = cast(
+        object,
+        json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=_reject_duplicate_pairs,
+            parse_constant=lambda value: (_ for _ in ()).throw(
+                MatrixValidationError(
+                    f"atomic case manifest 包含非法数值: {value}",
+                ),
+            ),
+        ),
+    )
+    return _mapping(parsed, label="atomic_case_manifest")
+
+
+def _matrix_finding_metadata(
+    matrix: dict[str, object],
+) -> dict[str, tuple[str, str]]:
+    """提取矩阵 finding 的 round/priority，供证据双向核对。"""
+
+    result: dict[str, tuple[str, str]] = {}
+    for index, raw_finding in enumerate(
+        _sequence(matrix["review_findings"], label="review_findings"),
+    ):
+        finding = _mapping(raw_finding, label=f"review_findings[{index}]")
+        finding_id = _string(finding["id"], label=f"review_findings[{index}].id")
+        priority = _string(finding["priority"], label=f"{finding_id}.priority")
+        result[finding_id] = (finding_id[:2], priority)
+    return result
+
+
+def validate_review_evidence(
+    document: dict[str, object],
+    *,
+    matrix: dict[str, object],
+) -> ReviewEvidenceSummary:
+    """验证 58 条 witness 的来源、完整评论、锚点与矩阵 ID 闭合。"""
+
+    _exact_keys(document, EVIDENCE_ROOT_KEYS, label="review_evidence")
+    if document["schema_version"] != 1:
+        raise MatrixValidationError("review evidence schema_version 必须为 1")
+    if document["evidence_id"] != (
+        "managed-local-llm-d0-review-witness-evidence-v1"
+    ):
+        raise MatrixValidationError("review evidence_id 不匹配")
+    if document["baseline_commit"] != BASELINE_COMMIT:
+        raise MatrixValidationError("review evidence baseline_commit 不匹配")
+    marker = _string(document["$comment"], label="review_evidence.$comment")
+    if "LicenseRef-DocRestore-Commercial" not in marker:
+        raise MatrixValidationError("review evidence 缺商业 SPDX 标记")
+
+    capture_policy = _mapping(
+        document["capture_policy"],
+        label="review_evidence.capture_policy",
+    )
+    _exact_keys(
+        capture_policy,
+        CAPTURE_POLICY_KEYS,
+        label="review_evidence.capture_policy",
+    )
+    for key in sorted(CAPTURE_POLICY_KEYS):
+        _string(capture_policy[key], label=f"capture_policy.{key}")
+
+    round_rows = _sequence(
+        document["review_rounds"],
+        label="review_evidence.review_rounds",
+    )
+    observed_rounds: dict[str, tuple[str, int]] = {}
+    source_rounds: dict[str, str] = {}
+    source_kinds: dict[str, str] = {}
+    for index, raw_round in enumerate(round_rows):
+        round_row = _mapping(raw_round, label=f"evidence_rounds[{index}]")
+        _exact_keys(
+            round_row,
+            EVIDENCE_ROUND_KEYS,
+            label=f"evidence_rounds[{index}]",
+        )
+        round_id = _string(round_row["id"], label=f"evidence_rounds[{index}].id")
+        if ROUND_ID.fullmatch(round_id) is None or round_id in observed_rounds:
+            raise MatrixValidationError(f"非法或重复 evidence round: {round_id}")
+        observed_rounds[round_id] = (
+            _string(
+                round_row["reviewed_commit"],
+                label=f"{round_id}.reviewed_commit",
+            ),
+            _integer(round_row["finding_count"], label=f"{round_id}.finding_count"),
+        )
+        for source_index, raw_source in enumerate(
+            _sequence(round_row["sources"], label=f"{round_id}.sources"),
+        ):
+            source = _mapping(
+                raw_source,
+                label=f"{round_id}.sources[{source_index}]",
+            )
+            _exact_keys(
+                source,
+                EVIDENCE_SOURCE_KEYS,
+                label=f"{round_id}.sources[{source_index}]",
+            )
+            source_id = _string(source["id"], label=f"{round_id}.source.id")
+            if (
+                EVIDENCE_SOURCE_ID.fullmatch(source_id) is None
+                or source_id in source_rounds
+            ):
+                raise MatrixValidationError(
+                    f"非法或重复 evidence source ID: {source_id}",
+                )
+            source_kind = _string(
+                source["kind"],
+                label=f"{source_id}.kind",
+            )
+            if source_kind not in {
+                "accepted_ledger",
+                "accepted_review_output",
+                "repair_diff",
+            }:
+                raise MatrixValidationError(f"{source_id} kind 非法")
+            _string(source["reference"], label=f"{source_id}.reference")
+            source_rounds[source_id] = round_id
+            source_kinds[source_id] = source_kind
+    if observed_rounds != EXPECTED_ROUNDS:
+        raise MatrixValidationError("evidence 四轮 commit/count 与冻结基线不符")
+
+    matrix_findings = _matrix_finding_metadata(matrix)
+    evidence_ids: set[str] = set()
+    source_refs_seen: set[str] = set()
+    fidelity_counts: Counter[str] = Counter()
+    finding_counts: Counter[str] = Counter()
+    finding_rows = _sequence(
+        document["findings"],
+        label="review_evidence.findings",
+    )
+    for index, raw_finding in enumerate(finding_rows):
+        finding = _mapping(raw_finding, label=f"evidence_findings[{index}]")
+        _exact_keys(
+            finding,
+            EVIDENCE_FINDING_KEYS,
+            label=f"evidence_findings[{index}]",
+        )
+        finding_id = _string(finding["id"], label=f"evidence_findings[{index}].id")
+        if FINDING_ID.fullmatch(finding_id) is None or finding_id in evidence_ids:
+            raise MatrixValidationError(f"非法或重复 evidence finding: {finding_id}")
+        round_id = _string(finding["round_id"], label=f"{finding_id}.round_id")
+        if round_id != finding_id[:2]:
+            raise MatrixValidationError(f"{finding_id} round_id 不匹配")
+        if finding["reviewed_commit"] != EXPECTED_ROUNDS[round_id][0]:
+            raise MatrixValidationError(f"{finding_id} reviewed_commit 不匹配")
+        priority = _string(finding["priority"], label=f"{finding_id}.priority")
+        if matrix_findings.get(finding_id) != (round_id, priority):
+            raise MatrixValidationError(f"{finding_id} 与独立矩阵 metadata 不一致")
+        title = _string(finding["title"], label=f"{finding_id}.title")
+        full_comment = _string(
+            finding["full_comment"],
+            label=f"{finding_id}.full_comment",
+        )
+        if len(title) < 8 or len(full_comment) < 80:
+            raise MatrixValidationError(f"{finding_id} 未保存完整 review comment")
+        fidelity = _string(
+            finding["comment_fidelity"],
+            label=f"{finding_id}.comment_fidelity",
+        )
+        expected_fidelity = "verbatim" if round_id == "R4" else "reconstructed"
+        if fidelity != expected_fidelity:
+            raise MatrixValidationError(f"{finding_id} comment fidelity 不诚实")
+
+        location = _mapping(
+            finding["source_location"],
+            label=f"{finding_id}.source_location",
+        )
+        _exact_keys(
+            location,
+            SOURCE_LOCATION_KEYS,
+            label=f"{finding_id}.source_location",
+        )
+        source_path = _string(location["path"], label=f"{finding_id}.source.path")
+        path = Path(source_path)
+        if path.is_absolute() or ".." in path.parts or source_path.startswith(".git/"):
+            raise MatrixValidationError(f"{finding_id} source path 非法")
+        line_start = _integer(
+            location["line_start"],
+            label=f"{finding_id}.source.line_start",
+        )
+        line_end = _integer(
+            location["line_end"],
+            label=f"{finding_id}.source.line_end",
+        )
+        if line_start < 1 or line_end < line_start:
+            raise MatrixValidationError(f"{finding_id} source line range 非法")
+
+        design_refs = _strings(
+            finding["design_refs"],
+            label=f"{finding_id}.design_refs",
+            require_sorted=False,
+        )
+        if not all(
+            item.startswith("docs/zh/managed-local-llm-design.md#")
+            for item in design_refs
+        ):
+            raise MatrixValidationError(f"{finding_id} design ref 非法")
+        evidence_refs = _strings(
+            finding["evidence_refs"],
+            label=f"{finding_id}.evidence_refs",
+        )
+        if any(
+            source_rounds.get(source_id) != round_id
+            for source_id in evidence_refs
+        ):
+            raise MatrixValidationError(f"{finding_id} 引用了错误轮次的 evidence source")
+        referenced_kinds = {source_kinds[source_id] for source_id in evidence_refs}
+        expected_kinds = (
+            {"accepted_review_output"}
+            if fidelity == "verbatim"
+            else {"accepted_ledger", "repair_diff"}
+        )
+        if referenced_kinds != expected_kinds:
+            raise MatrixValidationError(f"{finding_id} provenance 不完整")
+        source_refs_seen.update(evidence_refs)
+        evidence_ids.add(finding_id)
+        finding_counts[round_id] += 1
+        fidelity_counts[fidelity] += 1
+
+    if evidence_ids != set(matrix_findings):
+        raise MatrixValidationError("review evidence 与矩阵 finding ID 未双向闭合")
+    expected_counts = {
+        round_id: count for round_id, (_commit, count) in EXPECTED_ROUNDS.items()
+    }
+    if dict(finding_counts) != expected_counts:
+        raise MatrixValidationError("review evidence finding 数量未保持 15/16/13/14")
+    if source_refs_seen != set(source_rounds):
+        raise MatrixValidationError("存在未被 finding 引用的 evidence source")
+    return ReviewEvidenceSummary(
+        findings=len(evidence_ids),
+        verbatim_findings=fidelity_counts["verbatim"],
+        reconstructed_findings=fidelity_counts["reconstructed"],
+    )
+
+
+def _matrix_case_metadata(
+    matrix: dict[str, object],
+) -> dict[str, tuple[set[str], set[str], set[str], str]]:
+    """把 139 条 completion edge 固定为可被 case 引用的稳定 ref。"""
+
+    result: dict[str, tuple[set[str], set[str], set[str], str]] = {}
+    for index, raw_predicate in enumerate(
+        _sequence(matrix["predicates"], label="predicates"),
+    ):
+        predicate = _mapping(raw_predicate, label=f"predicates[{index}]")
+        predicate_id = _string(
+            predicate["id"],
+            label=f"predicates[{index}].id",
+        )
+        layers = set(
+            _strings(
+                predicate["validation_layers"],
+                label=f"{predicate_id}.validation_layers",
+            ),
+        )
+        positive_flows = set(
+            _strings(
+                predicate["positive_flow_refs"],
+                label=f"{predicate_id}.positive_flow_refs",
+            ),
+        )
+        review_refs = set(
+            _strings(
+                predicate["review_refs"],
+                label=f"{predicate_id}.review_refs",
+            ),
+        )
+        edges = _strings(
+            predicate["completion_edges"],
+            label=f"{predicate_id}.completion_edges",
+            require_sorted=False,
+        )
+        for edge_index, edge_text in enumerate(edges, start=1):
+            edge_ref = f"{predicate_id}:E{edge_index:02d}"
+            result[edge_ref] = (
+                layers,
+                positive_flows,
+                review_refs,
+                edge_text,
+            )
+    return result
+
+
+def validate_atomic_case_manifest(
+    document: dict[str, object],
+    *,
+    matrix: dict[str, object],
+) -> AtomicCaseSummary:
+    """验证 WIT-01 将 139 个 family 无歧义展开为稳定原子 case。"""
+
+    _exact_keys(document, ATOMIC_ROOT_KEYS, label="atomic_case_manifest")
+    if document["schema_version"] != 1:
+        raise MatrixValidationError("atomic case schema_version 必须为 1")
+    if document["manifest_id"] != "managed-local-llm-d0-atomic-case-manifest-v1":
+        raise MatrixValidationError("atomic case manifest_id 不匹配")
+    if document["baseline_commit"] != BASELINE_COMMIT:
+        raise MatrixValidationError("atomic case baseline_commit 不匹配")
+    if document["source_matrix_id"] != matrix["matrix_id"]:
+        raise MatrixValidationError("atomic case source_matrix_id 不匹配")
+    if document["manifest_status"] != "spec_only_pending_runner_and_fixtures":
+        raise MatrixValidationError("WIT-01 不得宣称 case 已执行或 fixtures 已物化")
+    marker = _string(document["$comment"], label="atomic_case_manifest.$comment")
+    if "LicenseRef-DocRestore-Commercial" not in marker:
+        raise MatrixValidationError("atomic case manifest 缺商业 SPDX 标记")
+
+    expansion = _mapping(
+        document["expansion_contract"],
+        label="atomic_case_manifest.expansion_contract",
+    )
+    _exact_keys(
+        expansion,
+        EXPANSION_CONTRACT_KEYS,
+        label="atomic_case_manifest.expansion_contract",
+    )
+    for key in sorted(EXPANSION_CONTRACT_KEYS):
+        _string(expansion[key], label=f"expansion_contract.{key}")
+    execution_claim = cast(str, expansion["execution_claim"])
+    if "不得" not in execution_claim or "尚未执行" not in execution_claim:
+        raise MatrixValidationError("WIT-01 execution claim 必须明确不宣称 passed")
+
+    matrix_flows = {
+        _string(flow["id"], label="positive_flow.id")
+        for flow in (
+            _mapping(raw, label="positive_flow")
+            for raw in _sequence(matrix["positive_flows"], label="positive_flows")
+        )
+    }
+    fixtures: dict[str, str] = {}
+    fixture_rows = _sequence(
+        document["fixture_specs"],
+        label="atomic_case_manifest.fixture_specs",
+    )
+    for index, raw_fixture in enumerate(fixture_rows):
+        fixture = _mapping(raw_fixture, label=f"fixture_specs[{index}]")
+        _exact_keys(fixture, FIXTURE_SPEC_KEYS, label=f"fixture_specs[{index}]")
+        fixture_id = _string(fixture["id"], label=f"fixture_specs[{index}].id")
+        if FIXTURE_ID.fullmatch(fixture_id) is None or fixture_id in fixtures:
+            raise MatrixValidationError(f"非法或重复 fixture spec: {fixture_id}")
+        flow_ref = _string(
+            fixture["positive_flow_ref"],
+            label=f"{fixture_id}.positive_flow_ref",
+        )
+        if flow_ref not in matrix_flows:
+            raise MatrixValidationError(f"{fixture_id} 引用未知 positive flow")
+        if fixture["status"] != "planned_wit_04":
+            raise MatrixValidationError(f"{fixture_id} 在 WIT-01 不得冒充已物化")
+        _string(fixture["description"], label=f"{fixture_id}.description")
+        fixtures[fixture_id] = flow_ref
+    if fixtures != EXPECTED_FIXTURE_FLOWS:
+        raise MatrixValidationError("WIT-01 fixture spec 集合或 flow 绑定漂移")
+
+    entrypoints: dict[str, str] = {}
+    for index, raw_entrypoint in enumerate(
+        _sequence(document["entrypoints"], label="atomic_case_manifest.entrypoints"),
+    ):
+        entrypoint = _mapping(raw_entrypoint, label=f"entrypoints[{index}]")
+        _exact_keys(entrypoint, ENTRYPOINT_KEYS, label=f"entrypoints[{index}]")
+        entrypoint_id = _string(
+            entrypoint["id"],
+            label=f"entrypoints[{index}].id",
+        )
+        if (
+            ENTRYPOINT_ID.fullmatch(entrypoint_id) is None
+            or entrypoint_id in entrypoints
+        ):
+            raise MatrixValidationError(f"非法或重复 entrypoint: {entrypoint_id}")
+        layer = _string(
+            entrypoint["validation_layer"],
+            label=f"{entrypoint_id}.validation_layer",
+        )
+        _string(entrypoint["description"], label=f"{entrypoint_id}.description")
+        entrypoints[entrypoint_id] = layer
+    if entrypoints != EXPECTED_ENTRYPOINT_LAYERS:
+        raise MatrixValidationError("WIT-01 entrypoint/layer 集合漂移")
+
+    domains: dict[str, tuple[str, ...]] = {}
+    domain_rows = _sequence(
+        document["parameter_domains"],
+        label="atomic_case_manifest.parameter_domains",
+    )
+    observed_domain_order: list[str] = []
+    for index, raw_domain in enumerate(domain_rows):
+        domain = _mapping(raw_domain, label=f"parameter_domains[{index}]")
+        _exact_keys(
+            domain,
+            PARAMETER_DOMAIN_KEYS,
+            label=f"parameter_domains[{index}]",
+        )
+        domain_id = _string(domain["id"], label=f"parameter_domains[{index}].id")
+        if DOMAIN_ID.fullmatch(domain_id) is None or domain_id in domains:
+            raise MatrixValidationError(f"非法或重复 parameter domain: {domain_id}")
+        authority = _string(domain["authority"], label=f"{domain_id}.authority")
+        if any(path in authority for path in EXPECTED_FORBIDDEN_DERIVATIONS):
+            raise MatrixValidationError(f"{domain_id} authority 来自禁止的同源 oracle")
+        members: list[str] = []
+        values: set[str] = set()
+        for member_index, raw_member in enumerate(
+            _sequence(domain["members"], label=f"{domain_id}.members"),
+        ):
+            member = _mapping(
+                raw_member,
+                label=f"{domain_id}.members[{member_index}]",
+            )
+            _exact_keys(
+                member,
+                PARAMETER_MEMBER_KEYS,
+                label=f"{domain_id}.members[{member_index}]",
+            )
+            member_id = _string(
+                member["id"],
+                label=f"{domain_id}.members[{member_index}].id",
+            )
+            value = _string(
+                member["value"],
+                label=f"{domain_id}.{member_id}.value",
+            )
+            if DOMAIN_MEMBER_ID.fullmatch(member_id) is None or member_id in members:
+                raise MatrixValidationError(f"{domain_id} member ID 非法或重复")
+            if value in values:
+                raise MatrixValidationError(f"{domain_id} member value 重复")
+            members.append(member_id)
+            values.add(value)
+        domains[domain_id] = tuple(members)
+        observed_domain_order.append(domain_id)
+    if tuple(observed_domain_order) != tuple(EXPECTED_DOMAIN_MEMBER_COUNTS):
+        raise MatrixValidationError("WIT-01 parameter domain 顺序/集合漂移")
+    observed_domain_counts = {
+        domain_id: len(members) for domain_id, members in domains.items()
+    }
+    if observed_domain_counts != EXPECTED_DOMAIN_MEMBER_COUNTS:
+        raise MatrixValidationError("WIT-01 parameter domain member 数量收缩或漂移")
+    if _stable_json_digest(domain_rows) != EXPECTED_PARAMETER_DOMAIN_DIGEST:
+        raise MatrixValidationError("WIT-01 parameter domain 内容或稳定 ID 漂移")
+
+    edge_metadata = _matrix_case_metadata(matrix)
+    if len(edge_metadata) != EXPECTED_EDGE_FAMILIES:
+        raise MatrixValidationError("matrix completion edge family 数量不再是 139")
+    template_ids: set[str] = set()
+    covered_edges: set[str] = set()
+    used_domains: set[str] = set()
+    covered_reviews: set[str] = set()
+    atomic_ids: set[str] = set()
+    template_rows = _sequence(
+        document["case_templates"],
+        label="atomic_case_manifest.case_templates",
+    )
+    for index, raw_template in enumerate(template_rows):
+        template = _mapping(raw_template, label=f"case_templates[{index}]")
+        _exact_keys(
+            template,
+            CASE_TEMPLATE_KEYS,
+            label=f"case_templates[{index}]",
+        )
+        case_id = _string(template["id"], label=f"case_templates[{index}].id")
+        if CASE_ID.fullmatch(case_id) is None or case_id in template_ids:
+            raise MatrixValidationError(f"非法或重复 case template ID: {case_id}")
+        edge_ref = _string(template["edge_ref"], label=f"{case_id}.edge_ref")
+        if EDGE_REF.fullmatch(edge_ref) is None or edge_ref not in edge_metadata:
+            raise MatrixValidationError(f"{case_id} 引用未知 completion edge")
+        expected_prefix = "CASE-" + edge_ref.removeprefix("CM-").replace(":", "-")
+        if not (
+            case_id == expected_prefix or case_id.startswith(expected_prefix + "-")
+        ):
+            raise MatrixValidationError(f"{case_id} 未稳定绑定自身 edge_ref")
+        predicate_layers, predicate_flows, predicate_reviews, _edge_text = (
+            edge_metadata[edge_ref]
+        )
+
+        fixture_ref = _string(template["fixture_ref"], label=f"{case_id}.fixture_ref")
+        if fixture_ref not in fixtures:
+            raise MatrixValidationError(f"{case_id} 引用未知 fixture spec")
+        positive_twin = _string(
+            template["positive_twin_ref"],
+            label=f"{case_id}.positive_twin_ref",
+        )
+        if fixtures[fixture_ref] != positive_twin or positive_twin not in predicate_flows:
+            raise MatrixValidationError(f"{case_id} positive twin/fixture 未绑定 predicate")
+        action = _string(template["action"], label=f"{case_id}.action")
+        if len(action) < 12:
+            raise MatrixValidationError(f"{case_id} mutation/action 描述不完整")
+
+        case_entrypoint = _string(
+            template["entrypoint"],
+            label=f"{case_id}.entrypoint",
+        )
+        expected_layer = _string(
+            template["expected_layer"],
+            label=f"{case_id}.expected_layer",
+        )
+        if entrypoints.get(case_entrypoint) != expected_layer:
+            raise MatrixValidationError(f"{case_id} entrypoint/layer 不一致")
+        if expected_layer not in predicate_layers:
+            raise MatrixValidationError(f"{case_id} expected layer 不属于 predicate")
+        expected_result = _string(
+            template["expected_result"],
+            label=f"{case_id}.expected_result",
+        )
+        expected_error = _string(
+            template["expected_error"],
+            label=f"{case_id}.expected_error",
+        )
+        if (
+            EXPECTED_TOKEN.fullmatch(expected_result) is None
+            or EXPECTED_TOKEN.fullmatch(expected_error) is None
+        ):
+            raise MatrixValidationError(f"{case_id} expected result/error 非稳定 token")
+        if (expected_result == "REJECT") != (expected_error != "NONE"):
+            raise MatrixValidationError(f"{case_id} reject/error 预期不闭合")
+
+        review_refs = set(
+            _strings(template["review_refs"], label=f"{case_id}.review_refs"),
+        )
+        if review_refs != predicate_reviews:
+            raise MatrixValidationError(f"{case_id} review refs 未完整继承 predicate")
+        covered_reviews.update(review_refs)
+
+        domain_refs = _strings_allow_empty(
+            template["parameter_domain_refs"],
+            label=f"{case_id}.parameter_domain_refs",
+            require_sorted=False,
+        )
+        if any(domain_ref not in domains for domain_ref in domain_refs):
+            raise MatrixValidationError(f"{case_id} 引用未知 parameter domain")
+        used_domains.update(domain_refs)
+        member_products = (
+            product(*(domains[domain_ref] for domain_ref in domain_refs))
+            if domain_refs
+            else [()]
+        )
+        for member_tuple in member_products:
+            suffix = ",".join(
+                f"{domain_ref}={member_id}"
+                for domain_ref, member_id in zip(
+                    domain_refs,
+                    member_tuple,
+                    strict=True,
+                )
+            )
+            atomic_id = case_id if not suffix else f"{case_id}[{suffix}]"
+            if atomic_id in atomic_ids:
+                raise MatrixValidationError(f"重复 atomic case ID: {atomic_id}")
+            atomic_ids.add(atomic_id)
+        template_ids.add(case_id)
+        covered_edges.add(edge_ref)
+
+    if len(template_ids) != EXPECTED_CASE_TEMPLATES:
+        raise MatrixValidationError("WIT-01 case template 数量不再是 144")
+    if _stable_json_digest(template_rows) != EXPECTED_CASE_TEMPLATE_DIGEST:
+        raise MatrixValidationError("WIT-01 case template 内容或预期漂移")
+    if covered_edges != set(edge_metadata):
+        missing = sorted(set(edge_metadata) - covered_edges)
+        extra = sorted(covered_edges - set(edge_metadata))
+        raise MatrixValidationError(
+            f"WIT-01 completion edge 未闭合；missing={missing}, extra={extra}",
+        )
+    if used_domains != set(domains):
+        raise MatrixValidationError("存在未被 case 使用或已丢失的 parameter domain")
+    matrix_review_ids = set(_matrix_finding_metadata(matrix))
+    if covered_reviews != matrix_review_ids:
+        raise MatrixValidationError("WIT-01 atomic cases 未覆盖全部 review finding")
+    if len(atomic_ids) != EXPECTED_ATOMIC_CASES:
+        raise MatrixValidationError("WIT-01 atomic case 展开数不再是 438")
+    atomic_id_digest = hashlib.sha256(
+        ("\n".join(sorted(atomic_ids)) + "\n").encode("utf-8"),
+    ).hexdigest()
+    if atomic_id_digest != EXPECTED_ATOMIC_ID_DIGEST:
+        raise MatrixValidationError("WIT-01 atomic case 稳定 ID 集合漂移")
+    return AtomicCaseSummary(
+        edge_families=len(covered_edges),
+        case_templates=len(template_ids),
+        atomic_cases=len(atomic_ids),
+        parameter_domains=len(domains),
+        planned_fixtures=len(fixtures),
+    )
+
+
+def validate_matrix(document: dict[str, object]) -> MatrixSummary:
+    """验证四轮 finding、去重谓词、正例流程和反向映射全部闭合。"""
+
+    _exact_keys(document, ROOT_KEYS, label="matrix")
+    if document["schema_version"] != 1:
+        raise MatrixValidationError("matrix schema_version 必须为 1")
+    if document["matrix_id"] != "managed-local-llm-d0-independent-review-matrix-v1":
+        raise MatrixValidationError("matrix_id 不匹配")
+    if document["baseline_commit"] != BASELINE_COMMIT:
+        raise MatrixValidationError("baseline_commit 不匹配")
+    if document["candidate_status"] != "red_matrix_only":
+        raise MatrixValidationError("建立矩阵阶段不得宣称 D0 已冻结或 green")
+    marker = _string(document["$comment"], label="$comment")
+    if "LicenseRef-DocRestore-Commercial" not in marker:
+        raise MatrixValidationError("matrix 缺商业 SPDX 标记")
+
+    independence = _mapping(
+        document["independence_contract"],
+        label="independence_contract",
+    )
+    _exact_keys(independence, INDEPENDENCE_KEYS, label="independence_contract")
+    if independence["matrix_may_be_generated"] is not False:
+        raise MatrixValidationError("独立矩阵不得由 exporter 生成")
+    if independence["checker_may_import_production"] is not False:
+        raise MatrixValidationError("独立 checker 不得导入 production contract")
+    forbidden = set(
+        _strings(
+            independence["forbidden_derivations"],
+            label="independence_contract.forbidden_derivations",
+        ),
+    )
+    if forbidden != EXPECTED_FORBIDDEN_DERIVATIONS:
+        raise MatrixValidationError("forbidden_derivations 未覆盖全部同源 oracle")
+    _strings(
+        independence["authoritative_inputs"],
+        label="independence_contract.authoritative_inputs",
+        require_sorted=False,
+    )
+    _string(independence["freeze_rule"], label="independence_contract.freeze_rule")
+
+    required_dimensions = set(
+        _strings(document["required_dimensions"], label="required_dimensions"),
+    )
+    required_layers = set(
+        _strings(
+            document["required_validation_layers"],
+            label="required_validation_layers",
+        ),
+    )
+    required_workflows = set(
+        _strings(document["required_workflows"], label="required_workflows"),
+    )
+    if required_dimensions != EXPECTED_DIMENSIONS:
+        raise MatrixValidationError("required_dimensions 不得收缩或改名")
+    if required_layers != EXPECTED_VALIDATION_LAYERS:
+        raise MatrixValidationError("required_validation_layers 不得收缩或改名")
+    if required_workflows != EXPECTED_WORKFLOWS:
+        raise MatrixValidationError("required_workflows 不得收缩或改名")
+
+    round_rows = _sequence(document["review_rounds"], label="review_rounds")
+    if len(round_rows) != len(EXPECTED_ROUNDS):
+        raise MatrixValidationError("review_rounds 必须恰好覆盖 R1-R4")
+    observed_rounds: dict[str, tuple[str, int]] = {}
+    for index, raw_row in enumerate(round_rows):
+        row = _mapping(raw_row, label=f"review_rounds[{index}]")
+        _exact_keys(row, ROUND_KEYS, label=f"review_rounds[{index}]")
+        round_id = _string(row["id"], label=f"review_rounds[{index}].id")
+        if ROUND_ID.fullmatch(round_id) is None:
+            raise MatrixValidationError(f"非法 review round ID: {round_id}")
+        if round_id in observed_rounds:
+            raise MatrixValidationError(f"重复 review round: {round_id}")
+        observed_rounds[round_id] = (
+            _string(
+                row["reviewed_commit"],
+                label=f"review_rounds[{index}].reviewed_commit",
+            ),
+            _integer(
+                row["finding_count"],
+                label=f"review_rounds[{index}].finding_count",
+            ),
+        )
+    if observed_rounds != EXPECTED_ROUNDS:
+        raise MatrixValidationError("四轮 reviewed commit 或 finding count 漂移")
+
+    flow_rows = _sequence(document["positive_flows"], label="positive_flows")
+    flows: dict[str, set[str]] = {}
+    for index, raw_flow in enumerate(flow_rows):
+        flow = _mapping(raw_flow, label=f"positive_flows[{index}]")
+        _exact_keys(flow, FLOW_KEYS, label=f"positive_flows[{index}]")
+        flow_id = _string(flow["id"], label=f"positive_flows[{index}].id")
+        if FLOW_ID.fullmatch(flow_id) is None or flow_id in flows:
+            raise MatrixValidationError(f"非法或重复 positive flow ID: {flow_id}")
+        _string(
+            flow["description"],
+            label=f"positive_flows[{index}].description",
+        )
+        workflow_refs = set(
+            _strings(
+                flow["workflow_refs"],
+                label=f"positive_flows[{index}].workflow_refs",
+            ),
+        )
+        if not workflow_refs <= required_workflows:
+            raise MatrixValidationError(f"{flow_id} 引用了未知 workflow")
+        flows[flow_id] = workflow_refs
+    if set().union(*flows.values()) != required_workflows:
+        raise MatrixValidationError("positive flows 未覆盖全部 required workflow")
+    if set(flows) != EXPECTED_FLOW_IDS:
+        raise MatrixValidationError("positive flow 集合不匹配独立基线")
+
+    predicate_rows = _sequence(document["predicates"], label="predicates")
+    predicates: dict[str, set[str]] = {}
+    predicate_findings: set[tuple[str, str]] = set()
+    covered_dimensions: set[str] = set()
+    covered_layers: set[str] = set()
+    covered_workflows: set[str] = set()
+    completion_edge_count = 0
+    for index, raw_predicate in enumerate(predicate_rows):
+        predicate = _mapping(raw_predicate, label=f"predicates[{index}]")
+        _exact_keys(predicate, PREDICATE_KEYS, label=f"predicates[{index}]")
+        predicate_id = _string(
+            predicate["id"],
+            label=f"predicates[{index}].id",
+        )
+        if PREDICATE_ID.fullmatch(predicate_id) is None or predicate_id in predicates:
+            raise MatrixValidationError(f"非法或重复 predicate ID: {predicate_id}")
+        _string(predicate["statement"], label=f"{predicate_id}.statement")
+        workflow = _string(predicate["workflow"], label=f"{predicate_id}.workflow")
+        if workflow not in required_workflows:
+            raise MatrixValidationError(f"{predicate_id} 使用未知 workflow")
+        dimensions = set(
+            _strings(predicate["dimensions"], label=f"{predicate_id}.dimensions"),
+        )
+        layers = set(
+            _strings(
+                predicate["validation_layers"],
+                label=f"{predicate_id}.validation_layers",
+            ),
+        )
+        positive_refs = set(
+            _strings(
+                predicate["positive_flow_refs"],
+                label=f"{predicate_id}.positive_flow_refs",
+            ),
+        )
+        completion_edges = _strings(
+            predicate["completion_edges"],
+            label=f"{predicate_id}.completion_edges",
+            require_sorted=False,
+        )
+        review_refs = set(
+            _strings(
+                predicate["review_refs"],
+                label=f"{predicate_id}.review_refs",
+            ),
+        )
+        if not dimensions <= required_dimensions:
+            raise MatrixValidationError(f"{predicate_id} 使用未知 dimension")
+        if not layers <= required_layers:
+            raise MatrixValidationError(f"{predicate_id} 使用未知 validation layer")
+        if not positive_refs <= set(flows):
+            raise MatrixValidationError(f"{predicate_id} 引用未知 positive flow")
+        if not any(workflow in flows[flow_id] for flow_id in positive_refs):
+            raise MatrixValidationError(
+                f"{predicate_id} 的正例没有覆盖自身 workflow",
+            )
+        predicates[predicate_id] = review_refs
+        predicate_findings.update(
+            (review_ref, predicate_id) for review_ref in review_refs
+        )
+        covered_dimensions.update(dimensions)
+        covered_layers.update(layers)
+        covered_workflows.add(workflow)
+        completion_edge_count += len(completion_edges)
+    if covered_dimensions != required_dimensions:
+        raise MatrixValidationError("predicates 未覆盖全部 required dimension")
+    if covered_layers != required_layers:
+        raise MatrixValidationError("predicates 未覆盖全部 required validation layer")
+    if covered_workflows != required_workflows:
+        raise MatrixValidationError("predicates 未覆盖全部 required workflow")
+
+    finding_rows = _sequence(document["review_findings"], label="review_findings")
+    finding_pairs: set[tuple[str, str]] = set()
+    finding_counts: Counter[str] = Counter()
+    finding_ids: set[str] = set()
+    for index, raw_finding in enumerate(finding_rows):
+        finding = _mapping(raw_finding, label=f"review_findings[{index}]")
+        _exact_keys(finding, FINDING_KEYS, label=f"review_findings[{index}]")
+        finding_id = _string(
+            finding["id"],
+            label=f"review_findings[{index}].id",
+        )
+        if FINDING_ID.fullmatch(finding_id) is None or finding_id in finding_ids:
+            raise MatrixValidationError(f"非法或重复 finding ID: {finding_id}")
+        priority = _string(
+            finding["priority"],
+            label=f"{finding_id}.priority",
+        )
+        if finding_id.startswith("R4-"):
+            expected_priority = "P1" if int(finding_id[-2:]) <= 8 else "P2"
+        else:
+            expected_priority = "unranked"
+        if priority != expected_priority:
+            raise MatrixValidationError(f"{finding_id} priority 不匹配原 review")
+        _string(finding["summary"], label=f"{finding_id}.summary")
+        _string(finding["oracle"], label=f"{finding_id}.oracle")
+        predicate_refs = set(
+            _strings(
+                finding["predicate_refs"],
+                label=f"{finding_id}.predicate_refs",
+            ),
+        )
+        if not predicate_refs <= set(predicates):
+            raise MatrixValidationError(f"{finding_id} 引用未知 predicate")
+        finding_pairs.update(
+            (finding_id, predicate_id) for predicate_id in predicate_refs
+        )
+        finding_ids.add(finding_id)
+        finding_counts[finding_id[:2]] += 1
+
+    expected_counts = {
+        round_id: finding_count
+        for round_id, (_commit, finding_count) in EXPECTED_ROUNDS.items()
+    }
+    if dict(finding_counts) != expected_counts:
+        raise MatrixValidationError("review finding 数量未保持 15/16/13/14")
+    expected_finding_ids = {
+        f"{round_id}-{index:02d}"
+        for round_id, finding_count in expected_counts.items()
+        for index in range(1, finding_count + 1)
+    }
+    if finding_ids != expected_finding_ids:
+        raise MatrixValidationError("review finding ID 集合不连续或发生替换")
+    if predicate_findings != finding_pairs:
+        missing = sorted(finding_pairs - predicate_findings)
+        extra = sorted(predicate_findings - finding_pairs)
+        raise MatrixValidationError(
+            f"finding/predicate 双向映射不闭合；missing={missing}, extra={extra}",
+        )
+    if {finding_id for finding_id, _predicate_id in predicate_findings} != finding_ids:
+        raise MatrixValidationError("存在未进入完成谓词的 review finding")
+
+    return MatrixSummary(
+        review_findings=len(finding_ids),
+        predicates=len(predicates),
+        positive_flows=len(flows),
+        completion_edges=completion_edge_count,
+    )
+
+
+def main() -> int:
+    """CLI 入口；结构通过不代表 D0 contract 已经 green。"""
+
+    try:
+        matrix = load_matrix()
+        summary = validate_matrix(matrix)
+        evidence_summary = validate_review_evidence(
+            load_review_evidence(),
+            matrix=matrix,
+        )
+        atomic_summary = validate_atomic_case_manifest(
+            load_atomic_case_manifest(),
+            matrix=matrix,
+        )
+    except (
+        OSError,
+        UnicodeError,
+        json.JSONDecodeError,
+        MatrixValidationError,
+    ) as exc:
+        print(f"managed-local-llm review matrix: 失败：{exc}", file=sys.stderr)
+        return 1
+    print(
+        "managed-local-llm review matrix: 结构通过，候选仍为 red "
+        f"（{summary.review_findings} findings → {summary.predicates} predicates，"
+        f"{summary.positive_flows} positive flows，"
+        f"{summary.completion_edges} completion edges；"
+        f"{evidence_summary.findings} 条 review evidence 已归档："
+        f"{evidence_summary.verbatim_findings} verbatim / "
+        f"{evidence_summary.reconstructed_findings} reconstructed；"
+        f"{atomic_summary.edge_families} edge families → "
+        f"{atomic_summary.case_templates} case templates → "
+        f"{atomic_summary.atomic_cases} atomic specs，0 executed）",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
