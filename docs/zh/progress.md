@@ -9,6 +9,36 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-01 · #124 契约族、版本与升级规则
+
+**结论**：完成 [#124](https://github.com/lyty1997/DocRestore-pro/issues/124) 的 docs-only 设计边界。在
+[托管本地 LLM L1 详细设计](managed-local-llm-design.md)新增 §17 公共机器协议及 §17.1 版本小节，分别冻结
+contract document root、validation envelope、schema bundle、canonical algorithm 与 CLI protocol 五个独立
+版本轴。document 以 `(root_name, schema_version)` 精确派发，新 D0.1 root 从 integer `1` 开始，既有
+managed cache v2 只在自身 root 下接受 `2`；envelope/bundle/CLI 当前 literal 均为 integer `1`，canonical
+当前 literal 为 `docrestore-canonical-json-v1`。所有字段必填且严格类型，未知值、bool/数字字符串、跨轴版本
+冒用和“当前最新”推断都在所属 dispatcher fail-closed。
+
+**升级与所有权**：冻结 root shape/语义、validation 编排、bundle 结构、canonical bytes、digest domain 和
+CLI I/O/退出语义各自的最小升版集合；closed root 新增可选字段也必须升 root version，同版本实现只有在
+accept/reject、首次拒绝阶段、稳定 reason 和 machine bytes 全部不变时才合法。`root_name`、versioned digest
+domain 与 `reason_code` 分别归单一 registry owner，调用方不得复制枚举或自行拼接。正例覆盖五类当前
+literal、旧 reader 的精确已知版本和同版本实现；单轴反例固定 `*-dispatch` / `canonical-conformance` 与
+`protocol-version-*`、`protocol-root-unknown`、`protocol-canonical-byte-drift`、
+`protocol-digest-domain-unknown`。§7.1、§11.3–§11.4 与 §15 D0 仅做直接导航对齐；roadmap 未改。
+
+**独立依据与历史边界**：[RFC 8259](https://www.rfc-editor.org/rfc/rfc8259)和
+[JSON Schema Draft 2020-12 Core](https://json-schema.org/draft/2020-12/json-schema-core)只作为 JSON 类型、
+UTF-8、instance/dialect 通用依据，不替代项目版本策略。历史 `169d2bc` 不作为规范来源：未采纳全局
+`CONTRACT_SCHEMA_VERSION`、root 名重复 `_v1`、历史 bundle `$id` 或 CLI 行为；只采用
+`docrestore-canonical-json-v1`，独立理由是它明确产品域、非 JCS 自定义规则和 bytes 级升级点。
+
+**验证与边界**：`typos docs/zh/managed-local-llm-design.md docs/zh/managed-local-llm-roadmap.md
+docs/zh/progress.md`、`python3 scripts/check_docs_links.py`、`python3 scripts/check_secrets.py` 和
+`git diff --check` 均退出 0。本轮未修改代码、测试、schema、fixture、脚本或 roadmap，未下载/启动模型，
+未读取、复制或上传用户内容。GitHub 只读核对 #124、父项 #115 与后续 #125–#132；未修改 Issue 状态、标签、
+负责人、父子或依赖，#124 继续保持 OPEN，等待本地改动进入审查/提交后再收口远端状态。
+
 ## 2026-09-01 · #115 细分公共机器协议设计包
 
 **结论**：原 [#115](https://github.com/lyty1997/DocRestore-pro/issues/115) 同时要求冻结版本、资源预算、

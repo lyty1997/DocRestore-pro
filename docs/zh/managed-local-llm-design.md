@@ -404,7 +404,7 @@ Unicode、schema 外字段、float/NaN/Infinity 以及超限的 depth/entry/stri
 
 | 字段 | 契约 |
 |---|---|
-| `schema_version` | L1 固定 `1`，未知 major 拒绝 |
+| `schema_version` | catalog root 当前为精确 JSON integer `1`；root-local 版本身份、严格类型和未知版本拒绝遵循 §17.1 |
 | `release_id` | 必须与当前 verified release manifest 相同 |
 | `runtime_protocol` | 必须等于本 release 支持的 `managed-local-llm-openai-v1` |
 | `quality_contract` | 完整任务语料、阈值与报告的 ID/digest |
@@ -1127,6 +1127,10 @@ SSE/WebSocket 第二套进度协议。
 
 ### 11.3 核心 schema
 
+本节 JSON 只作业务字段导航；任何机器 root 都必须先按 §17.1 的独立 `root_name + schema_version` 身份派发，
+不得从 bundle、CLI、文件名或“当前版本”反推 root version。validation envelope、schema bundle 与跨文档
+binding 的具体结构分别由 §17 后续所属小节冻结，不能由这里的示意 JSON 代替。
+
 创建 operation 的 union 不接受自由参数字典。示意：
 
 ```json
@@ -1187,6 +1191,10 @@ status 中的 `current_model` 只包含 model ID、revision、quality contract�
 `{code, stage, retryable, action, params}`，不返回异常原文。
 
 ### 11.4 稳定错误与 HTTP 映射
+
+§17.1 的公共协议版本拒绝发生在所属机器协议 dispatcher，使用其稳定 `reason_code`；本节只负责业务管理
+API 的 HTTP / `LOCAL_LLM_*` 映射，两者不能互相代替。公共错误 envelope 与脱敏参数由 §17 后续错误小节
+统一冻结。
 
 | HTTP | 稳定码类别 |
 |---:|---|
@@ -1399,7 +1407,7 @@ generation DB commit、memory publish。
 
 | 批次 | 粗估人日 | 内容 | 进入下一批的门 |
 |---|---:|---|---|
-| D0 契约与 fixture | 5–8 | 四模式 schema、两层 fingerprint、token budget、内置 catalog/registry/API/error schema、完整 corpus 许可 | schema golden/迁移/负向契约与质量阈值评审通过 |
+| D0 契约与 fixture | 5–8 | §17 公共机器协议、四模式 schema、两层 fingerprint、token budget、内置 catalog/registry/API/error schema、完整 corpus 许可 | 公共协议、schema golden/迁移/负向契约与质量阈值评审通过 |
 | L0 runtime smoke | 6–10 | 固定 CPU binary、sandbox/UDS transport、ProcessSupervisor、0.5B internal smoke | 三次启动、断网、完整回收；不进入用户 catalog |
 | **F0 生产模型可行性门** | **8–15** | 2–4 个现实候选、目标 CPU/RAM、全部 mandatory operation/token boundary、许可与资源证据 | 同一 production 组合的 semantic identity 与绑定 allocation 同时通过；否则停止 L1-A |
 | L1-A 供应链 | 14–22 | release 内置 catalog/blocklist、双 staging store、registry/owner、install/单 GGUF import/update/delete/recovery | 不同文件系统与逐阶段故障注入通过 |
@@ -1443,7 +1451,132 @@ W0 未通过不影响 Linux 原型，但禁止任何 WSL 支持声明。
 internal L0/fixture 可在 F0 前继续降险；F0 或 `L1-START` 未通过不得进入 L1-A，W0 未通过只能交付/验证
 Linux 路径。其他证据缺失时不能把对应模型放入 production catalog，也不能宣称一键部署已经可发行。
 
-## 17. 上游依据与相关事实源
+## 17. 公共机器协议
+
+本节是 D0.1 所有 contract document、validation envelope、schema bundle、canonical algorithm、机器验证 CLI
+和独立 oracle 共用的协议事实源。§17.1 只冻结契约族、版本身份、升级触发器和命名空间所有权；strict JSON
+资源预算、canonical bytes、稳定错误 envelope、root/context binding、Draft bundle、CLI I/O 与 oracle
+治理分别由本节后续小节冻结。后续小节可以引用这里的版本轴，不能改写或合并版本轴。
+
+### 17.1 契约族、版本与升级
+
+版本身份必须在解释业务 payload 前显式出现。DocRestore 不存在全局“当前 schema version”，也不接受
+`latest`、缺省值、文件名推断、release 默认或从另一契约族抄来的版本。除
+`canonical_algorithm` 外，版本值都是 JSON **integer token**；JSON boolean 即使在某些语言里是 integer
+子类也不合法，数字字符串、float 和隐式类型转换同样不合法。`canonical_algorithm` 则是大小写敏感、不得
+trim 或别名转换的 JSON string。
+
+五个版本轴彼此正交：
+
+| 契约族 | 唯一版本身份 | 当前合法 literal | 兼容方向与未知版本处理 |
+|---|---|---|---|
+| contract document root | dispatcher 提供已登记的 `root_name`，document 自身必须含 root-local `schema_version` integer；唯一身份是二元组 `(root_name, schema_version)` | 新建 D0.1 root 的首版为 `1`；§7.5 已明确的 managed cache payload 只在其自身 root 下为 `2`，不得据此把其他 root 当作 v2 | reader 只接受显式登记的精确二元组；新 reader 可追加旧版本 reader，旧 reader 对未知 root/version fail-closed |
+| validation envelope | 必填 `validation_envelope_version` integer；它只给 document/context 包装与验证编排定版 | `1` | 只接受精确 `1`；document 的 `schema_version`、bundle 或 CLI version 均不能代替，未知值 fail-closed |
+| schema bundle | 必填 `schema_bundle_version` integer；Draft dialect 的 `$schema` URI 是另一身份，不能充当 bundle version | `1` | 只接受精确 `1`；reader 不按数字大小、文件名或 `$id` 尾缀猜测兼容，未知值 fail-closed |
+| canonical algorithm | 必填 `canonical_algorithm` string；它标识“同一 typed value 产生哪些 bytes” | `docrestore-canonical-json-v1` | 只接受精确 literal；未知算法不得回退到语言默认 JSON、JCS 或任一已知算法 |
+| CLI protocol | CLI invocation 与唯一 machine result 都绑定必填 `cli_protocol_version` integer；binary/package version 不属于该轴 | `1` | 只接受精确 `1`；未知值在调用协议派发时 fail-closed，不得先执行再尝试解释输出 |
+
+root version 不是全局整数 allowlist。比如 `schema_version=2` 只有与明确登记为 v2 的同一 `root_name` 配对
+才合法；reader 不得因为支持某个 v2 root 就接受所有 v2 document。validation envelope、bundle 和 CLI 的
+首版均使用 integer `1`，是因为它们各自从本设计首次建立协议，不是沿用历史 candidate 常量。
+
+兼容只允许**显式、单向追加 reader**：
+
+1. writer 每次只能发出一个明确登记的版本身份；不得写 `min/max` 范围、`latest` 或同时发两套版本字段；
+2. reader 可以同时注册同一 root 的 v1、v2 等独立 reader，但必须先按精确身份派发，再执行该版本完整验证；
+3. 新 reader 支持旧版本不代表旧 reader 支持未来版本。未知值无论数值更大、更小或看似兼容都拒绝；
+4. migration 必须由显式的 `source root/version -> target root/version` 函数生成新 document，并重新验证；不能
+   原地补默认、删除未知字段或把失败输入交给当前最新模型重试；
+5. 同版本替换实现只有在所有已冻结 observable 完全不变时才合法：相同输入得到相同 accept/reject、首次
+   拒绝阶段与稳定 reason，相同 canonical/machine output bytes，且没有新增 wire 字段或隐式默认。性能、
+   内部数据结构和非机器诊断日志不属于 observable。
+
+版本数字只是不透明 literal，不表达协商范围。一个实现“知道版本 3”不能推出它理解版本 2；支持集合必须
+逐项登记。任何 parser / validator / binder / exporter / CLI 都不得读取“registry 中最大版本”作为目标版本。
+
+#### 升级触发矩阵
+
+多个轴可以因同一变更同时升级；表中的“必须升级”是最小集合，不表示其他受影响轴可以省略复核：
+
+| 变化 | 必须升级 | 不因此自动升级 |
+|---|---|---|
+| 已有 root 新增/删除/重命名字段，改变类型、required/closed-object、enum、默认、单位、字段含义、accept/reject 或 semantic binding | 该 root 的 `schema_version`；若 bundle 收录该 root，同时升 `schema_bundle_version`；若进入摘要身份，同时登记新的 versioned digest domain | canonical algorithm 在相同 typed value 的 bytes 规则未变时可保持；无关 root 不升级 |
+| 新增一个业务 root，且不改变已有 root | 新 root 从 `schema_version=1` 开始；root registry 与收录它的 `schema_bundle_version` 升级 | 已有 root version、canonical algorithm 和通用 validation envelope 不自动升级 |
+| 改变 validation envelope 的字段、context 表达、验证层编排或最终 valid 语义 | `validation_envelope_version`；使用该 wire 形态的 CLI 也必须升 `cli_protocol_version`；bundle 若收录该定义则同步升级 | 无关业务 root 不自动升级 |
+| 改变 Draft dialect、bundle `$id`/metadata 布局、root/definition/descriptor 集合或确定性 bundle bytes 格式 | `schema_bundle_version` | bundle 内未变的业务 root 不因重新打包自动升级 |
+| 对任一此前合法 typed value 改变 canonical UTF-8 bytes，包括排序、escape、Unicode、number、array 或结尾规则 | `canonical_algorithm`；所有受影响 versioned digest domain 必须换版；持久 document/identity 语义受影响时其 root 同步升级 | schema bundle 只有在其中的算法声明或结构改变时才升级 |
+| canonical bytes 不变，只改变 digest envelope、payload 成员/含义、domain 或 hash 输出规则 | 对应 versioned digest domain；identity document 的含义改变时同步升其 root version | `canonical_algorithm` 不升级，因为 typed value 到 bytes 的函数未变 |
+| 改变 CLI 输入渠道/互斥、invocation envelope、stdout machine JSON bytes、stderr 语义、退出码或 required binding 行为 | `cli_protocol_version`；其 validation envelope 形态改变时也升 `validation_envelope_version` | 仅 binary 路径、启动包装或内部语言变化不升级 |
+| 重构、性能优化、常量集中、增加独立测试/oracle、增加一个严格遵守既有 observable 的语言实现，或显式追加已有旧版本 reader | 无 | 所有 wire version 保持；一旦 accept/reject、reason 或 bytes 改变，就不再属于本行 |
+
+“新增可选字段所以兼容”不适用于本协议：root 是 closed object，旧 reader 必须拒绝未知字段，因此任何字段
+变化都建立新 root version。安全修复若改变此前输入的 accept/reject 或 machine bytes，也必须按上表升版，
+不能以 security patch 名义偷偷改写同版本契约。
+
+#### 命名空间与唯一 owner
+
+| 命名空间 | 唯一 owner | 禁止行为 |
+|---|---|---|
+| `root_name` | §17 的单一 contract root registry；完整名字使用保留前缀 `managed-local-llm/`，名字本身不带 `_v1`/`/v1`，版本只存在于配对的 `schema_version` | 业务模块复制 root 表、把版本编码两次、按类名/文件名拼 root，或在未登记时临时接受一个名字 |
+| versioned digest domain | §17 后续 canonical/digest registry；完整 literal 使用保留前缀 `managed-local-llm/` 且自带唯一 `/vN`，调用方只能按登记 key 取得完整 literal | 调用方自行拼 prefix/purpose/version、复用别的 identity domain，或把 root/bundle/canonical version 当 domain version |
+| `reason_code` | §17 后续稳定错误 registry；本小节只登记下表的公共版本 reason；外层 `LOCAL_LLM_*` API error `code` 是另一命名空间 | parser、binding、CLI 各复制枚举，自由附加原值/异常，或把 HTTP error code 填进 `reason_code` |
+
+root、domain 与 reason 的完整 registry 必须只有一份可导出的 owner；schema、binding、CLI 和测试只能引用，
+不得维护“等价副本”。registry 新增成员按升级矩阵处理，不能靠字符串拼接绕过版本审查。
+
+#### 正例、单轴反例与稳定拒绝
+
+当前合法版本 identity fragment 如下；fragment 只展示本小节拥有的字段，不代表后续小节尚未定义的完整
+envelope/root：
+
+| 场景 | 精确合法 fragment |
+|---|---|
+| 首版 contract root | `{"schema_version":1}`，并且 dispatcher 的 `root_name` 精确命中该 root v1 descriptor |
+| managed cache v2 root | `{"schema_version":2}`，并且只与 §7.5 的 cache v2 descriptor 配对 |
+| validation envelope | `{"validation_envelope_version":1}` |
+| schema bundle | `{"schema_bundle_version":1}` |
+| canonical algorithm | `{"canonical_algorithm":"docrestore-canonical-json-v1"}` |
+| CLI protocol | `{"cli_protocol_version":1}` |
+
+旧 reader 即使同一 release 中已经出现更新实现，也继续接受它明确登记的精确旧身份；新增同版本实现必须
+对既有正例产生逐字节相同结果。这两种情况都不升版，因为 wire contract 没有变化。
+
+版本派发阶段及 reason 名称从本小节起稳定；后续错误小节只定义承载它们的 envelope，不得改名：
+
+| 单轴反例 | 首次且唯一拒绝阶段 | 稳定 `reason_code` |
+|---|---|---|
+| root document 缺 `schema_version`，且没有出现其他轴的版本字段 | `root-dispatch` | `protocol-version-missing` |
+| v1 root 只把 `schema_version` 改为未登记的 integer `3` | `root-dispatch` | `protocol-version-unsupported` |
+| validation envelope、schema bundle 或 CLI 只删除自身必填 version | 对应契约族的 `*-dispatch` | `protocol-version-missing` |
+| validation envelope、schema bundle 或 CLI 只把已知 integer `1` 改为未知 integer `2` | 对应契约族的 `*-dispatch` | `protocol-version-unsupported` |
+| 任一 integer 版本轴只把 `1` 改成 boolean `true` 或 string `"1"` | 对应契约族的 `*-dispatch` | `protocol-version-type-invalid` |
+| root document 只提供 `schema_bundle_version=1`，或 envelope/bundle/CLI 用另一轴字段冒充自身版本 | 对应契约族的 `*-dispatch` | `protocol-version-axis-mismatch` |
+| 只把已登记 `root_name` 改成未登记名字，version 保持合法 | `root-dispatch` | `protocol-root-unknown` |
+| 只删除 `canonical_algorithm` | `canonical-dispatch` | `protocol-version-missing` |
+| 只把 canonical literal 改成未知 `docrestore-canonical-json-v2` | `canonical-dispatch` | `protocol-version-unsupported` |
+| canonical literal 仍为 v1，但实现改变任一既有 vector 的 canonical 或摘要输入 bytes | `canonical-conformance` | `protocol-canonical-byte-drift` |
+| 调用方只把登记 domain 换成自行拼接但未登记的完整字符串 | `digest-domain-dispatch` | `protocol-digest-domain-unknown` |
+
+`*-dispatch` 精确展开为该行所属的 `validation-envelope-dispatch`、`schema-bundle-dispatch` 或
+`cli-protocol-dispatch`；不会搜索其他 dispatcher。缺版本不会读取“当前最新”，未知版本也不会进入 Draft、
+typed 或 semantic 层。raw JSON 资源和语法错误的更早阶段由后续 strict JSON 小节冻结，不在本小节把异常
+文本伪装成 version reason。
+
+历史提交 `169d2bc` 只提供失败模式证据，不是规范来源。本设计明确**不采纳**全局
+`CONTRACT_SCHEMA_VERSION`、在 `root_name` 中重复 `_v1`、或让 bundle/root 共用 version 的做法；这些做法
+无法表达 root-local v2 且会制造错误派发。wire member 保留 `schema_version`，独立依据是当前 §7.1/§7.5
+已经用它表示单份 document 的结构代次；本小节把作用域收紧到 root 二元组，不是恢复历史全局常量。
+当前 canonical literal 采用
+`docrestore-canonical-json-v1`，独立理由是它同时标明产品域、非 JCS 的自定义 canonical 规则和 bytes 级升级
+点，不会让实现误以为可回退到语言默认 JSON。历史 bundle `$id`、生成器布局和 CLI 行为不由本小节采纳；
+它们分别只能由后续 bundle 与 CLI 小节依据这里的独立版本轴重新冻结。
+
+[RFC 8259](https://www.rfc-editor.org/rfc/rfc8259)只提供 JSON primitive、UTF-8 与互操作基础；
+[JSON Schema Draft 2020-12 Core](https://json-schema.org/draft/2020-12/json-schema-core)只定义 instance data
+model、dialect 与 schema 处理基础。两者都不提供 DocRestore 的 root-local version、升级矩阵或 fail-closed
+策略，因此不能替代本小节。
+
+## 18. 上游依据与相关事实源
 
 - [llama-server 官方文档](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
 - [llama.cpp 安全策略](https://github.com/ggml-org/llama.cpp/blob/master/SECURITY.md)
@@ -1451,6 +1584,9 @@ Linux 路径。其他证据缺失时不能把对应模型放入 production catal
 - [Linux kernel cgroup v2 文档](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 - [Microsoft WSL systemd 文档](https://learn.microsoft.com/windows/wsl/systemd)
 - [The Update Framework 规范](https://github.com/theupdateframework/specification/blob/master/tuf-spec.md)
+- [RFC 8259：JSON](https://www.rfc-editor.org/rfc/rfc8259)
+- [JSON Schema Draft 2020-12 Core](https://json-schema.org/draft/2020-12/json-schema-core)
+- [JSON Schema Draft 2020-12 Validation](https://json-schema.org/draft/2020-12/json-schema-validation)
 - [托管本地 LLM 路线](managed-local-llm-roadmap.md)
 - [LLM 精修层](backend/llm.md)
 - [API 层](backend/api.md)
