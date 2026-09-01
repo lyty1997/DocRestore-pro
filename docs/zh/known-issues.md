@@ -1558,35 +1558,43 @@ lane 都先移除该 alias，并断言 `/usr/bin/python3 -> python3.12` 与版�
 隐式路径加入 allowlist；production 继续复核终端 hash/size/mode、stdlib 与 ELF 身份，未放宽 rootfs
 边界。
 
-## 本机 `bash scripts/check_quality.sh` 裸 `pytest` 步骤 ModuleNotFoundError（机器局部问题，非回归）
+## 本机质量脚本曾混合不同 checkout 的源码与发行身份（已根修 2026-09-01）
 
-现象：直接跑 `bash scripts/check_quality.sh`，`pytest --tb=short` 步骤在收集阶段对多个较新模块
-（如 `docrestore.output.block_geo_match`、`docrestore.output.doc_meta_sidecar`、
-`docrestore.ocr.hardware_profile`）报 `ModuleNotFoundError`，或从
-`docrestore.pipeline.render` 导入较新符号（`PptxIngestUnavailable` 等）报 `ImportError`。
+**历史现象**：2026-07-10 至 2026-08-31，直接运行 `bash scripts/check_quality.sh` 时，末尾裸
+`pytest --tb=short` 可能在收集阶段对多个较新模块（如 `docrestore.output.block_geo_match`、
+`docrestore.output.doc_meta_sidecar`、`docrestore.ocr.hardware_profile`）报 `ModuleNotFoundError`，或从
+`docrestore.pipeline.render` 导入较新符号（`PptxIngestUnavailable` 等）时报 `ImportError`。
 
-根因：conda `envs/docrestore` 环境里的 editable 安装是**静态 finder**，且实际指向的是
-另一个旧 checkout `/home/lyty/work/personal_projects/test/DocRestore/backend`（从报错
-traceback 的文件路径可见），不是当前工作目录 `DocRestore/DocRestore-pro`；新增/改名的模块
-不会被识别。这是本机历史遗留的环境状态，与本次改动无关，也**不会在 CI 里复现**——CI 每次都是
-全新 `pip install -e ".[dev]"`，editable 安装天然指向当前 checkout。
+**根因与反复性**：conda `envs/docrestore` 环境里的 editable 安装曾实际指向另一个旧 checkout，而旧质量
+脚本只调用 PATH 中的 `pytest`，没有把“必须验证当前 checkout”编码为入口不变量；多轮任务在命令行临时加
+`PYTHONPATH=backend` 取得真实信号，却没有修正统一入口，所以同一污染被反复遇到。提交 `121db4e` 把绝对
+`$ROOT/backend` 放到 `PYTHONPATH` 首位，解决了 module source 解析；其说明又因依附于后来撤销的 WIT-03
+批次而没有及时回写本条原始 owner，这是第一次台账漂移。
 
-本机拿真实回归信号的正确姿势：
+2026-09-01 的后续 review 证明该根修仍不完整：`PYTHONPATH` 只改变 `import docrestore` 的 source lookup，
+不会改变 `importlib.metadata.distribution/version("docrestore")` 或 distribution 提供的 console entry points。
+实测可同时出现 `docrestore.__file__` 来自当前 `backend`，但 PEP 610 `direct_url.json` 仍指向旧 checkout、
+distribution version 恰好同值且当前声明的 `runtime-host` entry point 缺失。`runtime/manifest.py`、`api/app.py`
+和包装测试因而可能在当前代码上读取旧发行身份。反复根因是把 Python package identity 错误简化成单一 import
+path；实际上 source finder 与 distribution metadata 是两套独立解析面，版本碰巧相等也不能证明同源。
 
-```bash
-PYTHONPATH=backend /home/lyty/work/ai/env/anaconda3/envs/docrestore/bin/python -m pytest --tb=short -q
-```
+**根因修复与当前规则**：`scripts/check_python_checkout.py` 现在联合校验四项不变量：module 必须精确来自当前
+`backend/docrestore/__init__.py`；active distribution 必须以 PEP 610 editable origin 指向当前 checkout；
+distribution name/version 必须与当前 `pyproject.toml` 相同；其 `console_scripts` 必须与
+`project.scripts` 精确一致。`scripts/check_quality.sh` 在同一个置顶 `PYTHONPATH` 和同一个 `python3` 下先执行
+该 preflight，只有全部同源才运行 pytest；不一致时 fail-loud、给出对该解释器重新 editable install 的命令，
+且禁止继续产出可被误读的混合环境测试结果。CI 已有 `pip install -e ".[dev]"`，满足同一入口契约。本条不再
+允许忽略统一质量脚本的 preflight 或 pytest 失败；source、metadata、version、entry point 任一漂移都属于
+门禁回归。
 
-`PYTHONPATH=backend` 覆盖 `.pth` 里的旧路径，指回当前工作目录；用这条命令跑出的结果
-（如 1741 passed / 47 skipped）才是权威信号，`scripts/check_quality.sh` 裸 `pytest` 在本机
-的失败可忽略，不代表改动有问题。
-
-**2026-08-24 测试隔离补强**：`PYTHONPATH` 会被 production watchdog 使用的 `python -I` 主动忽略，
+**相关但独立的 2026-08-24 测试隔离边界（仍有效）**：`PYTHONPATH` 会被 production watchdog 使用的
+`python -I` 主动忽略，
 因此真实 watchdog/ownership 回归不能再假设父测试解释器的 editable 安装指向当前 checkout。相关测试
 统一把当前 `backend/docrestore` 投影到一次性 control venv，再以该解释器启动 watchdog/target；这样旧
 editable 既不会制造 `ModuleNotFoundError` 假失败，也不会让另一 checkout 的旧代码产生假通过。
 
-**2026-08-24 benchmark 复测补充**：同一机器状态还会影响 `scripts/bench_ocr.py`。该脚本只把当前
+**相关但独立的 2026-08-24 benchmark 复测边界（仍有效）**：同一机器状态还会影响
+`scripts/bench_ocr.py`。该脚本只把当前
 `backend` 插入父进程 `sys.path`；`PosixProcessSupervisor` 随后以父进程 `sys.executable -I -m
 docrestore.supervisor.watchdog` 启动隔离 watchdog，仍会读旧 editable 安装。复用 2026-07-31 的原命令时，
 因此在 ppocr-server 启动前 fail-loud 为 `ModuleNotFoundError: docrestore.supervisor`，没有产生可比较的

@@ -9,6 +9,214 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-01 · #124 follow-up review 的版本矩阵与 Python 发行身份根修
+
+**复核结论**：后续 review 的五条 P2 都有真实缺陷依据。质量脚本用 `PYTHONPATH` 置顶当前 source 后，
+`importlib.metadata` 仍可选中旧 checkout 的 `.dist-info`；本机证据同时出现当前
+`backend/docrestore/__init__.py`、旧 PEP 610 editable origin、碰巧相同的 `1.0.0` version 和缺失的
+`runtime-host` entry point。设计侧则确实把 `.llm_cache/v2` 目录名误写成 cache root 的
+`schema_version=2`；稳定拒绝表只用全局未知 `3` 测 root version，又由 `*-dispatch` 缩写漏掉 root 类型错误，
+并把 canonical 排除在跨轴冒充向量之外。
+
+**反复性与根因**：质量污染是 2026-07-10 起旧问题的第二个解析面。`121db4e` 只约束 module finder，上一轮
+review 又据 `docrestore.__file__` 误判为已经根修；根因是把 Python package identity 简化成 import path，
+没有同时核对独立的 distribution metadata/entry-point identity。协议四条则是 #124 连续第二轮出现“正文
+全称量词正确、手写反例子集不完整”，与旧 #78 四轮 review 的谓词/见证漂移同源；另把 cache layout 名当
+公共 schema 版本，说明版本 provenance 没有坚持“只能由 registry 显式登记”。
+
+**根因修复**：新增 `scripts/check_python_checkout.py`，在 pytest 前联合验证当前 module 文件、PEP 610
+editable origin、`pyproject.toml` 与 distribution 的 name/version、以及 `project.scripts` 与
+`console_scripts`；任一不一致就阻止 pytest，并给出同一解释器的重新安装命令。§7.5 明确 cache `v2`/`schema`
+不是公共 root/version；§17.1 以五轴 owner/类型/dispatcher 表驱动统一 mutation 矩阵，完整量化五个 missing、
+`5 × 4` 个 axis-mismatch、四个 integer 轴与 canonical 的类型族及未知 literal。root registry 另冻结
+`R × (U − V(r))` 完备拒绝门，首次出现只属于另一 root 的版本时必须同变更物化具体
+`root-dispatch / protocol-version-unsupported` vector。
+
+**范围判断与验证**：五项均在 #124 协议事实源或质量门禁唯一入口内，不是不必要的范围膨胀；但为当前矩阵
+凭空登记 cache v2/fake v2 root 会改写业务契约，属于范围膨胀，故当前诚实记录 `U={1}`，只冻结未来 registry
+变为异版本集合时的强制门。新增门禁纯逻辑回归 `9 passed`；两份 Python 文件的 strict mypy 与 Ruff 通过，
+`bash -n scripts/check_quality.sh` 通过。真实旧 editable 环境被 preflight 精确拒绝为 origin 与 entry-point
+漂移，且没有继续产生混合 pytest 结果；changed-files `pre-commit` 的全仓 strict mypy、Ruff、typos、secret、
+文档链接和商业许可门全部通过。当前机器未重新 editable install，故不把完整 `check_quality.sh`/pytest 写成
+通过；这正是新门应暴露的环境前置。没有修改全局 Python 安装、用户内容、运行时数据或远端 Issue。
+
+## 2026-09-01 · #124 review 缺陷复核与质量台账根因收口
+
+**复核结论**：review 的两条 P2 均为真实缺陷。§17.1 虽要求 `canonical_algorithm` 必须是 JSON string，
+但稳定拒绝表只覆盖字段缺失和未知 string；`protocol-version-type-invalid` 原行又只量化 integer 版本轴，
+因此非 string canonical 值确实可能被不同实现归为 type-invalid、unsupported 或更晚层错误。另一方面，
+`scripts/check_quality.sh` 已在 `121db4e` 把 source import 绑定当前 checkout，但唯一已知问题台账仍把该步骤
+描述为裸 `pytest`，并保留“失败可忽略”的旧指引，足以把真实回归误判为机器噪声。
+
+**反复性与根因**：canonical 的具体错误类型不是同一行历史修复的 literal regression，但它重现了旧 #78
+四轮 review 后已经确认的谓词完备性问题：类型 MUST 与单轴反例分开维护，首版表只展开四类 integer 轴，
+没有先按所有 JSON 类型族穷举唯一 string 轴。pytest 环境污染则从 2026-07-10 起被多轮任务用命令级
+`PYTHONPATH=backend` 反复绕开，统一入口直到 `121db4e` 才根修；修复说明却只写入 WIT-03 批次，没有关闭
+原始问题 owner。`b7771f4` 撤销 WIT 资产时保留通用脚本修复、删除批次说明，于是旧指引重新成为唯一当前
+口径。根因是跨轴分类没有统一决策顺序，以及通用门禁不变量错误依附于可撤销功能记录，而不是需要新的局部
+pytest 绕法。
+
+**修复**：§17.1 现冻结“字段缺失/跨轴冒充 → 精确 JSON 类型 → 已登记 literal”的 dispatcher 分类顺序；
+`protocol-version-type-invalid` 明确同时覆盖 integer 与 canonical string 轴。integer 轴的非类型 vector 完整
+覆盖 boolean/string/float/null/array/object，canonical 轴完整覆盖 integer/float/boolean/null/array/object，
+均在所属 dispatcher 首次且唯一拒绝；类型正确但未知的 canonical string 才是 unsupported。已知问题原条目
+改为“已修复”，删除机器特定命令与可忽略失败指引，并把 `python -I` watchdog/benchmark 情况保留为相关但
+独立边界。当轮只验证了 module source，尚未识别 distribution metadata/entry-point 是独立解析面；该结论已由
+上方 follow-up review 纠正并完成根修。
+
+**验证与边界**：`bash -n scripts/check_quality.sh` 通过；显式把当前 `backend` 放在旧 checkout 之前时，
+`docrestore.__file__` 解析到当前仓库，`python3 -m pytest --tb=short -q tests/test_models.py` 为 `16 passed`。
+`typos`、Markdown 链接、secret scan 与 `git diff --check` 均通过。本轮只修改设计、已知问题和进度文档，
+未修改脚本、代码、测试、schema 或 fixture，未运行完整 Python suite，未读取用户内容，也未修改远端
+Issue。
+
+## 2026-09-01 · #124 契约族、版本与升级规则
+
+**结论**：完成 [#124](https://github.com/lyty1997/DocRestore-pro/issues/124) 的 docs-only 设计边界。在
+[托管本地 LLM L1 详细设计](managed-local-llm-design.md)新增 §17 公共机器协议及 §17.1 版本小节，分别冻结
+contract document root、validation envelope、schema bundle、canonical algorithm 与 CLI protocol 五个独立
+版本轴。document 以 `(root_name, schema_version)` 精确派发，新 D0.1 root 从 integer `1` 开始；managed
+cache 的 `v2` 只是内部 layout 名，不登记 public root/version。envelope/bundle/CLI 当前 literal 均为 integer `1`，canonical
+当前 literal 为 `docrestore-canonical-json-v1`。所有字段必填且严格类型，未知值、bool/数字字符串、跨轴版本
+冒用和“当前最新”推断都在所属 dispatcher fail-closed。
+
+**升级与所有权**：冻结 root shape/语义、validation 编排、bundle 结构、canonical bytes、digest domain 和
+CLI I/O/退出语义各自的最小升版集合；closed root 新增可选字段也必须升 root version，同版本实现只有在
+accept/reject、首次拒绝阶段、稳定 reason 和 machine bytes 全部不变时才合法。`root_name`、versioned digest
+domain 与 `reason_code` 分别归单一 registry owner，调用方不得复制枚举或自行拼接。正例覆盖五类当前
+literal、旧 reader 的精确已知版本和同版本实现；单轴反例固定 `*-dispatch` / `canonical-conformance` 与
+`protocol-version-*`、`protocol-root-unknown`、`protocol-canonical-byte-drift`、
+`protocol-digest-domain-unknown`。§7.1、§11.3–§11.4 与 §15 D0 仅做直接导航对齐；roadmap 未改。
+
+**独立依据与历史边界**：[RFC 8259](https://www.rfc-editor.org/rfc/rfc8259)和
+[JSON Schema Draft 2020-12 Core](https://json-schema.org/draft/2020-12/json-schema-core)只作为 JSON 类型、
+UTF-8、instance/dialect 通用依据，不替代项目版本策略。历史 `169d2bc` 不作为规范来源：未采纳全局
+`CONTRACT_SCHEMA_VERSION`、root 名重复 `_v1`、历史 bundle `$id` 或 CLI 行为；只采用
+`docrestore-canonical-json-v1`，独立理由是它明确产品域、非 JCS 自定义规则和 bytes 级升级点。
+
+**验证与边界**：`typos docs/zh/managed-local-llm-design.md docs/zh/managed-local-llm-roadmap.md
+docs/zh/progress.md`、`python3 scripts/check_docs_links.py`、`python3 scripts/check_secrets.py` 和
+`git diff --check` 均退出 0。本轮未修改代码、测试、schema、fixture、脚本或 roadmap，未下载/启动模型，
+未读取、复制或上传用户内容。GitHub 只读核对 #124、父项 #115 与后续 #125–#132；未修改 Issue 状态、标签、
+负责人、父子或依赖，#124 继续保持 OPEN，等待本地改动进入审查/提交后再收口远端状态。
+
+## 2026-09-01 · #115 细分公共机器协议设计包
+
+**结论**：原 [#115](https://github.com/lyty1997/DocRestore-pro/issues/115) 同时要求冻结版本、资源预算、
+canonical bytes、稳定错误、验证 envelope、schema、CLI 和 oracle 治理，仍超过单一设计 PR；现已从 leaf
+改为 package，并新增 9 个原生 Sub-issues：[#124 版本与升级规则](https://github.com/lyty1997/DocRestore-pro/issues/124)、
+[#125 strict JSON 资源预算](https://github.com/lyty1997/DocRestore-pro/issues/125)、
+[#126 canonical/数组/摘要域](https://github.com/lyty1997/DocRestore-pro/issues/126)、
+[#127 安全标量/稳定错误](https://github.com/lyty1997/DocRestore-pro/issues/127)、
+[#128 root/context/验证层](https://github.com/lyty1997/DocRestore-pro/issues/128)、
+[#129 Draft bundle/byte-drift](https://github.com/lyty1997/DocRestore-pro/issues/129)、
+[#130 CLI 输入输出/退出码](https://github.com/lyty1997/DocRestore-pro/issues/130)、
+[#131 oracle 所有权/变更协议](https://github.com/lyty1997/DocRestore-pro/issues/131) 和
+[#132 设计冻结验收 gate](https://github.com/lyty1997/DocRestore-pro/issues/132)。#124–#131 均为 docs-only
+design leaf，只拥有指定公共协议小节；#132 除 GitHub 审计和 progress 外不得修改设计。
+
+**原生 DAG 与收口**：展开 #115 共 10 个节点，最小直接边为
+`#124 → (#125,#126,#127) → #128 → (#129,#130) → #131 → #132 → #115`，共 12 条且无环；拓扑层次为
+`[#124] → [#125,#126,#127] → [#128] → [#129,#130] → [#131] → [#132] → [#115]`。#115 已被 #132
+原生阻塞，既有 `#115 → #116` 保持不变；只有 #132 记录无 TBD、无隐含默认且全部文档门通过的明确
+`PASS` 后，#115 才能关闭并放行独立 oracle 物化。当前唯一无 blocker 的最深层事项是 #124。
+
+**远端复核与边界**：GitHub 返回 #115 的 Sub-issues 精确为 #124–#132，九项均为 `OPEN`、唯一父项
+#115，逐项 `blocked_by` 为 `[]`、`[124]`、`[124]`、`[124]`、`[125,126,127]`、`[128]`、
+`[128]`、`[129,130]`、`[131]`；#115 为 `[132]`，#116 仍为 `[115]`。首次并发反查时权限自动审查
+超时且未返回读取结果，随后改为串行只读核验；没有重复任何父子/依赖写操作。审计记录见
+[#115 评论](https://github.com/lyty1997/DocRestore-pro/issues/115#issuecomment-5489670468)。本轮没有开始
+#124、没有修改设计正文/roadmap、fixture、schema、CLI 或代码，也未读取、复制或上传用户内容。
+
+## 2026-09-01 · #107 第二层拆解与公共协议收口门
+
+**结论**：把 [#107 契约协议/独立 oracle](https://github.com/lyty1997/DocRestore-pro/issues/107) 拆成 9 个
+PR 规模的原生 Sub-issues：[#115 公共协议与数值设计冻结](https://github.com/lyty1997/DocRestore-pro/issues/115)、
+[#116 独立 protocol oracle](https://github.com/lyty1997/DocRestore-pro/issues/116)、
+[#117 安全标量与稳定错误](https://github.com/lyty1997/DocRestore-pro/issues/117)、
+[#118 有界 strict JSON](https://github.com/lyty1997/DocRestore-pro/issues/118)、
+[#119 canonical JSON/域分离摘要](https://github.com/lyty1997/DocRestore-pro/issues/119)、
+[#120 root/envelope/分层验证](https://github.com/lyty1997/DocRestore-pro/issues/120)、
+[#121 Draft 2020-12/schema byte-drift](https://github.com/lyty1997/DocRestore-pro/issues/121)、
+[#122 机器验证 CLI/绑定分派](https://github.com/lyty1997/DocRestore-pro/issues/122) 和
+[#123 公共协议独立验收](https://github.com/lyty1997/DocRestore-pro/issues/123)。每个 leaf 正文均固定允许路径、
+设计谓词、合法正例、单轴反例、独立 oracle 来源、完成命令与非目标；#123 是只允许 `PASS` 关闭的 gate。
+
+**根因与执行顺序**：当前设计虽要求“有界 strict JSON”和稳定 CLI，却尚未冻结精确资源上限、root/context
+envelope 与机器退出协议；旧 `169d2bc` 的实现常量不能反向成为规范。因此当轮把唯一入口 #115 定义为
+纯设计 leaf（其后按上方记录继续拆为 package），随后才允许 #116 以不导入 production 的人工预期建立
+oracle；候选原语必须在 oracle 后实现。该轮仅拆解，没有自动开始 #115，也未修改设计、fixture、schema
+或代码；当轮唯一无 blocker 的 #107 子项是 #115。
+
+**原生 DAG 与收口**：10 个展开节点的最小直接边为 `#115 → #116 → #117 → (#118, #119)`、
+`#118/#119 → #120 → #121 → #122 → #123 → #107`，共 10 条边且无环；拓扑层次为
+`[#115] → [#116] → [#117] → [#118,#119] → [#120] → [#121] → [#122] → [#123] → [#107]`。
+#107 已被 #123 原生阻塞；既有 `#107 → (#108,#109,#110)` 保持不变，普通 leaf 关闭不会提前放行后续语义包。
+
+**远端复核与边界**：GitHub 返回 #107 的 Sub-issues 精确为 #115–#123，九项均为 `OPEN`、唯一父项 #107，
+逐项 `blocked_by` 精确为 `[]`、`[115]`、`[116]`、`[117]`、`[117]`、`[118,119]`、`[120]`、`[121]`、
+`[122]`；#107 的 `blocked_by=[123]`，#108/#109/#110 仍各为 `[107]`。首次读取 Sub-issues 列表遇到一次
+TLS handshake timeout；确认其他读取成功后只重读失败端点并取得上述完整结果，没有重复任何写操作。审计记录见
+[#107 评论](https://github.com/lyty1997/DocRestore-pro/issues/107#issuecomment-5489058070)。未读取、复制或上传
+用户内容；外部状态仅为私有 GitHub Issue、父子、依赖和审计评论。
+
+## 2026-09-01 · #78 第一层重新拆分与原生收口门
+
+**结论**：把重新打开的 [#78](https://github.com/lyty1997/DocRestore-pro/issues/78) 从单一超大实现项改为
+`D0.1` 阶段包，并新增 8 个原生 Sub-issues：[#107 契约协议/独立 oracle](https://github.com/lyty1997/DocRestore-pro/issues/107)、
+[#108 四模式/legacy/task identity](https://github.com/lyty1997/DocRestore-pro/issues/108)、
+[#109 catalog/artifact/license/semantic identity](https://github.com/lyty1997/DocRestore-pro/issues/109)、
+[#110 registry operation/idempotency/import upload](https://github.com/lyty1997/DocRestore-pro/issues/110)、
+[#111 calibration/selection/generation authority](https://github.com/lyty1997/DocRestore-pro/issues/111)、
+[#112 ownership/lease/task saga](https://github.com/lyty1997/DocRestore-pro/issues/112)、
+[#113 管理响应/公共投影/跨文档绑定](https://github.com/lyty1997/DocRestore-pro/issues/113) 和
+[#114 D0.1 最终 gate](https://github.com/lyty1997/DocRestore-pro/issues/114)。#78 新增 `type:epic`，但仍是
+#77 的唯一原生 D0.1 子项；本轮只拆一层，不把一级工作包伪装成已经可执行的叶子任务。
+
+**执行边界**：#107–#113 在继续拆成 PR 规模叶子，或经独立评审证明本包就是单一可审查改动之前，不授权
+编码。后续叶子必须固定允许路径、设计谓词、合法正例、单轴反例、独立 oracle 来源和完成命令，并先冻结
+witness/oracle 再写候选 contract；候选模块、exporter 和 candidate golden 不能生成自己的判题依据。旧
+`169d2bc`、四轮 review 与 WIT-00～04 继续只作为历史证据，不恢复为当前实现或完成事实。
+
+**原生 DAG**：最小直接边为 `#107 → (#108, #109, #110)`、`#109/#110 → #111`、
+`#108/#111 → #112`、`#111 → #113`、`#112/#113 → #114`、`#114 → #78`。#114 只有在独立矩阵覆盖
+12 条合法流程、全部原子负例和 raw/typed/JSON Schema/跨 row/history/authority/response/投影/byte-drift
+验证层，且无 blocked/skip/xfail 后明确记录 `D0.1 PASS` 才能关闭；失败必须回到所属工作包继续拆 scoped
+leaf，不能在 gate 内扩大实现或放宽谓词。
+
+**远端复核与边界**：GitHub 返回 #78 的 Sub-issues 精确为 #107–#114，8 项均为 `OPEN`、
+`priority:backlog`、唯一父项 #78；逐项 `blocked_by` 与上述 10 条内部直接边完全一致。#78 另被 #114 原生
+阻塞，且仍原生阻塞 #79/#80；#77 的 26 个直接 Sub-issues 未改变，因此内部重构没有提前放行 D0.2/L0，
+也没有改变 Android P0/R1 优先级。未实现、下载或启动模型/runtime，未修改 Pipeline、数据库、API/UI，未
+读取、复制或上传用户内容；外部状态仅为私有 GitHub Issue 标题、标签、正文、父子与依赖关系。
+
+## 2026-09-01 · #78 撤销旧实现并重新开始
+
+**结论**：撤销 #78 首版契约提交 `169d2bc` 以及其上的 WIT-00～04 五个提交，删除 typed contract、静态
+schema、golden/negative fixture、独立 review matrix/oracle/runner/materialized fixture 及其质量门接线。
+除本条重新开始记录和通用质量入口修复外，代码树已与 #78 实现前基线 `5fcae216` 逐字节一致；采用可审计
+revert，不 force-push 或混入同期 Android/runtime 等无关改动。此前四轮修复和 WIT 结果只保留为历史提交
+证据，不再代表当前实现或冻结状态。质量入口只保留与 #78 无关的当前 checkout 绑定：用当前
+`backend` 置顶 `PYTHONPATH` 后执行 `python3 -m pytest`，防止本机旧 editable install 导入另一仓库；全部
+WIT 专用 checker/runner 调用仍已删除。
+
+**重新开始原因与边界**：#78 同时承担模式与 legacy、身份摘要、registry/operation/upload/calibration/
+selection/saga、公共投影、schema/golden 和验收体系，跨度超过单一可审查交付；原完成谓词没有先展开为
+独立正例、跨行/历史/authority 原子谓词，导致 review 按已见缺口递增、production/exporter 与 oracle 同源，
+阶段边界持续漂移。重新实施前必须先把 #78 拆成原生 Sub-issues 与独立最终 gate，每个叶子任务固定一个
+语义簇和主要验证层，并写清允许修改范围、非目标、正例、反例及完成命令；拆分完成前不进入 production
+编码。
+
+**远端状态**：GitHub [#78](https://github.com/lyty1997/DocRestore-pro/issues/78) 已重新打开，旧完成评论已
+明确撤销。按用户确认，远端与本地 `codex/managed-llm-review4-snapshot` 分支均已删除；未创建替代 tag、
+Release 或快照分支。未下载/启动模型，未读取用户任务数据，也未改变现有 Pipeline 行为。
+
+**验证**：排除本条进度与上述通用质量入口后，工作树相对 `5fcae216` 无差异；全量 pre-commit 通过
+strict mypy、Ruff、typos、前端 typecheck/lint/347 tests、secret、文档链接和商业许可门。完整质量脚本的
+同批门及移动端 19 tests 通过；修正 checkout 绑定后，pytest 正确从当前仓库收集 `2781 items / 3 skipped`，
+随后再次停在已登记的 `tests/api/test_code_mode_e2e.py` 本机事件循环不终止点，连续 30 秒无输出后人工
+中断，因此不宣称本地全量 pytest 通过，最终完整门由 push 后的 clean CI 复核。
+
 ## 2026-08-29 · main 合并 CI watchdog PID 发布竞态收口
 
 **结论**：`dev → main` PR #105 的四项门禁全部通过并合并为 `995f553`；main push CI 随后两次在不同

@@ -85,8 +85,21 @@ if require_tool python3; then
   run_required python3 scripts/check_license_boundary.py
 fi
 
-if require_tool pytest; then
-  run_required pytest --tb=short
+run_current_checkout_pytest() {
+  local checkout_pythonpath="$ROOT/backend${PYTHONPATH:+:$PYTHONPATH}"
+  # PYTHONPATH 只绑定 source import，不会替换 importlib.metadata 或 console entry
+  # points。先要求同一 Python 的 editable origin、version 与 scripts 全部来自
+  # 当前 checkout；身份不完整时禁止继续产生混合环境的 pytest 结果。
+  if ! env PYTHONPATH="$checkout_pythonpath" \
+    python3 scripts/check_python_checkout.py
+  then
+    return 1
+  fi
+  env PYTHONPATH="$checkout_pythonpath" python3 -m pytest --tb=short
+}
+
+if require_tool python3; then
+  run_required run_current_checkout_pytest
 fi
 
 exit "$fail"
