@@ -9,6 +9,25 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-01 · #124 正式收口并放行并行设计叶子
+
+**结论**：[#124 契约族、版本与升级规则](https://github.com/lyty1997/DocRestore-pro/issues/124) 已在
+完成证据评论中记录明确 `PASS`，随后以 `completed` 正式关闭。交付已由
+[#133](https://github.com/lyty1997/DocRestore-pro/pull/133) 合入 `main`，merge commit 为
+`8edd14a7d0c5924df9b1ab6d3176cfbbf72a80cb`；对应
+[main CI](https://github.com/lyty1997/DocRestore-pro/actions/runs/33503377694) 为
+`completed / success`，Quality、Python 3.11、Diagram 与 Android 四项 job 全部成功。
+
+**原生关系复核**：#124 在父项 #115 的原生 Sub-issues 中为 `closed`，自身无 `blocked by`，并继续原生
+blocking #125、#126、#127。三项各自的唯一原生前置仍精确指向 #124，但该前置状态现为 `closed`，因此均已
+解除执行阻塞；没有删除依赖边来伪造放行。#128 仍由 #125、#126、#127 三项 AND 阻塞，收口路径没有提前
+跨层放行。首次并发反查时只有 #126 的 dependency 读取遇到一次 TLS handshake timeout；确认其他端点成功后
+仅重读该端点并取得同样的 `#124 closed` 结果，没有重复任何写操作。
+
+**外部状态与边界**：远端只新增一条 #124 完成证据评论并把 Issue 关闭为 completed；未改变标签、负责人、
+milestone、父子关系或依赖边，也未关闭 #115/#125–#128。未修改设计、代码、schema、fixture、CLI 或用户
+内容；下一项可从已放行的 #125、#126、#127 中选择，顺序执行时优先 #125。
+
 ## 2026-09-01 · #124 follow-up review 的版本矩阵与 Python 发行身份根修
 
 **复核结论**：后续 review 的五条 P2 都有真实缺陷依据。质量脚本用 `PYTHONPATH` 置顶当前 source 后，
