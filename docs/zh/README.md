@@ -132,7 +132,7 @@ docs/zh/
 - [托管本地 LLM 路线](managed-local-llm-roadmap.md) - 一键部署、模型生命周期、Pipeline 内化、
   Linux/WSL/Windows 分期和验收门；当前是目标设计，尚未实现
 - [托管本地 LLM L1 详细设计](managed-local-llm-design.md) - Linux/WSL CPU-first 的 registry、两级
-  staging、sandbox/UDS、管理 API、任务身份、token budget、停机切换与 D0 独立矩阵门；尚未实现
+  staging、sandbox/UDS、管理 API、任务身份、token budget 与停机切换；尚未实现
 - [当前系统架构](architecture.md) - 已实现的照片/PDF/PPTX 还原引擎
 - [Pro 基础设施与多端架构](pro-architecture.md) - Windows、移动接入、SaaS 与开放 API 的支撑能力；
   旧产品阶段顺序已由个人图书馆路线覆盖
@@ -150,8 +150,8 @@ docs/zh/
 - [可复现 WSL rootfs 与内部 artifact 契约](reproducible-wsl-staging.md) - Linux 侧确定性构建、inventory/SBOM 骨架与 internal-only 门禁；不包含 Windows 实机执行
 - [托管本地 LLM 路线](managed-local-llm-roadmap.md) - `llama.cpp` CPU-first 目标、模型供应链、
   readiness、资源调度和可交付阶段
-- [托管本地 LLM L1 详细设计](managed-local-llm-design.md) - L1 组件所有权、状态恢复、管理面、Pipeline
-  接缝和 D0 重新冻结前的独立矩阵门
+- [托管本地 LLM L1 详细设计](managed-local-llm-design.md) - L1 组件所有权、状态恢复、管理面和 Pipeline
+  接缝的实现契约
 - [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md) - 后续 Windows/WSL 产品层；当前不代表实机实现完成
 
 ### 后端开发

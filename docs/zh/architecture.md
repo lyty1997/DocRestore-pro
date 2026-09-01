@@ -204,8 +204,7 @@ docrestore/
 - 支持云端（litellm）和本地（OpenAI 兼容 API：vLLM / ollama / llama.cpp）两种 provider
 - 当前本地 provider 仍要求用户自行部署端点；产品内托管 `llama.cpp`、模型生命周期、readiness 和
   Pipeline 内部端点注入属于 [托管本地 LLM 路线](managed-local-llm-roadmap.md)，L1 的目标组件与事务
-  契约见 [详细设计](managed-local-llm-design.md)。D0.1 已落地独立的 typed contract、静态 JSON Schema、
-  golden/负向 fixture 与纯状态判定；下载、registry、受管进程、Pipeline 接入和管理 UI 仍未实现
+  契约见 [详细设计](managed-local-llm-design.md)；两者均尚未实现
 - 截断双层检测：模型 `finish_reason` + 输出/输入行数比启发式阈值（`LLMConfig.truncation_*`）
 - 代码 refine 模式对大 SourceFile 按行数/字符数自动切块，单个 chunk 失败只回退该 chunk；rewrite 模式不自动切块
 
@@ -253,7 +252,7 @@ docrestore/
 - [Pro 总体架构](pro-architecture.md)
 - [个人移动图书馆产品设计](personal-library-product.md)
 - [移动连接与用户自托管远程接入设计](mobile-connectivity.md)
-- [托管本地 LLM 路线（D0.1 契约已实现，产品能力尚未实现）](managed-local-llm-roadmap.md)
-- [托管本地 LLM L1 详细设计（D0.1 契约已实现，L0/L1 尚未实现）](managed-local-llm-design.md)
+- [托管本地 LLM 路线（目标，尚未实现）](managed-local-llm-roadmap.md)
+- [托管本地 LLM L1 详细设计（目标，尚未实现）](managed-local-llm-design.md)
 - [Windows 外壳与 WSL2 运行时架构](windows-wsl2-product-architecture.md)
 - [开发进度](progress.md)

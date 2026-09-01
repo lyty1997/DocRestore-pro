@@ -9,196 +9,32 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
-## 2026-08-31 · D0.1 完成 WIT-04 独立 fixture 物化与 baseline 首次执行
+## 2026-09-01 · #78 撤销旧实现并重新开始
 
-**结论**：WIT-04 已物化，但 production conformance 仍为红。新增 12 份
-`tests/managed_local_llm/fixtures/independent/flows/v1/*.json`，覆盖 strict input、七代 legacy、no-refine、
-空 catalog、install、import retry、calibrate/confirm、selection/start/stop、switch/rollback、managed task、
-egress-only task 与 failure recovery。每份 fixture 只包含手写输入和 invocation，不携带 result/layer/error/policy
-期望；语义来源只允许设计、WIT-00 evidence 与 WIT-02 oracle，禁止 production/exporter/golden 反向派生。
+**结论**：撤销 #78 首版契约提交 `169d2bc` 以及其上的 WIT-00～04 五个提交，删除 typed contract、静态
+schema、golden/negative fixture、独立 review matrix/oracle/runner/materialized fixture 及其质量门接线。
+除本条重新开始记录和通用质量入口修复外，代码树已与 #78 实现前基线 `5fcae216` 逐字节一致；采用可审计
+revert，不 force-push 或混入同期 Android/runtime 等无关改动。此前四轮修复和 WIT 结果只保留为历史提交
+证据，不再代表当前实现或冻结状态。质量入口只保留与 #78 无关的当前 checkout 绑定：用当前
+`backend` 置顶 `PYTHONPATH` 后执行 `python3 -m pytest`，防止本机旧 editable install 导入另一仓库；全部
+WIT 专用 checker/runner 调用仍已删除。
 
-**物化与门禁**：新增 `wit-04-materialization-v1.json`，逐 flow 固定路径、bytes、SHA-256、positive/template/
-atomic 计数和首次 baseline 报告。checker 现在核对实际文件摘要、root/flow/oracle 绑定、禁止期望字段、
-`38 positive / 144 templates / 438 atomic` 双向计数及 runner bytes；新增 runner `--materialize` 模式会在零
-production 调用下解析全部 document/parameter/`$select`，证明 12 份 fixture 可形成 38 + 438 个 request 且
-全称量词没有坍缩。该模式固定返回 `WIT04_MATERIALIZED_RED` 和 0 executed，并已接入 pre-commit 与完整
-质量脚本。
+**重新开始原因与边界**：#78 同时承担模式与 legacy、身份摘要、registry/operation/upload/calibration/
+selection/saga、公共投影、schema/golden 和验收体系，跨度超过单一可审查交付；原完成谓词没有先展开为
+独立正例、跨行/历史/authority 原子谓词，导致 review 按已见缺口递增、production/exporter 与 oracle 同源，
+阶段边界持续漂移。重新实施前必须先把 #78 拆成原生 Sub-issues 与独立最终 gate，每个叶子任务固定一个
+语义簇和主要验证层，并写清允许修改范围、非目标、正例、反例及完成命令；拆分完成前不进入 production
+编码。
 
-WIT-04 还修正了三个执行器接缝：16 MiB、10 万节点等 parser 边界改由封闭 `witness_case` allowlist
-确定性展开，避免提交几十 MiB 重复字节；生成物漂移读取精确只读资产 allowlist。saga adapter 不再只看
-task 四值对账，request 必须同时携带 mode、observation 与 registry，并调用 production 的联合 reservation
-authority capability；capability 缺失属于 harness/正例失败，不能算合格 invariant rejection。
-direct typed adapter 也改为经 `model_validate_json(..., strict=true)` 消费 fixture，避免 strict Pydantic 把合法
-JSON 字符串枚举误当成必须预先构造的 Python enum instance。
+**远端状态**：GitHub [#78](https://github.com/lyty1997/DocRestore-pro/issues/78) 已重新打开，旧完成评论已
+明确撤销。按用户确认，远端与本地 `codex/managed-llm-review4-snapshot` 分支均已删除；未创建替代 tag、
+Release 或快照分支。未下载/启动模型，未读取用户任务数据，也未改变现有 Pipeline 行为。
 
-**首次真实证据**：对生产候选 `169d2bcfa59af66a0be7cb23e943ac320afc7acb` 执行 `--execute`，12/12 fixture
-全部物化；实际完成调用的 positive checkpoint 为 `8/16 passed`。只有 legacy flow 放行 17 个 atomic case，
-其中 `15 passed / 2 failed`，其余 421 个由所属 flow 的正例或 capability 门阻断；报告状态为
-`CONFORMANCE_FAILED`。harness failure 不计 executed，blocked 不冒充 failed/passed，D0 继续
-`red_matrix_only`。下一步可以按矩阵实现 production contract，但必须保持正例门，直到 38 + 438 全绿才可
-重新冻结。
-
-**当前验证**：checker、`--materialize` 与 checker/runner 聚焦回归通过（`54 passed`），合并首版 contract
-回归为 `84 passed`；真实 `--execute` 稳定复现上述红态计数。未修改
-`backend/docrestore/managed_local_llm/`，未读写用户数据、下载/启动模型或访问
-外部服务；本轮未提交、push、创建 tag/Release。
-另以保留的 review4 snapshot 作只读 target 对照（不参与 fixture/oracle 生成）：修正 JSON typed 边界后，
-15 个实际完成的 positive 调用全部通过，switch/rollback flow 也放行 3 个 atomic case；其余仍被 snapshot
-缺失的 history/status/authority capability 或已登记的 512 字符 model 上限缺口阻断。这项诊断用于区分 fixture
-形状错误与候选能力缺失，不替代 baseline 执行证据。
-
-全仓 `pre-commit run --all-files` 通过 strict mypy、Ruff、WIT-00–04、typos、前端 typecheck/eslint/
-347 tests、secret、文档链接与商业许可门。统一 `check_quality.sh` 也通过上述门及移动端 19 tests；前端只保留
-2 条既有 Fast Refresh warning。最后的当前 checkout 全量 pytest 正确收集 `2865 items / 3 skipped` 后再次
-停在已登记的 `tests/api/test_code_mode_e2e.py` 本机事件循环不终止点，连续 30 秒无输出后人工中断，因此不
-声称本地全量 pytest 通过。
-
-## 2026-08-31 · D0.1 完成 WIT-03 分层 witness runner
-
-**结论**：WIT-03 已完成。新增手写
-`tests/managed_local_llm/fixtures/independent/witness-runner-contract-v1.json` 与
-`scripts/run_managed_local_llm_review_witness.py`，把 WIT-01/02 的 11 个 entrypoint、38 个有序正例
-checkpoint、144 个 case template 和 438 个 atomic spec 编译为确定计划。`plan` 模式只读
-matrix/manifest/oracle/runner contract，不导入 production package；相关门已同时接入
-pre-commit 与完整质量脚本。
-
-**执行与归因协议**：12 份 WIT-04 fixture 必须在任何 target call 前全局物化并通过严格
-JSON/ID/flow/invocation 双向核对；缺任一份固定为 `MATERIALIZATION_INCOMPLETE` / exit 2 /
-0 target calls。每条 flow 先按 sequence 执行全部 positive checkpoint，再放行自己的 twin cases。
-fixture 不得携带 `expected_result` / `expected_error` / `expected_layer` / `policy_refs`；期望值只
-来自冻结的 WIT-01/02。参数化 `$select` 必须覆盖完整 domain，全部 document/parameter/select 引用在首个
-target call 前预解析。target 结果必须同时命中 result 和 error surface，未分类异常、缺失
-capability 或非法输出均是 harness failure，不会被算作“负例成功被拒绝”。报告只保留稳定
-ID/token，不包含 payload、exception text 或 secret。
-
-**实现边界**：runner 已提供 preparse、typed、独立 Draft 2020-12、registry、legacy、history、
-saga、response/CLI、projection 和 quality 的只读 target adapter；`jsonschema>=4.23` 只加入 dev extra，
-不进入 runtime 依赖或对外发行物。新增的虚构 adapter 438-case 自测只证明计划展开、参数替换、
-正例门、失败归因与计数没有漏路，不是 production contract 通过证据。
-
-**验证与剩余门**：独立 checker 输出已扩展为 `11 routes / 12 planned fixtures /
-38 positive observations / 438 routed atomic specs / 0 executed`；checker + runner 定向回归为
-`45 passed`，与首版 contract 合并为 `75 passed`。虚构 adapter 能跑完 38 + 438 调用；真实
-`--execute` 因 12 份 fixture 尚未存在而稳定返回 exit 2 与 0 executed。全仓
-`pre-commit run --all-files` 全绿，包括 strict mypy 371 个 source、Ruff、两个 WIT 门、前端/移动端、
-typos、secret、文档链接与商业许可边界。
-
-完整 `check_quality.sh` 首次运行在最后的裸 `pytest` 导入了另一个 checkout，收集期以
-`UploadRuntime` ImportError 终止；脚本现已显式把当前 `$ROOT/backend` 置于 `PYTHONPATH` 最前并用
-`python3 -m pytest`。复跑证明导入污染已消失，正确收集 `2852 items / 3 skipped`；但随后停在已登记的
-`tests/api/test_code_mode_e2e.py` 异步不终止点，连续 60 秒无输出后人工中断，因此不声称本地全量
-pytest 通过。该脚本在此前的所有静态、前端 347 tests、移动端 19 tests、WIT、文档、安全与许可门
-均通过，仅保留两条既有 Fast Refresh warning。
-
-本轮没有修改 `backend/docrestore/managed_local_llm/`，没有读写用户数据、下载/启动模型或访问外部服务；
-D0 仍为 `red_matrix_only`，准确口径仍是 `438 atomic specs, 0 executed`，合法下一步是 WIT-04 手写
-fixture。
-
-## 2026-08-31 · D0.1 完成 WIT-02 独立正向 oracle
-
-**结论**：WIT-02 已完成，新增手写
-`tests/managed_local_llm/fixtures/independent/positive-policy-oracle-v1.json`。它以 8 个 value set、
-34 张正向关系表、31 个 predicate binding、38 个有序 checkpoint 与 12 条 flow oracle 冻结
-合法域，只把设计 MUST 和 WIT-00 evidence 列为权威输入。WIT-01 仅用于双向核对
-31 个 predicate、12 条 positive flow 和 94 条 operation phase 相邻边；production contract/schema、
-exporter 和同源 v1 fixture 目录均不能成为 oracle derivation。
-
-**冻结内容**：除完整 identity/resource/mandatory-operation 全集外，正向关系表还固定
-canonical/legacy 在 JSON 物化前的精确资源上限、model name 的多 segment grammar、15 类
-operation phase/PONR/epoch latch、upload predecessor、confirm/selection 耐久 provenance、许可三元精确
-匹配、generation 资源/cardinality、lease owner/mode、mode × profile、managed/egress-only saga、
-service/capability/status 投影和 response/CLI registry envelope。`stopping` 的唯一公开组合固定为
-`available=false, code=LOCAL_LLM_STOPPING, identity absent`，不再留给 production 自选。
-
-**机器门**：扩展 `scripts/check_managed_local_llm_review_matrix.py`，以标准库严格解析新资产、锁定
-稳定摘要，并执行内容级交叉校验：94 条 phase edge 必须与 WIT-01 精确相等；
-consumed attempt 不得有后继；pause/resume 只允许 install/update；operation 租约不得
-reserved；egress-only 必须禁止 generation；confirmed/selection 必须有显式 operation provenance；
-ready 必须绑定开放双 gate；stopping 不得返回 READY。新增 11 个定向防自证回归，连同
-WIT-00/01 原有用例共 26 个 checker 测试。
-
-**验证与边界**：checker 输出为 `8 value sets / 34 policy tables / 31 predicate bindings /
-38 positive checkpoints / 12 positive flows, 0 executed`；checker 定向为 `26 passed`，与首版
-contract 合并回归为 `56 passed`。相关 Ruff、format check 和 strict mypy 通过；typos、Markdown
-链接、secret scan、商业许可边界与 `git diff --check` 通过；`pre-commit run --all-files`
-全绿，包括全量 strict mypy/Ruff、新 oracle hook、前端 typecheck/eslint/Vitest 与文档/安全门。
-没有运行已知会停在既有异步 API 用例的完整 `scripts/check_quality.sh`，不声称全量 pytest。
-本轮没有修改 `backend/docrestore/managed_local_llm/`、没有创建 WIT-03 runner 或 WIT-04 fixture，
-没有读写用户数据、下载/启动模型、commit、push 或改动远端。因此当前仍是
-`438 atomic specs, 0 executed` 与 `red_matrix_only`；合法下一步是 WIT-03 分层 runner。
-
-## 2026-08-31 · D0.1 回退首版并完成 WIT-00/WIT-01
-
-**结论**：按用户决定把本地 `dev` 从 `1cda946` 精确回退到
-`169d2bcfa59af66a0be7cb23e943ac320afc7acb`。回退前以本地安全分支
-`codex/managed-llm-review4-snapshot` 保留三笔修复提交及其完整台账，`origin/dev` 未修改、未 force-push。
-当前 D0.1 不再声明 frozen，状态固定为 `red_matrix_only`；本轮不重新实现四轮修复。
-
-**独立矩阵**：新增手写
-`tests/managed_local_llm/fixtures/independent/review-matrix-v1.json`，保留四轮 `15/16/13/14` 共 58 条 finding，
-双向映射为 31 个完成谓词。矩阵另列 12 条合法端到端流程和 139 条 completion edge，覆盖 14 个 workflow、
-13 个验证维度与 typed/Draft/preparse/semantic/transition/response/CLI/quality 八层门禁。矩阵明确禁止从
-production contract、schema、exporter 或合成 golden 派生，避免实现给自己出题。
-
-**WIT-00 review evidence**：新增
-`tests/managed_local_llm/fixtures/independent/review-witness-evidence-v1.json`，58 条 finding 均保存 reviewed
-commit、原始候选 path/line、完整 comment、设计章节与 provenance。R4 的 14 条 accepted report 正文逐字
-归档；R1–R3 的原始对话载体未入 Git，44 条按 accepted `known-issues` ledger + repair diff 重建并由 checker
-强制标为 `reconstructed`，没有把缺失来源冒充 verbatim。
-
-**WIT-01 atomic case manifest**：新增
-`tests/managed_local_llm/fixtures/independent/atomic-case-manifest-v1.json`，139 个 completion edge family 全部
-映射到 144 个 case template；29 个手写参数域确定性展开为 438 个 atomic spec。每个 template 冻结 planned
-fixture、mutation/action、entrypoint、expected layer/result/error、positive twin 与 review refs；其中 operation
-合法相邻 transition 94 条、calibration inference identity 16 字段、ready resource 9 类、mandatory operation
-8 项、legacy 7 代均逐成员列出，消除“一个字符串/一次参数调用代表所有值”的量词坍缩。
-
-**门禁与边界**：新增只依赖标准库的 `scripts/check_managed_local_llm_review_matrix.py`，并接入 pre-commit
-与完整质量脚本；检查器只验证矩阵、证据、case 规格的结构、计数、provenance、参数域展开和双向映射，不把
-结构通过冒充 contract conformance。WIT-01 的 12 份 fixture 仍明确标为 `planned_wit_04`，分层 runner 属于
-WIT-03，因此当前准确口径是 `438 atomic specs, 0 executed`，不是 438 passed。
-WIT-00 落盘后先独立通过 checker、8 个定向测试、Ruff 与 strict mypy，随后才开始 WIT-01。最终 checker
-输出固定为 `58 evidence (14 verbatim / 44 reconstructed); 139 families → 144 templates → 438 atomic specs,
-0 executed`；checker 自身 15 个回归测试与首版 contract 合集为 `45 passed`。全量
-`pre-commit run --all-files` 通过 strict mypy、Ruff、独立矩阵、typos、前端 typecheck/eslint/Vitest、secret、
-文档链接与商业许可边界；另行 `git diff --check` 通过。首次未固定 `PYTHONPATH` 的历史 pytest 失败仍不计作
-证据；本轮没有运行已知会停在既有异步 API 测试的全量 pytest，也未宣称完整质量脚本通过。
-本轮没有接入 router、SQLite、runtime 或 Pipeline，没有读取/迁移用户数据、下载/启动模型，也没有提交、
-push 或修改远端 Issue。后续必须先实现独立正例 registry/history/envelope，再让全部 witness 变绿后重新申请
-D0 freeze。
-
-## 2026-08-29 · GitHub #78 托管本地 LLM D0.1 schema/golden 契约落地
-
-**结论**：完成 #78 的本地实现与设计回写。新增 `managed_local_llm` 独立契约包，不接 production router、
-Task DB、registry、下载器或推理进程；28 个 schema root 覆盖四模式 intent/无 secret 持久投影、resolved
-snapshot、semantic/inference/operation 三层身份材料、cache v2、catalog、control registry 全表投影、
-generation/task lease、calibration、readiness 和管理 API。静态 bundle 同时冻结 51 个稳定错误的 HTTP/
-retry/action/params allowlist、状态迁移图、12 个摘要 domain、32 个数组的 set/sequence 排序语义和七代 legacy
-default table；exporter 的只读模式会对 checked-in schema/golden 逐字节核对。
-
-**关键收口**：所有新 identity 使用无 BOM/重复 member/float/非 NFC 的严格 UTF-8 JSON，以及
-`sha256(canonical-json({domain,payload}))`；小数改用定点整数，顺序型 message/sampler 数组不误排序。补回
-设计遗漏的 operation 非终态 `cleanup_required`，其持有稳定 cleanup error、owner 与冲突锁，不能提前投影
-为 failed。跨 DB reservation saga 只有 `promote/release/retain/invariant_error` 四值谓词；active lease 缺 task
-或 snapshot digest 不同均保留锁并失败关闭。legacy 只按完整原始字段 shape 唯一识别 `task-llm-config-v1..v7`，
-仅允许 #37 已删除 `api_key`；时间戳、当前默认或调用方断言不能替代版本证据，旧 secret 只转
-`credential_present`，且 snapshot 永远没有 managed identity。
-
-**fixture 与验证**：新增 286,345-byte 静态 schema、60,936-byte 合成 golden、4,467-byte 负向 corpus，以及
-截断 JSON、重复 member、BOM 三份原始坏字节 fixture；覆盖未知字段/版本、非法迁移、revision mismatch、
-幂等键复用、reservation digest 冲突、路径/endpoint/userinfo/credential 注入和 cache digest 篡改。Python
-3.12 与 3.13 定向契约测试均为 `30 passed`；exporter write 后只读核对通过；全量 strict mypy 为 367 source，
-Ruff、typos、secret scan、Markdown links、商业许可边界和 `git diff --check` 通过。完整质量脚本中的前端为
-42 files / 347 tests、移动端为 5 files / 19 tests，typecheck/lint/config 均通过；wheel 无 build isolation 构建
-成功并复核包含 `docrestore/managed_local_llm/schema/managed-local-llm-v1.schema.json`。
-
-**未覆盖与边界**：本机全量 Python 3.12 收集 2810 项（3 skip）后，既有
-`tests/api/test_code_mode_e2e.py` 首例长期不终止；单例 180 秒复现仍无终态，排除该文件后下一组既有 API
-ASGI 测试、排除全部 API 后既有 code-repair 异步段也出现同类停滞，均需手工中断。因此没有宣称全量 pytest
-通过；该阻塞未修改任何 #78 文件也能独立复现，后续应在隔离 CI/已知可用 runner 复核。首轮未显式
-`PYTHONPATH` 还会命中本机另一旧 editable checkout，最终所有有效证据均固定 `PYTHONPATH=backend`。本轮只用
-虚构标识和文本，不读取/迁移用户任务，不下载模型、不访问模型源、不启动 runtime，不修改 GitHub Issue
-状态，也不 commit/push；#79 的真实 corpus、token budget 数值和质量阈值仍是独立后续事项。
+**验证**：排除本条进度与上述通用质量入口后，工作树相对 `5fcae216` 无差异；全量 pre-commit 通过
+strict mypy、Ruff、typos、前端 typecheck/lint/347 tests、secret、文档链接和商业许可门。完整质量脚本的
+同批门及移动端 19 tests 通过；修正 checkout 绑定后，pytest 正确从当前仓库收集 `2781 items / 3 skipped`，
+随后再次停在已登记的 `tests/api/test_code_mode_e2e.py` 本机事件循环不终止点，连续 30 秒无输出后人工
+中断，因此不宣称本地全量 pytest 通过，最终完整门由 push 后的 clean CI 复核。
 
 ## 2026-08-29 · main 合并 CI watchdog PID 发布竞态收口
 

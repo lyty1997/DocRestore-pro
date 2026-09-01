@@ -306,6 +306,5 @@ segment/slide/gap/final/code 请求必须让实际 generation 对即将发送的
 `counted_prompt + reserved_output + guard` 不超过每槽认证 context，不能沿用当前字符上限或分别 token 化后
 相加作为正确性证明。随机 socket、短期 API key 和 PID
 不属于稳定身份。阶段与工作量见 [托管本地 LLM 路线](../managed-local-llm-roadmap.md)，L1 组件、registry、
-事务、sandbox、API 和 Pipeline 接缝见 [L1 详细设计](../managed-local-llm-design.md)。D0.1 已实现版本化
-typed contract、canonical digest、静态 JSON Schema 和 golden/负向 fixture；本节的 endpoint 注入、token
-计数、cache 写入与受管调用仍是目标行为，不代表当前接口或推理 runtime 已实现。
+事务、sandbox、API 和 Pipeline 接缝见 [L1 详细设计](../managed-local-llm-design.md)。这些内容是目标设计，
+不代表当前接口已实现。

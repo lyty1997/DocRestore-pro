@@ -80,9 +80,6 @@ if [ -f mobile/package.json ]; then
 fi
 
 if require_tool python3; then
-  run_required python3 scripts/check_managed_local_llm_review_matrix.py
-  run_required python3 scripts/run_managed_local_llm_review_witness.py --plan
-  run_required python3 scripts/run_managed_local_llm_review_witness.py --materialize
   run_required python3 scripts/check_secrets.py
   run_required python3 scripts/check_docs_links.py
   run_required python3 scripts/check_license_boundary.py

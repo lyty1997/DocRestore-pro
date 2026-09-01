@@ -5,9 +5,8 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
 # 托管本地 LLM L1 详细设计
 
-> 状态：2026-08-29 产品决策已冻结；2026-08-31 D0.1 机器契约候选退回
-> `169d2bcfa59af66a0be7cb23e943ac320afc7acb` 重建，当前为 `red_matrix_only`，**不得视为已冻结**。本文定义
-> Linux x86_64 CPU-first 的组件边界、持久化、管理 API、模型事务、用户触发校准、停机切换、Pipeline 接缝和故障恢复；
+> 状态：2026-08-29 产品决策已冻结、L1 实现契约**有条件冻结**，尚未实现。本文定义 Linux x86_64
+> CPU-first 的组件边界、持久化、管理 API、模型事务、用户触发校准、停机切换、Pipeline 接缝和故障恢复；
 > WSL2 只能在 §5.4 的平台 bootstrap 门通过后进入支持矩阵。阶段顺序、工作量与产品决策仍以
 > [托管本地 LLM 路线](managed-local-llm-roadmap.md)为准；当前可运行能力仍只有
 > [LLM 精修层](backend/llm.md)记录的 BYO OpenAI 兼容端点，不能把本文中的目标接口当成已经交付。
@@ -553,37 +552,6 @@ payload 同时保存 schema、两层 fingerprint、request body/input/output dig
 写入使用 operation-unique `O_EXCL` 临时文件、file `fsync`、no-replace/atomic rename 与 directory `fsync`，
 不复用当前固定 `.tmp` 文件名。旧 cache v1 对 managed mode 永远 miss，可由用户后续显式清理，不猜测迁移。
 
-### 7.6 D0 canonical JSON 与摘要域
-
-D0 的机器契约固定在 `backend/docrestore/managed_local_llm/contracts.py`，其可移植 JSON Schema bundle 固定为
-`backend/docrestore/managed_local_llm/schema/managed-local-llm-v1.schema.json`。Python 类型、静态 schema、
-golden vector 和负向 fixture 必须由同一导出器生成并逐字节互校，后续实现不得复制一份局部枚举或自行拼接
-摘要输入。
-
-所有新 D0 identity/ledger/cache 文档采用同一 canonical JSON 规则：
-
-1. 输入必须是无 BOM 的严格 UTF-8 JSON；拒绝重复 member、NaN/Infinity、float、孤立 surrogate、非 NFC
-   字符串、64-bit signed integer 以外数值和 schema 外字段；
-2. 小数语义使用字段名显式标注单位的定点整数，例如 `*_millionths`、`*_millis`，不依赖语言各自的
-   binary float/decimal 格式化；
-3. object key 按 Unicode code point 排序，编码为 UTF-8，`ensure_ascii=false`，分隔符固定为 `,` / `:`，
-   不带空白或末尾换行；数组默认保留语义顺序，只有 schema 明确声明为集合的数组才要求按指定 key 排序且
-   不重复，不能把 message、sampler order 等顺序型数组擅自排序；
-4. 复合摘要统一计算
-   `sha256(canonical-json({"domain": <versioned-domain>, "payload": <typed-object>}))`，输出 64 位小写 hex。
-   12 个 domain 固定区分 runtime build、semantic certification、allocation certification/snapshot、logical
-   artifact、blocklist、semantic identity、inference identity、operation fingerprint、request body、resolved
-   snapshot 和 cache v2；禁止继续使用含糊的 `a | b | c` 字符串拼接；
-5. catalog 的 `catalog_digest` 仍是经上述 strict parser 接受后的**精确文件 bytes** SHA-256。catalog 文件不
-   内嵌依赖该文件摘要的 `logical_artifact_id`；runtime 在取得 catalog digest 后，由 model/revision/blob、
-   catalog/quality/license、semantic 与有序 allocation digest 集合计算 logical ID，避免自引用摘要。
-
-所有契约 root 都有精确整数 `schema_version`；D0 v1 只接受已知 literal，cache payload 只接受 v2。字段、
-枚举、默认值或摘要语义改变都建立新版本和显式单向 migration，旧 reader 对未知版本 fail-closed；不得以
-`extra=ignore`、当前 Pydantic 默认或“尽量兼容”消费未来文档。历史任务 raw JSON 是唯一例外：它按原始 bytes
-计算摘要，由冻结的 legacy schema/default table 解释，再转换成不含 float/secret 的 typed snapshot；原始 JSON
-本身不进入新 identity canonicalization。
-
 ## 8. 状态机、幂等与恢复
 
 ### 8.1 状态分层
@@ -591,7 +559,7 @@ golden vector 和负向 fixture 必须由同一导出器生成并逐字节互校
 | 层 | 状态 | 说明 |
 |---|---|---|
 | blob/artifact | `ready / invalid / deleting` | 分别描述物理 GGUF 与逻辑认证身份；catalog 有条目但没有 artifact row 时派生为 `absent` |
-| operation | `pending / running / paused / cleanup_required / succeeded / failed / cancelled` | `phase` 表示 download、verify、commit、drain、cleanup 等细阶段；`cancel_requested` 独立持久化；`cleanup_required` 是 §7.4 所述仍持有 owner/冲突锁的非终态，不得投影为 failed |
+| operation | `pending / running / paused / succeeded / failed / cancelled` | `phase` 表示 download、verify、commit、drain、cleanup 等细阶段；`cancel_requested` 独立持久化 |
 | control | `stable / starting / switching / calibrating / stopping / failed` | 保护 selection 与 generation 的全局变更；不是进程健康布尔值 |
 | generation | `provisioning / validating / ready / draining / stopping / stopped / failed` | task admission 与 request acceptance 是两个 gate；已有 task lease 在 draining 时仍可请求 |
 | calibration | `staged / confirmed / invalid` | 只有用户确认的 profile 可用于 committed selection |
@@ -996,26 +964,6 @@ legacy backfill 必须从数据库里的**原始 JSON 和历史 schema/version t
 | 明确 `enable_refine=false` | 重建内部 `legacy_refine_disabled` 行为摘要，保留当时可能存在的辅助 LLM policy；不能冒充新 `no_refine`，也不能命中 managed cache v2 |
 | provider/enable_refine 缺省且历史版本不可证明、未知 provider、JSON 损坏 | 不走“非 local 即 cloud”或当前默认；稳定拒绝 legacy 错误 |
 
-历史表按 `LLMConfig` 实际落库 shape 固定为七代，后一代只增加下表所列字段；每代表都冻结该代全部默认值，
-不从当前 `LLMConfig` 反射：
-
-| default table | 相对上一代的字段/默认变化 |
-|---|---|
-| `task-llm-config-v1` | 初始 provider/model/endpoint、字符分段、600 秒 timeout、final/gap 与 truncation 配置 |
-| `task-llm-config-v2` | `max_concurrent_requests=3` |
-| `task-llm-config-v3` | `enable_cache=true` |
-| `task-llm-config-v4` | `final_refine_chunks=3`、`final_refine_min_chars=20000`、`enable_prediction=false` |
-| `task-llm-config-v5` | timeout 改为 60 秒，并增加 `timeout_per_1k_chars_s=3.0`、`timeout_max_s=180` |
-| `task-llm-config-v6` | `code_refine_mode=refine` |
-| `task-llm-config-v7` | `enable_refine=true` |
-
-旧 `TaskDatabase.insert_task` 使用完整 `model_dump_json()` 落库，因此 schema 代次只能由原始 object 的**完整字段
-集合**唯一识别；唯一允许缺失的字段是 #37 启动清洗已经删除的 `api_key`。`created_at` 可由调用方传入，不能
-充当 producer version。字段子集同时匹配多代、增加未知字段、调用方断言版本与 shape 不同，或缺失除
-`api_key` 外任一历史字段时均稳定拒绝，不能指定一个“看起来最像”的版本后补默认。legacy decimal 只按历史
-JSON 数值读取，再转换为 `*_millionths` / `*_millis`；secret 只转成 `credential_present`，原值不进入新
-snapshot、日志或 golden。
-
 可重建 row 由幂等 migration 写 `resolved_llm_execution.schema=legacy-v1`、原始 JSON digest、历史 default-table
 version 和明确 mode；不可重建 row 仍可查看旧结果，但 retry/resume 在创建任何新执行前失败。既有任务从未
 拥有 managed identity，因此 migration 绝不合成 artifact/fingerprint。用户若要改用当前 managed/cloud/
@@ -1062,20 +1010,6 @@ host 恢复在开放 gate 前逐个把 reserved lease 与主 task DB 对账：ex
 release，冲突行失败关闭；active lease 也必须对应待恢复 task，不能按 heartbeat TTL 抢占。这个小型 saga 保证
 切换不会穿过“task 已落库但 generation lease 尚未取得”的窗口，也保证 model artifact 下载不会穿过 local-only
 task 的 egress reservation。
-
-D0 将该跨库线性化谓词固定为机器枚举，任何调用方只能得到以下四种结果：
-
-| registry lease | 主 task DB 观察 | 唯一结果 |
-|---|---|---|
-| `reserved` | exact `task_id + resolved_snapshot_digest` 且 task 非终态 | `promote`；CAS 为 `active` 后才可调度 |
-| `reserved` | task 不存在 | `release`；确认释放后才可开放冲突资源 |
-| `active` | exact 非终态 task | `retain`；恢复 scheduler/token 后继续持有 |
-| `reserved/active` | digest 不同、task ID 冲突、未知 task 状态，或 active lease 对应终态/缺失 task | `invariant_error`；保留 lease 与冲突锁，禁止猜测 promote/release |
-
-主 DB insert 返回未知结果时必须先关闭原 DB worker/connection，再用新读事务取得上述观察；没有 `active`
-结果就不得把 task 交给 scheduler。selection revision、generation ID、policy epoch 和 snapshot digest 都是
-reservation 内容的一部分，但对账的最小跨库等价键固定为 task ID + snapshot digest；其余字段在 registry 内
-先通过当前 selection/generation/policy 不变量复核。
 
 创建/内部创建/retry/resume 先取得 §8.2 的 shared `ProcessingAdmissionGate` token，在 token 内解析 profile、
 intent 和完整 resolved snapshot，再耐久写入主 task DB并把 token 所有权交给受管 scheduler；校准先取得
@@ -1192,11 +1126,6 @@ SSE/WebSocket 第二套进度协议。
 混用。
 
 ### 11.3 核心 schema
-
-D0 schema bundle 是本节所有请求/响应、registry row、状态枚举和稳定错误的机器事实源；本节 JSON 仅作可读
-导航。bundle version 1、每个 root 的 `schema_version`、canonical 算法标识、状态迁移图、错误到 HTTP/action/
-参数 allowlist、legacy default table 与 saga 判定表都必须进入同一个可审计 bundle。静态文件与 Python 导出
-不一致即测试失败，不能以其中任一份“更新较新”为由继续运行。
 
 创建 operation 的 union 不接受自由参数字典。示意：
 
@@ -1460,119 +1389,6 @@ generation DB commit、memory publish。
 - Linux desktop entry 的 UDS peer/token、bootstrap TTL/单次消费、fragment 清理、cookie/Origin/CSRF 和直接导航
   负向 E2E 通过；access log、history state 与错误响应中均无 Bearer/code/session；
 - 切换时间线和进程证据证明旧进程完全退出后才启动候选，失败回滚也没有双模型窗口。
-
-### 14.6 D0 独立完成谓词矩阵
-
-`169d2bc` 首版之后的四轮 review 分别报告 15、16、13、14 条真实缺陷。前三轮修复把测试数和 invariant
-数量继续增大，却仍由 production model/exporter 生成 schema、golden 和已知负例，且按上一轮 comment
-追加 witness；这不能证明跨 row、历史 transition、authority、反向 FK、全局 cardinality、资源生命周期与
-合法少数路径已经闭合。D0.1 因此退回首版候选，以独立矩阵重新建立验收顺序。
-
-手工维护的入口矩阵固定为
-`tests/managed_local_llm/fixtures/independent/review-matrix-v1.json`，只允许从本文的设计 MUST 与四轮已接受
-review 证据整理，明确禁止从 `contracts.py`、`schema.py`、exporter 或合成 golden 反向生成。矩阵当前固定：
-
-- 58 条原始 finding 全部保留稳定 `R1-01`～`R4-14` ID，并与 31 个去重完成谓词双向映射；
-- 12 条合法端到端正例覆盖 strict input、七代 legacy、strict-local no-refine、空 catalog、install、import
-  retry、calibrate/confirm、显式 selection/start/stop、switch/rollback、managed task、egress-only task 和
-  ownership failure recovery；
-- 139 条 completion edge **family** 不是已知 comment 的简单重复，而是按 14 个 workflow 的 shape、authority、
-  transition、正反 FK、global cardinality、resource lifecycle、recovery、allocation boundary、public
-  projection、secret lifecycle、portable schema 与 parser pre-allocation bound 系统展开；
-- 验证层明确分成 typed shape、标准 Draft 2020-12、preparse resource gate、registry semantic snapshot、
-  transition history、response/CLI envelope 与 quality gate；单文档 Pydantic 成功不能冒充跨文档语义成功。
-
-WIT-00 的证据机器源固定为
-`tests/managed_local_llm/fixtures/independent/review-witness-evidence-v1.json`：每条 finding 同时保存 reviewed
-commit、原始代码行锚点、完整 comment、设计章节和 provenance。R4 的 14 条正文逐字保存；R1–R3 的原始
-对话载体没有提交到仓库，因此 44 条正文只能由已接受 `known-issues` 台账与紧随其后的 repair diff 完整重建，
-必须标为 `reconstructed`，不得伪称 `verbatim`。这项诚实标记是证据契约的一部分，不因后续拿到更完整来源而
-静默改写；若补齐原始载体，必须显式升级证据 schema 并保留旧 provenance。
-
-WIT-01 的 case 机器源固定为
-`tests/managed_local_llm/fixtures/independent/atomic-case-manifest-v1.json`。原 139 条 family 已双向映射为
-144 个 case template；29 个手写参数域按稳定顺序做笛卡尔积，当前得到 **438 个 atomic spec**。其中
-“每个 operation kind 的每条合法 transition”明确列出 94 个成员，calibration 完整 inference identity 列出
-16 个字段，ready generation resource 列出 9 类，mandatory operation 列出 8 项，legacy 列出 7 代；不能再用
-一个参数化测试的单次调用或一个笼统字符串冒充全称量词。每个 template 必须给出 fixture spec、mutation/action、
-唯一 entrypoint/expected layer、expected result/error、positive twin 和 review refs。
-
-`scripts/check_managed_local_llm_review_matrix.py` 只使用 Python 标准库，不导入 production contract；它证明
-矩阵、WIT-00 证据、WIT-01 case、WIT-02 oracle 与 WIT-03 runner contract 的结构、计数、provenance、
-参数域展开和双向映射没有漂移。WIT-04 已把 12 份 fixture 更新为 `materialized_wit_04`，并把首次 baseline
-执行固定为 `17 atomic executed / 15 passed / 421 blocked`，绝非 438 passed。当前
-`candidate_status=red_matrix_only` 是有意的：物化、摘要与部分执行通过都不代表 D0 conformance 通过。只有
-后续实现使 38 个正例 checkpoint 与 438 个 atomic case 在全部 required layer 变绿、且独立 oracle 未由
-exporter 改写时，才允许重新声明 D0 v1 frozen。测试数量、生成物 checksum 或“某个负例最终被拒绝”
-都不能替代该冻结门。
-
-WIT-02 的机器源固定为
-`tests/managed_local_llm/fixtures/independent/positive-policy-oracle-v1.json`。它不复制 production row，
-而是用统一的 value set、关系表、predicate binding 和有序 positive checkpoint 表达“哪些组合
-才合法”。内容只能由本文 MUST 与 WIT-00 review evidence 手工整理；WIT-01 只用于双向核对
-31 个 predicate、12 条 positive flow 和 94 条 operation phase 相邻边，不能成为反向生成源。
-为避免 WIT-03/04 再从被测实现偷读值，v1 进一步冻结：
-
-- contract JSON 在物化前执行 `16 MiB` bytes、64 层 container、100,000 个 node/entry 与
-  8 MiB 单字符串上限，integer 仅允许 signed 64-bit；legacy raw JSON 另有 1 MiB 上限；
-- model name 为一个或多个 `/` 分隔的安全 segment，每段 1–128 个字符，总长 1–512；
-  segment 首字符为 ASCII 字母或数字，后续只允许 ASCII 字母、数字、`.`、`_`、`+`、
-  `:` 和 `-`，因而空段、`.` / `..` 段和路径字符均不在正向域；
-- `service.state=stopping` 的唯一 capability 是
-  `available=false, code=LOCAL_LLM_STOPPING, identity absent`；只有 `ready` 允许
-  `available=true, code=LOCAL_LLM_READY` 与公开模型身份，`failed` 必须投影同一 registry 的
-  稳定 `last_error.code`；
-- operation phase path、PONR epoch latch、upload predecessor、confirm/selection 耐久 provenance、许可匹配、
-  generation resource 全集、lease mode/owner、managed 与 egress-only saga、service/status/response 投影均以
-  正向关系表表达；表外组合不允许由 runner 自行推测或从 Pydantic 默认补齐。
-
-WIT-02 仅冻结 oracle，不读 production module、不调 exporter、不创建 registry fixture，也不将
-checkpoint 计为已执行 case。WIT-04 物化前其结构门通过时仍只能输出 `red_matrix_only` 和 `0 executed`；
-WIT-03 必须把本文件当只读 oracle，WIT-04 必须为每条 flow 提供手写 fixture 并使其 checkpoint
-全部成立，不得让 fixture 期望值反向覆盖 oracle。
-
-WIT-03 的机器源固定为
-`tests/managed_local_llm/fixtures/independent/witness-runner-contract-v1.json`，执行器为
-`scripts/run_managed_local_llm_review_witness.py`。runner contract 只绑定 WIT-01/02 的稳定 ID，不复制
-production row；它将 11 个 entrypoint 路由到八层观测面，把 38 个正例 checkpoint 和
-438 个 atomic case 编译为确定执行计划。执行协议固定：
-
-- `plan` 模式不导入 production package、不读 WIT-04 fixture，只证明 `12 flows / 38 positive
-  checkpoints / 144 templates / 438 atomic specs / 11 entrypoint routes` 全部可路由；
-- `materialize` 模式严格读取 12 份 fixture、全局解析全部 document/parameter/select 引用并证明
-  38 + 438 个 prepared request 无量词坍缩，但不导入或调用 production；该模式成功仍明确返回红态物化状态；
-- `execute` 模式先严格校验 12 份 fixture 的完整性，每个 flow 必须先按序通过自己的全部
-  positive checkpoint，才能执行以它为 positive twin 的 atomic case；正例失败、fixture
-  缺失或 harness 异常不得被计为 contract rejection；
-- fixture 只能提供手写 document 和 invocation，禁止携带 `expected_result` / `expected_error` /
-  `expected_layer` / `policy_refs`；期望值只来自已冻结 WIT-01/02，参数化 case 按 WIT-01 原顺序
-  展开；`$select` 必须逐成员覆盖被引用参数域，所有 document/parameter/select 引用在首个
-  target call 前全局解析，不允许 fixture 缩减全称量词或运行到一半才暴露缺件；
-- target 输出先归一为稳定 result/surface token，runner 同时核对最早拒绝层、result 与
-  error surface；built-in adapter 对每个 operation 使用精确 request 字段集，禁止用不被 target 消费的
-  标记伪造参数化输入已变化；不记录 payload、exception text、token 或其他 secret；
-- 缺少 WIT-04 资产的 `execute` 固定返回 `MATERIALIZATION_INCOMPLETE` 与独立 exit code 2；
-  conformance 失败为 exit code 1，只有 38 个 checkpoint 和 438 个 atomic case 全部通过才能返回 0。
-
-WIT-03 只完成 runner 与执行协议，不会因“计划可编译”或“fixture 可物化”把 case 计为已执行。
-
-WIT-04 的机器源固定为 12 份
-`tests/managed_local_llm/fixtures/independent/flows/v1/*.json` 与
-`tests/managed_local_llm/fixtures/independent/wit-04-materialization-v1.json`。每份文件只保存手写输入；语义来源
-限定为本文、WIT-00 evidence 和 WIT-02 oracle，禁止从 production contract、exporter 或同源 v1 golden
-反向生成。物化 manifest 固定每个 flow 的路径、bytes、SHA-256、positive/template/atomic 计数和首次执行报告。
-16 MiB、10 万节点等边界由 runner 内封闭的 `witness_case` allowlist 确定性展开，避免把重复几十 MiB 字节
-提交进 Git；生成物漂移只通过精确只读路径 allowlist 读取，不成为 fixture 的语义来源。saga 调用同时携带
-observation、registry 和 mode，并要求 production 提供联合 authority 判定；只跑四值 task 对账不能冒充
-generation/lease/policy 已验证。直接调用 typed row 的 adapter 必须把 fixture 当 JSON 边界交给
-`model_validate_json(..., strict=true)`；把字符串枚举 Python dict 直接送入 strict `model_validate` 会误拒合法输入，
-属于 harness failure。
-
-首次真实执行绑定生产候选 `169d2bcfa59af66a0be7cb23e943ac320afc7acb`，结果为：12/12 fixture 已物化，
-8/16 个实际调用的 positive checkpoint 通过；legacy flow 放行后 17 个 atomic case 得以执行，其中 15 个通过、
-2 个合法 atomic 边界仍被旧契约拒绝；其余 421 个 atomic case 因各自 flow 正例或 capability 缺失被阻断。harness failure
-没有计入 executed，也没有被当成合格 rejection。候选因此继续是 `red_matrix_only`；下一步才允许按矩阵实现
-production contract，并持续以相同 fixture 重跑，直到 `38 positive + 438 atomic` 全绿。
 
 ## 15. 实施顺序与 WBS
 
