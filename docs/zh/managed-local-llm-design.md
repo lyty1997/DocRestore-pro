@@ -549,6 +549,9 @@ socket/path、trace ID 等传输秘密或非语义字段。managed cache v2 目�
 `sha256(schema | inference-identity | operation-fingerprint | canonical-request-body-digest)` 的完整十六进制值。
 payload 同时保存 schema、两层 fingerprint、request body/input/output digest、operation、结构化结果和截断
 标记；具体 retry hint 不同自然得到不同 key。仅非截断、保护字段校验成功的结果可提交。
+这里的目录段 `v2` 是 cache layout 名称，payload 的 `schema` 是 cache 内部格式/key 成员；二者都不是
+§17.1 的 `root_name` 或 `schema_version`，也不登记 contract document root。未来若把 cache payload 提升为
+公共 contract root，必须用新 `root_name` 从 `schema_version=1` 开始登记，不能从目录名推断版本。
 写入使用 operation-unique `O_EXCL` 临时文件、file `fsync`、no-replace/atomic rename 与 directory `fsync`，
 不复用当前固定 `.tmp` 文件名。旧 cache v1 对 managed mode 永远 miss，可由用户后续显式清理，不猜测迁移。
 
@@ -1470,15 +1473,17 @@ trim 或别名转换的 JSON string。
 
 | 契约族 | 唯一版本身份 | 当前合法 literal | 兼容方向与未知版本处理 |
 |---|---|---|---|
-| contract document root | dispatcher 提供已登记的 `root_name`，document 自身必须含 root-local `schema_version` integer；唯一身份是二元组 `(root_name, schema_version)` | 新建 D0.1 root 的首版为 `1`；§7.5 已明确的 managed cache payload 只在其自身 root 下为 `2`，不得据此把其他 root 当作 v2 | reader 只接受显式登记的精确二元组；新 reader 可追加旧版本 reader，旧 reader 对未知 root/version fail-closed |
+| contract document root | dispatcher 提供已登记的 `root_name`，document 自身必须含 root-local `schema_version` integer；唯一身份是二元组 `(root_name, schema_version)` | 本设计新建的 D0.1 root 均从 `1` 开始；路径、文件名和 cache layout 名称不登记 root version | reader 只接受显式登记的精确二元组；新 reader 可追加旧版本 reader，旧 reader 对未知 root/version fail-closed |
 | validation envelope | 必填 `validation_envelope_version` integer；它只给 document/context 包装与验证编排定版 | `1` | 只接受精确 `1`；document 的 `schema_version`、bundle 或 CLI version 均不能代替，未知值 fail-closed |
 | schema bundle | 必填 `schema_bundle_version` integer；Draft dialect 的 `$schema` URI 是另一身份，不能充当 bundle version | `1` | 只接受精确 `1`；reader 不按数字大小、文件名或 `$id` 尾缀猜测兼容，未知值 fail-closed |
 | canonical algorithm | 必填 `canonical_algorithm` string；它标识“同一 typed value 产生哪些 bytes” | `docrestore-canonical-json-v1` | 只接受精确 literal；未知算法不得回退到语言默认 JSON、JCS 或任一已知算法 |
 | CLI protocol | CLI invocation 与唯一 machine result 都绑定必填 `cli_protocol_version` integer；binary/package version 不属于该轴 | `1` | 只接受精确 `1`；未知值在调用协议派发时 fail-closed，不得先执行再尝试解释输出 |
 
-root version 不是全局整数 allowlist。比如 `schema_version=2` 只有与明确登记为 v2 的同一 `root_name` 配对
-才合法；reader 不得因为支持某个 v2 root 就接受所有 v2 document。validation envelope、bundle 和 CLI 的
-首版均使用 integer `1`，是因为它们各自从本设计首次建立协议，不是沿用历史 candidate 常量。
+root version 不是全局整数 allowlist；registry 的值是精确二元组集合，不是 root 集合与 version 集合的
+笛卡尔积。未来 `schema_version=2` 只有与明确登记为 v2 的同一 `root_name` 配对才合法，reader 不得因为
+另一 root 支持 `2` 就接受当前 root 的 v2 document。当前 registry snapshot 尚无 root-local v2；§7.5 的
+`.llm_cache/v2` 只是内部 layout 名，不得用来制造一个 v2 root。validation envelope、bundle 和 CLI 的首版
+均使用 integer `1`，是因为它们各自从本设计首次建立协议，不是沿用历史 candidate 常量。
 
 兼容只允许**显式、单向追加 reader**：
 
@@ -1532,7 +1537,6 @@ envelope/root：
 | 场景 | 精确合法 fragment |
 |---|---|
 | 首版 contract root | `{"schema_version":1}`，并且 dispatcher 的 `root_name` 精确命中该 root v1 descriptor |
-| managed cache v2 root | `{"schema_version":2}`，并且只与 §7.5 的 cache v2 descriptor 配对 |
 | validation envelope | `{"validation_envelope_version":1}` |
 | schema bundle | `{"schema_bundle_version":1}` |
 | canonical algorithm | `{"canonical_algorithm":"docrestore-canonical-json-v1"}` |
@@ -1541,36 +1545,51 @@ envelope/root：
 旧 reader 即使同一 release 中已经出现更新实现，也继续接受它明确登记的精确旧身份；新增同版本实现必须
 对既有正例产生逐字节相同结果。这两种情况都不升版，因为 wire contract 没有变化。
 
-版本派发阶段及 reason 名称从本小节起稳定；后续错误小节只定义承载它们的 envelope，不得改名。每个
-dispatcher 对单轴 mutation 的分类顺序同样冻结：先判断本族字段是否缺失或被另一已知轴字段冒充；预期字段
-存在时，先检查该轴要求的精确 JSON 类型，只有类型正确才查询 literal registry。错误类型不得归为
-`protocol-version-unsupported`，也不得继续进入 Draft、typed、semantic 或 canonical 执行层；
-`protocol-version-type-invalid` 同时覆盖四类 integer 轴和 canonical string 轴：
+版本派发阶段及 reason 名称从本小节起稳定；后续错误小节只定义承载它们的 envelope，不得改名。为避免
+自然语言全称量词与手写反例清单再次漂移，先冻结五轴完整派发表；表中每一行都必须进入其后的同一组 mutation
+模板，不再用可能漏轴的 `*-dispatch` 缩写：
 
-| 单轴反例 | 首次且唯一拒绝阶段 | 稳定 `reason_code` |
+| 目标轴 | owner member / 精确 JSON 类型 | 首次且唯一 dispatcher | 当前合法 literal | 类型正确但未登记的固定 vector |
+|---|---|---|---|---|
+| contract document root | `schema_version` / integer | `root-dispatch` | 与已登记 `root_name` 配对的 `1` | 同一 v1 root 只改为 integer `3` |
+| validation envelope | `validation_envelope_version` / integer | `validation-envelope-dispatch` | `1` | integer `2` |
+| schema bundle | `schema_bundle_version` / integer | `schema-bundle-dispatch` | `1` | integer `2` |
+| canonical algorithm | `canonical_algorithm` / string | `canonical-dispatch` | `docrestore-canonical-json-v1` | string `docrestore-canonical-json-v2` |
+| CLI protocol | `cli_protocol_version` / integer | `cli-protocol-dispatch` | `1` | integer `2` |
+
+每个 dispatcher 对单轴 mutation 的分类顺序冻结为：先判断本族 member 是否缺失或被另外四个已知轴之一
+冒充；预期 member 存在时先检查精确 JSON 类型，只有类型正确才查询该轴 registry。以下矩阵对上表**每个**
+目标轴量化，`canonical_algorithm` 既不能从跨轴冒充矩阵漏掉，`root-dispatch` 也不能从 integer 类型矩阵漏掉：
+
+| 对每个目标轴执行的单轴 mutation 模板 | 首次且唯一拒绝阶段 | 稳定 `reason_code` |
 |---|---|---|
-| root document 缺 `schema_version`，且没有出现其他轴的版本字段 | `root-dispatch` | `protocol-version-missing` |
-| v1 root 只把 `schema_version` 改为未登记的 integer `3` | `root-dispatch` | `protocol-version-unsupported` |
-| validation envelope、schema bundle 或 CLI 只删除自身必填 version | 对应契约族的 `*-dispatch` | `protocol-version-missing` |
-| validation envelope、schema bundle 或 CLI 只把已知 integer `1` 改为未知 integer `2` | 对应契约族的 `*-dispatch` | `protocol-version-unsupported` |
-| 任一 integer 版本轴只把合法 integer literal 改成其他 JSON 类型；冻结的类型族 vector 为 boolean `true`、string `"1"`、float token `1.0`、`null`、array `[]`、object `{}` | 对应契约族的 `*-dispatch` | `protocol-version-type-invalid` |
-| root document 只提供 `schema_bundle_version=1`，或 envelope/bundle/CLI 用另一轴字段冒充自身版本 | 对应契约族的 `*-dispatch` | `protocol-version-axis-mismatch` |
-| 只把已登记 `root_name` 改成未登记名字，version 保持合法 | `root-dispatch` | `protocol-root-unknown` |
-| 只删除 `canonical_algorithm` | `canonical-dispatch` | `protocol-version-missing` |
-| 只把合法 `canonical_algorithm` string 改成非 string JSON 类型；冻结的类型族 vector 为 integer `1`、float token `1.0`、boolean `true`、`null`、array `[]`、object `{}` | `canonical-dispatch` | `protocol-version-type-invalid` |
-| 只把 canonical literal 改成类型正确但未登记的 string `docrestore-canonical-json-v2` | `canonical-dispatch` | `protocol-version-unsupported` |
-| canonical literal 仍为 v1，但实现改变任一既有 vector 的 canonical 或摘要输入 bytes | `canonical-conformance` | `protocol-canonical-byte-drift` |
-| 调用方只把登记 domain 换成自行拼接但未登记的完整字符串 | `digest-domain-dispatch` | `protocol-digest-domain-unknown` |
+| 删除 owner member，且不增加任何其他版本轴 member | 该目标轴表中明确列出的 dispatcher | `protocol-version-missing` |
+| 删除 owner member，只增加另外四个版本轴中的任一个 member 及其合法 literal；完整覆盖 `5 × 4` 个有序 target/impostor pair | 目标轴自己的 dispatcher，不搜索 impostor dispatcher | `protocol-version-axis-mismatch` |
+| integer 轴只把合法 literal 改为 boolean `true`、string `"1"`、float token `1.0`、`null`、array `[]` 或 object `{}` 中任一种 | 目标轴自己的 dispatcher，包括 `root-dispatch` | `protocol-version-type-invalid` |
+| canonical 轴只把合法 string 改为 integer `1`、float token `1.0`、boolean `true`、`null`、array `[]` 或 object `{}` 中任一种 | `canonical-dispatch` | `protocol-version-type-invalid` |
+| 只改为目标轴表中“类型正确但未登记”的固定 vector | 目标轴自己的 dispatcher | `protocol-version-unsupported` |
 
-`*-dispatch` 精确展开为该行所属的 `validation-envelope-dispatch`、`schema-bundle-dispatch` 或
-`cli-protocol-dispatch`；不会搜索其他 dispatcher。缺版本不会读取“当前最新”，未知版本也不会进入 Draft、
-typed 或 semantic 层。raw JSON 资源和语法错误的更早阶段由后续 strict JSON 小节冻结，不在本小节把异常
-文本伪装成 version reason。
+root 二元派发另有 registry 级完备门：令 `R` 为已登记 root 名，`V(r)` 为 root `r` 的已登记 integer version
+集合，`U = ⋃ V(r)`。oracle 必须对每个 `r ∈ R` 和每个 `v ∈ U − V(r)` 物化
+`(root_name=r, schema_version=v)`，并唯一拒绝为 `root-dispatch / protocol-version-unsupported`；不能只测
+全局未知整数。当前 snapshot 的 `U={1}`，所以还没有可诚实物化的“只属于另一 root 的已知版本”；首次 registry
+更新使任一 `U − V(r)` 非空时，必须在同一变更加入上述具体 vector，否则该 registry 更新无效。不得为让当前
+矩阵看似有 v2 覆盖而从 `.llm_cache/v2` 推断或伪造 root。
+
+此外，已登记 root 只把 `root_name` 改成未登记名字而保留合法 version 时，唯一拒绝为
+`root-dispatch / protocol-root-unknown`；canonical literal 仍为 v1、但实现改变任一既有 vector 的 canonical
+或摘要输入 bytes 时，唯一拒绝为 `canonical-conformance / protocol-canonical-byte-drift`；调用方只把登记
+domain 换成自行拼接但未登记的完整字符串时，唯一拒绝为
+`digest-domain-dispatch / protocol-digest-domain-unknown`。错误类型不得归为
+`protocol-version-unsupported`，也不得进入 Draft、typed、semantic 或 canonical 执行层。缺版本不会读取
+“当前最新”，未知版本也不会进入后续层。raw JSON 资源和语法错误的更早阶段由后续 strict JSON 小节冻结，
+不在本小节把异常文本伪装成 version reason。
 
 历史提交 `169d2bc` 只提供失败模式证据，不是规范来源。本设计明确**不采纳**全局
 `CONTRACT_SCHEMA_VERSION`、在 `root_name` 中重复 `_v1`、或让 bundle/root 共用 version 的做法；这些做法
-无法表达 root-local v2 且会制造错误派发。wire member 保留 `schema_version`，独立依据是当前 §7.1/§7.5
-已经用它表示单份 document 的结构代次；本小节把作用域收紧到 root 二元组，不是恢复历史全局常量。
+无法表达未来 root-local v2 且会制造错误派发。wire member 保留 `schema_version`，独立依据是 §7.1 已用它
+表示 catalog document 的结构代次；§7.5 的 cache `v2`/`schema` 明确不属于该轴。本小节把作用域收紧到
+root 二元组，不是恢复历史全局常量。
 当前 canonical literal 采用
 `docrestore-canonical-json-v1`，独立理由是它同时标明产品域、非 JCS 的自定义 canonical 规则和 bytes 级升级
 点，不会让实现误以为可回退到语言默认 JSON。历史 bundle `$id`、生成器布局和 CLI 行为不由本小节采纳；

@@ -9,13 +9,44 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-01 · #124 follow-up review 的版本矩阵与 Python 发行身份根修
+
+**复核结论**：后续 review 的五条 P2 都有真实缺陷依据。质量脚本用 `PYTHONPATH` 置顶当前 source 后，
+`importlib.metadata` 仍可选中旧 checkout 的 `.dist-info`；本机证据同时出现当前
+`backend/docrestore/__init__.py`、旧 PEP 610 editable origin、碰巧相同的 `1.0.0` version 和缺失的
+`runtime-host` entry point。设计侧则确实把 `.llm_cache/v2` 目录名误写成 cache root 的
+`schema_version=2`；稳定拒绝表只用全局未知 `3` 测 root version，又由 `*-dispatch` 缩写漏掉 root 类型错误，
+并把 canonical 排除在跨轴冒充向量之外。
+
+**反复性与根因**：质量污染是 2026-07-10 起旧问题的第二个解析面。`121db4e` 只约束 module finder，上一轮
+review 又据 `docrestore.__file__` 误判为已经根修；根因是把 Python package identity 简化成 import path，
+没有同时核对独立的 distribution metadata/entry-point identity。协议四条则是 #124 连续第二轮出现“正文
+全称量词正确、手写反例子集不完整”，与旧 #78 四轮 review 的谓词/见证漂移同源；另把 cache layout 名当
+公共 schema 版本，说明版本 provenance 没有坚持“只能由 registry 显式登记”。
+
+**根因修复**：新增 `scripts/check_python_checkout.py`，在 pytest 前联合验证当前 module 文件、PEP 610
+editable origin、`pyproject.toml` 与 distribution 的 name/version、以及 `project.scripts` 与
+`console_scripts`；任一不一致就阻止 pytest，并给出同一解释器的重新安装命令。§7.5 明确 cache `v2`/`schema`
+不是公共 root/version；§17.1 以五轴 owner/类型/dispatcher 表驱动统一 mutation 矩阵，完整量化五个 missing、
+`5 × 4` 个 axis-mismatch、四个 integer 轴与 canonical 的类型族及未知 literal。root registry 另冻结
+`R × (U − V(r))` 完备拒绝门，首次出现只属于另一 root 的版本时必须同变更物化具体
+`root-dispatch / protocol-version-unsupported` vector。
+
+**范围判断与验证**：五项均在 #124 协议事实源或质量门禁唯一入口内，不是不必要的范围膨胀；但为当前矩阵
+凭空登记 cache v2/fake v2 root 会改写业务契约，属于范围膨胀，故当前诚实记录 `U={1}`，只冻结未来 registry
+变为异版本集合时的强制门。新增门禁纯逻辑回归 `9 passed`；两份 Python 文件的 strict mypy 与 Ruff 通过，
+`bash -n scripts/check_quality.sh` 通过。真实旧 editable 环境被 preflight 精确拒绝为 origin 与 entry-point
+漂移，且没有继续产生混合 pytest 结果；changed-files `pre-commit` 的全仓 strict mypy、Ruff、typos、secret、
+文档链接和商业许可门全部通过。当前机器未重新 editable install，故不把完整 `check_quality.sh`/pytest 写成
+通过；这正是新门应暴露的环境前置。没有修改全局 Python 安装、用户内容、运行时数据或远端 Issue。
+
 ## 2026-09-01 · #124 review 缺陷复核与质量台账根因收口
 
 **复核结论**：review 的两条 P2 均为真实缺陷。§17.1 虽要求 `canonical_algorithm` 必须是 JSON string，
 但稳定拒绝表只覆盖字段缺失和未知 string；`protocol-version-type-invalid` 原行又只量化 integer 版本轴，
 因此非 string canonical 值确实可能被不同实现归为 type-invalid、unsupported 或更晚层错误。另一方面，
-`scripts/check_quality.sh` 已在 `121db4e` 绑定当前 checkout，但唯一已知问题台账仍把该步骤描述为裸
-`pytest`，并保留“失败可忽略”的旧指引，足以把真实回归误判为机器噪声。
+`scripts/check_quality.sh` 已在 `121db4e` 把 source import 绑定当前 checkout，但唯一已知问题台账仍把该步骤
+描述为裸 `pytest`，并保留“失败可忽略”的旧指引，足以把真实回归误判为机器噪声。
 
 **反复性与根因**：canonical 的具体错误类型不是同一行历史修复的 literal regression，但它重现了旧 #78
 四轮 review 后已经确认的谓词完备性问题：类型 MUST 与单轴反例分开维护，首版表只展开四类 integer 轴，
@@ -30,7 +61,8 @@ pytest 绕法。
 覆盖 boolean/string/float/null/array/object，canonical 轴完整覆盖 integer/float/boolean/null/array/object，
 均在所属 dispatcher 首次且唯一拒绝；类型正确但未知的 canonical string 才是 unsupported。已知问题原条目
 改为“已修复”，删除机器特定命令与可忽略失败指引，并把 `python -I` watchdog/benchmark 情况保留为相关但
-独立边界；质量脚本本身已经是根修状态，本轮没有重复修改它。
+独立边界。当轮只验证了 module source，尚未识别 distribution metadata/entry-point 是独立解析面；该结论已由
+上方 follow-up review 纠正并完成根修。
 
 **验证与边界**：`bash -n scripts/check_quality.sh` 通过；显式把当前 `backend` 放在旧 checkout 之前时，
 `docrestore.__file__` 解析到当前仓库，`python3 -m pytest --tb=short -q tests/test_models.py` 为 `16 passed`。
@@ -43,8 +75,8 @@ Issue。
 **结论**：完成 [#124](https://github.com/lyty1997/DocRestore-pro/issues/124) 的 docs-only 设计边界。在
 [托管本地 LLM L1 详细设计](managed-local-llm-design.md)新增 §17 公共机器协议及 §17.1 版本小节，分别冻结
 contract document root、validation envelope、schema bundle、canonical algorithm 与 CLI protocol 五个独立
-版本轴。document 以 `(root_name, schema_version)` 精确派发，新 D0.1 root 从 integer `1` 开始，既有
-managed cache v2 只在自身 root 下接受 `2`；envelope/bundle/CLI 当前 literal 均为 integer `1`，canonical
+版本轴。document 以 `(root_name, schema_version)` 精确派发，新 D0.1 root 从 integer `1` 开始；managed
+cache 的 `v2` 只是内部 layout 名，不登记 public root/version。envelope/bundle/CLI 当前 literal 均为 integer `1`，canonical
 当前 literal 为 `docrestore-canonical-json-v1`。所有字段必填且严格类型，未知值、bool/数字字符串、跨轴版本
 冒用和“当前最新”推断都在所属 dispatcher fail-closed。
 

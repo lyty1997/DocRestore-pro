@@ -1558,26 +1558,34 @@ lane 都先移除该 alias，并断言 `/usr/bin/python3 -> python3.12` 与版�
 隐式路径加入 allowlist；production 继续复核终端 hash/size/mode、stdlib 与 ELF 身份，未放宽 rootfs
 边界。
 
-## 本机质量脚本曾被旧 editable checkout 污染（已修复 2026-08-31；台账收口 2026-09-01）
+## 本机质量脚本曾混合不同 checkout 的源码与发行身份（已根修 2026-09-01）
 
 **历史现象**：2026-07-10 至 2026-08-31，直接运行 `bash scripts/check_quality.sh` 时，末尾裸
 `pytest --tb=short` 可能在收集阶段对多个较新模块（如 `docrestore.output.block_geo_match`、
 `docrestore.output.doc_meta_sidecar`、`docrestore.ocr.hardware_profile`）报 `ModuleNotFoundError`，或从
 `docrestore.pipeline.render` 导入较新符号（`PptxIngestUnavailable` 等）时报 `ImportError`。
 
-**根因与反复性**：conda `envs/docrestore` 环境里的 editable 安装是静态 finder，实际指向另一个旧
-checkout `/home/lyty/work/personal_projects/test/DocRestore/backend`，不是当前工作目录。旧质量脚本只调用
-PATH 中的 `pytest`，没有把“必须验证当前 checkout”编码为入口不变量；多轮任务在命令行临时加
-`PYTHONPATH=backend` 取得真实信号，却没有修正统一入口，所以同一环境污染被反复遇到。提交 `121db4e`
-最终修正了脚本，但当时只在 WIT-03 的追加记录中说明修复，没有同步关闭本条原始台账；提交 `b7771f4`
-撤销 WIT 专用资产时保留了这项通用脚本修复，也随 WIT 记录删除了唯一修复说明，导致这里重新成为唯一
-当前指引，却仍错误声称“质量脚本失败可忽略”。根因不是 pytest 需要第二个局部绕法，而是通用门禁不变量
-错误地只记在待撤销的功能批次中，没有回写其原始问题 owner。
+**根因与反复性**：conda `envs/docrestore` 环境里的 editable 安装曾实际指向另一个旧 checkout，而旧质量
+脚本只调用 PATH 中的 `pytest`，没有把“必须验证当前 checkout”编码为入口不变量；多轮任务在命令行临时加
+`PYTHONPATH=backend` 取得真实信号，却没有修正统一入口，所以同一污染被反复遇到。提交 `121db4e` 把绝对
+`$ROOT/backend` 放到 `PYTHONPATH` 首位，解决了 module source 解析；其说明又因依附于后来撤销的 WIT-03
+批次而没有及时回写本条原始 owner，这是第一次台账漂移。
 
-**根因修复与当前规则**：`scripts/check_quality.sh` 现在用同一个 `python3` 执行 `python3 -m pytest`，并在
-脚本内部把绝对路径 `$ROOT/backend` 置于既有 `PYTHONPATH` 之前。CI 的 clean install 与本地入口因此都优先
-验证发起命令的 checkout，无需再靠机器特定解释器路径或操作者手工前缀。自该修复起，统一质量脚本的 pytest
-失败**不得因本条而忽略**；应按真实门禁失败调查。若它再次从其他 checkout 导入模块，应视为入口约束回归。
+2026-09-01 的后续 review 证明该根修仍不完整：`PYTHONPATH` 只改变 `import docrestore` 的 source lookup，
+不会改变 `importlib.metadata.distribution/version("docrestore")` 或 distribution 提供的 console entry points。
+实测可同时出现 `docrestore.__file__` 来自当前 `backend`，但 PEP 610 `direct_url.json` 仍指向旧 checkout、
+distribution version 恰好同值且当前声明的 `runtime-host` entry point 缺失。`runtime/manifest.py`、`api/app.py`
+和包装测试因而可能在当前代码上读取旧发行身份。反复根因是把 Python package identity 错误简化成单一 import
+path；实际上 source finder 与 distribution metadata 是两套独立解析面，版本碰巧相等也不能证明同源。
+
+**根因修复与当前规则**：`scripts/check_python_checkout.py` 现在联合校验四项不变量：module 必须精确来自当前
+`backend/docrestore/__init__.py`；active distribution 必须以 PEP 610 editable origin 指向当前 checkout；
+distribution name/version 必须与当前 `pyproject.toml` 相同；其 `console_scripts` 必须与
+`project.scripts` 精确一致。`scripts/check_quality.sh` 在同一个置顶 `PYTHONPATH` 和同一个 `python3` 下先执行
+该 preflight，只有全部同源才运行 pytest；不一致时 fail-loud、给出对该解释器重新 editable install 的命令，
+且禁止继续产出可被误读的混合环境测试结果。CI 已有 `pip install -e ".[dev]"`，满足同一入口契约。本条不再
+允许忽略统一质量脚本的 preflight 或 pytest 失败；source、metadata、version、entry point 任一漂移都属于
+门禁回归。
 
 **相关但独立的 2026-08-24 测试隔离边界（仍有效）**：`PYTHONPATH` 会被 production watchdog 使用的
 `python -I` 主动忽略，
