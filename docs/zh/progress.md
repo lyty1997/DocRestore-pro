@@ -9,6 +9,35 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-01 · #124 review 缺陷复核与质量台账根因收口
+
+**复核结论**：review 的两条 P2 均为真实缺陷。§17.1 虽要求 `canonical_algorithm` 必须是 JSON string，
+但稳定拒绝表只覆盖字段缺失和未知 string；`protocol-version-type-invalid` 原行又只量化 integer 版本轴，
+因此非 string canonical 值确实可能被不同实现归为 type-invalid、unsupported 或更晚层错误。另一方面，
+`scripts/check_quality.sh` 已在 `121db4e` 绑定当前 checkout，但唯一已知问题台账仍把该步骤描述为裸
+`pytest`，并保留“失败可忽略”的旧指引，足以把真实回归误判为机器噪声。
+
+**反复性与根因**：canonical 的具体错误类型不是同一行历史修复的 literal regression，但它重现了旧 #78
+四轮 review 后已经确认的谓词完备性问题：类型 MUST 与单轴反例分开维护，首版表只展开四类 integer 轴，
+没有先按所有 JSON 类型族穷举唯一 string 轴。pytest 环境污染则从 2026-07-10 起被多轮任务用命令级
+`PYTHONPATH=backend` 反复绕开，统一入口直到 `121db4e` 才根修；修复说明却只写入 WIT-03 批次，没有关闭
+原始问题 owner。`b7771f4` 撤销 WIT 资产时保留通用脚本修复、删除批次说明，于是旧指引重新成为唯一当前
+口径。根因是跨轴分类没有统一决策顺序，以及通用门禁不变量错误依附于可撤销功能记录，而不是需要新的局部
+pytest 绕法。
+
+**修复**：§17.1 现冻结“字段缺失/跨轴冒充 → 精确 JSON 类型 → 已登记 literal”的 dispatcher 分类顺序；
+`protocol-version-type-invalid` 明确同时覆盖 integer 与 canonical string 轴。integer 轴的非类型 vector 完整
+覆盖 boolean/string/float/null/array/object，canonical 轴完整覆盖 integer/float/boolean/null/array/object，
+均在所属 dispatcher 首次且唯一拒绝；类型正确但未知的 canonical string 才是 unsupported。已知问题原条目
+改为“已修复”，删除机器特定命令与可忽略失败指引，并把 `python -I` watchdog/benchmark 情况保留为相关但
+独立边界；质量脚本本身已经是根修状态，本轮没有重复修改它。
+
+**验证与边界**：`bash -n scripts/check_quality.sh` 通过；显式把当前 `backend` 放在旧 checkout 之前时，
+`docrestore.__file__` 解析到当前仓库，`python3 -m pytest --tb=short -q tests/test_models.py` 为 `16 passed`。
+`typos`、Markdown 链接、secret scan 与 `git diff --check` 均通过。本轮只修改设计、已知问题和进度文档，
+未修改脚本、代码、测试、schema 或 fixture，未运行完整 Python suite，未读取用户内容，也未修改远端
+Issue。
+
 ## 2026-09-01 · #124 契约族、版本与升级规则
 
 **结论**：完成 [#124](https://github.com/lyty1997/DocRestore-pro/issues/124) 的 docs-only 设计边界。在

@@ -1558,35 +1558,35 @@ lane 都先移除该 alias，并断言 `/usr/bin/python3 -> python3.12` 与版�
 隐式路径加入 allowlist；production 继续复核终端 hash/size/mode、stdlib 与 ELF 身份，未放宽 rootfs
 边界。
 
-## 本机 `bash scripts/check_quality.sh` 裸 `pytest` 步骤 ModuleNotFoundError（机器局部问题，非回归）
+## 本机质量脚本曾被旧 editable checkout 污染（已修复 2026-08-31；台账收口 2026-09-01）
 
-现象：直接跑 `bash scripts/check_quality.sh`，`pytest --tb=short` 步骤在收集阶段对多个较新模块
-（如 `docrestore.output.block_geo_match`、`docrestore.output.doc_meta_sidecar`、
-`docrestore.ocr.hardware_profile`）报 `ModuleNotFoundError`，或从
-`docrestore.pipeline.render` 导入较新符号（`PptxIngestUnavailable` 等）报 `ImportError`。
+**历史现象**：2026-07-10 至 2026-08-31，直接运行 `bash scripts/check_quality.sh` 时，末尾裸
+`pytest --tb=short` 可能在收集阶段对多个较新模块（如 `docrestore.output.block_geo_match`、
+`docrestore.output.doc_meta_sidecar`、`docrestore.ocr.hardware_profile`）报 `ModuleNotFoundError`，或从
+`docrestore.pipeline.render` 导入较新符号（`PptxIngestUnavailable` 等）时报 `ImportError`。
 
-根因：conda `envs/docrestore` 环境里的 editable 安装是**静态 finder**，且实际指向的是
-另一个旧 checkout `/home/lyty/work/personal_projects/test/DocRestore/backend`（从报错
-traceback 的文件路径可见），不是当前工作目录 `DocRestore/DocRestore-pro`；新增/改名的模块
-不会被识别。这是本机历史遗留的环境状态，与本次改动无关，也**不会在 CI 里复现**——CI 每次都是
-全新 `pip install -e ".[dev]"`，editable 安装天然指向当前 checkout。
+**根因与反复性**：conda `envs/docrestore` 环境里的 editable 安装是静态 finder，实际指向另一个旧
+checkout `/home/lyty/work/personal_projects/test/DocRestore/backend`，不是当前工作目录。旧质量脚本只调用
+PATH 中的 `pytest`，没有把“必须验证当前 checkout”编码为入口不变量；多轮任务在命令行临时加
+`PYTHONPATH=backend` 取得真实信号，却没有修正统一入口，所以同一环境污染被反复遇到。提交 `121db4e`
+最终修正了脚本，但当时只在 WIT-03 的追加记录中说明修复，没有同步关闭本条原始台账；提交 `b7771f4`
+撤销 WIT 专用资产时保留了这项通用脚本修复，也随 WIT 记录删除了唯一修复说明，导致这里重新成为唯一
+当前指引，却仍错误声称“质量脚本失败可忽略”。根因不是 pytest 需要第二个局部绕法，而是通用门禁不变量
+错误地只记在待撤销的功能批次中，没有回写其原始问题 owner。
 
-本机拿真实回归信号的正确姿势：
+**根因修复与当前规则**：`scripts/check_quality.sh` 现在用同一个 `python3` 执行 `python3 -m pytest`，并在
+脚本内部把绝对路径 `$ROOT/backend` 置于既有 `PYTHONPATH` 之前。CI 的 clean install 与本地入口因此都优先
+验证发起命令的 checkout，无需再靠机器特定解释器路径或操作者手工前缀。自该修复起，统一质量脚本的 pytest
+失败**不得因本条而忽略**；应按真实门禁失败调查。若它再次从其他 checkout 导入模块，应视为入口约束回归。
 
-```bash
-PYTHONPATH=backend /home/lyty/work/ai/env/anaconda3/envs/docrestore/bin/python -m pytest --tb=short -q
-```
-
-`PYTHONPATH=backend` 覆盖 `.pth` 里的旧路径，指回当前工作目录；用这条命令跑出的结果
-（如 1741 passed / 47 skipped）才是权威信号，`scripts/check_quality.sh` 裸 `pytest` 在本机
-的失败可忽略，不代表改动有问题。
-
-**2026-08-24 测试隔离补强**：`PYTHONPATH` 会被 production watchdog 使用的 `python -I` 主动忽略，
+**相关但独立的 2026-08-24 测试隔离边界（仍有效）**：`PYTHONPATH` 会被 production watchdog 使用的
+`python -I` 主动忽略，
 因此真实 watchdog/ownership 回归不能再假设父测试解释器的 editable 安装指向当前 checkout。相关测试
 统一把当前 `backend/docrestore` 投影到一次性 control venv，再以该解释器启动 watchdog/target；这样旧
 editable 既不会制造 `ModuleNotFoundError` 假失败，也不会让另一 checkout 的旧代码产生假通过。
 
-**2026-08-24 benchmark 复测补充**：同一机器状态还会影响 `scripts/bench_ocr.py`。该脚本只把当前
+**相关但独立的 2026-08-24 benchmark 复测边界（仍有效）**：同一机器状态还会影响
+`scripts/bench_ocr.py`。该脚本只把当前
 `backend` 插入父进程 `sys.path`；`PosixProcessSupervisor` 随后以父进程 `sys.executable -I -m
 docrestore.supervisor.watchdog` 启动隔离 watchdog，仍会读旧 editable 安装。复用 2026-07-31 的原命令时，
 因此在 ppocr-server 启动前 fail-loud 为 `ModuleNotFoundError: docrestore.supervisor`，没有产生可比较的

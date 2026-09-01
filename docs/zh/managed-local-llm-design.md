@@ -1541,7 +1541,11 @@ envelope/root：
 旧 reader 即使同一 release 中已经出现更新实现，也继续接受它明确登记的精确旧身份；新增同版本实现必须
 对既有正例产生逐字节相同结果。这两种情况都不升版，因为 wire contract 没有变化。
 
-版本派发阶段及 reason 名称从本小节起稳定；后续错误小节只定义承载它们的 envelope，不得改名：
+版本派发阶段及 reason 名称从本小节起稳定；后续错误小节只定义承载它们的 envelope，不得改名。每个
+dispatcher 对单轴 mutation 的分类顺序同样冻结：先判断本族字段是否缺失或被另一已知轴字段冒充；预期字段
+存在时，先检查该轴要求的精确 JSON 类型，只有类型正确才查询 literal registry。错误类型不得归为
+`protocol-version-unsupported`，也不得继续进入 Draft、typed、semantic 或 canonical 执行层；
+`protocol-version-type-invalid` 同时覆盖四类 integer 轴和 canonical string 轴：
 
 | 单轴反例 | 首次且唯一拒绝阶段 | 稳定 `reason_code` |
 |---|---|---|
@@ -1549,11 +1553,12 @@ envelope/root：
 | v1 root 只把 `schema_version` 改为未登记的 integer `3` | `root-dispatch` | `protocol-version-unsupported` |
 | validation envelope、schema bundle 或 CLI 只删除自身必填 version | 对应契约族的 `*-dispatch` | `protocol-version-missing` |
 | validation envelope、schema bundle 或 CLI 只把已知 integer `1` 改为未知 integer `2` | 对应契约族的 `*-dispatch` | `protocol-version-unsupported` |
-| 任一 integer 版本轴只把 `1` 改成 boolean `true` 或 string `"1"` | 对应契约族的 `*-dispatch` | `protocol-version-type-invalid` |
+| 任一 integer 版本轴只把合法 integer literal 改成其他 JSON 类型；冻结的类型族 vector 为 boolean `true`、string `"1"`、float token `1.0`、`null`、array `[]`、object `{}` | 对应契约族的 `*-dispatch` | `protocol-version-type-invalid` |
 | root document 只提供 `schema_bundle_version=1`，或 envelope/bundle/CLI 用另一轴字段冒充自身版本 | 对应契约族的 `*-dispatch` | `protocol-version-axis-mismatch` |
 | 只把已登记 `root_name` 改成未登记名字，version 保持合法 | `root-dispatch` | `protocol-root-unknown` |
 | 只删除 `canonical_algorithm` | `canonical-dispatch` | `protocol-version-missing` |
-| 只把 canonical literal 改成未知 `docrestore-canonical-json-v2` | `canonical-dispatch` | `protocol-version-unsupported` |
+| 只把合法 `canonical_algorithm` string 改成非 string JSON 类型；冻结的类型族 vector 为 integer `1`、float token `1.0`、boolean `true`、`null`、array `[]`、object `{}` | `canonical-dispatch` | `protocol-version-type-invalid` |
+| 只把 canonical literal 改成类型正确但未登记的 string `docrestore-canonical-json-v2` | `canonical-dispatch` | `protocol-version-unsupported` |
 | canonical literal 仍为 v1，但实现改变任一既有 vector 的 canonical 或摘要输入 bytes | `canonical-conformance` | `protocol-canonical-byte-drift` |
 | 调用方只把登记 domain 换成自行拼接但未登记的完整字符串 | `digest-domain-dispatch` | `protocol-digest-domain-unknown` |
 
