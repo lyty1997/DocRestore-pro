@@ -9,6 +9,96 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-01 · #115 细分公共机器协议设计包
+
+**结论**：原 [#115](https://github.com/lyty1997/DocRestore-pro/issues/115) 同时要求冻结版本、资源预算、
+canonical bytes、稳定错误、验证 envelope、schema、CLI 和 oracle 治理，仍超过单一设计 PR；现已从 leaf
+改为 package，并新增 9 个原生 Sub-issues：[#124 版本与升级规则](https://github.com/lyty1997/DocRestore-pro/issues/124)、
+[#125 strict JSON 资源预算](https://github.com/lyty1997/DocRestore-pro/issues/125)、
+[#126 canonical/数组/摘要域](https://github.com/lyty1997/DocRestore-pro/issues/126)、
+[#127 安全标量/稳定错误](https://github.com/lyty1997/DocRestore-pro/issues/127)、
+[#128 root/context/验证层](https://github.com/lyty1997/DocRestore-pro/issues/128)、
+[#129 Draft bundle/byte-drift](https://github.com/lyty1997/DocRestore-pro/issues/129)、
+[#130 CLI 输入输出/退出码](https://github.com/lyty1997/DocRestore-pro/issues/130)、
+[#131 oracle 所有权/变更协议](https://github.com/lyty1997/DocRestore-pro/issues/131) 和
+[#132 设计冻结验收 gate](https://github.com/lyty1997/DocRestore-pro/issues/132)。#124–#131 均为 docs-only
+design leaf，只拥有指定公共协议小节；#132 除 GitHub 审计和 progress 外不得修改设计。
+
+**原生 DAG 与收口**：展开 #115 共 10 个节点，最小直接边为
+`#124 → (#125,#126,#127) → #128 → (#129,#130) → #131 → #132 → #115`，共 12 条且无环；拓扑层次为
+`[#124] → [#125,#126,#127] → [#128] → [#129,#130] → [#131] → [#132] → [#115]`。#115 已被 #132
+原生阻塞，既有 `#115 → #116` 保持不变；只有 #132 记录无 TBD、无隐含默认且全部文档门通过的明确
+`PASS` 后，#115 才能关闭并放行独立 oracle 物化。当前唯一无 blocker 的最深层事项是 #124。
+
+**远端复核与边界**：GitHub 返回 #115 的 Sub-issues 精确为 #124–#132，九项均为 `OPEN`、唯一父项
+#115，逐项 `blocked_by` 为 `[]`、`[124]`、`[124]`、`[124]`、`[125,126,127]`、`[128]`、
+`[128]`、`[129,130]`、`[131]`；#115 为 `[132]`，#116 仍为 `[115]`。首次并发反查时权限自动审查
+超时且未返回读取结果，随后改为串行只读核验；没有重复任何父子/依赖写操作。审计记录见
+[#115 评论](https://github.com/lyty1997/DocRestore-pro/issues/115#issuecomment-5489670468)。本轮没有开始
+#124、没有修改设计正文/roadmap、fixture、schema、CLI 或代码，也未读取、复制或上传用户内容。
+
+## 2026-09-01 · #107 第二层拆解与公共协议收口门
+
+**结论**：把 [#107 契约协议/独立 oracle](https://github.com/lyty1997/DocRestore-pro/issues/107) 拆成 9 个
+PR 规模的原生 Sub-issues：[#115 公共协议与数值设计冻结](https://github.com/lyty1997/DocRestore-pro/issues/115)、
+[#116 独立 protocol oracle](https://github.com/lyty1997/DocRestore-pro/issues/116)、
+[#117 安全标量与稳定错误](https://github.com/lyty1997/DocRestore-pro/issues/117)、
+[#118 有界 strict JSON](https://github.com/lyty1997/DocRestore-pro/issues/118)、
+[#119 canonical JSON/域分离摘要](https://github.com/lyty1997/DocRestore-pro/issues/119)、
+[#120 root/envelope/分层验证](https://github.com/lyty1997/DocRestore-pro/issues/120)、
+[#121 Draft 2020-12/schema byte-drift](https://github.com/lyty1997/DocRestore-pro/issues/121)、
+[#122 机器验证 CLI/绑定分派](https://github.com/lyty1997/DocRestore-pro/issues/122) 和
+[#123 公共协议独立验收](https://github.com/lyty1997/DocRestore-pro/issues/123)。每个 leaf 正文均固定允许路径、
+设计谓词、合法正例、单轴反例、独立 oracle 来源、完成命令与非目标；#123 是只允许 `PASS` 关闭的 gate。
+
+**根因与执行顺序**：当前设计虽要求“有界 strict JSON”和稳定 CLI，却尚未冻结精确资源上限、root/context
+envelope 与机器退出协议；旧 `169d2bc` 的实现常量不能反向成为规范。因此当轮把唯一入口 #115 定义为
+纯设计 leaf（其后按上方记录继续拆为 package），随后才允许 #116 以不导入 production 的人工预期建立
+oracle；候选原语必须在 oracle 后实现。该轮仅拆解，没有自动开始 #115，也未修改设计、fixture、schema
+或代码；当轮唯一无 blocker 的 #107 子项是 #115。
+
+**原生 DAG 与收口**：10 个展开节点的最小直接边为 `#115 → #116 → #117 → (#118, #119)`、
+`#118/#119 → #120 → #121 → #122 → #123 → #107`，共 10 条边且无环；拓扑层次为
+`[#115] → [#116] → [#117] → [#118,#119] → [#120] → [#121] → [#122] → [#123] → [#107]`。
+#107 已被 #123 原生阻塞；既有 `#107 → (#108,#109,#110)` 保持不变，普通 leaf 关闭不会提前放行后续语义包。
+
+**远端复核与边界**：GitHub 返回 #107 的 Sub-issues 精确为 #115–#123，九项均为 `OPEN`、唯一父项 #107，
+逐项 `blocked_by` 精确为 `[]`、`[115]`、`[116]`、`[117]`、`[117]`、`[118,119]`、`[120]`、`[121]`、
+`[122]`；#107 的 `blocked_by=[123]`，#108/#109/#110 仍各为 `[107]`。首次读取 Sub-issues 列表遇到一次
+TLS handshake timeout；确认其他读取成功后只重读失败端点并取得上述完整结果，没有重复任何写操作。审计记录见
+[#107 评论](https://github.com/lyty1997/DocRestore-pro/issues/107#issuecomment-5489058070)。未读取、复制或上传
+用户内容；外部状态仅为私有 GitHub Issue、父子、依赖和审计评论。
+
+## 2026-09-01 · #78 第一层重新拆分与原生收口门
+
+**结论**：把重新打开的 [#78](https://github.com/lyty1997/DocRestore-pro/issues/78) 从单一超大实现项改为
+`D0.1` 阶段包，并新增 8 个原生 Sub-issues：[#107 契约协议/独立 oracle](https://github.com/lyty1997/DocRestore-pro/issues/107)、
+[#108 四模式/legacy/task identity](https://github.com/lyty1997/DocRestore-pro/issues/108)、
+[#109 catalog/artifact/license/semantic identity](https://github.com/lyty1997/DocRestore-pro/issues/109)、
+[#110 registry operation/idempotency/import upload](https://github.com/lyty1997/DocRestore-pro/issues/110)、
+[#111 calibration/selection/generation authority](https://github.com/lyty1997/DocRestore-pro/issues/111)、
+[#112 ownership/lease/task saga](https://github.com/lyty1997/DocRestore-pro/issues/112)、
+[#113 管理响应/公共投影/跨文档绑定](https://github.com/lyty1997/DocRestore-pro/issues/113) 和
+[#114 D0.1 最终 gate](https://github.com/lyty1997/DocRestore-pro/issues/114)。#78 新增 `type:epic`，但仍是
+#77 的唯一原生 D0.1 子项；本轮只拆一层，不把一级工作包伪装成已经可执行的叶子任务。
+
+**执行边界**：#107–#113 在继续拆成 PR 规模叶子，或经独立评审证明本包就是单一可审查改动之前，不授权
+编码。后续叶子必须固定允许路径、设计谓词、合法正例、单轴反例、独立 oracle 来源和完成命令，并先冻结
+witness/oracle 再写候选 contract；候选模块、exporter 和 candidate golden 不能生成自己的判题依据。旧
+`169d2bc`、四轮 review 与 WIT-00～04 继续只作为历史证据，不恢复为当前实现或完成事实。
+
+**原生 DAG**：最小直接边为 `#107 → (#108, #109, #110)`、`#109/#110 → #111`、
+`#108/#111 → #112`、`#111 → #113`、`#112/#113 → #114`、`#114 → #78`。#114 只有在独立矩阵覆盖
+12 条合法流程、全部原子负例和 raw/typed/JSON Schema/跨 row/history/authority/response/投影/byte-drift
+验证层，且无 blocked/skip/xfail 后明确记录 `D0.1 PASS` 才能关闭；失败必须回到所属工作包继续拆 scoped
+leaf，不能在 gate 内扩大实现或放宽谓词。
+
+**远端复核与边界**：GitHub 返回 #78 的 Sub-issues 精确为 #107–#114，8 项均为 `OPEN`、
+`priority:backlog`、唯一父项 #78；逐项 `blocked_by` 与上述 10 条内部直接边完全一致。#78 另被 #114 原生
+阻塞，且仍原生阻塞 #79/#80；#77 的 26 个直接 Sub-issues 未改变，因此内部重构没有提前放行 D0.2/L0，
+也没有改变 Android P0/R1 优先级。未实现、下载或启动模型/runtime，未修改 Pipeline、数据库、API/UI，未
+读取、复制或上传用户内容；外部状态仅为私有 GitHub Issue 标题、标签、正文、父子与依赖关系。
+
 ## 2026-09-01 · #78 撤销旧实现并重新开始
 
 **结论**：撤销 #78 首版契约提交 `169d2bc` 以及其上的 WIT-00～04 五个提交，删除 typed contract、静态
