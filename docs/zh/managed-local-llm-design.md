@@ -1824,11 +1824,11 @@ recursion/OOM，或把 partial bytes/digest 返回给调用方。structural pref
 预算全部成功后才能发布 bytes 或 digest；这些 typed/canonical rejection 的稳定 machine envelope 仍由后续
 错误小节拥有，本节只冻结 accept/reject 与不泄漏边界。
 
-§17.2 的 `nest`、`arr`、`obj`、`A^n` 与 `😀^n` 生成记号同样适用于 direct typed value。下表把 raw parser
-之外的 at/plus-one 边界物化为 canonical API vectors；at-limit 必须接受，plus-one 必须在产生 bytes/digest 前
-拒绝，且每个 plus-one 只越过命名预算：
+§17.2 的 `nest`、`arr`、`obj`、`A^n` 与 `😀^n` 生成记号同样适用于 direct typed value。下表**只**把 typed
+value 自身作为 document root，不构造 composite envelope；它物化的是 bare canonical encoder 的 at/plus-one
+边界。at-limit 必须产生 canonical bytes，plus-one 必须在产生 bytes 前拒绝，且每个 plus-one 只越过命名预算：
 
-| typed 预算轴 | 恰在上限 | 上限加一 |
+| bare canonical typed 预算轴 | 恰在上限 | 上限加一 |
 |---|---|---|
 | maximum depth | `nest(64)` | `nest(65)` |
 | value nodes | `arr(1,048,575)` | `arr(1,048,576)` |
@@ -1837,11 +1837,33 @@ recursion/OOM，或把 partial bytes/digest 返回给调用方。structural pref
 | string strict UTF-8 bytes | typed string `😀^12,582,912` | 末尾再加一个 `A` |
 | canonical document bytes | sequence `[A^16,777,216, A^16,777,216, A^16,777,216, A^16,777,203]`，连同 quote/comma/bracket 精确为 `67,108,864` bytes | 只把最后一项增为 `A^16,777,204`，精确为 `67,108,865` bytes |
 
-canonical-byte 两个 vectors 都只有 `5` 个 value nodes、`0` 个 object member、depth `1`，且每个 string 仍在
-自身两项限制内；不能把输出 plus-one 误报为 node/member/string 超限。integer at/plus-one 已由封闭值域直接
-引用 §17.2 signed 64-bit 两端，超界宿主 integer 同样不得进入 encoder。另有最小 graph-shape witnesses：令
-`child=[0]`，typed root `[child,child]` 必须按两次 occurrence 计为 `5` 个 nodes 并输出精确 `[[0],[0]]`；令
-`cycle=[]` 后把 `cycle` 自身加入其唯一 item，则必须在输出前拒绝，不能递归至宿主异常或 OOM。
+bare canonical-byte 两个 vectors 都只有 `5` 个 value nodes、`0` 个 object member、depth `1`，且每个 string
+仍在自身两项限制内；不能把输出 plus-one 误报为 node/member/string 超限。
+
+composite 必须另做完整 envelope 边界，不能复用上表的 payload 数值后无预算包装。令
+`E(P)={"domain":"managed-local-llm/canonical-conformance/v1","payload":P}`，其中调用方传入的 registry key
+仍是 `canonical-conformance-v1`。相对 bare payload `P`，这个当前登记的 conformance envelope 固定令 maximum
+depth 加 `1`、value node 加 `2`（envelope object 与 domain string value；两个 key 不是 value node）、object
+member 加 `2`，并在 `P` 的 canonical bytes 外增加 `66` bytes。完整 `E(P)` 的独立边界如下：
+
+| composite 完整 envelope 预算轴 | 恰在上限，必须接受 | 上限加一，必须在产生 digest 前拒绝 |
+|---|---|---|
+| maximum depth | `P=nest(63)`；`E(P)` depth 精确为 `64` | `P=nest(64)`；`E(P)` depth 精确为 `65` |
+| value nodes | `P=arr(1,048,573)`；`E(P)` 精确为 `1,048,576` nodes | `P=arr(1,048,574)`；`E(P)` 精确为 `1,048,577` nodes |
+| object members | `P=obj(262,142)`；`E(P)` 精确为 `262,144` members | `P=obj(262,143)`；`E(P)` 精确为 `262,145` members |
+| string Unicode scalars | `P` 是 typed string `A^16,777,216` | 只在该 payload string 末尾再加一个 `A` |
+| string strict UTF-8 bytes | `P` 是 typed string `😀^12,582,912` | 只在该 payload string 末尾再加一个 `A` |
+| canonical document bytes | `P=[A^16,777,216, A^16,777,216, A^16,777,216, A^16,777,137]` 为 `67,108,798` bytes，`E(P)` 精确为 `67,108,864` bytes | 只把最后一项增为 `A^16,777,138`；`P` 为 `67,108,799` bytes，`E(P)` 精确为 `67,108,865` bytes |
+
+composite canonical-byte 两个 vectors 均为 `7` 个 value nodes、`2` 个 object member、depth `2`，每个 string
+也都在自身限制内；两项 string at-limit envelope 则分别只有 `16,777,284` 与 `50,331,716` canonical bytes，
+不会先撞 document-byte 上限。signed 64-bit 两端同样必须各自作为 bare root 与 `E(P)` 的 payload 执行，
+因为 integer 上限按单个 value 判断，wrapper 不消耗其额度；超界宿主 integer 不得进入 encoder。裸值与
+composite 的任一 at-limit 结论都不能互相代替。
+
+另有最小 graph-shape witnesses：令 `child=[0]`，typed root `[child,child]` 必须按两次 occurrence 计为 `5`
+个 nodes 并输出精确 `[[0],[0]]`；令 `cycle=[]` 后把 `cycle` 自身加入其唯一 item，则必须在输出前拒绝，不能
+递归至宿主异常或 OOM。
 
 object key 在 escape 前按 **Unicode scalar value sequence** 递增：从左到右比较第一个不同 scalar 的数值，
 一方是另一方前缀时较短者在前。不得按 locale、case-fold、UTF-16 code unit、grapheme、原始 JSON escape 或
@@ -1979,8 +2001,8 @@ composite digest 的算法顺序唯一：
 4. 对整个 envelope 执行 canonical v1，得到的全部 bytes 直接输入 SHA-256；
 5. 返回精确 32-byte digest 的 64 个 lowercase hex digit；无 `sha256:` prefix、uppercase、空白或换行。
 
-手工 composite vector 使用上表 domain 和 typed payload
-`{"sequence":["b","a"],"n":1}`。object key 排序后，唯一 envelope bytes 为：
+手工 composite vector 的 registry API 输入精确为 key `canonical-conformance-v1`，查表取得上方完整 domain
+literal；typed payload 为 `{"sequence":["b","a"],"n":1}`。object key 排序后，唯一 envelope bytes 为：
 
 ```json
 {"domain":"managed-local-llm/canonical-conformance/v1","payload":{"n":1,"sequence":["b","a"]}}
@@ -1993,9 +2015,13 @@ composite digest 的算法顺序唯一：
 2d3b4bb599dc1f391198817304a85d69d583ae206d31314e4f289d7044c9060c
 ```
 
-只把 registry key 改成未登记的 `canonical-conformance-v2`，或把自行拼出的完整 literal
-`managed-local-llm/canonical-conformance/v2` 当作 key，都必须在 domain dispatch 拒绝；只把 sequence
-改为 `["a","b"]` 是合法的另一 94-byte envelope，digest 必须为
+domain selector 的反例必须区分 registry membership 与 key/literal nominal 边界。保持上述合法 payload 不变，
+只把 registry key 改成未登记的 `canonical-conformance-v2`，必须在 domain dispatch 拒绝；对 registry 中每个
+已登记映射 `key → literal`，只把 API 的 key 参数替换成该映射**已经登记的完整 literal**，也必须得到
+`digest-domain-dispatch / protocol-digest-domain-unknown`。当前具体 witness 是把
+`managed-local-llm/canonical-conformance/v1` 当作 key；不得把它当作 `canonical-conformance-v1` 的 alias，也
+不得产生上方 94-byte envelope/digest。未登记的 `/v2` literal 只能证明 unknown membership，不能替代这个
+known-literal-in-wrong-slot witness。只把 sequence 改为 `["a","b"]` 是合法的另一 94-byte envelope，digest 必须为
 `e442e75c66e17cc989e074f42183feeafa89270d6013d461380aa106aa13a028`，不能被全局排序成同一身份。
 vector 的预期 bytes/digest 是规范输入，不得由 Python candidate serializer/exporter 生成后反写。
 

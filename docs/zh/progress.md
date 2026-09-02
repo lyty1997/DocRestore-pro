@@ -9,6 +9,76 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-02 · #126 post-close review 的入口矩阵与 domain selector 根修
+
+**复核结论**：post-close review 的两条 P2 都是真实缺陷。§17.3 虽要求 composite 对完整
+`{domain,payload}` envelope 计 typed/output 预算，follow-up 新增的 at/+1 表却没有把 bare canonical 与
+composite 两种入口分开；`nest(64)`、`arr(1,048,575)`、`obj(262,144)` 作为 payload 包装后分别变成 depth
+`65`、`1,048,578` nodes、`262,146` members，和“at-limit 必须接受”冲突。domain 反例又把未登记 `/v2`
+literal 放入 key slot；同时接受正规 key 与**已登记** `/v1` literal alias 的错误实现仍会拒绝 `/v2`，因而能
+通过现有 vectors。两条都不是实现偏好，错误实现可以违反正文却保持既有向量全绿。
+
+**反复性与共同根因**：资源缺口由 `ce57a43` 同一轮 direct typed 预算修复引入，说明只补“完整 envelope
+也计数”的正文、再照抄 bare raw 数值，没有闭合 `bare | composite × budget axis`；domain 缺口来自
+`b5c3838` 的首版向量，并复发 `1304872` 已处理的“用全局未知值无法证明 nominal axis 隔离”模式。#124 当时
+已因全局未知 root version 无法淘汰跨 root allowlist，改为 `R × (U − V(r))` known-but-wrong-axis 门。本轮共同
+根因仍是全称谓词与手写 witness 分开维护，没有从入口变换和 registry 当前 snapshot 推导正交判别矩阵；不是
+分别漏减两个 node 或写错一个版本尾缀。
+
+**根因修复**：§17.3 现把 bare canonical 与 conformance composite 拆成两张独立矩阵。对当前登记 domain，
+完整 `E(P)` 相对 payload 固定增加 `1` depth、`2` nodes、`2` members 与 `66` canonical bytes，并据此物化
+depth `nest(63/64)`、node `arr(1,048,573/1,048,574)`、member `obj(262,142/262,143)` 及完整 document
+`67,108,864/67,108,865` bytes 的 composite at/+1；per-string/int64 也明确在两种入口分别执行。domain
+selector 则对每个登记映射 `key → literal` 强制把**已登记 literal**放进 key slot 并拒绝；当前具体 `/v1`
+witness 会淘汰 dual-entry alias，实现不能再靠拒绝不存在的 `/v2` 假通过，也没有为测试凭空登记 fake domain。
+
+**范围判断**：两项都直接属于 #126 拥有的 canonical/composite 预算与 digest-domain dispatch vectors，修复
+只修改 §17.3 和必要进度事实源；未改变 §17.2 数值、既有 reason/domain、业务 root/payload、#127 error
+envelope、schema、CLI、oracle、实现或测试，不是不必要范围膨胀。#126 的关闭与依赖关系是既成远端事实，
+本轮没有评论、重开、关闭或修改任何 GitHub Issue/关系；本地修订尚未提交或 push。
+
+**验证**：wrapper 与六条 composite 预算轴由 Python、Node 和独立向量审计分别复算一致；除上述 headline
+数值外，depth/node/member plus-one 的其他结构与输出预算均合法，string envelope 精确为 `16,777,284`/
+`50,331,716` bytes，output vectors 均为 `7` nodes、`2` members、depth `2`。目标文档 `typos`、Markdown
+链接、secret scan、`git diff --check` 与 scoped pre-commit 全部通过，后者的文档、secret、商业许可门均为
+`Passed`。三路独立只读终审分别复核规范、历史/范围和完整算术，最终一致 `PASS`，未留 P1/P2。
+
+## 2026-09-02 · #126 正式验收收口并保留 #128 AND gate
+
+**验收结论**：[#126 canonical JSON、数组语义与摘要域](https://github.com/lyty1997/DocRestore-pro/issues/126)
+的唯一交付边界、五项必须谓词、正反例、完成定义与非目标逐项验收为 `PASS`；永久证据见
+[#126 正式验收评论](https://github.com/lyty1997/DocRestore-pro/issues/126#issuecomment-5508203535)。主设计提交为
+[`b5c3838`](https://github.com/lyty1997/DocRestore-pro/commit/b5c38388b7fb4bd29b7ced17eea890208935534c)，
+follow-up 根修提交为
+[`ce57a43`](https://github.com/lyty1997/DocRestore-pro/commit/ce57a43a8b2a31c738dcf1b4132d84a9104d7cd5)；精确
+[push CI `33616967147`](https://github.com/lyty1997/DocRestore-pro/actions/runs/33616967147) 的 `headSha` 与后者
+完全一致，run 为 `completed/success`，Quality、Diagram、Python 3.11、Android 四项 job 均为
+`completed/success`。Issue 随后以 `completed` 关闭，远端回读关闭时间为 `2026-09-02T10:34:06Z`。
+
+**完成定义复核**：§17.3 已完整冻结 closed canonical value 代数、NFC/scalar key comparator、逐字节 UTF-8/
+escape/分隔符、sequence-default 与 descriptor-owned set、复合 key/missing/equal/nested 行为、registry-owned
+versioned composite digest、exact-bytes digest 的 nominal 分型和非泄漏拒绝；公共 31/51/68/85/94-byte、
+signed integer 两端、sequence 顺序差异及两类 digest 双向误用 vectors 均可由规范独立写出。follow-up 又以
+113-byte OpenAI wire positive twin 关闭合法 non-NFC/fraction 被 canonical 误拒的问题，以唯一 raw float 首拒
+关闭 §17.1/§17.2 冲突，并让 direct typed canonical 继承完整 tree/output 预算、alias/cycle 与 64 MiB at/+1。
+三路独立只读审计最终一致为 `PASS`，其中向量审计执行 `49` 项独立检查。
+
+**范围与根因**：两份交付相对 #125 基线只修改 `docs/zh/managed-local-llm-design.md` 与必要的本进度事实源；
+未列 #108–#113 业务 domain/payload 全集，未定义后续 error envelope/schema/CLI/oracle，也未实现 serializer、
+代码、测试或 fixture。§17.1 的小范围修订是 #124/#125 已冻结结果间的必要一致性纠错，没有新增 version
+literal/reason、放宽 strict parser 或进入 #127，不属于无关范围膨胀。反复问题的共同根因已收口为 D0 raw
+contract、internal typed canonical 与 OpenAI wire 三种表示混淆，以及分节验收缺少跨层组合复核，而非用
+normalize、fixed-point 或单一长度判断继续打局部补丁。
+
+**原生关系与外部状态复核**：#126 在父项 #115 的九个原生 Sub-issues 中已为 `closed`，唯一 `blocked by`
+仍是已关闭 #124，唯一直接 `blocking` 仍是开放 #128；没有删除历史依赖边。#128 的原生 `blocked_by` 精确保留
+`#125 closed + #126 closed + #127 open`，其 active blocker 因而只剩 #127，关闭 #126 没有提前放行 #128、
+关闭 #115 或跳过 AND gate。远端只新增上述一条 PASS 评论并把 #126 以 completed 关闭；未修改标签、负责人、
+milestone、父子关系或依赖边，无超时重试或不确定写入。
+
+上述 `PASS` 是关闭当时的历史快照，后来被本页上方 post-close review 的两条可判别反例推翻；Issue 的关闭
+动作仍是历史事实，但不能把该评论当成本轮修订已经验收的证据。
+
 ## 2026-09-02 · #126 follow-up review 的入口分层与 typed 预算根修
 
 **复核结论**：后续 review 的一条 P1、两条 P2 都是真实缺陷。§7.5 把实际 OpenAI request object 直接送入
