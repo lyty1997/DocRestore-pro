@@ -9,6 +9,45 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-02 · #126 follow-up review 的入口分层与 typed 预算根修
+
+**复核结论**：后续 review 的一条 P1、两条 P2 都是真实缺陷。§7.5 把实际 OpenAI request object 直接送入
+NFC-only/no-float canonical v1，会拒绝合法的 U+0065 U+0301 message 和 `0.7`/`0.95` sampling，normalize/
+定点改写又会改变真实请求；§17.1 把 raw `1.0` 同时指定给 version dispatcher，而 §17.2 要求它更早在
+bounded scan 终止；§17.3 的 direct typed adapter 只有“封闭/有限”字样，没有继承 depth/node/member/string
+与总输出预算，仍可能先触发 recursion/OOM。三条都能以单轴输入重现，不是实现偏好或误报。
+
+**反复性与共同根因**：`b99cec90` 已把 OpenAI wire object 误称为 canonical JSON，旧 `169d2bc` 仅用
+`*_millionths` 局部避开 float，却仍让 non-NFC 用户正文落入 canonical 拒绝；同源 fixture 又只有 NFC 文本和
+整数 sampling，没有合法 wire positive twin。随后 #124、#125 分别冻结 version dispatcher 与 raw parser，
+却未做两层首次拒绝的笛卡尔复核；#125 把资源预算精确限定到 raw 路径后，#126 恢复 direct typed 入口时又
+丢失“所有 canonical 调用共享有界 normalization”的跨 sibling 不变量。根因是把 D0 raw contract、internal
+typed canonical material 与上游 OpenAI wire bytes 三种表示混为一体，并继续按小节独立验收，而非只漏一个
+float 或 `max_depth` 条件。
+
+**根因修复**：§7.5 现先冻结实际出站 immutable bytes `B`，以 exact-bytes SHA-256 得到 `H(B)`，socket 必须
+发送同一份 `B`；request-body 独立 composite domain 只在 canonical-safe payload 中承诺 nominal `H(B)`，
+不再 canonicalize 原始 message/float。fractional sampling 的 inference material 必须由后续 descriptor 登记
+无损 typed 表示和到 wire token 的唯一映射，禁止复用历史比例或静默 round。§17.1 的 version 类型矩阵明确
+只覆盖通过 strict scan 的六类 JSON value，删除不可达 float 分支，并固定 raw `1.0/1e0` 唯一为
+`bounded-json-scan / protocol-json-float-forbidden`。§17.3 新增三入口表和统一 typed preflight：复用 §17.2
+的 depth/node/member/per-string/int64 口径，完整 composite envelope 计数，canonical document 另以 64 MiB
+为 inclusive 上限；无环 tree、alias occurrence 与 cycle 行为也已冻结，partial bytes/digest 不得发布。
+
+**独立向量与范围判断**：新增四字符串 sequence 的 canonical 输出 at/+1，精确为 `67,108,864`/
+`67,108,865` bytes，其他 node/member/string/depth 轴均合法；alias `[child,child]` 计 `5` nodes，self-cycle
+拒绝。OpenAI boundary vector 保留 U+0065 U+0301 和两个 fraction，精确为 `113` bytes，hex 明示内容，
+SHA-256 由 Node、GNU `sha256sum` 与 OpenSSL 独立复算为
+`1c92f2510ce6788264f70392ba3b520f8ddb2d5224a02834bd7fd925b8fd76fe`。P1 与 typed 预算本来就在 #126 的
+canonical/exact-digest 边界；float 首拒是已关闭 #124/#125 之间的必要一致性纠错，虽修改 §17.1，却没有新增
+version 行为/reason、放宽 §17.2 或进入 #127 的 error envelope，因此是显式的跨叶修复，不是不必要范围膨胀。
+本轮未定义业务 root/domain 全表、schema/CLI/oracle、实现或测试，也未修改 GitHub Issue/关系。
+
+**验证**：目标两文档的 `typos`、Markdown 链接、secret scan、`git diff --check` 与 scoped pre-commit 全部
+通过；pre-commit 的文档、secret 与商业许可门均为 `Passed`，非文档 hook 按路径正确跳过。三路独立只读终审
+分别复核历史/范围、跨层首次拒绝和所有 bytes/预算算术，最终均为 `PASS`，未留 P1/P2。本轮仅形成未提交的
+本地文档改动，没有 commit、push、Issue 评论/关闭或依赖关系写入。
+
 ## 2026-09-02 · #126 canonical JSON、数组语义与摘要域
 
 **结论**：推进 [#126](https://github.com/lyty1997/DocRestore-pro/issues/126) 的 docs-only 设计叶子，在
@@ -46,8 +85,8 @@ reason、后续稳定错误 envelope、root/schema/CLI/oracle、roadmap、known-
 gate 仍为 `#125 closed + #126 open + #127 open`，本轮没有评论、关闭或修改任何 Issue/关系。文档改动已通过
 `typos`、Markdown 链接、secret scan、`git diff --check` 与两文件 scoped pre-commit；独立只读复核
 逐项复算全部 bytes/digest，并在补齐四 domain、lexicographic 次级 key、S shape/binding 和双向 digest 混用
-后未留 P1/P2。未读取、复制或上传用户图书、客户内容、模型或运行时数据。#126 保持开放，待提交/push 与
-后续正式验收。
+后曾报告未留 P1/P2；该判断后来被本页上方 follow-up review 的入口/跨层反例推翻，以新条目为准。未读取、
+复制或上传用户图书、客户内容、模型或运行时数据。#126 保持开放，待提交/push 与后续正式验收。
 
 ## 2026-09-02 · #125 正式验收收口并保留 #128 AND gate
 
