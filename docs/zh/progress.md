@@ -9,6 +9,44 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-02 · #125 strict JSON 输入预算与拒绝层
+
+**结论与产品取舍**：完成 [#125](https://github.com/lyty1997/DocRestore-pro/issues/125) 的 docs-only 本地设计
+边界。用户考虑纸书/图书批量录入后明确要求提高容量；§17.2 最终冻结单份 raw JSON 为 64 MiB、root depth
+从 `0` 起且最大 `64`、value node 为 `1,048,576`、全文 object member 为 `262,144`、单个 key/value string
+为 `16,777,216` 个 Unicode scalar value 且 strict UTF-8 不超过 48 MiB，integer 保持 signed 64-bit。node
+计 root/container/scalar value 而不计 key，member 跨所有嵌套 object 累加，array item 只按 value node 计；
+调用方不得按入口/root 覆盖这些数值。
+
+**图书容量的根因边界**：提高协议上限不等于把整本书塞入 JSON。照片、PDF/PPTX、逐页 OCR、完整
+Markdown、图片和知识库正文仍走文件、页/chunk、摘要或受管引用；源文件与最终文档可以超过 64 MiB，未来
+内容 root 也必须按 operation token/chunk 预算分块。这样同时保留大规模录入能力和可审计的 parser 内存面，
+避免用继续调高 recursion、单字符串或无界 DOM 掩盖错误的数据面设计。图书页数不会要求更深对象或更宽整数，
+因此 depth 64 与 signed 64-bit 没有随容量误放宽。
+
+**拒绝协议与见证**：首次拒绝顺序固定为 `raw-byte-gate → encoding-gate → bounded-json-scan → version →
+typed → semantic → canonical`；byte cap 在 UTF-8 decode 前执行，其余预算在完整物化前执行，不依赖 Python
+recursion、Pydantic、`MemoryError` 或 OOM。稳定 `protocol-json-*` reason 覆盖 raw plus-one、BOM、invalid/
+truncated UTF-8、truncated JSON、depth/node/member、任意深度 duplicate、孤立 surrogate、string code-point/
+byte、non-NFC、float、NaN/Infinity 与 signed integer overflow，且不携带 key/value/path/raw bytes/底层异常。
+NFC 判定固定使用 Unicode 17.0.0 / UAX #15 Revision 57 数据，不随宿主 Python/Unicode database 漂移；raw
+parser 不拒绝 unknown field，closed typed schema 才拥有该分类。五类预算分别冻结最小、at-limit 和只让目标
+轴越界的 plus-one generator，小型单轴反例另逐项给出唯一 stage/reason。
+
+**反复性、历史与范围判断**：历史 `169d2bc` 曾使用 16 MiB、depth 64、100,000 nodes 和 8 Mi character 等
+Python 常量，但没有独立 member/string-byte 预算、完整计数算法或稳定 reason，并在 `json.loads` 后递归遍历，
+会让语言 recursion/异常文本先于协议拒绝；旧数值和实现只保留为失败证据，不恢复为规范。此次用一份计数表、
+一份拒绝表和生成式边界矩阵共同拥有全称谓词，针对的是旧 #78 多轮 review 中“正文要求与手写 witness 漂移”
+的根因。只新增 strict JSON 小节并修正 §7.1、§14.2、§17 直接导航；没有修改 canonical、错误 envelope、
+root/schema/CLI/oracle、roadmap、代码、测试或 fixture，不属于不必要的范围膨胀。
+
+**验证与外部状态**：`typos docs/zh/managed-local-llm-design.md docs/zh/progress.md`、
+`python3 scripts/check_docs_links.py`、`python3 scripts/check_secrets.py` 与 `git diff --check` 均退出 0；独立算术
+复核确认 raw、node、member、string code-point/byte 的 at/plus-one 构造彼此仍在其他公共预算内；changed-files
+`pre-commit` 的 typos、secret、文档链接/索引与商业许可边界全部通过，其余非文档 hook 按路径正确跳过。
+GitHub 只读确认 #125 为 OPEN 且前置 #124 为 CLOSED；未修改 Issue、父子/依赖、标签、负责人或 milestone，
+#125 等待本地变更审查、提交后再正式收口。未读取、复制或上传用户图书、客户内容、模型或运行时数据。
+
 ## 2026-09-01 · #124 正式收口并放行并行设计叶子
 
 **结论**：[#124 契约族、版本与升级规则](https://github.com/lyty1997/DocRestore-pro/issues/124) 已在

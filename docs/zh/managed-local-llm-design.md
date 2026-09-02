@@ -399,8 +399,9 @@ metadata 以独立临时文件发布到 `artifacts/`。目标已存在时，必�
 
 内置文件固定为 `share/docrestore/catalogs/managed-local-llm-v1.json`；release manifest 记录其精确路径、长度与
 SHA-256。parser 在使用前先验证 manifest，再用有界 strict UTF-8 JSON schema 拒绝重复 member、BOM、非法
-Unicode、schema 外字段、float/NaN/Infinity 以及超限的 depth/entry/string/integer。`catalog_digest` 是该文件
-精确 bytes 的 SHA-256，不另包自定义签名 envelope。顶层最小字段为：
+Unicode、schema 外字段、float/NaN/Infinity 以及超限的 depth/entry/string/integer；公共 raw parser 的预算、
+计数和首次拒绝遵循 §17.2，schema 外字段仍由 typed schema 拒绝。`catalog_digest` 是该文件精确 bytes 的
+SHA-256，不另包自定义签名 envelope。顶层最小字段为：
 
 | 字段 | 契约 |
 |---|---|
@@ -1333,8 +1334,9 @@ L1 初始 catalog 可以只有一个合格模型和一个 CPU build；没有任�
 ### 14.2 供应链与 sandbox
 
 - clean-root build 固定 binary/lib/provenance/SBOM、内置 catalog/blocklist/license；覆盖 manifest digest 不符、
-  release ID/runtime 不兼容、raw-size/depth/duplicate key/schema 外字段、block target 级联及启动前 policy
-  收敛。L1 负向测试必须证明不存在远程 catalog route、后台 metadata 请求或自定义验签 key；
+  release ID/runtime 不兼容、§17.2 的 raw-size/depth/duplicate member 边界、schema 外字段、block target
+  级联及启动前 policy 收敛。L1 负向测试必须证明不存在远程 catalog route、后台 metadata 请求或自定义
+  验签 key；
 - partial/range/redirect、错误长度/hash、恶意 GGUF metadata 边界/溢出、symlink/hardlink、磁盘满、两个
   `st_dev`、每个 file/source-parent/destination-parent fsync、rename/DB 边界崩溃均有 E2E；安装后断网仍能
   verify/start/run；同 blob 的两个 logical artifact 可独立安装/删除而不误删共享字节；单文件离线导入对
@@ -1457,9 +1459,10 @@ Linux 路径。其他证据缺失时不能把对应模型放入 production catal
 ## 17. 公共机器协议
 
 本节是 D0.1 所有 contract document、validation envelope、schema bundle、canonical algorithm、机器验证 CLI
-和独立 oracle 共用的协议事实源。§17.1 只冻结契约族、版本身份、升级触发器和命名空间所有权；strict JSON
-资源预算、canonical bytes、稳定错误 envelope、root/context binding、Draft bundle、CLI I/O 与 oracle
-治理分别由本节后续小节冻结。后续小节可以引用这里的版本轴，不能改写或合并版本轴。
+和独立 oracle 共用的协议事实源。§17.1 冻结契约族、版本身份、升级触发器和命名空间所有权，§17.2 冻结
+strict JSON 输入预算与拒绝层；canonical bytes、稳定错误 envelope、root/context binding、Draft bundle、
+CLI I/O 与 oracle 治理由本节后续小节冻结。后续小节可以引用这里的版本轴和 raw parser 结果，不能改写或
+合并它们。
 
 ### 17.1 契约族、版本与升级
 
@@ -1582,7 +1585,7 @@ root 二元派发另有 registry 级完备门：令 `R` 为已登记 root 名，
 domain 换成自行拼接但未登记的完整字符串时，唯一拒绝为
 `digest-domain-dispatch / protocol-digest-domain-unknown`。错误类型不得归为
 `protocol-version-unsupported`，也不得进入 Draft、typed、semantic 或 canonical 执行层。缺版本不会读取
-“当前最新”，未知版本也不会进入后续层。raw JSON 资源和语法错误的更早阶段由后续 strict JSON 小节冻结，
+“当前最新”，未知版本也不会进入后续层。raw JSON 资源和语法错误的更早阶段由 §17.2 冻结，
 不在本小节把异常文本伪装成 version reason。
 
 历史提交 `169d2bc` 只提供失败模式证据，不是规范来源。本设计明确**不采纳**全局
@@ -1599,6 +1602,141 @@ root 二元组，不是恢复历史全局常量。
 [JSON Schema Draft 2020-12 Core](https://json-schema.org/draft/2020-12/json-schema-core)只定义 instance data
 model、dialect 与 schema 处理基础。两者都不提供 DocRestore 的 root-local version、升级矩阵或 fail-closed
 策略，因此不能替代本小节。
+
+### 17.2 strict JSON 输入预算与拒绝层
+
+本小节约束所有进入 D0.1 公共机器协议的 **raw JSON bytes**：无论 bytes 来自 release artifact、文件、stdin、
+CLI invocation、数据库/cache 重读还是内存 adapter，一旦交给协议 parser，都必须先执行同一份预算与拒绝
+协议，再进入 §17.1 版本派发、typed schema、semantic binding 或 canonical 处理。调用方不得传入更宽/更窄
+的 `max_*`、按 root 放宽、依赖语言默认 parser，或捕获失败后改用 permissive parser 重试；输入来源不同也
+不能改变本小节的首次拒绝阶段和 `reason_code`。source adapter 可以把 stream 直接送进 raw byte gate，并在
+读到 plus-one byte 时停止，但此时仍须产出同一个 stage/reason，不能由 HTTP body limit、stdin wrapper 或
+文件 helper 换成入口专属分类。transport framing、文件读取和 release manifest 完整性失败发生在取得 JSON
+bytes 之前，不得伪装成本小节的 JSON reason。
+
+这里的 64 MiB 是**单份机器契约**上限，不是用户图书的容量上限。照片、PDF/PPTX、逐页 OCR 正文、完整
+Markdown、图片与知识库内容继续走文件、页/chunk、摘要或受管引用链路；不得为了绕过文件/流式边界把整本书
+内嵌为一个 JSON string。某个未来 root 若承载内容 chunk，每个 envelope 仍遵守本小节，并同时受该 operation
+的 token/chunk 预算约束。源文件和最终文档可以大于 64 MiB；正确扩展方式是有界分块与显式组合身份，不是
+提高 parser recursion、把超限 JSON 拆成多个片段后偷偷拼回，或让 OOM 充当拒绝。
+
+#### 固定预算与计数算法
+
+所有上限均为 inclusive；实现必须在计数将从上限变为“上限加一”时立即拒绝，不能先完整物化再遍历。
+`MiB` 精确表示 `1,048,576` bytes，不使用十进制 MB：
+
+| 预算轴 | 当前上限 | 唯一计数口径 |
+|---|---:|---|
+| raw JSON bytes | `67,108,864` bytes（64 MiB） | 对实际收到的 octet 序列计 `len(raw)`；BOM、JSON escape、前后/内部 whitespace 与 trailing bytes 全部计入。只需读到第 `67,108,865` byte 即可拒绝，不得先 decode |
+| maximum depth | `64` | 唯一 root value 的 depth 为 `0`；object member value 或 array item value 的 depth 是其 container 的 depth `+ 1`。object key 不增加 depth；空 container 的 maximum depth 就是自身 depth |
+| JSON value nodes | `1,048,576` | root 计一个 node；每个 object、array、string、integer、boolean 或 null value 各计一个 node。object key 不计 node；member 的 value 与 array item 各按其实际 value 计一个 node，container 自身另计一个 |
+| object members | 全文累计 `262,144` | 每遇到一个 `key:value` pair 计一个 member，跨所有嵌套 object 累加；重复 key 也先占用一个 member，再按下文拒绝。array item 不计 member，但其 value 仍计 node |
+| 单个 string 的 Unicode 长度 | `16,777,216` 个 Unicode scalar value | 每个 object key 和 string value 在 JSON escape 解码后分别计数；Unicode scalar value 是排除 `U+D800`–`U+DFFF` surrogate 的 code point，不按 UTF-16 code unit、grapheme cluster 或语言 `len()` 的偶然语义计数 |
+| 单个 string 的 UTF-8 长度 | `50,331,648` bytes（48 MiB） | 对同一个已完成 JSON escape 解码且不含 surrogate 的 scalar sequence 做 strict UTF-8 编码后计数；这是资源计数，不规定 §17 后续 canonical output 的 escaping 或 bytes |
+| JSON integer | `-9223372036854775808` 至 `9223372036854775807` | 只接受 RFC 8259 integer token，并在构造语言任意精度 integer 前按十进制 token 检查 signed 64-bit 边界；boolean 不是 integer，`+1`、前导零等非法 token 属 syntax error |
+
+raw cap 同时约束所有 string 的源 bytes；node/member cap 分别约束深树与宽 object，不能互相替代。深度和
+signed integer 不随图书页数放宽：更长内容增加的是文件/chunk 数量，不需要更深的机器对象或更宽的数值域。
+parser 可以采用 iterative、streaming 或其他有界实现，但 observable 必须相同，并且不得依赖 Python
+recursion limit、Pydantic、`MemoryError`、进程 OOM 或下游 schema 才发现上述超限。
+
+JSON escape decoder 必须把合法 high/low surrogate pair（例如 `\uD83D\uDE00`）合成为一个 scalar，只把
+未成对的 high/low surrogate 拒绝。逐个 decoded scalar 扫描时，固定先拒绝当前孤立 surrogate，再递增并检查
+code-point cap，随后递增并检查 strict UTF-8 byte cap；完整 string 在两项预算内闭合后才验证已经是 NFC，
+只验证、不自动 normalize。NFC predicate 固定使用
+[Unicode 17.0.0 UAX #15 Revision 57](https://www.unicode.org/reports/tr15/tr15-57.html)数据；宿主语言附带
+更旧/更新的 Unicode database 都不得改变 raw accept/reject。Unicode 17.0.0 中仍 unassigned 的 scalar 按该
+固定数据参加本层 NFC 检查；后续安全 scalar policy 可以进一步拒绝，但不能把它伪装成本层 non-NFC。
+object key 完成上述 string 检查，且其冒号与 value 起始 token 均语法成立后，先递增并检查全文 member cap，
+再与当前 object 已有 decoded key 比较重复，最后按 depth 后 node 的顺序登记该 value。因此同一 pair 同时成为
+member plus-one 和 duplicate 时稳定返回 member reason；缺冒号或缺 value 则先返回 syntax reason。duplicate
+比较覆盖任意嵌套层，`\u0061` 与 `a` 因 JSON escape 解码后 scalar sequence 相同而是同一 key；不得 trim、
+case-fold 或先做 NFC 修复。RFC 8259 的四种 insignificant whitespace（space、tab、LF、CR）可以出现在
+语法允许的位置，只消耗 raw byte 预算，不产生 node/member。
+
+#### 解析前后拒绝层与稳定 reason
+
+拒绝顺序固定为 `raw-byte-gate → encoding-gate → bounded-json-scan → §17.1 dispatcher → typed schema →
+semantic binding → canonical`。前三层任何失败都立即终止；不得读取版本字段、删除 unknown field、构造
+typed model、计算摘要或启动业务动作。对于在 `bounded-json-scan` 内含多个缺陷的输入，以 raw source 中最先
+遇到的失败 token/预算点为准；同一 token 同时触发多个条件时，使用下表和上方 string 固定顺序。number
+token 的同点顺序固定为：先识别三个 exact non-finite token，再以 fraction/exponent 归为 float，最后对纯
+integer token 做 signed 64-bit 边界检查；其他不符合 JSON number grammar 的形态归 syntax：
+
+| 输入类别 | 首次且唯一拒绝阶段 | 稳定 `reason_code` |
+|---|---|---|
+| raw 长度为 `67,108,865` bytes 或更多 | `raw-byte-gate` | `protocol-json-raw-bytes-exceeded` |
+| raw 在大小门内且以 UTF-8 BOM `EF BB BF` 开头 | `encoding-gate` | `protocol-json-bom-forbidden` |
+| raw 含 invalid UTF-8，或在 UTF-8 multibyte sequence 中截断 | `encoding-gate` | `protocol-json-utf8-invalid` |
+| UTF-8 合法但 JSON token/分隔符/root/full-consumption 非法或在 JSON 结构中截断 | `bounded-json-scan` | `protocol-json-syntax-invalid` |
+| 新 value 的 depth 将达到 `65` | `bounded-json-scan` | `protocol-json-depth-exceeded` |
+| 新 value 将成为第 `1,048,577` 个 node | `bounded-json-scan` | `protocol-json-nodes-exceeded` |
+| 新 pair 将成为全文第 `262,145` 个 object member | `bounded-json-scan` | `protocol-json-members-exceeded` |
+| 任意深度 object 出现第二个精确相同的 decoded key | `bounded-json-scan` | `protocol-json-duplicate-member` |
+| decoded key/string value 含任一孤立 high/low surrogate | `bounded-json-scan` | `protocol-json-surrogate-invalid` |
+| 单个 decoded key/string value 达到 `16,777,217` 个 scalar value | `bounded-json-scan` | `protocol-json-string-codepoints-exceeded` |
+| 单个 decoded key/string value 的 strict UTF-8 达到 `50,331,649` bytes | `bounded-json-scan` | `protocol-json-string-bytes-exceeded` |
+| 单个 decoded key/string value 不是 NFC | `bounded-json-scan` | `protocol-json-non-nfc` |
+| number token 含 fraction 或 exponent，例如 `1.0`、`1e0` | `bounded-json-scan` | `protocol-json-float-forbidden` |
+| token 精确为 `NaN`、`Infinity` 或 `-Infinity` | `bounded-json-scan` | `protocol-json-non-finite-forbidden` |
+| integer 小于 signed 64-bit minimum 或大于 maximum | `bounded-json-scan` | `protocol-json-integer-out-of-range` |
+
+非上述大小写的裸标识符、`+Infinity` 等其他非 JSON token 使用 `protocol-json-syntax-invalid`，不能由语言
+parser 的扩展常量集合决定。valid raw JSON 中的 unknown field **不是 raw parser 错误**：它完整通过前三层后
+才由对应 closed typed schema 拒绝；raw parser 不维护字段 allowlist，也不把 unknown field 删除后继续。
+反过来，带 unknown field 但同时有更早 raw/encoding/scan 缺陷的输入必须得到上表 reason，不能先进入 schema。
+
+所有 `protocol-json-*` reason 都只暴露固定 category。后续稳定错误 envelope 可以承载该值，但不得附带
+offending key/value、member path、byte offset 附近内容、原始 bytes、string 片段、底层异常文本或语言类型；
+这些字段可能含用户书籍内容、路径或 secret。内部诊断也只能记录固定 stage/reason 和不反推出内容的有界
+计数，不复制输入。
+
+#### 最小、at-limit 与 plus-one vectors
+
+以下生成记号是规范的一部分：`sp(n)` 是恰好 `n` 个 ASCII space bytes；`nest(d)` 是 `d` 个 `[`、一个
+`0`、再接 `d` 个 `]`；`onest(0)=0`，`onest(d)={"k":onest(d-1)}`。`arr(n)` 是含 `n` 个 integer
+`0` item 的 array；`obj(n)` 是按十进制序号生成 `"k0"` 至 `"k<n-1>"` 的 `n` 个唯一 member，value
+均为 `0`。`split_obj(n)`（`n ≥ 2`）是 root 的 `left/right` 两个 member 分别指向
+`obj(floor((n-2)/2))` 与 `obj(ceil((n-2)/2))`，所以全文 member 精确为 `n`。`A^n` 和 `😀^n`
+分别表示 JSON string 中重复 `n` 个 U+0041 与 U+1F600；生成器必须输出未 escape 的合法 UTF-8 字符，
+不得用压缩或省略号代替。
+
+| 预算类别/子轴 | 最小合法 vector | 恰在上限，必须接受 raw 层 | 上限加一，唯一预期拒绝 |
+|---|---|---|---|
+| raw bytes | `0`（1 byte） | `sp(67,108,863) + 0`，总计 `67,108,864` bytes | 再增加一个 leading space：`raw-byte-gate / protocol-json-raw-bytes-exceeded` |
+| depth | `nest(0)` / `onest(0)` | `nest(64)` 与 `onest(64)` | 两种 shape 各自的 `(65)`：`bounded-json-scan / protocol-json-depth-exceeded` |
+| value nodes | `0`（1 node） | `arr(1,048,575)`（root + items） | `arr(1,048,576)`：`bounded-json-scan / protocol-json-nodes-exceeded` |
+| object members | `{}`（0 member） | `obj(262,144)` 与 `split_obj(262,144)` | 两种 shape 各自的 `(262,145)`：`bounded-json-scan / protocol-json-members-exceeded`；node/raw/string 均仍在限内 |
+| string code points | `""`（0） | `"A^16,777,216"` | `"A^16,777,217"`：`bounded-json-scan / protocol-json-string-codepoints-exceeded`；UTF-8/raw 仍在限内 |
+| string UTF-8 bytes | `""`（0） | `"😀^12,582,912"`，decoded UTF-8 精确为 `50,331,648` bytes | 末尾再加一个 `A`：`bounded-json-scan / protocol-json-string-bytes-exceeded`；code-point/raw 仍在限内 |
+| signed integer lower | `0` | `-9223372036854775808` | `-9223372036854775809`：`bounded-json-scan / protocol-json-integer-out-of-range` |
+| signed integer upper | `0` | `9223372036854775807` | `9223372036854775808`：`bounded-json-scan / protocol-json-integer-out-of-range` |
+
+表中的 at-limit 只承诺通过 raw/encoding/scan 三层；它仍可因目标 root/type/schema/semantic 规则在后续层
+拒绝。每个 plus-one 只让命名预算越界，其他公共预算仍合法；后续独立 oracle 必须物化真实 bytes 并先自证
+长度/计数，不能把生成器自己当作被测 parser。两条 string 子轴还必须把 at/plus-one 各物化为 top-level
+string value 和单 member object key 两种 placement；两种 placement 使用同一 string reason，object wrapper
+的少量语法 bytes/node/member 均保持在限内。
+
+另固定以下小型单轴反例。positive twin 与 mutation 都在所有资源预算内；每行 mutation 只引入命名缺陷：
+
+| 场景 | raw 层必须接受的 positive twin | 单轴 mutation | mutation 的唯一预期 |
+|---|---|---|---|
+| BOM | bytes `7B 7D`（`{}`） | 前缀变为 `EF BB BF 7B 7D` | `encoding-gate / protocol-json-bom-forbidden` |
+| invalid UTF-8 | bytes `22 C3 A8 22`（UTF-8 `"è"`） | 只把 continuation byte `A8` 改为 `28`：`22 C3 28 22` | `encoding-gate / protocol-json-utf8-invalid` |
+| truncated UTF-8 | bytes `22 F0 9F 92 A9 22`（一个合法 string） | 在 `22 F0 9F 92` 后 EOF | `encoding-gate / protocol-json-utf8-invalid` |
+| truncated JSON | `{"v":0}` | 在 UTF-8 `{"v":` 后 EOF | `bounded-json-scan / protocol-json-syntax-invalid` |
+| nested duplicate | `{"outer":{"k":0,"q":1}}` | 只把 nested key `q` 改成 `k` | `bounded-json-scan / protocol-json-duplicate-member` |
+| isolated surrogate escape | `{"v":"\uD800\uDC00"}` | 只删除 low-surrogate escape `\uDC00` | `bounded-json-scan / protocol-json-surrogate-invalid` |
+| non-NFC | `{"v":"\u00E9"}` | 只把 string 改为 canonically equivalent `"e\u0301"` | `bounded-json-scan / protocol-json-non-nfc` |
+| float fraction | `{"v":1}` | 只把 number 改为 `1.0` | `bounded-json-scan / protocol-json-float-forbidden` |
+| float exponent | `{"v":1}` | 只把 number 改为 `1e0` | `bounded-json-scan / protocol-json-float-forbidden` |
+| NaN | `{"v":0}` | 只把 number 改为 `NaN` | `bounded-json-scan / protocol-json-non-finite-forbidden` |
+| Infinity | `{"v":0}` | 只把 number 改为 `Infinity` | `bounded-json-scan / protocol-json-non-finite-forbidden` |
+
+本小节不规定 canonical 输出 bytes、object 排序、array set/sequence 语义、业务 root 字段、错误 envelope shape、
+CLI exit code 或 parser 的具体类/函数。历史提交 `169d2bc` 的常量和 Python 实现只作为“不能依赖 recursion/OOM、
+不能遗漏 member/string-byte 计数与稳定 reason”的失败证据，不是本节数值或算法的规范来源。
 
 ## 18. 上游依据与相关事实源
 
