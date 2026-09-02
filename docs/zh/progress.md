@@ -9,6 +9,56 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-02 · #127 安全标量、稳定错误与未知值归一根修
+
+**开工与交付结论**：推进 [#127](https://github.com/lyty1997/DocRestore-pro/issues/127) 的 docs-only 设计叶子。
+远端只读回查确认它仍为 `OPEN`、原生父项为 #115、唯一 `blocked by` 为已关闭 #124，并直接 blocking 开放的
+#128；#128 的 `#125 closed + #126 closed + #127 open` AND gate 当前只剩 #127 这一项 active blocker，故
+已满足开工条件。§17.4 现冻结公共 scalar grammar、stable protocol error record、中央 spec/params registry、
+三类 category、source-role 投影、深度不可变/确定性 bytes、未知值总函数归一及非泄漏审计表面；§17 总导航与
+§11.4 只做必要引用和 action/params owner 消歧。
+
+**协议与 vectors**：schema/version integer、root、domain、registry key/canonical algorithm、reason、stage、
+error action、enum/param key、business code、opaque ID、SHA-256、nonnegative revision/count 与 strict boolean
+均有完整字符集、segment、大小写、min/max 及 at/+1/非法字符 vectors；root/domain 的 derived total cap 不被
+重复伪装成独立覆盖轴。grammar PASS 不等于 registry/provenance PASS，known-in-other-namespace 矩阵用已登记
+canonical algorithm、domain key、reason、action 与 digest nominal type 互换，淘汰共用 allowlist/alias。
+stable error 恰有六个 required closed field，canonical order 固定；当前 protocol specs 全部 empty params，
+保守 grammar maxima 下 record 精确上界为 327 bytes、depth 1、7 nodes、6 members。三个 params shape 只有
+`empty`、`protocol-reason`、`revision-conflict`，不存在 allowed-key subset、自由 string 或嵌套旁路。
+
+**category 与不可二次失败**：入口在首 byte/value 前固定
+`external-document | invocation | runtime-owned` source role，分别投影到
+`contract-invalid | invocation-invalid | internal-failure`，所以相同 raw/parser reason 在用户 document、CLI
+invocation 与损坏 registry/cache 上不会错误归责。producer 只能以 trusted spec ID 构造，未知 spec、非法
+override 或 params 错误直接返回预验证 `protocol-error-construction-failed` singleton；consumer 则按冻结顺序
+区分 envelope-invalid 与 params-invalid。durable transition 以
+`layer|before|after × grammar-safe/空白/slash/backslash/LF/NUL/65与257字符/null/bool/int/array/object` 的 42 项
+矩阵证明所有危险 observation 都得到逐字节相同 `protocol-state-unknown`，且 raw value 的原文、长度、截断、
+basename、escape、base64、hash/HMAC 或异常类型均不能进入 wire、HTTP detail、状态、日志、audit 或 doctor。
+
+**反复性与根因**：历史 `169d2bc` 把通用 regex-safe string、浅可变 params 与 error construction 混在一起；
+R1-09 后的 `a882d5f` 只给 saga 单入口补 unknown sentinel，R2-01 后的 `9c59acb` 又只补 MappingProxy，
+`1cda946` 仍把 raw transition before/after 拼进 `phase`，最终 R4-12 证明含空白、路径字符或超长值会在构造
+稳定错误时二次抛 Pydantic `ValidationError`。`b8f25c7` 曾物化这些 witness，但整套旧 candidate/WIT 已由
+`b7771f4` 撤销。共同根因是 unknown normalization、spec 派生和 deep-freeze 分散，合法迁移正例又从未攻击
+错误构造本身；本轮以“先总函数归类、再静态构造”的跨入口协议收口，而非再补一个状态 sentinel/catch。
+
+**范围判断与外部状态**：本轮只新增 `managed-local-llm-design.md` §17.4、最小对齐 §17 导航/§11.4，并更新
+本进度；没有枚举/改变 `LOCAL_LLM_*` 业务 code/HTTP 全表，没有进入 parser、状态机业务语义、§17.2 数值、
+§17.3 bytes 算法、#128 root/context、Draft/schema、CLI I/O/output/exit、oracle、实现、测试或 fixture，不是
+不必要范围膨胀。
+`known-issues.md` 无活动 D0 条目是旧实现撤销后的正确状态，本轮不建立重复台账。GitHub 仅做只读关系核验，
+未评论、改标签/负责人/关系或关闭 Issue。开工时同文件尚有 #126 post-close 修订，现已先拆为独立提交
+`635ce5d`；#127 只承载本标题/§17.4 与最小引用对齐，没有把 #126 历史补丁混入本次交付。
+
+**验证**：Python 与 Node 独立复算 root/domain/key/reason/stage/action/code/opaque 最大值和 stable error
+上界，结果逐项一致为 `128/160/96/96/64/64/96/128/327`；error 结构计数复核为 depth 1、7 nodes、6
+members。目标两文档的 `typos`、Markdown link/index、secret scan、`git diff --check` 与 scoped pre-commit
+全部通过，后者的文档、secret 与商业许可门均为 `Passed`。三路独立只读终审分别覆盖 error/source-role
+闭合、grammar/算术/nominal namespaces 以及历史/远端/范围，最终均为 `PASS`，未留 P1/P2。本文档级 PASS
+不替代后续对精确提交/CI 的正式验收，也不提前关闭 #127。
+
 ## 2026-09-02 · #126 post-close review 的入口矩阵与 domain selector 根修
 
 **复核结论**：post-close review 的两条 P2 都是真实缺陷。§17.3 虽要求 composite 对完整

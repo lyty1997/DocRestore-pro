@@ -1221,8 +1221,8 @@ status 中的 `current_model` 只包含 model ID、revision、quality contract�
 ### 11.4 稳定错误与 HTTP 映射
 
 §17.1 的公共协议版本拒绝发生在所属机器协议 dispatcher，使用其稳定 `reason_code`；本节只负责业务管理
-API 的 HTTP / `LOCAL_LLM_*` 映射，两者不能互相代替。公共错误 envelope 与脱敏参数由 §17 后续错误小节
-统一冻结。
+API 的 HTTP / `LOCAL_LLM_*` 映射，两者不能互相代替。公共协议错误 record、安全标量、脱敏参数与未知值
+归一由 §17.4 统一冻结；该 record 不是本节 HTTP body 或 operation `last_error` 的别名。
 
 | HTTP | 稳定码类别 |
 |---:|---|
@@ -1238,13 +1238,22 @@ API 的 HTTP / `LOCAL_LLM_*` 映射，两者不能互相代替。公共错误 en
 | 500 | `LOCAL_LLM_REGISTRY_INVALID`、`LOCAL_LLM_STATE_INVARIANT`、`LOCAL_LLM_STORAGE_INVALID`、`LOCAL_LLM_CLEANUP_FAILED` |
 
 表中 HTTP 是同步请求在进入/操作 mutation 时的映射。operation 查询本身成功时始终 HTTP 200；内部失败把
-同一码放在 `state=failed` 的 error，不把轮询状态改成 5xx。所有错误复用当前
-`ApiBusinessError {code, detail, params}` 表面和前端 i18n，不另造纯字符串异常协议；新增稳定码必须先补入
-本表/golden schema，不能只在 worker 日志里创造名字。
+同一码放在 `state=failed` 的 error，不把轮询状态改成 5xx。§11.3 的持久化/status
+`{code,stage,retryable,action,params}` 与同步 HTTP 的
+`ApiBusinessError {code,detail,params}` 是两种**关闭投影**，不是 §17.4 stable protocol error 的字段别名，也
+不能由调用方自由拼装。当前表只冻结 business `code → HTTP`；每个 code 的完整
+`stage/retryable/action/params shape` 仍须由其所属 business contract 显式登记，§17.4 只提供安全 scalar、关闭
+shape 和非泄漏底线，不能被误读为已经补齐整张业务 error spec。`detail` 只能由 `code` 和静态 i18n template
+生成，不是机器判别字段，不得接收异常文本或不受信输入。新增稳定码必须先补入本表/golden schema，不能只
+在 worker 日志里创造名字。
 
-两个 revision mismatch 的 `params` 只含 `expected/current_revision` 和 `action="refresh"`；calibration ID 不存在
-用 404，存在但 state/identity 已失效用 `LOCAL_LLM_PROFILE_INVALIDATED` 412。这样前端能区分刷新 CAS、重新
-校准与目标根本不存在，不复用 generation mismatch 猜测。
+managed API 的 `params` 只能选 §17.4 当前登记的 exact shape；未给某个 `code` 明确登记 shape 时只能是
+`{}`。公共协议错误未来若适配成 business code，只能使用 `protocol-reason` shape，不能复制原始值；具体
+code/category 映射仍属于业务表。两个 revision mismatch 是本节当前唯一登记的非空 business shape，使用
+精确 `revision-conflict`：`params` 只含 `current_revision/expected_revision`，而顶层 `action` 固定为
+`refresh`，不得在 `params` 中再放第二个 action owner。calibration ID 不存在用 404，存在但 state/identity 已失效用
+`LOCAL_LLM_PROFILE_INVALIDATED` 412。这样前端能区分刷新 CAS、重新校准与目标根本不存在，不复用
+generation mismatch 猜测。
 
 ## 12. 用户体验
 
@@ -1484,9 +1493,10 @@ Linux 路径。其他证据缺失时不能把对应模型放入 production catal
 
 本节是 D0.1 所有 contract document、validation envelope、schema bundle、canonical algorithm、机器验证 CLI
 和独立 oracle 共用的协议事实源。§17.1 冻结契约族、版本身份、升级触发器和命名空间所有权，§17.2 冻结
-strict JSON 输入预算与拒绝层，§17.3 冻结 canonical bytes、sequence/set 数组语义与两类 SHA-256；稳定错误
-envelope、root/context binding、Draft bundle、CLI I/O 与 oracle 治理由本节后续小节冻结。后续小节可以引用
-这里的版本轴、raw parser 结果和 canonical/digest 结果，不能改写或合并它们。
+strict JSON 输入预算与拒绝层，§17.3 冻结 canonical bytes、sequence/set 数组语义与两类 SHA-256，§17.4
+冻结安全标量、稳定错误 record、参数 allowlist 与未知值归一；root/context binding、Draft bundle、CLI I/O 与
+oracle 治理由本节后续小节冻结。后续小节可以引用这里的版本轴、raw parser、canonical/digest 与错误结果，
+不能改写或合并它们。
 
 ### 17.1 契约族、版本与升级
 
@@ -2066,6 +2076,349 @@ payload bytes 的 hash 当 composite digest、给 exact file bytes 加 composite
 历史 `169d2bc` 中基于 Python `json.dumps(sort_keys=True)`、任意 domain string、`Enum`/`BaseModel`
 隐式转换和同源 exporter/golden 的实现只保留为失败证据，不是本节算法或 vectors 的来源。本节从公共 bytes、
 descriptor ownership 与独立 domain registry 开始冻结，后续实现和 oracle 必须分别消费它，而不能彼此出题。
+
+### 17.4 安全标量、稳定错误与脱敏参数
+
+本小节是 D0.1 公共**安全标量语法**、stable protocol error spec registry、exact params shape 与未知值归一的
+唯一 owner。它承接 §17.1–§17.3 已经命名的 stage/reason，并为后续 Draft、binding 与 CLI 层预留固定的
+分层结果；业务 `LOCAL_LLM_*` code/HTTP 映射仍由 §11.4 拥有，不能拿 business code 代替
+`reason_code`。这里的 stable error 是嵌入 validation/CLI/root 结果的关闭 record，不新建第六个版本轴，也
+不是可单独传输的无版本 document；承载它的 root、validation envelope 或 CLI protocol 改变该 record shape
+时，必须按 §17.1 升对应版本。
+
+#### 公共安全标量 grammar
+
+grammar 作用于 §17.2 解码后、未经 trim/case-fold/percent-decode/Unicode normalize 的 typed scalar；直接
+typed adapter 使用同一规则。除 strict integer/boolean 外，所有类型都只接受 ASCII，因此下表字符数、Unicode
+scalar 数与 UTF-8 byte 数相等。记 lower kebab atom 为首 atom
+`[a-z][a-z0-9]{0,31}`、后续 atom `[a-z0-9]{1,32}`，lower snake 只把 atom separator 从 `-` 换成
+`_`；uppercase-snake token 的完整 grammar 为
+`[A-Z][A-Z0-9]{0,31}(?:_[A-Z0-9]{1,32})*`。grammar 匹配只是必要条件：凡标注 registry-owned 的类型还
+必须精确命中所属 registry；语法正确的
+未来值仍不能自动成为合法值。
+
+| nominal scalar | 精确 grammar / 类型 | inclusive 最小与最大 | 大小写、segment 与 owner |
+|---|---|---|---|
+| `protocol-version` | strict JSON integer，范围为 signed 64-bit；boolean、float、string 与 null 均不是 integer | `-9223372036854775808` 至 `9223372036854775807`；当前登记值见 §17.1 | registry 只允许登记 `1..9223372036854775807`，但范围内未登记整数仍按 §17.1 `protocol-version-unsupported`，不改归 scalar error |
+| `root-name` | `managed-local-llm/` 后恰接一个 lower-kebab purpose segment | 总长 `19..128`；purpose segment `1..110` | 全小写、大小写敏感；空/`.`/`..`、额外 slash、反斜杠，以及 purpose 等于 `v<N>` 或以 `-v<N>` 结尾均禁止；完整值 registry-owned |
+| `versioned-domain-literal` | `managed-local-llm/<purpose>/v<N>`；purpose 恰为一个 lower-kebab segment，`N` 为无前导零的十进制 `1..9223372036854775807` | 总长 `22..160`；purpose segment `1..121` | 全小写、大小写敏感；purpose 不得自己等于/结尾编码 `v<N>`；只有 domain registry 可以保存 literal，调用方仍只能传 §17.3 的 registry key |
+| `registry-key` / `canonical-algorithm` | lower-kebab token | 总长 `1..96`；每个 atom `1..32` | 全小写、大小写敏感；两个 nominal type 分属不同 registry，即使 lexeme 相同也不能互换 |
+| `reason-code` | `protocol-` 加 lower-kebab token | 总长 `10..96`；每个 suffix atom `1..32` | 全小写、大小写敏感，必须命中本小节 error spec registry |
+| `stage` | lower-kebab token | 总长 `1..64`；每个 atom `1..32` | 全小写、大小写敏感，必须在同一 error spec 中与 category/reason 配对 |
+| `error-action` | lower-snake token | 总长 `1..64`；每个 atom `1..32` | 全小写、大小写敏感，必须由 error spec 派生；不与 §7.1 block action 或 §11 operation action 共用 allowlist |
+| `registered-enum-token` / `param-key` | lower-snake token | 总长 `1..64`；每个 atom `1..32` | 同 grammar 不表示同 namespace；enum owner 与 params-shape owner 分别登记 literal |
+| `business-error-code` / `capability-code` | `LOCAL_LLM_` 加 uppercase-snake token | 总长 `11..96`；每个 suffix atom `1..32` | 全大写、大小写敏感；完整值分别由 §11.4 与 §13.1 registry 拥有，两者不共享 allowlist，也不能放进 `reason_code` |
+| `opaque-id` | `[a-z0-9]+(?:[-_][a-z0-9]+)*` | 总长 `8..128` | 只允许 lowercase canonical form、不 trim；连续/结尾 separator、`/`、`\\`、`.`、`:`、`=`、空白和控制字符均禁止；唯一性/熵由各 ID 的业务 descriptor 另行拥有，grammar 本身不作推断；Bearer、bootstrap/upload token、idempotency key 等 secret 不因符合本 grammar 而成为 opaque ID |
+| `sha256-hex` | `[0-9a-f]{64}` | 精确 `64` | 只允许 lowercase；§17.3 的 exact/composite nominal distinction 在 grammar 后继续保留 |
+| `nonnegative-i63` | strict JSON integer | `0..9223372036854775807` | boolean 不得冒充 integer；用于 revision/count，不把负数 clamp 为 `0` |
+| `strict-boolean` | strict JSON `true` 或 `false` | 两个 literal | 不接受 `0/1`、string 或 truthy coercion |
+
+`root-name` 与 domain 中的 `/` 是 grammar 自己拥有的 segment separator；任何其他 scalar 都不能借“像
+namespace”之名接受 slash。解码后的 `\u002f` 与字面 `/` 相同，不能用 JSON escape 绕过。`opaque-id` 只表示
+可公开关联的相对身份；安全敏感随机 token 至少 256 bit、一次性或 bearer 等要求仍由其业务契约拥有，而且
+永远禁止进入 stable params、普通日志与 doctor material。
+
+本表不收窄 model ID、revision、release ID、CPU feature、build flag、外部 model name 或 URL 等业务值；
+这些值可能合法包含 mixed case、`.`、`+` 或自己的 `/` 结构，只能由所属业务 descriptor 定义，也不能未经
+独立 disclosure allowlist 就进入 params/log。任何 machine field 若命名为 `*_digest`，值必须是完整
+`sha256-hex`；“缩略展示”只能由 UI 从完整值派生，缩略值不能回写 machine field 或冒充另一种 digest type。
+
+以下 `a^n`/`A^n` 表示重复 n 个对应 ASCII 字符；表达式是完整 vector 的生成规则，不是省略号。每行只证明
+nominal scalar grammar，registry-owned 类型仍须另过 membership：
+
+| nominal scalar | inclusive 最小 grammar vector | inclusive 最大 grammar vector |
+|---|---|---|
+| `protocol-version` | `-9223372036854775808` | `9223372036854775807`；二者未登记时仍是 unsupported |
+| `root-name` | `managed-local-llm/a` | `managed-local-llm/` + `a^32-a^32-a^32-a^11`，总长 `128` |
+| `versioned-domain-literal` | `managed-local-llm/a/v1` | `managed-local-llm/` + `a^32-a^32-a^32-a^22/v9223372036854775807`，总长 `160` |
+| `registry-key` / `canonical-algorithm` | `a` | `a^32-a^32-a^30`，总长 `96` |
+| `reason-code` | `protocol-a` | `protocol-` + `a^32-a^32-a^21`，总长 `96` |
+| `stage` | `a` | `a^32-a^31`，总长 `64` |
+| `error-action` / lower-snake enum / `param-key` | `a` | `a^32_a^31`，总长 `64` |
+| `business-error-code` / `capability-code` | `LOCAL_LLM_A` | `LOCAL_LLM_` + `A^32_A^32_A^20`，总长 `96` |
+| `opaque-id` | `a^8` | `a^128` |
+| `sha256-hex` | `0^64` | `f^64` |
+| `nonnegative-i63` | `0` | `9223372036854775807` |
+| `strict-boolean` | `false` | `true` |
+
+独立 oracle 按 nominal type 使用下列单轴反例，不把不适用的 string mutation 套到 integer/boolean：
+
+| nominal type | 从合法 twin 单轴替换的必须反例 |
+|---|---|
+| 所有 string scalar | 空 string（仅 min=1/8/10/11/19/22 的类型）；适用的独立长度上限加一；ASCII LF、NUL 与非 ASCII 各一例 |
+| lower-kebab / lower-snake token | 首字符 uppercase 或 digit、任一 atom `33` 字符但总长仍在限内、错误 separator、连续/结尾 separator、`/`、`\\` 与 space；reason 还要删除 `protocol-` prefix |
+| `root-name` | prefix 大小写漂移、额外或空 `/` segment、`purpose-v1`、`.`、`..`、backslash 与总长 `129` |
+| `versioned-domain-literal` | prefix 大小写漂移、额外/空 segment、purpose 自带 `-v1`、`v0`、`v01`、`v9223372036854775808` 与缺 final version |
+| `business-error-code` / `capability-code` | prefix/suffix 任一 lowercase、suffix 首字符 digit、任一 suffix atom `33` 字符但总长仍在限内、连续/结尾 underscore、hyphen、slash 与总长 `97` |
+| `opaque-id` | 长度 `7/129`、uppercase、连续/结尾 `-_` separator、`=` padding、slash、backslash、dot、colon 与 space |
+| `sha256-hex` | `63/65` 位、一个 uppercase hex、一个非 hex、`sha256:` prefix、前/后空白与 LF |
+| `protocol-version` | boolean/string/float/null；signed 64-bit 加一由 §17.2 先拒绝，范围内未登记 integer 仍走所属 version dispatcher |
+| `nonnegative-i63` | `-1`、`9223372036854775808`、boolean/string/float/null |
+| `strict-boolean` | integer `0/1`、string `"true"/"false"` 与 null |
+
+`root-name` 的 total `128` 恰由固定 18-byte prefix 加 110-byte purpose 推出，两者是同一限制，只物化一个
+129-byte plus-one；domain total `160` 则由固定 prefix/separator、121-byte purpose 与最大 N 推出，是 derived
+cap，不伪造独立 total-only plus-one。domain 分别用“purpose 122 + `v1`”和
+`v9223372036854775808` 单轴击中两个独立源约束；oracle 不能把同一 derived cap 重复计成第三个覆盖轴。
+
+普通 typed member 的 grammar 失败唯一归为 `typed-validation / protocol-scalar-invalid`；registered enum 的任何
+未登记 string——即使为空、超长或含上述危险字符——统一归为
+`typed-validation / protocol-enum-unknown`。version/root/domain dispatcher 继续使用 §17.1/§17.3 的更具体
+结果，raw 缺陷仍由 §17.2 抢先。stable error 自描述字段另按下方 consumer 顺序统一归
+`protocol-error-envelope-invalid`，不能因本表产生两个首次结果。
+
+共享 lexical grammar 的 nominal type 还必须执行 known-in-other-namespace 判别矩阵。令 `T` 为精确 target
+registry namespace/slot、`S` 为另一 source registry namespace/slot，`V(X)` 为 X 的登记 literal 集合；对每个
+`T ≠ S` 和每个 `l ∈ V(S) − V(T)`，若 l 也满足 T 的长度/字符 grammar，就把该**已登记 source literal**单轴
+放进 target slot，并要求 target 自己的 dispatch/validation 结果，绝不能 alias 或查询 source registry。已在
+T/S 两边分别登记的相同 literal（例如不同状态机都合法使用 `ready`）不在差集内，不能被此矩阵反向要求拒绝。
+当前至少物化：
+
+| target slot ← 已登记 source literal | 唯一结果 |
+|---|---|
+| digest-domain registry key ← canonical algorithm `docrestore-canonical-json-v1` | `invocation-invalid / digest-domain-dispatch / protocol-digest-domain-unknown` |
+| `canonical_algorithm` ← digest-domain key `canonical-conformance-v1` | `canonical-dispatch / protocol-version-unsupported`，category 按 value role 的 `P` 投影 |
+| stable error `stage` ← reason `protocol-version-missing` | `error-envelope-validation / protocol-error-envelope-invalid` |
+| stable params key ← error action `none` | `error-envelope-validation / protocol-error-params-invalid` |
+| business-error-code slot ← capability code `LOCAL_LLM_READY`，及 capability slot ← business code `LOCAL_LLM_REQUEST_INVALID` | `typed-validation / protocol-enum-unknown`，category 按 value role 的 `P` 投影 |
+| exact-bytes digest field ← 已登记 composite digest typed value，及反向 pair | `digest-validation / protocol-digest-family-mismatch`，不得只按 64-hex 接受 |
+
+全局未知 string 不能代替这些 known-but-wrong-namespace vectors；否则共用一张 allowlist 或把 source literal 当
+target alias 的错误实现仍可假通过。定义 nominal scalar type 也不授权跨 type coercion：调用点必须保留 typed
+provenance，不能只传裸 string 后靠 regex 猜 namespace。
+
+#### Stable protocol error record 与唯一 spec registry
+
+stable protocol error 恰有六个 required member：`category`、`reason_code`、`stage`、`retryable`、`action`、
+`params`；禁止 unknown/optional/null member，也没有 `detail/message/exception/path/value/type/offset/raw/traceback`
+旁路。`category` 精确为：
+
+| category | 边界 |
+|---|---|
+| `contract-invalid` | 已选输入渠道中的 document/value 违反公共协议；修复同一输入后才可能成功 |
+| `invocation-invalid` | 在接受 document bytes 前，调用渠道、参数或互斥选择非法；不得伪装成 document invalid |
+| `internal-failure` | registry/binder/state/conformance 或宿主内部故障；不得把它归罪于用户输入 |
+
+唯一构造入口只接受 trusted `error_spec_id` 与该 spec 绑定的 typed params；category/reason/stage/retryable/
+action 都从 immutable registry 派生，调用方不能逐字段传入或覆盖。registry key 是完整
+`(category, stage, reason_code)`，其 value 再固定 `retryable/action/params_shape`。下表一行列多个 reason 时，
+每个 reason 独立登记到该行 stage；只有明确写“笛卡尔积”的行才展开 stage/reason 组合：
+
+同一格式失败来自不同 authority 时不能错误归责。入口在读取第一个 byte/value 前以静态 descriptor 固定
+`source_role`，并由总函数 `P` 投影为 error fields：`external-document → contract-invalid/false/none`、
+`invocation → invocation-invalid/false/none`、`runtime-owned → internal-failure/false/repair`。role 不进入 wire，
+也不能从 payload、文件名、cwd、环境或调用方 flag 覆盖。下表中的 `P(role)` 表示分别物化对应
+`(category,stage,reason)` spec，而不是运行时猜 category：
+
+| category / stage | 当前登记的 `reason_code` | `retryable` / `action` / params shape |
+|---|---|---|
+| `P(source_role)` / `raw-byte-gate` | `protocol-json-raw-bytes-exceeded` | `P(source_role)` / `empty` |
+| `P(source_role)` / `encoding-gate` | `protocol-json-bom-forbidden`、`protocol-json-utf8-invalid` | `P(source_role)` / `empty` |
+| `P(source_role)` / `bounded-json-scan` | `protocol-json-syntax-invalid`、`protocol-json-depth-exceeded`、`protocol-json-nodes-exceeded`、`protocol-json-members-exceeded`、`protocol-json-duplicate-member`、`protocol-json-surrogate-invalid`、`protocol-json-string-codepoints-exceeded`、`protocol-json-string-bytes-exceeded`、`protocol-json-non-nfc`、`protocol-json-float-forbidden`、`protocol-json-non-finite-forbidden`、`protocol-json-integer-out-of-range` | `P(source_role)` / `empty` |
+| `P(document_role)` / document-root、schema-bundle version dispatcher | `protocol-version-missing`、`protocol-version-axis-mismatch`、`protocol-version-type-invalid`、`protocol-version-unsupported`；与左侧两个 dispatcher 形成精确 `2 × 4` 笛卡尔积 | `P(document_role)` / `empty` |
+| `P(value_role)` / canonical version dispatcher | 同上四个 `protocol-version-*` reason，与 `canonical-dispatch` 形成精确 `1 × 4`；已通过 §17.2 的 canonical invocation fragment 中 algorithm selector 属 `invocation`，document 内声明则取其 document role | `P(value_role)` / `empty` |
+| `invocation-invalid` / validation-envelope version dispatcher | 同上四个 `protocol-version-*` reason，与 `validation-envelope-dispatch` 形成精确 `1 × 4` | `false` / `none` / `empty` |
+| `P(cli_role)` / CLI version dispatcher | 同上四个 `protocol-version-*` reason，与 `cli-protocol-dispatch` 形成精确 `1 × 4`；输入 invocation 与 candidate machine result 分别取不同 role | `P(cli_role)` / `empty` |
+| `P(selector_role)` / `root-dispatch` | `protocol-root-unknown` | `P(selector_role)` / `empty` |
+| `P(selector_role)` / `digest-domain-dispatch` | `protocol-digest-domain-unknown` | `P(selector_role)` / `empty` |
+| `P(value_role)` / `digest-validation` | `protocol-digest-mismatch`、`protocol-digest-family-mismatch` | `P(value_role)` / `empty` |
+| `P(value_role)` / `canonical-preflight` | `protocol-canonical-depth-exceeded`、`protocol-canonical-nodes-exceeded`、`protocol-canonical-members-exceeded`、`protocol-canonical-duplicate-member`、`protocol-canonical-string-codepoints-exceeded`、`protocol-canonical-string-bytes-exceeded`、`protocol-canonical-integer-out-of-range`、`protocol-canonical-surrogate-invalid`、`protocol-canonical-non-nfc`、`protocol-canonical-type-invalid`、`protocol-canonical-key-type-invalid`、`protocol-canonical-cycle-forbidden` | `P(value_role)` / `empty` |
+| `P(value_role)` / `canonical-array-validation` | `protocol-canonical-set-unsorted`、`protocol-canonical-set-duplicate`、`protocol-canonical-set-key-missing` | `P(value_role)` / `empty` |
+| `P(value_role)` / `canonical-output-budget` | `protocol-canonical-output-bytes-exceeded` | `P(value_role)` / `empty` |
+| `P(value_role)` / `draft-validation` | `protocol-structural-invalid` | `P(value_role)` / `empty` |
+| `P(value_role)` / `typed-validation` | `protocol-scalar-invalid`、`protocol-enum-unknown`、`protocol-typed-invalid` | `P(value_role)` / `empty` |
+| `P(value_role)` / `semantic-binding` | `protocol-binding-invalid` | `P(value_role)` / `empty` |
+| `P(value_role)` / `error-envelope-validation` | `protocol-error-envelope-invalid`、`protocol-error-params-invalid` | `P(value_role)` / `empty` |
+| `invocation-invalid` / `invocation-dispatch` | `protocol-invocation-invalid` | `false` / `none` / `empty` |
+| `invocation-invalid` / `canonical-descriptor-dispatch` | `protocol-canonical-descriptor-unknown` | `false` / `none` / `empty` |
+| `internal-failure` / `canonical-conformance` | `protocol-canonical-byte-drift` | `false` / `repair` / `empty` |
+| `internal-failure` / `canonical-descriptor-dispatch` | `protocol-canonical-descriptor-invalid` | `false` / `repair` / `empty` |
+| `internal-failure` / `root-dispatch` | `protocol-root-registry-invalid` | `false` / `repair` / `empty` |
+| `internal-failure` / `digest-domain-dispatch` | `protocol-digest-domain-registry-invalid` | `false` / `repair` / `empty` |
+| `internal-failure` / `schema-byte-check` | `protocol-schema-byte-drift` | `false` / `repair` / `empty` |
+| `internal-failure` / `state-reconciliation` | `protocol-state-unknown` | `false` / `repair` / `empty` |
+| `internal-failure` / `error-construction` | `protocol-error-construction-failed` | `false` / `repair` / `empty` |
+| `internal-failure` / `internal-boundary` | `protocol-internal-failure` | `false` / `repair` / `empty` |
+
+document-root、validation-envelope、schema-bundle、canonical 与 CLI version dispatcher 精确指
+`root-dispatch`、`validation-envelope-dispatch`、`schema-bundle-dispatch`、`canonical-dispatch` 与
+`cli-protocol-dispatch`。同一 `protocol-version-*` reason 不能搭配其他 stage/category；表中其他行也不形成
+category/stage/reason 的隐式交叉积。
+`document_role` 只允许 `external-document|runtime-owned`，`value_role` 允许三个 source role，
+`selector_role` 与 `cli_role` 只允许 `invocation|runtime-owned`。因此同一 §17.2 stage/reason 仍能得到唯一 category，且
+损坏 registry/cache 不会被归罪为用户 contract。CLI 外层 validation invocation 的 raw、Draft/typed envelope
+shape 均属 `invocation`；成功解包后验证的用户 document 属 `external-document`，verified
+release/registry/cache 重读属 `runtime-owned`。§17.3 internal direct-typed canonical API 只接收**已经派发算法**
+对应的 payload，不接受可变 algorithm/version selector；公共版本协议仍不存在绕过 §17.2 的 direct-typed
+dispatcher 入口。CLI input 的 protocol version 属 `invocation`；candidate 生成的 machine result 属
+`runtime-owned`，其缺失/错类型/未知版本必须投影为 internal-failure，不能归罪于调用者。
+
+为防 producer 表与 error registry 再次单向漂移，令 `V` 为 §17.1 已冻结的 version/root/domain/conformance
+`(stage,reason)` 关系，`J` 为 §17.2 拒绝表的精确关系，`C` 为 §17.3 拒绝集合经下表补齐后的精确关系；令
+`E_producer` 为本 registry 中声称承载这三节结果的条目投影。必须满足
+`project_stage_reason(E_producer) = V ∪ J ∪ C`，并对 `J` 及可多 authority 消费的 V/C 条目完整展开所有合法
+source-role projection。缺一项、多一项、stage 漂移或只更新 producer/reason 一侧都使 registry 无效；后续
+小节新增自己的 layer reason 时也必须在同一变更把它加入中央 registry 与该等式，而不能在业务模块复制
+第二张 enum。
+后续小节必须复用 `protocol-structural-invalid`、`protocol-typed-invalid`、`protocol-binding-invalid`、
+`protocol-invocation-invalid` 与 `protocol-internal-failure` 这些分层结果，不能为异常类名、schema keyword、
+CLI parser 文本或 OS errno 临时拼 reason。增加/改动 registry entry 会改变 public accept/error observable，须按
+§17.1 升所有承载该结果的版本并同步独立 oracle。
+
+§17.3 此前有意留给本小节的 direct-typed/canonical 拒绝，现在唯一映射如下；raw positive twin 若有更早
+缺陷仍使用 §17.2 reason：
+
+| §17.3 单轴拒绝 | 唯一 `stage / reason_code` |
+|---|---|
+| depth/node/member/per-string code-point/per-string UTF-8/signed integer 越界 | `canonical-preflight` / 对应同名 `protocol-canonical-*-exceeded` 或 `protocol-canonical-integer-out-of-range` |
+| 孤立 surrogate；non-NFC string | `canonical-preflight / protocol-canonical-surrogate-invalid`；`canonical-preflight / protocol-canonical-non-nfc` |
+| float、byte sequence 或其他 unsupported host value；非 string object key；direct pair-sequence duplicate key；cycle | 分别为 `protocol-canonical-type-invalid`、`protocol-canonical-key-type-invalid`、`protocol-canonical-duplicate-member`、`protocol-canonical-cycle-forbidden`，stage 均为 `canonical-preflight` |
+| set 未严格递增；composite key 相等；缺 composite-key member | 分别为 `protocol-canonical-set-unsorted`、`protocol-canonical-set-duplicate`、`protocol-canonical-set-key-missing`，stage 均为 `canonical-array-validation` |
+| descriptor S 的 closed root/item shape、member 或 scalar type 不合法 | `typed-validation / protocol-typed-invalid`；必须先通过该层才进入 `canonical-array-validation` |
+| 完整 canonical document 达到 `67,108,865` bytes | `canonical-output-budget / protocol-canonical-output-bytes-exceeded` |
+| caller 显式传未登记 descriptor identity；registry 自身缺失/损坏已登记 descriptor | 前者为 `invocation-invalid / canonical-descriptor-dispatch / protocol-canonical-descriptor-unknown`；后者为 `internal-failure / canonical-descriptor-dispatch / protocol-canonical-descriptor-invalid`；均不得降级成 sequence |
+| caller 选择未登记 root/domain key；已登记 key 的 root/domain descriptor 或完整 literal 自身损坏 | 前者沿用 `protocol-root-unknown` / `protocol-digest-domain-unknown`；后者分别为 `internal-failure / root-dispatch / protocol-root-registry-invalid` 与 `internal-failure / digest-domain-dispatch / protocol-digest-domain-registry-invalid` |
+| 同一 digest nominal family 的 expected/computed 值不等；exact/composite nominal type 被互换 | 分别为 `digest-validation / protocol-digest-mismatch` 与 `digest-validation / protocol-digest-family-mismatch`；均不得尝试另一算法后转为成功 |
+
+共享 child 引用仍按 occurrence 计数且合法，不能误报 cycle；serializer 输出漂移继续使用已经冻结的
+`canonical-conformance / protocol-canonical-byte-drift`。上表只补齐 error observable，不改变 §17.3 的
+typed value、预算、array 或 bytes 算法。
+
+record 自身是 canonical-safe typed object；需要 machine bytes 时必须使用 §17.3 canonical v1，因此 member
+顺序固定为 `action,category,params,reason_code,retryable,stage`、无空白且无末尾 LF。最小 contract error
+positive vector 精确为：
+
+```json
+{"action":"none","category":"contract-invalid","params":{},"reason_code":"protocol-version-missing","retryable":false,"stage":"root-dispatch"}
+```
+
+invocation category 的 positive vector 使用 §17.3 已登记 domain-key 边界，精确为：
+
+```json
+{"action":"none","category":"invocation-invalid","params":{},"reason_code":"protocol-digest-domain-unknown","retryable":false,"stage":"digest-domain-dispatch"}
+```
+
+非 canonical HTTP serializer 可以保持其所属 business projection 的字段顺序，但不能声称那些 bytes 是本
+record 的 canonical bytes。stable record 及 `params` 必须**深度不可变**：构造时复制调用方 mapping，随后
+冻结 record 和 mapping；修改原 mapping、尝试改任一顶层 field/写 `params[k]` 或重复序列化都不得改变任一
+字段或 bytes。`frozen` model 包着可变 dict 不满足本条。
+
+当前 stable protocol specs 全部绑定 `empty` params。按 action `64`、category `18`、reason `96`、stage `64`
+的 grammar maxima 取保守组合，上述 canonical record 最多 `327` bytes、depth `1`、nodes `7`、members `6`，
+远低于 §17.3 budget；这个 derived bound 由另一语言实现也必须复算为 `327`。未来若让 stable protocol error
+使用非空 params，必须升级所有承载版本、重算本 bound 与 vectors，不能让 fallback 首次遇到输出预算失败。
+
+#### Exact params shapes 与 business projection
+
+当前公共 params-shape registry 只有下列三项；shape 的所有 key 都 required，不存在 optional/subset/额外
+组合：
+
+| shape id | exact object | nominal value / 当前用途 |
+|---|---|---|
+| `empty` | `{}` | 所有当前 stable protocol error |
+| `protocol-reason` | `{"reason_code": R}` | `R` 必须是本小节已登记 `reason-code`；仅供 §11.4 把公共 protocol error 映射为 business code，不接受 raw reason string |
+| `revision-conflict` | `{"current_revision": C,"expected_revision": E}` | `C/E` 均为 `nonnegative-i63`；只供 §11.4 两个 revision mismatch，顶层 error action 固定为 `refresh` |
+
+三项 shape 的具体合法 twins 分别是 `{}`、
+`{"reason_code":"protocol-version-missing"}` 与
+`{"current_revision":12,"expected_revision":11}`。最后一项无论 source mapping 以
+`current_revision→expected_revision` 还是反向 insertion order 构造，冻结后都必须得到上述 canonical key
+顺序和完全相同 bytes；expected/current 数值不同是为了让错误实现不能靠 value 相等掩盖 key 对调。
+
+`params` 必须是 flat closed object，不能包含 array/object/null、自由 string、exception、path、URL、filename、
+environment、raw state/value、input key/index、schema path、offset、secret 或 traceback。定义 `opaque-id`、digest
+等 nominal scalar 并不自动授权其作为 param；未来确需使用时，必须先登记新的 exact shape、静态 key、每个
+key 的唯一 nominal type 与所属 error spec，不能退化成 `str | int | bool` 或“allowed key subset”。即使攻击者
+原值是完全匹配 grammar 的 `secret123`，它仍不是 registry-owned/trusted scalar，不能因为 regex-safe 就回显。
+
+§11.4 当前只完整登记两个 revision mismatch 的非空 shape/action；其余 business code 未来建立完整 descriptor
+时，必须以 `business-error-code` 为 key 显式固定 HTTP、status 投影的 stage/retryable/error-action 与 params
+shape，本小节不声称该业务矩阵已经存在。三种 action namespace 必须分开：blocklist 的
+`block_new_install`、operation 的 `pause` 与 error remediation 的 `refresh` 不因都匹配 lower-snake 就可互换。
+HTTP `detail` 只从 code 对应静态 i18n template 得到；template 不插入未登记 param，更不能使用
+`str(exc)`、Pydantic error message 或 OS path。
+
+#### 总函数归一、不可二次失败与审计投影
+
+不受信值必须在构造宿主 Enum/Pydantic business model 和 stable error **之前**由边界总函数完成 registry
+membership 与归类；或者进入显式保留 unknown sentinel、但绝不保存原值的 adapter。不能先让 Pydantic 生成
+含 input/path 的 `ValidationError` 后再“翻译”，也不能先把 raw value 拼进 `phase/reason/path`，再指望 error
+model 的 regex 充当 sanitizer。当前归一表如下：
+
+| source class | 任意未知/损坏 observation 的固定结果 |
+|---|---|
+| 在 document typed-validation 中读取的 registry-owned enum member 未登记；包括 external document 与 runtime-owned contract document | category/retryable/action 取 `P(value_role)`，stage/reason/params 固定为 `typed-validation / protocol-enum-unknown / {}` |
+| invocation channel、flag 或 selector 未知/冲突，且尚未接受 document bytes | `invocation-invalid / invocation-dispatch / protocol-invocation-invalid / false / none / {}` |
+| 进入 lifecycle reconciliation 的持久化 state 或 transition before/after 未知/未来/损坏 | 在构造 strict enum/Pydantic model 前固定为 `internal-failure / state-reconciliation / protocol-state-unknown / false / repair / {}` |
+| 已识别的 raw/encoding/version/canonical/schema/typed/binding 条件 | 按预先固定的 source role 查本小节 registry 静态 spec；不读取底层异常文本 |
+| 未识别的 Pydantic/JSON/Unicode/OS/runtime exception | `internal-failure / internal-boundary / protocol-internal-failure / false / repair / {}` |
+
+该规则对每个 lifecycle enum-bearing observation slot 量化，而不是只补某一种 state adapter。具体 durable
+transition discriminator matrix 是
+`position ∈ {layer,before,after} × observation ∈ {"future", "", "future state", "../future/state",
+".." + U+005C + "future" + U+005C + "state", "future" + U+000A + "state",
+"future" + U+0000 + "state", a^65, a^257, null, true, 0, [], {}}`。
+每个 case 只把所选 position 的同一合法 token 替换成一个 observation，另外两个 position 保持不变；完整
+`3 × 14` 个 case 必须都得到逐字段、逐字节相同的 canonical error：
+
+```json
+{"action":"repair","category":"internal-failure","params":{},"reason_code":"protocol-state-unknown","retryable":false,"stage":"state-reconciliation"}
+```
+
+wire、HTTP detail、operation/last_error、普通日志、audit 与 doctor material 都不得包含上述任一 observation
+的原文、长度、truncate、basename、escape、base64、hash/HMAC、prefix 或“安全化”片段；否则相同 error 会
+变成输入 equality oracle 或 secret side channel。已知非法 transition 的业务语义由所属状态机设计
+拥有，不在这里创建 transition allowlist；本表只冻结**未知值先归一**这一跨入口不变量。
+
+producer 只能调用 `make_error(spec_id, typed_params)`。如果 internal caller 给出未知 spec、试图覆盖
+category/stage/action/retryable、给错 shape/type，或构造/冻结/canonical preflight 自身失败，公共边界返回一份
+预验证、预冻结、empty-params 的
+`internal-failure / error-construction / protocol-error-construction-failed / false / repair / {}` singleton；不得
+递归调用同一个失败 builder。singleton 的预生成 canonical bytes 精确为：
+
+```json
+{"action":"repair","category":"internal-failure","params":{},"reason_code":"protocol-error-construction-failed","retryable":false,"stage":"error-construction"}
+```
+
+consumer 验证外部携带的 stable record 时，字段/类型/未知 member/非法
+category-stage-reason-action-retryable 组合统一为
+`error-envelope-validation / protocol-error-envelope-invalid`，只有 params key/shape/value 错误归
+`error-envelope-validation / protocol-error-params-invalid`。两项的 category/retryable/action 取预先固定的
+`P(value_role)`、params 固定 `{}`；外部 record 是 contract-invalid，损坏的 persisted/internal record 是
+internal-failure/repair，不回显哪一个动态 key/value 出错。
+
+consumer 的多缺陷顺序也唯一：输入先受 §17.2；之后先核对六字段 exact set 与 JSON 类型，再核对
+category、`(category,stage,reason_code)` registry tuple、retryable/action，只有这些全部合法才检查 params
+shape/key/value。因此含非法 tuple 与非法 params 的同一 record 先得到 `protocol-error-envelope-invalid`；不能因
+语言 map iteration、Pydantic error 顺序或 JSON member 顺序改变。合法输入 object 的 member 顺序不影响 typed
+结果，重新输出时仍使用上方 canonical 顺序。
+
+以下单轴矩阵是独立 oracle 的最低覆盖；每个 mutation 都以本节合法 error 或 params positive twin 为基线：
+
+| 单轴 mutation | 唯一结果 |
+|---|---|
+| 分别删除六个 required field；新增 `exception`/`detail`/`path` 任一 field；把任一 strict field 改为 null/错类型 | consumer 返回 `error-envelope-validation / protocol-error-envelope-invalid` |
+| reason grammar 正确但未登记；换成另一个 spec 的 stage/category；`retryable:false→true`；`action:none→repair` | consumer 返回 `error-envelope-validation / protocol-error-envelope-invalid` |
+| category/stage/reason/action 任一 string 分别改为空、上限加一、uppercase、slash、U+000A 或 U+0000 | consumer 一律返回 `error-envelope-validation / protocol-error-envelope-invalid`，不旁路成普通 scalar/enum reason |
+| `{}` 增加 unknown key；`protocol-reason` 改成 grammar-safe 但未登记 reason；`revision-conflict` 少/多一 key或含负数/bool/string | consumer 返回 `error-envelope-validation / protocol-error-params-invalid` |
+| 任一 params value 改成 nested object/array、exception text、slash path、control string 或 secret-shaped string | consumer 返回 `error-envelope-validation / protocol-error-params-invalid` |
+| producer 对同一 spec 做上述 override/params mutation | 固定 `error-construction / protocol-error-construction-failed`，不是 Pydantic `ValidationError`、`ValueError` 或 OS exception |
+| 构造后修改 source mapping、顶层 field 或已暴露 `params` | error/bytes 保持完全不变；mutation 失败且没有 mutable alias |
+| 同一 spec/params 重复构造，或只改变 params insertion order、cwd、locale、timezone、底层 exception type/message | canonical bytes 完全相同；环境与 exception 不得成为隐式字段或排序依据 |
+
+审计投影只记录已登记 category/reason/stage/retryable/action 和按 ASCII 排序的**静态 param key 名**，默认不
+记录 param value；§13.2 允许的 operation/model/artifact/generation ID 需要时从其受信上下文单独记录，不能从
+error raw input 回收。Pydantic `ValidationError`、JSON decoder message、exception class/module、`repr`、errno
+文本和 traceback 可以作为进程内 control-flow cause 供明确 adapter 分类，但不得序列化到 wire、HTTP detail、
+operation/last_error、普通日志、audit、持久状态或 doctor bundle；其中的用户内容、path 与 secret 也不得通过
+truncate/basename/escape/base64/hash/HMAC 变体输出。production 可观察面只保留固定 spec fields 与静态 param
+keys，不存在自由 exception-text 调试旁路。
+
+历史 `169d2bc` 的 `SafeIdentifier` regex、可变 `dict` params 与 `code -> allowed-key subset` 只作为失败
+证据：后续单入口 sentinel 曾修过一种 unknown task state，但另一路又把 raw before/after 拼入 phase，空白、
+路径字符和超长值遂令错误构造二次抛出 Pydantic `ValidationError`。本节的根修是“先总函数归类，再由静态
+spec 构造深度不可变 record”，不是继续给某个 state/exception 打局部补丁；它不恢复历史实现、schema、
+fixture 或 WIT，也不定义 #108–#113 的业务 code/params 全集、root/context、CLI output/exit 或 oracle runner。
 
 ## 18. 上游依据与相关事实源
 
