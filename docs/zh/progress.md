@@ -9,6 +9,74 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-02 · #126 canonical JSON、数组语义与摘要域
+
+**结论**：推进 [#126](https://github.com/lyty1997/DocRestore-pro/issues/126) 的 docs-only 设计叶子，在
+`managed-local-llm-design.md` 新增 §17.3。canonical v1 现已冻结为封闭 JSON typed-value 代数、Unicode
+17.0.0 NFC 只验证不修复、按 Unicode scalar sequence 排 object key、精确 UTF-8/escape/分隔符/零空白/零
+末尾换行的逐字节算法；bool 与 integer 分型，float、非 string key、宿主类型和隐式 adapter 转换均不进入
+值域。§7.1 的“数组排序”歧义已改为 sequence 默认保序，§7.5 的两处 `a | b | c` 摘要示意改为 §17.3
+closed typed payload + versioned domain-separated envelope，并要求 inference/operation/request/cache-key
+四类业务摘要各自登记独立 domain。
+
+**数组与摘要边界**：canonicalizer 不重排任何 array。只有精确 root/version descriptor 完整登记的 array
+slot 才是 set，且输入必须按登记 composite key 严格递增并拒绝 missing/equal key；nested array 不继承外层
+set，业务 root 后续必须逐 slot 登记，公共层不猜字段、comparator 或业务 domain。composite digest 精确为
+`SHA-256(canonical-v1({"domain": D, "payload": P}))`，domain 只能来自中央 registry 并自带 `/vN`；raw
+exact-bytes SHA-256 使用独立语义/API，不 decode、canonicalize 或加 envelope。两类结果虽同为 64 个小写 hex，
+typed field 不得混用或在 mismatch 后换算法兜底。本轮只登记 vector 专用
+`managed-local-llm/canonical-conformance/v1`，未枚举 #108–#113 的业务 payload/domain。
+
+**独立 vectors**：canonical 正例覆盖 null、空 object/array、typed zero、signed integer 两端、两种 sequence
+次序、完整 escape、能区分 UTF-16 默认排序的 U+E000/U+1F600 key，以及 synthetic descriptor 下的预排序
+set 和“首 component 相同、次 component 决胜”；单轴反例覆盖误排序 sequence、unsorted/duplicate/missing-key set、non-NFC、float、非 string key、
+unsupported host type、错误 domain/version 和两类 digest 混用。94-byte composite envelope 先按规范手工
+写定，再由 Node `crypto` 与 GNU `sha256sum` 独立复算为
+`2d3b4bb599dc1f391198817304a85d69d583ae206d31314e4f289d7044c9060c`；顺序改为 `["a","b"]` 后独立值为
+`e442e75c66e17cc989e074f42183feeafa89270d6013d461380aa106aa13a028`。exact `{}`、`{} + LF` 与
+composite empty payload 也分别冻结不同 digest，预期值不来自 Python candidate/exporter。
+
+**历史根因与范围**：旧 `169d2bc` 曾由 candidate 的 Python `json.dumps` 和 exporter 自行生成 expected
+bytes，隐式接受 `Enum`/`BaseModel`/宿主 sequence，并允许任意 domain string；后续 WIT 又只系统化覆盖
+parser 资源轴，未独立冻结 escape、array 或 digest envelope。这是“实现、golden 与 oracle 同源”的反复验收
+根因，不是缺少一个局部 vector。本轮没有恢复旧代码/业务 domain 表，也未修改 §17.1/§17.2 的 version/raw
+reason、后续稳定错误 envelope、root/schema/CLI/oracle、roadmap、known-issues、代码、测试或 fixture。
+
+**DAG、验证与外部状态**：#126 唯一原生前置仍是已完成的 #124，自身继续直接 blocking #128；#128 的 AND
+gate 仍为 `#125 closed + #126 open + #127 open`，本轮没有评论、关闭或修改任何 Issue/关系。文档改动已通过
+`typos`、Markdown 链接、secret scan、`git diff --check` 与两文件 scoped pre-commit；独立只读复核
+逐项复算全部 bytes/digest，并在补齐四 domain、lexicographic 次级 key、S shape/binding 和双向 digest 混用
+后未留 P1/P2。未读取、复制或上传用户图书、客户内容、模型或运行时数据。#126 保持开放，待提交/push 与
+后续正式验收。
+
+## 2026-09-02 · #125 正式验收收口并保留 #128 AND gate
+
+**验收结论**：[#125 strict JSON 资源预算与拒绝层](https://github.com/lyty1997/DocRestore-pro/issues/125)
+完成定义逐项验收为 `PASS`；永久证据见
+[#125 验收评论](https://github.com/lyty1997/DocRestore-pro/issues/125#issuecomment-5503878392)。交付提交为
+[`37ab25c`](https://github.com/lyty1997/DocRestore-pro/commit/37ab25c30e9de75b6ca08014078d66a90034b34c)，
+精确 [push CI `33582237674`](https://github.com/lyty1997/DocRestore-pro/actions/runs/33582237674) 的
+`headSha` 与该提交一致，run 为 `completed/success`，Diagram、Python 3.11、Quality、Android 四项 job 均为
+`completed/success`。Issue 随后以 `completed` 正式关闭，远端回读为 `CLOSED`，关闭时间为
+`2026-09-02T03:28:44Z`。
+
+**完成定义与范围复核**：§17.2 已同时冻结精确数值/单位、root/depth/node/member/key/array/string/integer
+计数、decode 前 raw byte gate、解析后层次、固定非泄漏 `protocol-json-*` reason，以及最小/at/plus-one 与
+小型单轴反例；用户已确认提高容量，图书源文件/完整正文仍走文件、页/chunk、摘要或受管引用而不内嵌为无界
+JSON。提交只修改允许的 `managed-local-llm-design.md` 与当轮 `progress.md`；未规定 canonical output bytes，
+未修改错误 envelope、root/schema/CLI/oracle、roadmap、代码、测试或 fixture。历史 `169d2bc` 只保留为失败
+证据，没有恢复旧数值或递归 parser 为规范。
+
+**原生关系复核**：#125 在父项 #115 的原生 Sub-issues 中已为 `closed`；自身唯一 `blocked by` 仍是已关闭的
+#124，唯一直接 blocking 仍是开放的 #128。#128 的原生 `blocked_by` 精确保持为 `#125 closed + #126 open +
+#127 open`，因此关闭 #125 只满足三项 AND gate 中的一项，没有删除依赖边或提前放行 #128。#126、#127 可
+继续并行推进，#115/#128 及其后续节点均未关闭。
+
+**外部状态与边界**：远端只新增一条 #125 PASS 评论并将该 Issue 以 completed 关闭；未修改标签、负责人、
+milestone、父子关系或依赖边。关闭后逐项回读 Issue、父项 Sub-issues、#125 双向 dependencies 与 #128
+`blocked_by` 均成功，无超时重试或不确定写入。本轮验收未修改设计、代码、schema、fixture、CLI 或 oracle，
+未读取、复制或上传用户图书、客户内容、模型或运行时数据。
+
 ## 2026-09-02 · #125 strict JSON 输入预算与拒绝层
 
 **结论与产品取舍**：完成 [#125](https://github.com/lyty1997/DocRestore-pro/issues/125) 的 docs-only 本地设计

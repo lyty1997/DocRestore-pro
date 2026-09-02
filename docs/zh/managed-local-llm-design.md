@@ -425,9 +425,10 @@ semantic profile、`semantic_certification` 与有限 `allocation_certifications
   语义再认证，不能把差异归为“性能波动”。用户校准不得合成列表外数值。每个可晋级 family 至少有一个
   `slots=1` anchor，否则该模型条目无效。
 
-复合摘要统一使用 `sha256(canonical-json(versioned object))`；canonical JSON 只用于确定性身份，不承担网络
-签名职责。schema 固定 UTF-8、键排序、数组排序及 integer/string 约束，禁止实现自行拼字符串，并提供跨语言
-golden vector：
+复合摘要统一使用 §17.3 的 versioned domain-separated envelope；canonical JSON 只用于确定性身份，不承担
+网络签名职责。object key、integer/string、UTF-8 与 escape 规则均由该节冻结；array 默认是保留原序的
+sequence，只有对应 root descriptor 明确登记的 set slot 才按冻结 composite key 验证严格顺序与唯一性。
+实现不得全局排序 array、自行拼摘要字符串或从语言默认 serializer 反推 golden vector：
 
 - `runtime_build_digest` 固定 upstream commit/release、binary digest、target triple、build flags、required CPU
   features、ELF interpreter、动态依赖闭包、sandbox helper/profile、runtime protocol 与 transport contract；
@@ -524,8 +525,9 @@ precheck→publish/spawn 的 release-policy TOCTOU，避免再用
 
 单一 fingerprint 不能既表示整个 task/readiness，又包含某个具体 operation。L1 固定两层：
 
-`inference_identity_fingerprint` 是下面规范对象的完整 SHA-256，供 task resolved snapshot、generation、
-readiness 和 task-level lease 共用：
+`inference_identity_fingerprint` 是下面规范对象按 §17.3 计算的 domain-separated composite digest，供 task
+resolved snapshot、generation、readiness 和 task-level lease 共用；对应业务 root 必须在后续 descriptor 中
+登记 payload 字段与独立 versioned domain，登记前不得用裸 SHA-256 或临时 domain 生成身份：
 
 - model ID、immutable revision、GGUF digest、catalog 和 quality contract digest；
 - runtime build/binary digest、OpenAI contract、chat template/stop-token digest；
@@ -533,23 +535,27 @@ readiness 和 task-level lease 共用：
 - semantic profile、confirmed allocation profile digest、并发 slots 和 `certified_operation_set_digest`。
 
 任务实际启用/关闭哪些 refine 阶段属于 resolved operation policy，不进入可由多个任务共享的 generation
-identity；具体 operation、prompt 和请求 body 通过下层指纹/cache key 区分。`operation_fingerprint` 是
-`sha256(inference identity | operation kind | prompt/template digest | max input/output budget | resolved operation context)`，
-其中 operation kind 覆盖 segment、slide、gap、final、code refine/rewrite/repair/audit；context 覆盖 chunk
-协议版本、retry-hint schema、slide mode 和结构化输出约束等稳定配置。它表示 operation 的版本化算法，不用
-一个 schema 名代替某次请求里的实际 hint/title/page/chunk 上下文。
+identity；具体 operation、prompt 和请求 body 通过下层指纹/cache key 区分。`operation_fingerprint` 也使用
+§17.3 composite digest；其 closed typed payload 精确覆盖 inference identity、operation kind、prompt/template
+digest、最大输入/输出预算与 resolved operation context，不使用 `a | b | c` 字符串拼接。operation kind 覆盖
+segment、slide、gap、final、code refine/rewrite/repair/audit；context 覆盖 chunk 协议版本、retry-hint schema、
+slide mode 和结构化输出约束等稳定配置。它表示 operation 的版本化算法，不用一个 schema 名代替某次请求里
+的实际 hint/title/page/chunk 上下文；完整 payload root/domain 仍由后续业务 descriptor 登记。
 
 随机 socket path、API key、PID、绝对路径、generation ID 和瞬时可用 RAM 不进入稳定 identity。每个 task 另保存
 ephemeral generation ID 供运行诊断，但 resume/retry 按 inference identity 匹配。
 
-transport 在发包前对精确 OpenAI request object 做同一版 canonical JSON，生成
+transport 在发包前把精确 OpenAI request object 作为 closed typed payload，按 §17.3 的独立业务 domain 生成
 `canonical_request_body_digest`。该对象必须包含实际 system/user messages（包括具体 retry hint、title、page、
 chunk index/total 和输入）、model alias、sampling/stop、`max_tokens` 与所有影响响应的字段，只排除 API key、
 socket/path、trace ID 等传输秘密或非语义字段。managed cache v2 目录为
-`{output_dir}/.llm_cache/v2/<inference-identity>/`，key 使用
-`sha256(schema | inference-identity | operation-fingerprint | canonical-request-body-digest)` 的完整十六进制值。
-payload 同时保存 schema、两层 fingerprint、request body/input/output digest、operation、结构化结果和截断
-标记；具体 retry hint 不同自然得到不同 key。仅非截断、保护字段校验成功的结果可提交。
+`{output_dir}/.llm_cache/v2/<inference-identity>/`；key 同样是 §17.3 composite digest，其 closed typed payload
+由 `schema`、`inference_identity`、`operation_fingerprint` 与 `canonical_request_body_digest` 四个具名 member
+组成，不接受连接字符串。cache payload 同时保存 schema、两层 fingerprint、request body/input/output digest、
+operation、结构化结果和截断标记；具体 retry hint 不同自然得到不同 key。仅非截断、保护字段校验成功的结果
+可提交。上述 inference identity、operation fingerprint、request body 与 cache key 四个业务 payload 都必须
+分别拥有独立 versioned domain；其精确 root/domain 登记不属于公共算法小节，必须由后续业务 descriptor
+完成。cache key 不得复用 request-body domain，§17.3 也不用示意公式替四者猜字段或 domain literal。
 这里的目录段 `v2` 是 cache layout 名称，payload 的 `schema` 是 cache 内部格式/key 成员；二者都不是
 §17.1 的 `root_name` 或 `schema_version`，也不登记 contract document root。未来若把 cache payload 提升为
 公共 contract root，必须用新 `root_name` 从 `schema_version=1` 开始登记，不能从目录名推断版本。
@@ -1460,9 +1466,9 @@ Linux 路径。其他证据缺失时不能把对应模型放入 production catal
 
 本节是 D0.1 所有 contract document、validation envelope、schema bundle、canonical algorithm、机器验证 CLI
 和独立 oracle 共用的协议事实源。§17.1 冻结契约族、版本身份、升级触发器和命名空间所有权，§17.2 冻结
-strict JSON 输入预算与拒绝层；canonical bytes、稳定错误 envelope、root/context binding、Draft bundle、
-CLI I/O 与 oracle 治理由本节后续小节冻结。后续小节可以引用这里的版本轴和 raw parser 结果，不能改写或
-合并它们。
+strict JSON 输入预算与拒绝层，§17.3 冻结 canonical bytes、sequence/set 数组语义与两类 SHA-256；稳定错误
+envelope、root/context binding、Draft bundle、CLI I/O 与 oracle 治理由本节后续小节冻结。后续小节可以引用
+这里的版本轴、raw parser 结果和 canonical/digest 结果，不能改写或合并它们。
 
 ### 17.1 契约族、版本与升级
 
@@ -1737,6 +1743,215 @@ string value 和单 member object key 两种 placement；两种 placement 使用
 本小节不规定 canonical 输出 bytes、object 排序、array set/sequence 语义、业务 root 字段、错误 envelope shape、
 CLI exit code 或 parser 的具体类/函数。历史提交 `169d2bc` 的常量和 Python 实现只作为“不能依赖 recursion/OOM、
 不能遗漏 member/string-byte 计数与稳定 reason”的失败证据，不是本节数值或算法的规范来源。
+
+### 17.3 canonical JSON、数组语义与摘要域
+
+`docrestore-canonical-json-v1` 是“已验证 typed value + 已选 array-semantics descriptor → 唯一 UTF-8
+bytes”的 DocRestore 自定义算法，不是
+RFC 8785 JCS、任一语言的默认 JSON serializer，也不接受调用方传入 serializer option。raw 输入必须先通过
+§17.2、§17.1 的 `canonical-dispatch`、对应 typed schema 与 semantic binding；内存中直接构造的值也必须先
+证明属于下述同一封闭值域，不能借 `Enum`、model dump、`toJSON`、迭代协议或其他宿主语言钩子隐式转换。
+canonical 层不补默认、不删字段、不 normalize 字符串，也不把非法 sequence/set 修复成另一份合法值。
+
+#### 封闭值域与逐字节编码
+
+canonical v1 只接受以下递归代数；“integer”与“boolean”是不同类型，即使某种宿主语言让后者继承前者也
+不得混用：
+
+| typed value | 唯一合法范围 | 唯一输出 |
+|---|---|---|
+| null | 唯一 null value | ASCII `null` |
+| boolean | 精确 false 或 true | ASCII `false` 或 `true` |
+| integer | §17.2 的 signed 64-bit 闭区间 | 十进制最短形式；负数只有一个 leading `-`，零只写 `0`，无 `+`、前导零或 exponent |
+| string | 不含 surrogate、按 Unicode 17.0.0 已是 NFC 的 scalar sequence；key 与 value 使用同一规则 | 按下述固定 escape 后编码 |
+| array | 每个 item 递归属于本表 | 方括号包围，item 之间一个 ASCII comma；顺序语义见下一小节 |
+| object | 有限个 member；key 是互异 canonical string，value 递归属于本表 | 按 key 严格排序后用花括号包围；member 写成 `key:value`，之间一个 ASCII comma |
+
+float（包括 `-0.0`、有限 decimal、NaN/Infinity）、非 string object key、bytes、日期、tuple/set、语言
+枚举、自定义对象和其他宿主专属类型均不在值域内，不得 stringify、取 `.value`、遍历或转成 null。
+来自 raw JSON 的重复 member 已由 §17.2 拒绝；直接 adapter 若以 pair sequence 接收 object，也必须在形成 map
+前拒绝重复 key，不能用 last-wins/first-wins 折叠。string 只验证 Unicode 17.0.0 NFC，不把
+`e + U+0301` 改写成 `U+00E9`；integer token `-0` 解析得到 typed integer zero 后输出 `0`。
+
+object key 在 escape 前按 **Unicode scalar value sequence** 递增：从左到右比较第一个不同 scalar 的数值，
+一方是另一方前缀时较短者在前。不得按 locale、case-fold、UTF-16 code unit、grapheme、原始 JSON escape 或
+宿主 map iteration order 比较。合法 Unicode 的 UTF-8 byte order 即使在某些样本上得到相同次序，也不能取代
+这个比较谓词；所有嵌套 object 递归使用同一规则。
+
+每个 string 先写 ASCII quote `"`，逐 scalar 使用下列唯一 escape，再写 closing quote：
+
+1. U+0022 与 U+005C 分别写成 `\"` 与 `\\`；
+2. U+0008、U+0009、U+000A、U+000C、U+000D 分别写成 `\b`、`\t`、`\n`、`\f`、`\r`；
+3. 其余 U+0000–U+001F 写成六个 ASCII byte `\u00xx`，其中 hex digit 固定小写；
+4. 其他 scalar 原样编码为 shortest-form strict UTF-8；不 escape `/`、U+007F、U+2028/U+2029 或非 ASCII，
+   也不输出 surrogate-pair escape。
+
+整个 document 使用 ASCII `:`、`,`、`[`、`]`、`{`、`}`；没有 BOM、缩进、任意 whitespace 或
+trailing newline。canonical bytes 是上述 document 的精确 UTF-8 编码，不包含 NUL terminator。任何语言实现
+只有逐字节满足这些规则和下列 vectors 才能声明 v1；“解析后值相等”不能替代 bytes 相等。
+
+#### sequence 与 descriptor-owned set
+
+所有 array **默认都是 sequence**，canonicalizer 保留每个 item 的原 index，绝不全局排序。只有精确
+`(root_name, schema_version)` descriptor 把某个 root-local array slot 完整登记为 set，该 slot 才是 set；
+缺少登记就是 sequence，登记不完整则 descriptor 自身无效，不能根据字段名、`uniqueItems`、item shape、
+digest-looking string 或调用点猜测。
+
+每个业务 set declaration 必须同时登记 slot、item shape、有限有序 composite-key component、每个 component
+的提取位置/精确 scalar 类型/total comparator/方向、missing-key 处理、equal-key 处理，以及每个 nested array
+slot 是否另有 set declaration。复合比较固定为 lexicographic：按登记 component 顺序寻找首个 comparator
+不相等的位置并由它决胜；只有全部 component 都相等才是 duplicate，不能忽略后续 component、把同一首
+component 当重复或改用 host tuple comparator。D0.1 对 missing component 只允许 reject，对全部 component
+相等的两个 key 一律按 duplicate reject，即使其余 item 字段不同；不得填 sentinel、比较整个 object、保留任一
+胜者或以完整 canonical item bytes 破同 key。set 输入必须已经按 composite key **严格递增**；canonicalizer
+只验证并保留该顺序，不代替 producer 排序或修复。nested array 不继承外层 set：没有自己的完整 declaration
+时仍是 sequence。descriptor 的 wire/path 形态由后续 root/context 小节冻结，本公共层不预先发明业务字段或
+comparator。
+
+为使公共 vectors 可执行，以下只定义一个 identity 为
+`canonical-conformance-set-s-v1` 的 **conformance-only descriptor fragment S**，不登记业务 root 或可复用
+业务 domain。生产路径不能选择 S；conformance harness 必须把该精确 descriptor identity 与 vector 一起显式
+传给 canonical v1，未选择 S 时同一 `items` 仍按默认 sequence 解释。其中 S 的 slot 作用域是 typed value
+root 下的 `items`，不是后续 digest envelope 的 `payload.items`。S 的 value root 是 closed object，恰有
+必填 `items` array；每个 item 是 closed object，必填 `kind` canonical string 与 `id` signed integer，
+可选 `tags` canonical-string array，其他 member 禁止。composite key 依次为 `kind`（按 scalar sequence
+递增）和 `id`（数值递增），missing/equal 均 reject，`items[*].tags` 明确仍是 sequence。以下
+“S + typed value”预排序组合必须产生给定 bytes：
+
+```json
+{"items":[{"id":1,"kind":"a","tags":["z","a"]},{"id":0,"kind":"b","tags":["a","z"]}]}
+```
+
+其 UTF-8 长度为 `85` bytes，hex 为：
+
+```text
+7b226974656d73223a5b7b226964223a312c226b696e64223a2261222c2274616773223a5b227a222c2261225d7d2c7b226964223a302c226b696e64223a2262222c2274616773223a5b2261222c227a225d7d5d7d
+```
+
+只交换两个 `items` 的位置是 unsorted set，只把第二项 key 改成 `kind="a", id=1` 是 duplicate set，
+删除任一项的 `id` 是 missing key；三者都必须在产生 canonical bytes/digest 前拒绝。反之，只交换任一
+`tags` 的两个 item 仍是合法的另一 sequence，必须保留新顺序并产生不同 bytes。未来业务 root 若要让
+`tags` 成为 set，必须另行完整登记 nested slot，不能复用 S 的外层声明。
+
+另一个 S 正例专门锁住次级 component：
+`{"items":[{"id":0,"kind":"a"},{"id":1,"kind":"a"}]}` 精确为 `51` bytes，hex 为
+`7b226974656d73223a5b7b226964223a302c226b696e64223a2261227d2c7b226964223a312c226b696e64223a2261227d5d7d`。
+只交换两项必须按 unsorted set 拒绝；只把第二个 `id` 改为 `0` 才是 duplicate。实现不得因两项
+`kind` 都为 `a` 而提前判 duplicate，也不得忽略 `id` 接受交换后的顺序。
+
+#### canonical 正例与单轴反例
+
+下表的“canonical text”就是全部 UTF-8 document；code span 内的 backslash 是实际 ASCII byte，所有行均无
+末尾换行：
+
+| 场景 | typed input / 比较条件 | canonical text |
+|---|---|---|
+| null | null | `null` |
+| empty containers | empty object；empty array | `{}`；`[]` |
+| normalized integer zero | typed zero，包括 raw token `-0` 解析后的值 | `0` |
+| signed integer 两端 | minimum；maximum | `-9223372036854775808`；`9223372036854775807` |
+| sequence 保序 | `[1,2]`；`[2,1]` | 分别仍为 `[1,2]`；`[2,1]`，两者都是合法且 bytes 不同 |
+| string escape | decoded scalars `0000,0008,0009,000A,000C,000D,001F,0022,002F,005C,00E9` | `"\u0000\b\t\n\f\r\u001f\"/\\é"` |
+| Unicode key order | 输入 pair 顺序为 `😀, U+E000, é, A`，value 分别为 `3,2,1,0` | `{"A":0,"é":1,"":2,"😀":3}` |
+| declared set | 上方 S 的预排序 typed value | 上方 85-byte document |
+
+escape vector 精确为 `31` bytes：
+`225c75303030305c625c745c6e5c665c725c75303031665c222f5c5cc3a922`。Unicode key vector 也精确为
+`31` bytes：
+`7b2241223a302c22c3a9223a312c22ee8080223a322c22f09f9880223a337d`。U+E000 小于 U+1F600，所以本 vector
+会拒绝按 UTF-16 code unit 把 emoji 排在 private-use scalar 之前的实现。
+
+必须另外固定以下单轴负例；除“误排序 sequence”是实现 conformance failure 外，其余输入都不得产生 bytes
+或 digest：
+
+| positive twin | 单轴 mutation | 必须观察到的边界 |
+|---|---|---|
+| `["b","a"] → ["b","a"]` | serializer 输出 `["a","b"]` | `canonical-conformance / protocol-canonical-byte-drift`；sequence input 本身仍合法 |
+| S 的预排序 set | 交换 set item；复制 composite key；删除 `id` | 分别按 unsorted、duplicate、missing-key 拒绝，不修复 |
+| typed string `U+00E9` | 改为 `U+0065 U+0301` | non-NFC 拒绝，不 normalize |
+| integer `1` | 改成 float `1.0` | unsupported canonical type 拒绝，不转 integer/string |
+| object key string `"1"` | 直接 adapter 改成 integer key `1` | non-string key 拒绝，不 stringify |
+| string `"x"` | 直接 adapter 改成 byte sequence hex `78` | unsupported canonical type 拒绝，不 decode |
+
+同一 non-NFC/float 等 mutation 若来自 raw JSON bytes，§17.2 的更早 `bounded-json-scan` stage/reason 优先；
+上表的 canonical typed-input 边界只覆盖不经过 raw parser 的直接 adapter，不建立第二套 parser 分类。
+§17 后续稳定错误小节拥有这些拒绝的 machine reason/envelope，本小节不提前复制 taxonomy。无论最终 reason
+如何承载，machine result、普通日志和 doctor material 都不得包含 offending value/key/domain、set item 内容、
+由输入 key/index 拼出的 dynamic path、`repr`、宿主类名/模块名或底层异常文本；只允许稳定 stage/category
+与不反推出内容的有界计数。后续错误小节可以另行登记静态 allowlisted descriptor/member ID，但不能把动态
+输入伪装成安全 ID。尤其不能用 `type(value).__name__` 解释 unsupported type，或把未知 domain literal
+原样回显。
+
+#### versioned composite digest 与 exact-bytes SHA-256
+
+versioned domain registry 是 composite digest 的唯一 owner。完整 domain literal 大小写敏感，使用
+`managed-local-llm/` 前缀并以 `/vN` 结尾，其中 N 是无前导零且不小于 1 的十进制 integer；语法看似正确
+仍不等于已登记，调用方只能传 registry key 取得完整 literal，不能 trim、拼 purpose/version、选择“latest”
+或把 root/bundle/canonical version 代入。
+本节当前只登记一项公共 conformance domain：
+
+| registry key | 完整 domain literal | canonical algorithm / array descriptor | payload contract |
+|---|---|---|---|
+| `canonical-conformance-v1` | `managed-local-llm/canonical-conformance/v1` | `docrestore-canonical-json-v1` / `sequence-only` | 仅供本节 digest vectors 使用的 canonical typed value；不隐式选择 S |
+
+业务 root 必须在其 descriptor 中另行登记独立 domain 与 closed payload；本节不枚举 #108–#113 的业务
+digest payload/domain，也不授权它们复用 conformance domain。domain/payload 含义、envelope 或 hash 规则任一
+改变时按 §17.1 新增 domain version；不得同 literal 改义。
+
+composite digest 的算法顺序唯一：
+
+1. 先按 registry key 派发 domain；把 key 改成未登记 key（包括把调用方自行拼出的完整 literal 当作 key）
+   必须在读取或 canonicalize payload 前拒绝为
+   `digest-domain-dispatch / protocol-digest-domain-unknown`；
+2. 核对 registry 绑定的 canonical algorithm、payload contract 与 array descriptor；
+3. 构造恰有两个 member 的 typed object
+   `{"domain":<完整 domain string>,"payload":<typed payload>}`，不增加 algorithm、root/version 或 metadata；
+4. 对整个 envelope 执行 canonical v1，得到的全部 bytes 直接输入 SHA-256；
+5. 返回精确 32-byte digest 的 64 个 lowercase hex digit；无 `sha256:` prefix、uppercase、空白或换行。
+
+手工 composite vector 使用上表 domain 和 typed payload
+`{"sequence":["b","a"],"n":1}`。object key 排序后，唯一 envelope bytes 为：
+
+```json
+{"domain":"managed-local-llm/canonical-conformance/v1","payload":{"n":1,"sequence":["b","a"]}}
+```
+
+它精确为 `94` bytes，hex 与 SHA-256 分别为：
+
+```text
+7b22646f6d61696e223a226d616e616765642d6c6f63616c2d6c6c6d2f63616e6f6e6963616c2d636f6e666f726d616e63652f7631222c227061796c6f6164223a7b226e223a312c2273657175656e6365223a5b2262222c2261225d7d7d
+2d3b4bb599dc1f391198817304a85d69d583ae206d31314e4f289d7044c9060c
+```
+
+只把 registry key 改成未登记的 `canonical-conformance-v2`，或把自行拼出的完整 literal
+`managed-local-llm/canonical-conformance/v2` 当作 key，都必须在 domain dispatch 拒绝；只把 sequence
+改为 `["a","b"]` 是合法的另一 94-byte envelope，digest 必须为
+`e442e75c66e17cc989e074f42183feeafa89270d6013d461380aa106aa13a028`，不能被全局排序成同一身份。
+vector 的预期 bytes/digest 是规范输入，不得由 Python candidate serializer/exporter 生成后反写。
+
+exact-bytes SHA-256 是另一语义/API：它接收任意 octet sequence，既不要求 UTF-8/JSON，也不构造 envelope、
+canonicalize、normalize 或删 trailing byte，仍只返回 64 个 lowercase hex digit。catalog `catalog_digest`
+继续属于此类。以下 vectors 固定 newline 与 envelope 差异：
+
+| API/输入 | 精确 SHA-256 |
+|---|---|
+| exact bytes `7B 7D`（`{}`） | `44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a` |
+| exact bytes `7B 7D 0A`（`{} + LF`） | `ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356` |
+| conformance composite payload `{}` 的 68-byte envelope | `9e128cace3e9a5d960c4d83fdb822b9305ac14bf7c8e0b3c2303837294fd5e12` |
+
+混用的单轴反例也由这三行直接冻结：验证 composite payload `{}` 时，只把期望值替换为 exact `{}` 的
+`44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a` 必须 mismatch；验证 exact bytes
+`7B 7D` 时，只把期望值替换为 composite
+`9e128cace3e9a5d960c4d83fdb822b9305ac14bf7c8e0b3c2303837294fd5e12` 也必须 mismatch。两项均不得尝试
+另一 digest family 后转为成功。
+即使两类结果 wire 上都是 64-hex，typed field 与 API 也必须保留
+`exact-bytes-digest` / `domain-separated-composite-digest` 的 nominal distinction；不得把裸 canonical
+payload bytes 的 hash 当 composite digest、给 exact file bytes 加 composite envelope，或仅按 hex shape 在两类
+字段间复制。后续 root 的 semantic binding 必须拒绝这种混用，不能在 digest mismatch 后尝试另一算法兜底。
+
+历史 `169d2bc` 中基于 Python `json.dumps(sort_keys=True)`、任意 domain string、`Enum`/`BaseModel`
+隐式转换和同源 exporter/golden 的实现只保留为失败证据，不是本节算法或 vectors 的来源。本节从公共 bytes、
+descriptor ownership 与独立 domain registry 开始冻结，后续实现和 oracle 必须分别消费它，而不能彼此出题。
 
 ## 18. 上游依据与相关事实源
 
