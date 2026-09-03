@@ -9,6 +9,143 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-03 · #128 review follow-up 的入口归责与 descriptor guard 闭包
+
+**复核结论**：五条 P2 均为真实契约缺陷，不是实现偏好。§17.5 一面允许 `runtime-owned` envelope 重读，
+一面又把 wrapper、version dispatcher 与 inventory 无条件登记为 `invocation`，同一损坏输入会失去
+`internal-failure/repair` 归责；H 虽声明空 public capability、完整 `(role,root,version)` identity、standalone
+binder 必须生效及 descriptor declaration order，却分别缺少可到达的 capability 拒绝、同形异 root、context
+binder reject 和非词法顺序见证。错误实现即使忽略四项 descriptor metadata，仍可通过原 vectors，故不能留给
+#116 的 candidate/oracle 自行解释。
+
+**根因与修正**：这与历史 CLI 只消费 `ContractRoot.adapter`、未消费分散 binder 的问题同属“声明没有闭合到
+唯一执行计划”；同时复发了 #126/#127 review 已发现的 masked witness 模式——输入最终被其他 guard 拒绝，
+却被误算为目标约束的覆盖。本轮把根治条件固定为 `descriptor-owned guard → barrier 中的唯一消费点 → 可判别
+结果或精确调用 trace`。为避免不必要范围膨胀，直接删除 #128 没有 owner 的 `runtime-owned validation
+envelope` 路径，保留 §17.4 对 runtime-owned document/registry/cache 的既有规则；未来若真要重读完整 envelope，
+必须一次登记 raw/version/wrapper/inventory 的 repair 投影及双入口 vectors，不能靠本轮顺带扩出半套协议。
+
+H 新增与 A1 同 shape/version、只改变 root identity 的 AX，并用 `A1→AX` 单轴 mutation 验证完整 context
+三元组；以 capability=`[]` 的合法 A1 作为 public 顶层 target，固定在 target Draft/typed/binder 前返回
+`protocol-invocation-invalid`。P 改用会对 typed `allow=false` 正常 reject 的 standalone binder，反例固定只调用
+P、绝不调用 A1 或 B2 target binder；B2 declaration order 改成反词法 `policy→authority`，而初始 wire order
+保持 `authority→policy`，两个 wire 排列都必须产生 `P→A1→B2` 的同一精确 trace 和 mapping order。最后将
+capability、role、root、version、context binder reject 与 declaration order 列为新增 guard 时必须同步满足的
+conformance closure，防止继续逐条补 sentinel。
+
+**范围与验证**：改动仍仅限 #128 允许的 `managed-local-llm-design.md` §17.5 与本进度，不修改 §17.4 error
+registry/version、业务 root/binder、Draft/schema、CLI、oracle、fixture 或实现代码，也不推进 #129/#130。
+目标设计的 `typos`、Markdown link/index、secret scan、`git diff --check` 已通过；独立 scalar sanity check
+确认 AX root 及新增 Draft/typed/binder keys 均符合 §17.4 grammar，结构断言确认 runtime path 已移除且
+capability/root/binder/order 四组新见证均存在；目标两文档的 scoped pre-commit 进一步通过 typos、secret、
+docs link/index 与 commercial license boundary。尚未 commit/push，也未修改 GitHub 状态或读取用户内容。
+
+## 2026-09-03 · #128 root/context envelope 与不可降级验证层
+
+**开工与交付结论**：开始实施
+[#128 root、context envelope 与验证层](https://github.com/lyty1997/DocRestore-pro/issues/128)。远端原生关系
+回读确认它仍为 OPEN、父项为 OPEN #115，三个直接 `blocked by` #125/#126/#127 均已按 `completed` 关闭，
+活动 blocker 为 `0`；它继续直接 blocking OPEN #129 与 #130。#115 的九个 Sub-issues 精确为 #124–#127
+四项 completed、#128–#132 五项 open，汇总 `4/9 (44%)`。因此本轮只启动已放行的 #128，不提前推进或关闭
+#129/#130/#115/#107，也不删除历史依赖边。
+
+**协议落地**：`managed-local-llm-design.md` 新增 §17.5，把每个精确 `(root_name,schema_version)` 的 validation
+descriptor projection 冻结为八个 required closed member：root/version、Draft root key、strict typed shape key、
+standalone/bound、required context 三元组、semantic binder key 和 public capability。standalone 与空 context、
+bound 与非空 context 双向一致，但两者都必须解析并实际调用 binder；公开 root 只可能声明 `complete`，不存在
+`draft_only`、`typed_only`、`schema_only` 或 `skip_binding`。descriptor、context root、validator、binder 与
+§17.3 metadata 必须来自同一 immutable snapshot；缺 key、重复、损坏、bound-context recursion 或中途漂移均
+作为 runtime-owned root registry failure 关闭，不能降级成单文档 valid。
+
+validation envelope v1 恰含 `validation_envelope_version/root_name/document/contexts` 四个顶层 member；每个
+context wrapper 恰含 `role/root_name/document`，版本只存在于各 document 的 root-local `schema_version`，没有
+两份 version 优先级。identity 精确为 target `(root,version)` 与 context `(role,root,version)`；context 只是
+envelope 内的 exact document，不能由路径、DB handle、“当前 registry”、环境变量或 release 默认补齐。完整
+raw envelope 共用一次 §17.2 预算，outer schema 不展开业务 root/`uniqueItems`，避免把 document/context 缺陷
+提前错归为 invocation structural failure。
+
+**层序、错误与 vectors**：complete validation 固定为整 envelope raw/encoding/scan → envelope dispatch 与
+wrapper Draft/typed → target 后 contexts 的 root dispatch → 全 document Draft barrier → 全 document typed
+barrier → context inventory → standalone context binders → target binder → `final-valid`。inventory 少/多/重复、
+错 role/root/已登记错 version 使用 invocation `semantic-binding/protocol-binding-invalid`；typed-valid 但
+authority 不存在使用 document-role binding-invalid；binder 正常 reject 与 descriptor/binder 缺失或宿主异常
+分别归 input binding failure 和 internal failure。所有结果只复用 §17.1–§17.4 已冻结 stable error，且禁止
+payload、dynamic path/index、binder/异常文本进入 machine/log/audit/doctor 表面。
+
+为让 #116 在业务 root 尚不存在时独立物化，§17.5 定义不进入 production registry/schema/public selector 的
+conformance-only snapshot H：S、B1、B2 分别覆盖 standalone、单 context 与双 context 正例；A1/A2 是只有
+`schema_version` 不同的同形已登记 context，使 wrong-version case 真正越过 dispatcher 到达 inventory，避免
+再次用全局 unknown 值制造假覆盖。其余单轴 twins 覆盖未知 target root、异 root 已知 version、少/多/重复
+context、错 role、typed-valid authority 缺失、context structural invalid、binder registration 缺失、out-of-band
+跳层 selector 与 envelope 内伪造 `validation_level`；多缺陷 vectors 另固定 target-before-context、全 Draft
+before-any-typed、全 typed-before-any-binder 的首拒顺序。
+
+**反复性与根因**：这不是首次漏调一个函数。历史 R1 在 `a882d5f` 为 operation response 新增独立
+`validate_operation_response_binding`，R2 的 `9c59acb` 又新增只接 `root + stdin document` 的 validator CLI，
+R3 的 `1cda946` 再新增 import mutation binder；但 `ContractRoot` 始终只有 `name + Pydantic adapter`，
+`CROSS_CONTRACT_INVARIANTS`、binder 函数与 CLI allowlist 分散，最终 R4-01 仍证明 CLI 只调用
+`validate_contract_document` 就能把不存在 authority 的 typed-valid response 报为成功。根因修复是让唯一 root
+descriptor 原子拥有完整验证计划，并让 public success 只能来自 `complete` capability，不是再给两个历史业务
+root 加条件分支。
+
+**范围与验证**：实际改动仅是 #128 允许的 `managed-local-llm-design.md` §17.5、§11.3 精确导航和本进度；H
+只是 conformance harness 输入，不登记业务 root/binder，也未创建/修改 Python、schema、exporter、CLI、oracle、
+fixture、数据库、API/UI 或 #129/#130 小节。flat standalone context 限制是为 v1 消除递归依赖、cycle 与未冻结
+拓扑首拒的必要闭合条件，不是扩建业务能力；需要 bound context recursion 时必须显式升级 envelope/root/bundle。
+`known-issues.md` 没有活动 D0 条目且允许路径不含该台账，本轮不制造重复记录。目标两文档的 `typos`、
+Markdown link/index、secret scan、commercial license boundary、`git diff --check` 与 scoped pre-commit 均
+通过；conformance scalar/envelope 独立复算确认全部 root/key/opaque ID grammar、JSON round-trip 和 H 的
+`U−V(B1)={2}` 可达关系成立。未读取用户内容、下载/启动模型或修改 GitHub 状态，本轮远端调用只有
+Issue/DAG 只读核验；尚未 commit/push。
+
+## 2026-09-03 · #127 正式验收收口并放行 #128
+
+**验收结论**：[#127 安全标量、稳定错误与脱敏参数](https://github.com/lyty1997/DocRestore-pro/issues/127)
+的唯一交付边界、五项必须谓词、正反例、完成定义与非目标逐项验收为 `PASS`。主设计提交为
+[`d4fb19f`](https://github.com/lyty1997/DocRestore-pro/commit/d4fb19f6894691824c0463aa6c39bddf0f335329)，
+可达性/确定性首拒/nominal witness 根修为
+[`c3757d2`](https://github.com/lyty1997/DocRestore-pro/commit/c3757d24511458e6aec140577a885b023a6d116a)；二者已由
+[#135](https://github.com/lyty1997/DocRestore-pro/pull/135) 合入 main merge commit
+[`7cecbc8`](https://github.com/lyty1997/DocRestore-pro/commit/7cecbc8244c3005c09a87c9659dea7ac999f5bf0)。目标两文档在
+`c3757d2` 与 `7cecbc8` 的 tree 内容完全相同，main 精确
+[CI `33714368437`](https://github.com/lyty1997/DocRestore-pro/actions/runs/33714368437) 的 `headSha` 等于
+`7cecbc8244c3005c09a87c9659dea7ac999f5bf0`，run 为 `completed/success`，Quality、Diagram、Python 3.11、
+Android API 36 debug/native 与 Android 17 compatibility probe 全部 `completed/success`。
+
+**完成定义复核**：§17.4 已为 protocol version、root/domain、registry key/canonical algorithm、reason、
+stage/action、enum/param key、business/capability code、opaque ID、SHA-256、nonnegative integer 与 strict
+boolean 冻结完整 grammar、大小写、segment、inclusive min/max 和单轴反例。stable protocol error 是恰含六个
+required field 的 closed record，category/source-role/spec tuple、retry/action、canonical order 与 327-byte
+保守上界唯一；params registry 只有 `empty`、`protocol-reason`、`revision-conflict` 三种 exact flat shape，
+没有自由 string、嵌套、path、exception、secret 或 raw value 旁路。`layer|before|after × 14 observations` 的
+42 项 durable-state matrix 全部归一为逐字节相同 `protocol-state-unknown`；未知 spec/非法 override/params 走
+预验证 singleton，不会递归触发 Pydantic/host exception。
+
+**可判别性与根因验收**：source role 在首 byte/value 前固定，contract、invocation 与 internal failure 不会
+混淆；producer/error registry 满足 §17.1–§17.3 `(stage,reason)` 闭合关系，consumer 首拒、深度不可变和脱敏
+审计面均已冻结。follow-up 以唯一 requiredness owner 让 set missing-key 通过所有前置层，以宿主无关
+preflight/set encounter order 和 `D/A/K/U/S-order` 多缺陷 vectors 固定首次 reason，并以生产 target validator
+实际复用、oracle 独立 expected 的 `M(T,l)` 淘汰跨 namespace 共用 membership allowlist。每个 guard witness
+还必须满足“前层可达、只改目标轴、错误接受 mutant 会改变结果”，从机制上收口历史反复出现的 masked
+witness，而不是再补一个 sentinel 或最终 `REJECT` 示例。
+
+**范围与原生关系（写入前）**：提交只修改允许的 `managed-local-llm-design.md` 与本进度；§11.4 只做
+business/protocol projection owner 消歧，未补齐业务错误码全表，也未实现异常类、Pydantic model、parser、
+root/schema/CLI/oracle runner 或 fixture。§17.3 的 follow-up 是保证 #127 稳定首拒可执行的必要跨叶一致性
+修复，不改变合法 canonical bytes、预算、reason/version 或业务 root/domain，不是不必要范围膨胀。
+#127 原生父项是开放 #115、无 Sub-issues，唯一 `blocked by` 是已 completed 的 #124，唯一 `blocking` 是开放
+#128；#128 的 AND gate 写入前精确为 `#125 closed + #126 closed + #127 open`。关闭 #127 后只能令 #128
+无活动 blocker 并可开始，不能自动关闭 #128、#115、#107，也不删除任何历史依赖边。
+
+**验证与外部状态**：Issue 明列的 `typos`、Markdown link/index、secret scan、`git diff --check` 本轮重跑
+全部通过；此前 scoped pre-commit、三路独立终审及 dev/PR/main 三轮精确 CI 也全部成功。永久证据见
+[#127 正式验收评论](https://github.com/lyty1997/DocRestore-pro/issues/127#issuecomment-5521790848)；评论回读
+确认内容与作者后，Issue 以 `completed` 关闭，远端回读为 `CLOSED`，关闭时间
+`2026-09-03T06:54:41Z`。关闭后 #127 的 `blocked by #124` 与 `blocking #128` 原生边均保留；#115 仍 OPEN，
+九个 Sub-issues 精确为 #124–#127 四项 completed、#128–#132 五项 open，汇总 `4/9 (44%)`；#128 仍 OPEN，
+三项 `#125/#126/#127` blocked-by 历史边全部 completed、活动 blocker 为 `0`；#107 仍 OPEN。本轮远端只新增
+一条 PASS 评论并关闭 #127，没有修改标签、负责人、milestone、父子关系或依赖边，也未关闭任何父项/下游。
+
 ## 2026-09-03 · #126/#127 follow-up review 的可达性、首拒与可判别见证根修
 
 **复核结论**：最新三条 P2 都是真实契约缺陷，不是实现偏好。conformance descriptor S 同时把 `id` 设为
