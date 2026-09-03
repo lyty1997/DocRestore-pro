@@ -9,6 +9,59 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-03 · #126/#127 follow-up review 的可达性、首拒与可判别见证根修
+
+**复核结论**：最新三条 P2 都是真实契约缺陷，不是实现偏好。conformance descriptor S 同时把 `id` 设为
+typed required 与 set composite-key component，删除它会在 `typed-validation` 停止，不可能得到已经承诺的
+`protocol-canonical-set-key-missing`；direct typed canonical preflight 虽要求检查整树，却没有规定 object
+member 的宿主无关遍历与同层多缺陷优先级；stage/reason 和 params-key/action 两个 nominal vectors 又会被
+完整 error tuple/exact params shape 二次拒绝，即使错误实现共用 membership allowlist 也能得到相同最终结果。
+根修后的独立终审还发现相同首拒缺口延伸到紧邻的 `canonical-array-validation`：缺 `id` 已可达该层后，先按
+index 遇见 missing 与先全局查 duplicate/unsorted 的实现仍可能给出不同 reason，若不一并处理只是在层间转移
+缺陷。
+
+**反复性与根因**：S 的潜在冲突由 `b5c3838` 同时引入 required `id` 与 delete-`id` witness，`d4fb19f` 再冻结
+typed-before-set 的稳定错误后变成显式互斥；这复发了 `ce57a43` 已修的“raw float 未通过 scan 却被拿来见证
+version dispatcher”跨层可达性问题。旧 `169d2bc` 的 canonicalizer 正是按宿主 `Mapping.items()` 立即递归、
+最后才 `sort_keys`，而 `ce57a43` 重建 direct preflight 时只继承资源预算，没有继承 `37ab25c` 对 raw scan 的
+确定性首拒。nominal 见证则是第三次出现“错误实现也能保持负例为 reject”：`1304872` 已把全局未知 root
+version 改为 known-in-other-root 差集，`635ce5d` 又把不存在的 `/v2` domain literal 改为已登记 `/v1`
+literal-in-wrong-slot，本轮虽推广了差集量词，却遗漏了 tuple/shape masking。共同根因不是三个字符串写错，而是
+目标 guard、前置层和最终外层拒绝分开维护，缺少“前层可达 + 单轴 mutation + guard mutant 必须改变结果”的
+统一判别门。
+
+**根因修复**：§17.3 现要求每个 set key component 显式选择唯一缺失 owner。S 的 `kind` 保持
+`typed-shape-required`，`id` 改为 shape 可选但存在时必须为 signed integer，并由
+`set-extractor-required` 拥有最终必填性；因此删 `kind` 唯一为 typed-invalid，删 `id` 则先通过 typed shape、
+再唯一为 set-key-missing，既不放宽最终合法 set 也不改既有正例 bytes。direct preflight 固定为有界
+depth-first preorder：array 按 index，object 先做顺序无关 key admission，再按 Unicode scalar key order 访问
+value；node/string/key/member/cycle 的本地顺序也已冻结，并以 `D1/D2 × 两种相反宿主插入顺序` 固定
+type-invalid 与 non-nfc 的唯一首拒；`A1/A2`、`K1`、`U1` 又分别淘汰 array 全局 reason priority、坏 key
+first-seen 返回和 preflight 私用 UTF-16 comparator。set validator 复用同一 canonical path 顺序，固定
+outer-before-nested、item index、component declaration 与前项比较；`S-order-1/2/3` 形成
+missing→duplicate→unsorted→missing 的多缺陷判别环，任何固定全局 reason priority 至少失败一项。
+
+§17.4 新增所有 guard witness 共用的 reachability/mutation-killing 规则，并把 nominal 隔离从容易被外层拒绝
+遮蔽的最终 error 改为 conformance-only `M(T,l)` membership 投影。stage 与
+`param-key@protocol-reason` 现在都有 target positive、已登记异 namespace source literal 及 target reject 三项
+直接断言；完整 envelope/params 的拒绝只算二级集成检查，不能冒充 allowlist 隔离证据。digest family 继续依靠
+typed provenance，而不是错误套用 string registry membership。
+
+**范围判断与外部状态**：前两项落在已关闭 #126 的 §17.3，但直接决定 #127 §17.4 是否能给出唯一、可执行的
+stable error，属于必要跨叶一致性修复；第三项完全属于 #127。改动只触及
+`managed-local-llm-design.md` 的 canonical/set/error 事实源和本进度，没有改变资源数值、合法 canonical bytes、
+既有 stage/reason、业务 root/domain、schema、CLI、business error 表，也没有进入 #128、独立 oracle 治理、
+实现、测试或 fixture；`M(T,l)` 只是把生产 nominal guard 直接暴露给 conformance 的设计投影，没有定义产品 API 或实现，
+不属于不必要范围膨胀。旧 candidate 已由 `b7771f4` 撤销，`known-issues.md` 没有活动 D0 条目，故不建立
+重复台账。本轮未修改 GitHub Issue/依赖或其他远端状态；提交、push 与 CI 证据以本次 Git 交付记录为准。
+
+**验证**：目标两文档的 `typos`、Markdown link/index、secret scan、`git diff --check` 与 scoped pre-commit
+全部通过，pre-commit 的文档、secret 与商业许可门均为 `Passed`，代码/前端 hooks 按 docs-only 路径正确跳过。
+Python 复算 `U+E000=57344 < U+1F600=128512` 且 combining twin 非 NFC；Node 同样复算 code point，却证明
+默认 UTF-16 sort 会把 U+1F600 放在 U+E000 前，故 U1 能真实淘汰该 mutant。三路独立只读终审分别覆盖
+前层可达/stable mapping、全部 traversal/mutation-killing vectors，以及历史/M 独立性/范围；终审曾继续发现
+set 同层与 array/key/Unicode 三类残留，修复后重复审计最终一致 `PASS`，未留 P1/P2。
+
 ## 2026-09-02 · #127 安全标量、稳定错误与未知值归一根修
 
 **开工与交付结论**：推进 [#127](https://github.com/lyty1997/DocRestore-pro/issues/127) 的 docs-only 设计叶子。
@@ -57,7 +110,8 @@ R1-09 后的 `a882d5f` 只给 saga 单入口补 unknown sentinel，R2-01 后的 
 members。目标两文档的 `typos`、Markdown link/index、secret scan、`git diff --check` 与 scoped pre-commit
 全部通过，后者的文档、secret 与商业许可门均为 `Passed`。三路独立只读终审分别覆盖 error/source-role
 闭合、grammar/算术/nominal namespaces 以及历史/远端/范围，最终均为 `PASS`，未留 P1/P2。本文档级 PASS
-不替代后续对精确提交/CI 的正式验收，也不提前关闭 #127。
+不替代后续对精确提交/CI 的正式验收，也不提前关闭 #127。该判断只是 `d4fb19f` 当时的历史快照，已被上方
+2026-09-03 follow-up 的三条可判别反例推翻；当前状态以上方根修及其重新验证为准。
 
 ## 2026-09-02 · #126 post-close review 的入口矩阵与 domain selector 根修
 

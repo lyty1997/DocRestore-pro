@@ -1821,11 +1821,25 @@ float（包括 `-0.0`、有限 decimal、NaN/Infinity）、非 string object key
 前拒绝重复 key，不能用 last-wins/first-wins 折叠。string 只验证 Unicode 17.0.0 NFC，不把
 `e + U+0301` 改写成 `U+00E9`；integer token `-0` 解析得到 typed integer zero 后输出 `0`。
 
-每次 canonical/composite 调用都必须在排序或输出前对**整棵实际输入**执行有界 typed preflight；来自 raw
-路径的已验证计数可以复用，但不能因此关闭 canonical API 自身的门。depth、value node、object member、每个
-string 的 Unicode scalar/strict UTF-8 byte 和 signed integer 分别沿用 §17.2 的相同上限、起点与计数口径；
-direct pair-sequence object 的 key 也计入 string/member 预算，并在形成 map 前拒绝 duplicate。composite
-digest 对完整 `{domain,payload}` envelope 计数，不能只检查 payload 后再额外附加无预算 wrapper。
+每次 canonical/composite 调用都必须在产生任何输出或摘要前对**整棵实际输入**执行有界 typed preflight；
+来自 raw 路径的已验证计数可以复用，但不能因此关闭 canonical API 自身的门。depth、value node、object
+member、每个 string 的 Unicode scalar/strict UTF-8 byte 和 signed integer 分别沿用 §17.2 的相同上限、起点
+与计数口径；direct pair-sequence object 的 key 也计入 string/member 预算，并在形成 map 前拒绝 duplicate。
+composite digest 对完整 `{domain,payload}` envelope 计数，不能只检查 payload 后再额外附加无预算 wrapper。
+
+typed preflight 的**拒绝遍历也是 canonical v1 契约**，不能使用宿主 map enumeration order。成功路径须覆盖整棵
+树；失败路径按下列有界 depth-first preorder 在第一个失败处停止：每个 value occurrence 依次检查 depth、累计
+node、判定精确 host type（boolean 必须先与 integer 分型），容器随后检查 active-ancestor cycle；integer 再检查
+signed 范围，string 固定按 surrogate、Unicode scalar 数、strict UTF-8 byte 数、NFC 的顺序检查。array 按
+index 递增访问；共享但不在 active ancestor chain 的 child 按每个 occurrence 重新访问和计数。
+
+object 在访问任何 value 前先累计并检查 member cap，再对全部 key 做一次有界、**与枚举顺序无关**的 admission：
+不得遇见首个坏 key 就返回，而是按 `non-string key → surrogate → string scalar cap → string UTF-8 cap →
+non-NFC → duplicate` 的固定优先级选择 object-local 结果；duplicate 只在所有 key 都是合法 canonical string
+后检查，pair-sequence 的每一 pair 都计入 member cap。全部 key 通过后，按本节 Unicode scalar comparator 得到
+唯一 member 顺序，再依次递归访问 value。因此同一数学 object 无论由 insertion-ordered map、hash map 或相反
+插入顺序构造，都得到相同首次 `stage/reason_code`。这里允许 preflight 在 key admission 后建立**有界诊断遍历
+顺序**，但仍不得在 preflight、descriptor/set validation 与输出预算全部成功前写出 canonical byte 或 digest。
 
 direct typed 输入没有可计数的 raw octet sequence，因此不伪造 raw-byte、BOM、UTF-8 syntax 或 JSON token
 结果；作为等价的输出工作上限，完整 canonical document 最多为 `67,108,864` bytes。encoder 必须以有界
@@ -1900,24 +1914,40 @@ trailing newline。canonical bytes 是上述 document 的精确 UTF-8 编码，�
 digest-looking string 或调用点猜测。
 
 每个业务 set declaration 必须同时登记 slot、item shape、有限有序 composite-key component、每个 component
-的提取位置/精确 scalar 类型/total comparator/方向、missing-key 处理、equal-key 处理，以及每个 nested array
-slot 是否另有 set declaration。复合比较固定为 lexicographic：按登记 component 顺序寻找首个 comparator
-不相等的位置并由它决胜；只有全部 component 都相等才是 duplicate，不能忽略后续 component、把同一首
-component 当重复或改用 host tuple comparator。D0.1 对 missing component 只允许 reject，对全部 component
-相等的两个 key 一律按 duplicate reject，即使其余 item 字段不同；不得填 sentinel、比较整个 object、保留任一
-胜者或以完整 canonical item bytes 破同 key。set 输入必须已经按 composite key **严格递增**；canonicalizer
+的提取位置/精确 scalar 类型/total comparator/方向、missing-key 处理、equal-key 处理、**缺失值的唯一校验
+owner**，以及每个 nested array slot 是否另有 set declaration。缺失 owner 只能二选一：`typed-shape-required`
+表示缺 member 先由 typed shape 拒绝；`set-extractor-required` 表示 typed shape 允许缺失、但若存在仍检查精确
+scalar 类型，随后由 set extractor 以 missing-key 拒绝。同一 component 不得由两层同时声明 required，也不得
+两层都不拥有。复合比较固定为 lexicographic：按登记 component 顺序寻找首个 comparator
+不相等的位置并由它决胜；只有当前项与前一个完整 key 的全部 component 都相等才是 duplicate，不能忽略后续
+component、把同一首 component 当重复或改用 host tuple comparator。D0.1 对 missing component 只允许 reject；
+当前项与前项 key 相等时一律按 duplicate reject，即使其余 item 字段不同。非相邻 key 重复若已先表现为相对
+前项 decreasing，则按下方 encounter order 返回 unsorted，不做全局 duplicate prescan。不得填 sentinel、比较
+整个 object、保留任一胜者或以完整 canonical item bytes 破同 key。set 输入必须已经按 composite key **严格递增**；canonicalizer
 只验证并保留该顺序，不代替 producer 排序或修复。nested array 不继承外层 set：没有自己的完整 declaration
 时仍是 sequence。descriptor 的 wire/path 形态由后续 root/context 小节冻结，本公共层不预先发明业务字段或
 comparator。
+
+适用的 typed shape 必须对整棵 value 验证成功后，`canonical-array-validation` 才开始另一遍确定性 walk；
+它复用上方 object canonical-key order 与 array index order。遇到已登记 set slot 时，先完整验证当前**外层**
+slot，再进入任何 item 内的 nested set：item 按 index 递增，每项的 composite-key component 按 descriptor
+声明顺序提取；遇到首个由 `set-extractor-required` 拥有的缺失 component 就立即返回 missing-key。完整 key
+只与前一个完整 key 比较，equal 立即返回 duplicate，decreasing 立即返回 unsorted，strictly increasing 才继续。
+当前 slot 全部通过后，才按 item index 与 object canonical-key order 递归访问其中另行登记的 nested set。
+不得先建立全局 key set、先扫描某一类错误、按 reason 排名、排序修复或按 descriptor/map 插入顺序选择首拒。
+当前 S 只有一个 set slot 且没有 nested set；首次登记多 slot/nested-set descriptor 时，必须在同一变更按这条
+顺序补充交叉首拒 vectors，不能凭空为当前 snapshot 制造业务 shape。
 
 为使公共 vectors 可执行，以下只定义一个 identity 为
 `canonical-conformance-set-s-v1` 的 **conformance-only descriptor fragment S**，不登记业务 root 或可复用
 业务 domain。生产路径不能选择 S；conformance harness 必须把该精确 descriptor identity 与 vector 一起显式
 传给 canonical v1，未选择 S 时同一 `items` 仍按默认 sequence 解释。其中 S 的 slot 作用域是 typed value
 root 下的 `items`，不是后续 digest envelope 的 `payload.items`。S 的 value root 是 closed object，恰有
-必填 `items` array；每个 item 是 closed object，必填 `kind` canonical string 与 `id` signed integer，
-可选 `tags` canonical-string array，其他 member 禁止。composite key 依次为 `kind`（按 scalar sequence
-递增）和 `id`（数值递增），missing/equal 均 reject，`items[*].tags` 明确仍是 sequence。以下
+必填 `items` array；每个 item 是 closed object，`kind` 是必填 canonical string，`id` 与 `tags` 在 typed
+shape 中可选，存在时分别必须为 signed integer 与 canonical-string array，其他 member 禁止。composite key
+依次为 `kind`（按 scalar sequence 递增）和 `id`（数值递增）：`kind` 的缺失 owner 是
+`typed-shape-required`，`id` 的缺失 owner 是 `set-extractor-required`，因此**最终合法 set item 仍必须同时含
+两者**；equal 一律 reject，`items[*].tags` 明确仍是 sequence。以下
 “S + typed value”预排序组合必须产生给定 bytes：
 
 ```json
@@ -1931,7 +1961,8 @@ root 下的 `items`，不是后续 digest envelope 的 `payload.items`。S 的 v
 ```
 
 只交换两个 `items` 的位置是 unsorted set，只把第二项 key 改成 `kind="a", id=1` 是 duplicate set，
-删除任一项的 `id` 是 missing key；三者都必须在产生 canonical bytes/digest 前拒绝。反之，只交换任一
+删除任一项的 `id` 会通过 S 的 typed shape、再成为 missing key；三者都必须在产生 canonical bytes/digest
+前拒绝。删除任一项的必填 `kind` 则必须在进入 set validator 前由 typed shape 拒绝。反之，只交换任一
 `tags` 的两个 item 仍是合法的另一 sequence，必须保留新顺序并产生不同 bytes。未来业务 root 若要让
 `tags` 成为 set，必须另行完整登记 nested slot，不能复用 S 的外层声明。
 
@@ -1940,6 +1971,17 @@ root 下的 `items`，不是后续 digest envelope 的 `payload.items`。S 的 v
 `7b226974656d73223a5b7b226964223a302c226b696e64223a2261227d2c7b226964223a312c226b696e64223a2261227d5d7d`。
 只交换两项必须按 unsorted set 拒绝；只把第二个 `id` 改为 `0` 才是 duplicate。实现不得因两项
 `kind` 都为 `a` 而提前判 duplicate，也不得忽略 `id` 接受交换后的顺序。
+
+以下三个 S vectors 有意各含两个 set 缺陷，只验证 encounter order，不计作单轴覆盖：
+
+| vector | `items` 按 index 的 typed 内容 | 唯一首拒 |
+|---|---|---|
+| `S-order-1` | `[{"kind":"a"},{"kind":"b","id":1},{"kind":"b","id":1}]`；index 0 缺 `id`，index 2 才与 index 1 duplicate | `canonical-array-validation / protocol-canonical-set-key-missing` |
+| `S-order-2` | `[{"kind":"b","id":0},{"kind":"b","id":0},{"kind":"a","id":0}]`；index 1 duplicate，index 2 才 decreasing | `canonical-array-validation / protocol-canonical-set-duplicate` |
+| `S-order-3` | `[{"kind":"b","id":0},{"kind":"a","id":0},{"kind":"c"}]`；index 1 decreasing，index 2 才缺 `id` | `canonical-array-validation / protocol-canonical-set-unsorted` |
+
+三项形成 `missing before later duplicate`、`duplicate before later unsorted`、`unsorted before later missing` 的
+判别环，任何固定全局 reason priority 至少失败一项；实现必须遵循同一 index walk 并在首个结果处停止。
 
 #### canonical 正例与单轴反例
 
@@ -1969,11 +2011,36 @@ escape vector 精确为 `31` bytes：
 | positive twin | 单轴 mutation | 必须观察到的边界 |
 |---|---|---|
 | `["b","a"] → ["b","a"]` | serializer 输出 `["a","b"]` | `canonical-conformance / protocol-canonical-byte-drift`；sequence input 本身仍合法 |
-| S 的预排序 set | 交换 set item；复制 composite key；删除 `id` | 分别按 unsorted、duplicate、missing-key 拒绝，不修复 |
+| S 的预排序 set | 交换 set item；复制 composite key | 分别按 unsorted、duplicate 拒绝，不修复 |
+| S 的预排序 set | 删除 typed-shape 可选、set-extractor 必需的 `id` | 通过 typed shape 后按 missing-key 拒绝，不填 sentinel |
+| S 的预排序 set | 删除 typed-shape 必填的 `kind` | `typed-validation / protocol-typed-invalid`，不得继续到 set validator |
 | typed string `U+00E9` | 改为 `U+0065 U+0301` | non-NFC 拒绝，不 normalize |
 | integer `1` | 改成 float `1.0` | unsupported canonical type 拒绝，不转 integer/string |
 | object key string `"1"` | 直接 adapter 改成 integer key `1` | non-string key 拒绝，不 stringify |
 | string `"x"` | 直接 adapter 改成 byte sequence hex `78` | unsupported canonical type 拒绝，不 decode |
+
+另有两项**有意包含两个缺陷**的同层首拒 vectors，它们只验证上方确定性遍历，不计作单轴 accept/reject
+覆盖。令 `D1` 是 direct typed object，精确 members 为 `a: float 1.0` 与
+`b: string U+0065 U+0301`；分别按 `a,b` 和 `b,a` 插入两个宿主 map，二者都必须先访问 canonical key `a`，
+唯一得到 `canonical-preflight / protocol-canonical-type-invalid`。令 `D2` 只交换两个 value，即
+`a: string U+0065 U+0301`、`b: float 1.0`；同样以两种相反插入顺序构造，二者都必须唯一得到
+`canonical-preflight / protocol-canonical-non-nfc`。实现若按 insertion/hash iteration、全局 reason 排名或先
+输出排序后再回报，至少会违反其中一组。
+
+其余新冻结的 traversal 分支使用下列同类多缺陷 vectors；所有 string 都是 direct typed scalar，不经过 raw
+scan：
+
+- `A1=[float 1.0, string U+0065 U+0301]` 必须按 index 0 先得到
+  `canonical-preflight / protocol-canonical-type-invalid`；`A2` 交换两个 item 后必须先得到
+  `canonical-preflight / protocol-canonical-non-nfc`。这对向量淘汰 array 使用全局 reason priority 的实现。
+- `K1` 是 direct pair-sequence object，一项为 integer key `1`/null value，另一项为 non-NFC string key
+  `U+0065 U+0301`/null value；按两种相反 pair order 构造都必须由顺序无关 key admission 得到
+  `canonical-preflight / protocol-canonical-key-type-invalid`，不能返回 non-NFC。
+- `U1` 是两个合法 string key 的 direct typed object：U+E000 的 value 为 float `1.0`，U+1F600 的 value 为
+  string `U+0065 U+0301`。按两种相反插入顺序构造，都必须按 Unicode scalar order 先访问 U+E000，得到
+  `canonical-preflight / protocol-canonical-type-invalid`；若 preflight 私自改用 UTF-16 code unit order，会先
+  访问 emoji 并错误返回 non-NFC。上方成功输出的 Unicode key vector 不能替代 U1，因为 encoder 排序正确不
+  证明 preflight 使用了同一 comparator。
 
 同一 non-NFC/float 等 mutation 若来自 raw JSON bytes，§17.2 的更早 `bounded-json-scan` stage/reason 优先；
 上表的 canonical typed-input 边界只覆盖不经过 raw parser 的直接 adapter，不建立第二套 parser 分类。
@@ -2167,25 +2234,43 @@ cap，不伪造独立 total-only plus-one。domain 分别用“purpose 122 + `v1
 结果，raw 缺陷仍由 §17.2 抢先。stable error 自描述字段另按下方 consumer 顺序统一归
 `protocol-error-envelope-invalid`，不能因本表产生两个首次结果。
 
+任何声称证明某个 target guard 的负例，都必须从一个通过全部前置层的 positive twin 出发，并只破坏该 guard
+拥有的轴；把该 guard 单独替换成“错误接受”mutant 后，结果必须变成成功或进入已明确的更后层，否则该负例
+被其他 guard 遮蔽，不能计作覆盖。后层 reason 的 vector 若无法通过前层就是不可达契约，必须修改
+descriptor/requiredness owner 或改正预期 stage，不能同时保留两个结果。只有专门验证首拒顺序时才允许有意
+放入多个缺陷，并必须像 §17.3 的 `D1/D2`、`A1/A2`、`K1`、`U1`、`S-order-1/2/3` 一样标明它不属于单轴
+覆盖及唯一先后结果。
+
 共享 lexical grammar 的 nominal type 还必须执行 known-in-other-namespace 判别矩阵。令 `T` 为精确 target
 registry namespace/slot、`S` 为另一 source registry namespace/slot，`V(X)` 为 X 的登记 literal 集合；对每个
 `T ≠ S` 和每个 `l ∈ V(S) − V(T)`，若 l 也满足 T 的长度/字符 grammar，就把该**已登记 source literal**单轴
-放进 target slot，并要求 target 自己的 dispatch/validation 结果，绝不能 alias 或查询 source registry。已在
-T/S 两边分别登记的相同 literal（例如不同状态机都合法使用 `ready`）不在差集内，不能被此矩阵反向要求拒绝。
-当前至少物化：
+放进 target slot，绝不能 alias 或查询 source registry。已在 T/S 两边分别登记的相同 literal（例如不同状态机
+都合法使用 `ready`）不在差集内，不能被此矩阵反向要求拒绝。
 
-| target slot ← 已登记 source literal | 唯一结果 |
-|---|---|
-| digest-domain registry key ← canonical algorithm `docrestore-canonical-json-v1` | `invocation-invalid / digest-domain-dispatch / protocol-digest-domain-unknown` |
-| `canonical_algorithm` ← digest-domain key `canonical-conformance-v1` | `canonical-dispatch / protocol-version-unsupported`，category 按 value role 的 `P` 投影 |
-| stable error `stage` ← reason `protocol-version-missing` | `error-envelope-validation / protocol-error-envelope-invalid` |
-| stable params key ← error action `none` | `error-envelope-validation / protocol-error-params-invalid` |
-| business-error-code slot ← capability code `LOCAL_LLM_READY`，及 capability slot ← business code `LOCAL_LLM_REQUEST_INVALID` | `typed-validation / protocol-enum-unknown`，category 按 value role 的 `P` 投影 |
-| exact-bytes digest field ← 已登记 composite digest typed value，及反向 pair | `digest-validation / protocol-digest-family-mismatch`，不得只按 64-hex 接受 |
+为使这项隔离可判别，定义 target nominal validator 实际使用的 membership 投影 `M(T,l)`：完成 T 的 lexical
+grammar 后，只有 `l ∈ V(T)` 才返回 accept，不组装外层 tuple/object，也不运行其他 namespace 或后续 shape
+guard。生产 target slot 必须调用该 M，不能另写一份只在集成路径使用的 membership；只有“直接观察 M”这个
+test seam 限于 conformance harness，它不是产品 wire/API，不新增 schema、version 或 protocol error。
+`V(stage)` 是中央 error-spec tuple 的 stage 投影；`V(param-key@shape-id)` 是该 exact params shape 的 key
+集合，不存在全局 params-key allowlist。candidate 从其唯一中央 registry/shape 生成 M；独立 oracle 则从本节
+normative snapshot **独立物化**同一集合，禁止读取 candidate 的 M 输出、生成物或实现代码来制造 expected。
+只共享 lexical parser 合法，共享 membership allowlist 不合法。仅观察最终
+`error-envelope-invalid`/`error-params-invalid` 不能证明隔离，因为 tuple/shape 可能在错误的 M 已经 accept 后再次
+拒绝。当前至少物化：
 
-全局未知 string 不能代替这些 known-but-wrong-namespace vectors；否则共用一张 allowlist 或把 source literal 当
-target alias 的错误实现仍可假通过。定义 nominal scalar type 也不授权跨 type coercion：调用点必须保留 typed
-provenance，不能只传裸 string 后靠 regex 猜 namespace。
+| isolated target positive twin → 已登记 source literal mutation | M 必须给出的判别结果 | 外层 integration 结果 |
+|---|---|---|
+| domain-key `canonical-conformance-v1` → canonical-algorithm `docrestore-canonical-json-v1` | `M(domain-key,canonical-conformance-v1)=accept`、`M(canonical-algorithm,docrestore-canonical-json-v1)=accept`、`M(domain-key,docrestore-canonical-json-v1)=reject` | `invocation-invalid / digest-domain-dispatch / protocol-digest-domain-unknown` |
+| canonical-algorithm `docrestore-canonical-json-v1` → domain-key `canonical-conformance-v1` | 上述两个自身 M 仍 accept；`M(canonical-algorithm,canonical-conformance-v1)=reject` | `canonical-dispatch / protocol-version-unsupported`，category 按 value role 的 `P` 投影 |
+| stage `root-dispatch` → reason-code `protocol-version-missing` | `M(stage,root-dispatch)=accept`、`M(reason-code,protocol-version-missing)=accept`、`M(stage,protocol-version-missing)=reject` | 嵌入 stable error 后的 envelope-invalid 只作二级集成检查，不计 nominal 隔离覆盖 |
+| `param-key@protocol-reason` 的 `reason_code` → error-action `none` | `M(param-key@protocol-reason,reason_code)=accept`、`M(error-action,none)=accept`、`M(param-key@protocol-reason,none)=reject` | 嵌入 params 后的 params-invalid 只作二级集成检查，不计 nominal 隔离覆盖 |
+| business-error-code `LOCAL_LLM_REQUEST_INVALID` ↔ capability-code `LOCAL_LLM_READY` | 两个 source M 均 accept 自身 literal，两个反向 target M 均 reject | `typed-validation / protocol-enum-unknown`，category 按 value role 的 `P` 投影 |
+
+exact-bytes 与 composite digest 不是 string registry membership，而是带 provenance 的两个 nominal typed
+family；同一 64-hex 只把 source typed tag 换进另一 target field 的双向 pair，仍必须唯一得到
+`digest-validation / protocol-digest-family-mismatch`。全局未知 string 不能代替上述 known-but-wrong-namespace
+vectors；否则共用 allowlist/alias 的错误实现仍可假通过。定义 nominal scalar type 也不授权跨 type coercion：
+调用点必须保留 typed provenance，不能只传裸 string 后靠 regex 猜 namespace。
 
 #### Stable protocol error record 与唯一 spec registry
 
@@ -2273,8 +2358,8 @@ CLI parser 文本或 OS errno 临时拼 reason。增加/改动 registry entry �
 | depth/node/member/per-string code-point/per-string UTF-8/signed integer 越界 | `canonical-preflight` / 对应同名 `protocol-canonical-*-exceeded` 或 `protocol-canonical-integer-out-of-range` |
 | 孤立 surrogate；non-NFC string | `canonical-preflight / protocol-canonical-surrogate-invalid`；`canonical-preflight / protocol-canonical-non-nfc` |
 | float、byte sequence 或其他 unsupported host value；非 string object key；direct pair-sequence duplicate key；cycle | 分别为 `protocol-canonical-type-invalid`、`protocol-canonical-key-type-invalid`、`protocol-canonical-duplicate-member`、`protocol-canonical-cycle-forbidden`，stage 均为 `canonical-preflight` |
-| set 未严格递增；composite key 相等；缺 composite-key member | 分别为 `protocol-canonical-set-unsorted`、`protocol-canonical-set-duplicate`、`protocol-canonical-set-key-missing`，stage 均为 `canonical-array-validation` |
-| descriptor S 的 closed root/item shape、member 或 scalar type 不合法 | `typed-validation / protocol-typed-invalid`；必须先通过该层才进入 `canonical-array-validation` |
+| set 未严格递增；composite key 相等；缺少由 `set-extractor-required` 拥有的 composite-key member | 分别为 `protocol-canonical-set-unsorted`、`protocol-canonical-set-duplicate`、`protocol-canonical-set-key-missing`，stage 均为 `canonical-array-validation` |
+| descriptor S 的 closed root/item shape、unknown member、存在但 scalar type 非法，或缺少 `typed-shape-required` 的 `kind` | `typed-validation / protocol-typed-invalid`；必须先通过该层才进入 `canonical-array-validation`；缺 `id` 明确不属于本行 |
 | 完整 canonical document 达到 `67,108,865` bytes | `canonical-output-budget / protocol-canonical-output-bytes-exceeded` |
 | caller 显式传未登记 descriptor identity；registry 自身缺失/损坏已登记 descriptor | 前者为 `invocation-invalid / canonical-descriptor-dispatch / protocol-canonical-descriptor-unknown`；后者为 `internal-failure / canonical-descriptor-dispatch / protocol-canonical-descriptor-invalid`；均不得降级成 sequence |
 | caller 选择未登记 root/domain key；已登记 key 的 root/domain descriptor 或完整 literal 自身损坏 | 前者沿用 `protocol-root-unknown` / `protocol-digest-domain-unknown`；后者分别为 `internal-failure / root-dispatch / protocol-root-registry-invalid` 与 `internal-failure / digest-domain-dispatch / protocol-digest-domain-registry-invalid` |
@@ -2283,6 +2368,15 @@ CLI parser 文本或 OS errno 临时拼 reason。增加/改动 registry entry �
 共享 child 引用仍按 occurrence 计数且合法，不能误报 cycle；serializer 输出漂移继续使用已经冻结的
 `canonical-conformance / protocol-canonical-byte-drift`。上表只补齐 error observable，不改变 §17.3 的
 typed value、预算、array 或 bytes 算法。
+
+S 的 direct-typed conformance 路径固定为通用 `canonical-preflight → typed-validation →
+canonical-array-validation → canonical-output-budget`；缺 `id` 依次通过前两层并在第三层停止，缺 `kind` 则在
+第二层停止。§17.3 中 `D1/D2`、`A1/A2`、`K1` 与 `U1` 是例外标明的多缺陷同层顺序向量：`D1`、`A1`
+与 `U1` 固定为 `canonical-preflight / protocol-canonical-type-invalid`，`D2` 与 `A2` 固定为
+`canonical-preflight / protocol-canonical-non-nfc`，`K1` 固定为
+`canonical-preflight / protocol-canonical-key-type-invalid`；不能拿“都拒绝了”代替 reason 一致。
+同理，`S-order-1/2/3` 必须依次得到 set-key-missing、set-duplicate、set-unsorted；三项都位于
+`canonical-array-validation`，但固定全局 reason priority 不能取代 descriptor/path/item encounter order。
 
 record 自身是 canonical-safe typed object；需要 machine bytes 时必须使用 §17.3 canonical v1，因此 member
 顺序固定为 `action,category,params,reason_code,retryable,stage`、无空白且无末尾 LF。最小 contract error
