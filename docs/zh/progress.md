@@ -9,6 +9,64 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-03 · #128 root/context envelope 与不可降级验证层
+
+**开工与交付结论**：开始实施
+[#128 root、context envelope 与验证层](https://github.com/lyty1997/DocRestore-pro/issues/128)。远端原生关系
+回读确认它仍为 OPEN、父项为 OPEN #115，三个直接 `blocked by` #125/#126/#127 均已按 `completed` 关闭，
+活动 blocker 为 `0`；它继续直接 blocking OPEN #129 与 #130。#115 的九个 Sub-issues 精确为 #124–#127
+四项 completed、#128–#132 五项 open，汇总 `4/9 (44%)`。因此本轮只启动已放行的 #128，不提前推进或关闭
+#129/#130/#115/#107，也不删除历史依赖边。
+
+**协议落地**：`managed-local-llm-design.md` 新增 §17.5，把每个精确 `(root_name,schema_version)` 的 validation
+descriptor projection 冻结为八个 required closed member：root/version、Draft root key、strict typed shape key、
+standalone/bound、required context 三元组、semantic binder key 和 public capability。standalone 与空 context、
+bound 与非空 context 双向一致，但两者都必须解析并实际调用 binder；公开 root 只可能声明 `complete`，不存在
+`draft_only`、`typed_only`、`schema_only` 或 `skip_binding`。descriptor、context root、validator、binder 与
+§17.3 metadata 必须来自同一 immutable snapshot；缺 key、重复、损坏、bound-context recursion 或中途漂移均
+作为 runtime-owned root registry failure 关闭，不能降级成单文档 valid。
+
+validation envelope v1 恰含 `validation_envelope_version/root_name/document/contexts` 四个顶层 member；每个
+context wrapper 恰含 `role/root_name/document`，版本只存在于各 document 的 root-local `schema_version`，没有
+两份 version 优先级。identity 精确为 target `(root,version)` 与 context `(role,root,version)`；context 只是
+envelope 内的 exact document，不能由路径、DB handle、“当前 registry”、环境变量或 release 默认补齐。完整
+raw envelope 共用一次 §17.2 预算，outer schema 不展开业务 root/`uniqueItems`，避免把 document/context 缺陷
+提前错归为 invocation structural failure。
+
+**层序、错误与 vectors**：complete validation 固定为整 envelope raw/encoding/scan → envelope dispatch 与
+wrapper Draft/typed → target 后 contexts 的 root dispatch → 全 document Draft barrier → 全 document typed
+barrier → context inventory → standalone context binders → target binder → `final-valid`。inventory 少/多/重复、
+错 role/root/已登记错 version 使用 invocation `semantic-binding/protocol-binding-invalid`；typed-valid 但
+authority 不存在使用 document-role binding-invalid；binder 正常 reject 与 descriptor/binder 缺失或宿主异常
+分别归 input binding failure 和 internal failure。所有结果只复用 §17.1–§17.4 已冻结 stable error，且禁止
+payload、dynamic path/index、binder/异常文本进入 machine/log/audit/doctor 表面。
+
+为让 #116 在业务 root 尚不存在时独立物化，§17.5 定义不进入 production registry/schema/public selector 的
+conformance-only snapshot H：S、B1、B2 分别覆盖 standalone、单 context 与双 context 正例；A1/A2 是只有
+`schema_version` 不同的同形已登记 context，使 wrong-version case 真正越过 dispatcher 到达 inventory，避免
+再次用全局 unknown 值制造假覆盖。其余单轴 twins 覆盖未知 target root、异 root 已知 version、少/多/重复
+context、错 role、typed-valid authority 缺失、context structural invalid、binder registration 缺失、out-of-band
+跳层 selector 与 envelope 内伪造 `validation_level`；多缺陷 vectors 另固定 target-before-context、全 Draft
+before-any-typed、全 typed-before-any-binder 的首拒顺序。
+
+**反复性与根因**：这不是首次漏调一个函数。历史 R1 在 `a882d5f` 为 operation response 新增独立
+`validate_operation_response_binding`，R2 的 `9c59acb` 又新增只接 `root + stdin document` 的 validator CLI，
+R3 的 `1cda946` 再新增 import mutation binder；但 `ContractRoot` 始终只有 `name + Pydantic adapter`，
+`CROSS_CONTRACT_INVARIANTS`、binder 函数与 CLI allowlist 分散，最终 R4-01 仍证明 CLI 只调用
+`validate_contract_document` 就能把不存在 authority 的 typed-valid response 报为成功。根因修复是让唯一 root
+descriptor 原子拥有完整验证计划，并让 public success 只能来自 `complete` capability，不是再给两个历史业务
+root 加条件分支。
+
+**范围与验证**：实际改动仅是 #128 允许的 `managed-local-llm-design.md` §17.5、§11.3 精确导航和本进度；H
+只是 conformance harness 输入，不登记业务 root/binder，也未创建/修改 Python、schema、exporter、CLI、oracle、
+fixture、数据库、API/UI 或 #129/#130 小节。flat standalone context 限制是为 v1 消除递归依赖、cycle 与未冻结
+拓扑首拒的必要闭合条件，不是扩建业务能力；需要 bound context recursion 时必须显式升级 envelope/root/bundle。
+`known-issues.md` 没有活动 D0 条目且允许路径不含该台账，本轮不制造重复记录。目标两文档的 `typos`、
+Markdown link/index、secret scan、commercial license boundary、`git diff --check` 与 scoped pre-commit 均
+通过；conformance scalar/envelope 独立复算确认全部 root/key/opaque ID grammar、JSON round-trip 和 H 的
+`U−V(B1)={2}` 可达关系成立。未读取用户内容、下载/启动模型或修改 GitHub 状态，本轮远端调用只有
+Issue/DAG 只读核验；尚未 commit/push。
+
 ## 2026-09-03 · #127 正式验收收口并放行 #128
 
 **验收结论**：[#127 安全标量、稳定错误与脱敏参数](https://github.com/lyty1997/DocRestore-pro/issues/127)
