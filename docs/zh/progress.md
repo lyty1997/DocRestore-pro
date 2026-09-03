@@ -9,6 +9,37 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-03 · #128 review follow-up 的入口归责与 descriptor guard 闭包
+
+**复核结论**：五条 P2 均为真实契约缺陷，不是实现偏好。§17.5 一面允许 `runtime-owned` envelope 重读，
+一面又把 wrapper、version dispatcher 与 inventory 无条件登记为 `invocation`，同一损坏输入会失去
+`internal-failure/repair` 归责；H 虽声明空 public capability、完整 `(role,root,version)` identity、standalone
+binder 必须生效及 descriptor declaration order，却分别缺少可到达的 capability 拒绝、同形异 root、context
+binder reject 和非词法顺序见证。错误实现即使忽略四项 descriptor metadata，仍可通过原 vectors，故不能留给
+#116 的 candidate/oracle 自行解释。
+
+**根因与修正**：这与历史 CLI 只消费 `ContractRoot.adapter`、未消费分散 binder 的问题同属“声明没有闭合到
+唯一执行计划”；同时复发了 #126/#127 review 已发现的 masked witness 模式——输入最终被其他 guard 拒绝，
+却被误算为目标约束的覆盖。本轮把根治条件固定为 `descriptor-owned guard → barrier 中的唯一消费点 → 可判别
+结果或精确调用 trace`。为避免不必要范围膨胀，直接删除 #128 没有 owner 的 `runtime-owned validation
+envelope` 路径，保留 §17.4 对 runtime-owned document/registry/cache 的既有规则；未来若真要重读完整 envelope，
+必须一次登记 raw/version/wrapper/inventory 的 repair 投影及双入口 vectors，不能靠本轮顺带扩出半套协议。
+
+H 新增与 A1 同 shape/version、只改变 root identity 的 AX，并用 `A1→AX` 单轴 mutation 验证完整 context
+三元组；以 capability=`[]` 的合法 A1 作为 public 顶层 target，固定在 target Draft/typed/binder 前返回
+`protocol-invocation-invalid`。P 改用会对 typed `allow=false` 正常 reject 的 standalone binder，反例固定只调用
+P、绝不调用 A1 或 B2 target binder；B2 declaration order 改成反词法 `policy→authority`，而初始 wire order
+保持 `authority→policy`，两个 wire 排列都必须产生 `P→A1→B2` 的同一精确 trace 和 mapping order。最后将
+capability、role、root、version、context binder reject 与 declaration order 列为新增 guard 时必须同步满足的
+conformance closure，防止继续逐条补 sentinel。
+
+**范围与验证**：改动仍仅限 #128 允许的 `managed-local-llm-design.md` §17.5 与本进度，不修改 §17.4 error
+registry/version、业务 root/binder、Draft/schema、CLI、oracle、fixture 或实现代码，也不推进 #129/#130。
+目标设计的 `typos`、Markdown link/index、secret scan、`git diff --check` 已通过；独立 scalar sanity check
+确认 AX root 及新增 Draft/typed/binder keys 均符合 §17.4 grammar，结构断言确认 runtime path 已移除且
+capability/root/binder/order 四组新见证均存在；目标两文档的 scoped pre-commit 进一步通过 typos、secret、
+docs link/index 与 commercial license boundary。尚未 commit/push，也未修改 GitHub 状态或读取用户内容。
+
 ## 2026-09-03 · #128 root/context envelope 与不可降级验证层
 
 **开工与交付结论**：开始实施

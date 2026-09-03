@@ -2637,14 +2637,22 @@ argument、文件名、schema bundle、另一 context 或 release 默认互相�
 `invocation-invalid / invocation-dispatch / protocol-invocation-invalid`；把此类 member 塞进 envelope 则因
 closed shape 在 envelope Draft 层拒绝。后续 CLI 只能映射这项规则，不能创建第二套降级入口。
 
+v1 **不定义** `runtime-owned` validation-envelope 重读入口。§17.4 的 `runtime-owned` role 继续适用于由各自
+owner 重读的 contract document、registry、cache 与 machine result，但这些状态不能包装成这里的公开 envelope
+后改写归责。若后续确需持久化并重读完整 validation envelope，必须先在中央 error spec 中同时登记其 raw、
+version dispatch、wrapper Draft/typed 与 inventory 的 `runtime-owned → internal-failure/repair` 投影，并补齐同一
+输入在两种静态入口下的 conformance vectors；在此之前实现不得从路径、存储位置、field 或 flag 猜出该入口。
+这个排除项避免为了 #128 扩建尚无 owner 的第二条状态协议，也使当前
+`validation-envelope-dispatch` 只有 §17.4 已登记的 `invocation` tuple。
+
 #### 唯一执行顺序与首次拒绝
 
 一次 public `complete` 调用固定下列 barrier。前一项未成功时不进入后一项；“先跑便宜的 typed 再补 Draft”、
 对 context 边读边 bind、binder 失败后退回单文档 valid、或先返回成功再异步核对 authority 均不合法：
 
-1. 在读取首 byte 前把 envelope wrapper 固定为 `invocation` source role，把成功解包后的 target/context
-   document 固定为 `external-document`；runtime-owned 重读入口则在首 byte 前固定为 `runtime-owned`，调用方
-   不能以 field/flag 覆盖；
+1. 在读取首 byte 前由 public `complete` entry descriptor 把 envelope wrapper 固定为 `invocation` source role，
+   把成功解包后的 target/context document 固定为 `external-document`；调用方不能以 field/flag 覆盖，且本
+   pipeline 不接受 `runtime-owned` envelope；
 2. 对完整 envelope 依次执行 §17.2 `raw-byte-gate → encoding-gate → bounded-json-scan`；
 3. 执行 `validation-envelope-dispatch`，随后对 v1 wrapper 执行 Draft structural validation，再执行 strict
    typed validation；outer shape 的失败按 `invocation` 投影；
@@ -2693,47 +2701,64 @@ message 或 exception text。已登记 root/stage/reason 可作为静态审计 t
 在业务 root 尚未由 #108–#113 登记前，独立 oracle 使用下面的 **conformance-only snapshot H** 物化本小节，
 避免从未来业务模型、candidate adapter 或“当前 registry”反推 expected。H 只在 harness 的 descriptor-injection
 seam 存在，不加入 production root registry、schema bundle 或 public selector；production 遇到这些名字仍按
-未登记 root 拒绝。所有 shape 都是 strict closed object、无默认/coercion；`subject_id/authority_id` 使用
-§17.4 `opaque-id`，`allow` 使用 strict boolean。A1 与 A2 除 `schema_version` literal 外 shape 完全相同，专门
-让 wrong-version vector 只改变一个版本轴：
+未登记 root 拒绝。harness 仍以同一个 public `complete` entry 语义验证注入的 H；injection 只替换 immutable
+descriptor snapshot，不跳过 `public_validation_capabilities`。所有 shape 都是 strict closed object、无默认、
+无 coercion；`subject_id/authority_id` 使用 §17.4 `opaque-id`，`allow` 使用 strict boolean。A1 与 A2 除
+`schema_version` literal 外 shape 完全相同，专门
+让 wrong-version vector 只改变一个版本轴；AX 与 A1 的 document shape/version 完全相同但 root identity
+不同，专门让 wrong-root vector 只改变 `root_name`：
 
 | symbol / exact identity | `draft_root_key` / `typed_shape_key` | kind / required contexts | `semantic_binder_key` / capability |
 |---|---|---|---|
 | S = (`managed-local-llm/validation-standalone`, `1`) | `validation-standalone-draft-v1` / `validation-standalone-typed-v1`；document=`{schema_version,subject_id}` | standalone / `[]` | `conformance-accept-v1` / `["complete"]` |
 | A1 = (`managed-local-llm/validation-authority`, `1`) | `validation-authority-draft-v1` / `validation-authority-typed-v1`；document=`{schema_version,authority_id}` | standalone / `[]` | `conformance-accept-v1` / `[]` |
 | A2 = (`managed-local-llm/validation-authority`, `2`) | `validation-authority-draft-v2` / `validation-authority-typed-v2`；document 与 A1 同 shape，version literal 为 `2` | standalone / `[]` | `conformance-accept-v1` / `[]` |
-| P = (`managed-local-llm/validation-policy`, `1`) | `validation-policy-draft-v1` / `validation-policy-typed-v1`；document=`{schema_version,allow}` | standalone / `[]` | `conformance-accept-v1` / `[]` |
+| AX = (`managed-local-llm/validation-authority-twin`, `1`) | `validation-authority-twin-draft-v1` / `validation-authority-twin-typed-v1`；document 与 A1 完全同 shape | standalone / `[]` | `conformance-accept-v1` / `[]` |
+| P = (`managed-local-llm/validation-policy`, `1`) | `validation-policy-draft-v1` / `validation-policy-typed-v1`；document=`{schema_version,allow}` | standalone / `[]` | `conformance-policy-allow-v1` / `[]` |
 | B1 = (`managed-local-llm/validation-bound-one`, `1`) | `validation-bound-one-draft-v1` / `validation-bound-one-typed-v1`；document=`{schema_version,subject_id}` | bound / `[authority→A1]` | `conformance-bind-authority-v1` / `["complete"]` |
-| B2 = (`managed-local-llm/validation-bound-many`, `1`) | `validation-bound-many-draft-v1` / `validation-bound-many-typed-v1`；document=`{schema_version,subject_id}` | bound / `[authority→A1, policy→P]` | `conformance-bind-authority-policy-v1` / `["complete"]` |
+| B2 = (`managed-local-llm/validation-bound-many`, `1`) | `validation-bound-many-draft-v1` / `validation-bound-many-typed-v1`；document=`{schema_version,subject_id}` | bound / `[policy→P, authority→A1]` | `conformance-bind-authority-policy-v1` / `["complete"]` |
 
-`conformance-accept-v1` 必须被实际调用并对已通过 typed shape 的 S/A/P 返回 accept；它不是“缺 binder”的
-sentinel。B1 binder 当且仅当 `document.subject_id == A1.authority_id` 时 accept；B2 还要求
-`P.allow == true`。这些名字和谓词只为验证公共编排，不能复用为业务 authority。H 中 A2 使全局已知 version
-集合含 `2`，但 B1 只登记 v1，因此 wrong-version 反例能到达 context inventory，而不是被全局 unknown version
-提前遮蔽；H 不改变 §17.1 所述 production snapshot 的 `U={1}`。
+`conformance-accept-v1` 必须被实际调用并对已通过 typed shape 的 S/A1/A2/AX 返回 accept；它不是“缺
+binder”的 sentinel。P 的 `conformance-policy-allow-v1` 当且仅当 typed `allow == true` 时 accept，`false` 时
+正常 reject。B1 binder 当且仅当 `document.subject_id == A1.authority_id` 时 accept；B2 还要求
+同一 subject/authority 等式，并检查收到的 mapping identity encounter order 精确为
+`[policy/P, authority/A1]`。`P.allow` 的 accept/reject 只由 P standalone binder 拥有，不在 B2 重复一项会被
+前层遮蔽的同义 predicate。这些名字和谓词只为验证公共编排，不能复用为业务 authority。H 中 A2 使全局已知
+version 集合含 `2`，但 B1 只登记 v1，因此 wrong-version 反例能到达 context inventory，而不是被全局
+unknown version 提前遮蔽；AX 则让
+wrong-root 反例通过 root dispatch、Draft 与 typed 后才到达 inventory。H 不改变 §17.1 所述 production
+snapshot 的 `U={1}`。
 
 三条 positive envelope 精确为：S + `{"schema_version":1,"subject_id":"subject-01"}` + `[]`；B1 + 同一
 target document + 单个 `authority/A1` context
 `{"schema_version":1,"authority_id":"subject-01"}`；B2 + 同一 target、上述 A1，再加 `policy/P` context
 `{"schema_version":1,"allow":true}`。三者都必须执行完整 raw/envelope/dispatch/Draft/typed barrier；S 随后
-调用一次 accept binder，B1 依次调用 A1 accept binder 与 B1 binder，B2 依次调用 A1、P accept binder 与 B2
-binder，最后才得到 `final-valid`。交换 B2 两个合法 context wrapper 仍 final-valid，binder 接收顺序保持
-descriptor 的 authority、policy declaration order。
+调用一次 accept binder，B1 依次调用 A1 accept binder 与 B1 binder。B2 的初始 wire array 刻意保持词法顺序
+`[authority/A1, policy/P]`，与 descriptor 的反词法 declaration order 不同；其唯一 binder trace 必须为
+`P conformance-policy-allow-v1 → A1 conformance-accept-v1 → B2 conformance-bind-authority-policy-v1`，且 B2
+收到的 mapping identity order 必须为 `[policy/P, authority/A1]`，最后才得到 `final-valid`。交换 B2 两个合法
+context wrapper 后仍须得到完全相同的 trace、mapping order 与 `final-valid`；按 role/root 排序、沿用 wire
+顺序或依赖宿主 map iteration 的实现至少会违反一个 positive vector。
 
-下表每项从对应 positive twin 出发，只改变命名轴；除目标层外的所有前置层继续成功。把目标 guard 删除或
-错误接受后，该 case 必须变成 `final-valid` 或进入表中明确更后层，否则它被其他 guard 遮蔽，不能算覆盖：
+下表每项都为一个 descriptor-owned guard 构造可达见证。第一项直接使用完整合法的 A1 standalone envelope
+验证空 public capability；其余项从对应 positive twin 出发只改变所述单轴。除目标层外的所有前置层继续
+成功；把目标 guard 删除或错误接受后，该 case 必须变成 `final-valid`、改变上方精确 binder trace，或进入表中
+明确更后层，否则它被其他 guard 遮蔽，不能算覆盖：
 
-| positive twin / 单轴 mutation | 唯一首次结果 |
+| guard 基线 / 单轴 mutation | 唯一首次结果 |
 |---|---|
+| public `complete`：以 A1 为顶层 target，document=`{"schema_version":1,"authority_id":"subject-01"}`、contexts=`[]` | outer validation 与 A1 root dispatch PASS 后，因 capability=`[]` 得到 `invocation-invalid / invocation-dispatch / protocol-invocation-invalid`；target Draft/typed/binder 调用数均为零，忽略 capability 的实现会错误到达 `final-valid` |
 | B1：只把 target root 改成 grammar-valid 未登记 `managed-local-llm/validation-unknown` | `invocation-invalid / root-dispatch / protocol-root-unknown` |
 | B1：只把 target `schema_version:1` 改为 H 中已知但只属于 A 的 `2` | `contract-invalid / root-dispatch / protocol-version-unsupported` |
 | B1：只删除唯一 authority context | `invocation-invalid / semantic-binding / protocol-binding-invalid` |
 | B1：只增加完整合法的 `policy/P` context | 同上；extra context 不因自身 valid 扩大 authority |
 | B1：只复制完整合法的 authority/A1 wrapper | 同上；duplicate inventory 在 binding barrier 拒绝 |
 | B1：只把 authority wrapper 的 role 改成 grammar-valid `policy` | 同上；不得按 root/version 猜回 authority role |
+| B1：只把 authority wrapper 的 root 从 A1 改成同 shape/version 的 AX | 同上；AX root dispatch、Draft 与 typed 均 PASS 后才证明 inventory 比较完整 `(role,root,version)` |
 | B1：只把 A1 document 的 `schema_version:1` 改成 H 已登记且 shape 相同的 `2` | 同上；A2 root dispatch、Draft 与 typed 均 PASS 后才证明 wrong required version guard |
 | B1：只把 target `subject_id` 从 `subject-01` 改成另一合法 `missing-01` | `contract-invalid / semantic-binding / protocol-binding-invalid`；证明 typed-valid 不等于 authority 存在 |
 | B1：只把 A1 `authority_id` 从 string 改为 boolean `true` | `contract-invalid / draft-validation / protocol-structural-invalid`；不得继续 inventory/binder |
+| B2：只把 P 的 typed-valid `allow:true` 改为 `false` | `contract-invalid / semantic-binding / protocol-binding-invalid`；binder trace 精确只有 `P conformance-policy-allow-v1 → reject`，A1 context binder 与 B2 target binder 调用数均为零 |
 | B1：document 不变，只从 H 的 binder registry 删除 `conformance-bind-authority-v1` | `internal-failure / root-dispatch / protocol-root-registry-invalid`；不能退回单文档 valid |
 | 任一三条 positive：只把 `complete` public entrypoint 改成不存在的 `typed`、`draft` 或 `skip_binding` entrypoint/selector | `invocation-invalid / invocation-dispatch / protocol-invocation-invalid`；target validator 调用数为零 |
 | 任一三条 positive：envelope 只新增 `validation_level:"typed"` | `invocation-invalid / draft-validation / protocol-structural-invalid`；unknown member 不能成为降级开关 |
@@ -2754,8 +2779,12 @@ predicate，也不提前定义 #129 的 Draft annotation。
 `root + stdin document` 的 validator，R3 再补 import mutation binder，但 CLI 始终只调用
 `validate_contract_document`，于是 typed-valid、authority 不存在的 response 仍可返回 valid。根因不是漏写
 两个函数调用，而是 root selector 没有 required context/binder/capability 的单一验证计划。本小节以 descriptor
-闭合引用、flat exact context、全局 Draft/typed barrier 和唯一 `complete` capability 根修该旁路；不恢复旧
-Python、schema、fixture、WIT 或任一业务 binder。
+闭合引用、flat exact context、全局 Draft/typed barrier 和唯一 `complete` capability 根修该旁路。为防止
+“字段已声明、执行面却未消费”的同类漂移，H 还必须对 `public capability / context role / context root /
+context version / standalone binder reject / declaration order` 保持上述 guard-witness closure：前层可达，移除
+目标 guard 会改变最终结果或精确 trace。新增 descriptor-owned guard 时必须在同一变更补齐这一闭包，不能只写
+prose 或用仍会被另一 guard 拒绝的 masked vector 代替；本节不恢复旧 Python、schema、fixture、WIT 或任一
+业务 binder。
 
 ## 18. 上游依据与相关事实源
 
