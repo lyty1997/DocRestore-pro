@@ -9,6 +9,325 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-03 · #126/#127 follow-up review 的可达性、首拒与可判别见证根修
+
+**复核结论**：最新三条 P2 都是真实契约缺陷，不是实现偏好。conformance descriptor S 同时把 `id` 设为
+typed required 与 set composite-key component，删除它会在 `typed-validation` 停止，不可能得到已经承诺的
+`protocol-canonical-set-key-missing`；direct typed canonical preflight 虽要求检查整树，却没有规定 object
+member 的宿主无关遍历与同层多缺陷优先级；stage/reason 和 params-key/action 两个 nominal vectors 又会被
+完整 error tuple/exact params shape 二次拒绝，即使错误实现共用 membership allowlist 也能得到相同最终结果。
+根修后的独立终审还发现相同首拒缺口延伸到紧邻的 `canonical-array-validation`：缺 `id` 已可达该层后，先按
+index 遇见 missing 与先全局查 duplicate/unsorted 的实现仍可能给出不同 reason，若不一并处理只是在层间转移
+缺陷。
+
+**反复性与根因**：S 的潜在冲突由 `b5c3838` 同时引入 required `id` 与 delete-`id` witness，`d4fb19f` 再冻结
+typed-before-set 的稳定错误后变成显式互斥；这复发了 `ce57a43` 已修的“raw float 未通过 scan 却被拿来见证
+version dispatcher”跨层可达性问题。旧 `169d2bc` 的 canonicalizer 正是按宿主 `Mapping.items()` 立即递归、
+最后才 `sort_keys`，而 `ce57a43` 重建 direct preflight 时只继承资源预算，没有继承 `37ab25c` 对 raw scan 的
+确定性首拒。nominal 见证则是第三次出现“错误实现也能保持负例为 reject”：`1304872` 已把全局未知 root
+version 改为 known-in-other-root 差集，`635ce5d` 又把不存在的 `/v2` domain literal 改为已登记 `/v1`
+literal-in-wrong-slot，本轮虽推广了差集量词，却遗漏了 tuple/shape masking。共同根因不是三个字符串写错，而是
+目标 guard、前置层和最终外层拒绝分开维护，缺少“前层可达 + 单轴 mutation + guard mutant 必须改变结果”的
+统一判别门。
+
+**根因修复**：§17.3 现要求每个 set key component 显式选择唯一缺失 owner。S 的 `kind` 保持
+`typed-shape-required`，`id` 改为 shape 可选但存在时必须为 signed integer，并由
+`set-extractor-required` 拥有最终必填性；因此删 `kind` 唯一为 typed-invalid，删 `id` 则先通过 typed shape、
+再唯一为 set-key-missing，既不放宽最终合法 set 也不改既有正例 bytes。direct preflight 固定为有界
+depth-first preorder：array 按 index，object 先做顺序无关 key admission，再按 Unicode scalar key order 访问
+value；node/string/key/member/cycle 的本地顺序也已冻结，并以 `D1/D2 × 两种相反宿主插入顺序` 固定
+type-invalid 与 non-nfc 的唯一首拒；`A1/A2`、`K1`、`U1` 又分别淘汰 array 全局 reason priority、坏 key
+first-seen 返回和 preflight 私用 UTF-16 comparator。set validator 复用同一 canonical path 顺序，固定
+outer-before-nested、item index、component declaration 与前项比较；`S-order-1/2/3` 形成
+missing→duplicate→unsorted→missing 的多缺陷判别环，任何固定全局 reason priority 至少失败一项。
+
+§17.4 新增所有 guard witness 共用的 reachability/mutation-killing 规则，并把 nominal 隔离从容易被外层拒绝
+遮蔽的最终 error 改为 conformance-only `M(T,l)` membership 投影。stage 与
+`param-key@protocol-reason` 现在都有 target positive、已登记异 namespace source literal 及 target reject 三项
+直接断言；完整 envelope/params 的拒绝只算二级集成检查，不能冒充 allowlist 隔离证据。digest family 继续依靠
+typed provenance，而不是错误套用 string registry membership。
+
+**范围判断与外部状态**：前两项落在已关闭 #126 的 §17.3，但直接决定 #127 §17.4 是否能给出唯一、可执行的
+stable error，属于必要跨叶一致性修复；第三项完全属于 #127。改动只触及
+`managed-local-llm-design.md` 的 canonical/set/error 事实源和本进度，没有改变资源数值、合法 canonical bytes、
+既有 stage/reason、业务 root/domain、schema、CLI、business error 表，也没有进入 #128、独立 oracle 治理、
+实现、测试或 fixture；`M(T,l)` 只是把生产 nominal guard 直接暴露给 conformance 的设计投影，没有定义产品 API 或实现，
+不属于不必要范围膨胀。旧 candidate 已由 `b7771f4` 撤销，`known-issues.md` 没有活动 D0 条目，故不建立
+重复台账。本轮未修改 GitHub Issue/依赖或其他远端状态；提交、push 与 CI 证据以本次 Git 交付记录为准。
+
+**验证**：目标两文档的 `typos`、Markdown link/index、secret scan、`git diff --check` 与 scoped pre-commit
+全部通过，pre-commit 的文档、secret 与商业许可门均为 `Passed`，代码/前端 hooks 按 docs-only 路径正确跳过。
+Python 复算 `U+E000=57344 < U+1F600=128512` 且 combining twin 非 NFC；Node 同样复算 code point，却证明
+默认 UTF-16 sort 会把 U+1F600 放在 U+E000 前，故 U1 能真实淘汰该 mutant。三路独立只读终审分别覆盖
+前层可达/stable mapping、全部 traversal/mutation-killing vectors，以及历史/M 独立性/范围；终审曾继续发现
+set 同层与 array/key/Unicode 三类残留，修复后重复审计最终一致 `PASS`，未留 P1/P2。
+
+## 2026-09-02 · #127 安全标量、稳定错误与未知值归一根修
+
+**开工与交付结论**：推进 [#127](https://github.com/lyty1997/DocRestore-pro/issues/127) 的 docs-only 设计叶子。
+远端只读回查确认它仍为 `OPEN`、原生父项为 #115、唯一 `blocked by` 为已关闭 #124，并直接 blocking 开放的
+#128；#128 的 `#125 closed + #126 closed + #127 open` AND gate 当前只剩 #127 这一项 active blocker，故
+已满足开工条件。§17.4 现冻结公共 scalar grammar、stable protocol error record、中央 spec/params registry、
+三类 category、source-role 投影、深度不可变/确定性 bytes、未知值总函数归一及非泄漏审计表面；§17 总导航与
+§11.4 只做必要引用和 action/params owner 消歧。
+
+**协议与 vectors**：schema/version integer、root、domain、registry key/canonical algorithm、reason、stage、
+error action、enum/param key、business code、opaque ID、SHA-256、nonnegative revision/count 与 strict boolean
+均有完整字符集、segment、大小写、min/max 及 at/+1/非法字符 vectors；root/domain 的 derived total cap 不被
+重复伪装成独立覆盖轴。grammar PASS 不等于 registry/provenance PASS，known-in-other-namespace 矩阵用已登记
+canonical algorithm、domain key、reason、action 与 digest nominal type 互换，淘汰共用 allowlist/alias。
+stable error 恰有六个 required closed field，canonical order 固定；当前 protocol specs 全部 empty params，
+保守 grammar maxima 下 record 精确上界为 327 bytes、depth 1、7 nodes、6 members。三个 params shape 只有
+`empty`、`protocol-reason`、`revision-conflict`，不存在 allowed-key subset、自由 string 或嵌套旁路。
+
+**category 与不可二次失败**：入口在首 byte/value 前固定
+`external-document | invocation | runtime-owned` source role，分别投影到
+`contract-invalid | invocation-invalid | internal-failure`，所以相同 raw/parser reason 在用户 document、CLI
+invocation 与损坏 registry/cache 上不会错误归责。producer 只能以 trusted spec ID 构造，未知 spec、非法
+override 或 params 错误直接返回预验证 `protocol-error-construction-failed` singleton；consumer 则按冻结顺序
+区分 envelope-invalid 与 params-invalid。durable transition 以
+`layer|before|after × grammar-safe/空白/slash/backslash/LF/NUL/65与257字符/null/bool/int/array/object` 的 42 项
+矩阵证明所有危险 observation 都得到逐字节相同 `protocol-state-unknown`，且 raw value 的原文、长度、截断、
+basename、escape、base64、hash/HMAC 或异常类型均不能进入 wire、HTTP detail、状态、日志、audit 或 doctor。
+
+**反复性与根因**：历史 `169d2bc` 把通用 regex-safe string、浅可变 params 与 error construction 混在一起；
+R1-09 后的 `a882d5f` 只给 saga 单入口补 unknown sentinel，R2-01 后的 `9c59acb` 又只补 MappingProxy，
+`1cda946` 仍把 raw transition before/after 拼进 `phase`，最终 R4-12 证明含空白、路径字符或超长值会在构造
+稳定错误时二次抛 Pydantic `ValidationError`。`b8f25c7` 曾物化这些 witness，但整套旧 candidate/WIT 已由
+`b7771f4` 撤销。共同根因是 unknown normalization、spec 派生和 deep-freeze 分散，合法迁移正例又从未攻击
+错误构造本身；本轮以“先总函数归类、再静态构造”的跨入口协议收口，而非再补一个状态 sentinel/catch。
+
+**范围判断与外部状态**：本轮只新增 `managed-local-llm-design.md` §17.4、最小对齐 §17 导航/§11.4，并更新
+本进度；没有枚举/改变 `LOCAL_LLM_*` 业务 code/HTTP 全表，没有进入 parser、状态机业务语义、§17.2 数值、
+§17.3 bytes 算法、#128 root/context、Draft/schema、CLI I/O/output/exit、oracle、实现、测试或 fixture，不是
+不必要范围膨胀。
+`known-issues.md` 无活动 D0 条目是旧实现撤销后的正确状态，本轮不建立重复台账。GitHub 仅做只读关系核验，
+未评论、改标签/负责人/关系或关闭 Issue。开工时同文件尚有 #126 post-close 修订，现已先拆为独立提交
+`635ce5d`；#127 只承载本标题/§17.4 与最小引用对齐，没有把 #126 历史补丁混入本次交付。
+
+**验证**：Python 与 Node 独立复算 root/domain/key/reason/stage/action/code/opaque 最大值和 stable error
+上界，结果逐项一致为 `128/160/96/96/64/64/96/128/327`；error 结构计数复核为 depth 1、7 nodes、6
+members。目标两文档的 `typos`、Markdown link/index、secret scan、`git diff --check` 与 scoped pre-commit
+全部通过，后者的文档、secret 与商业许可门均为 `Passed`。三路独立只读终审分别覆盖 error/source-role
+闭合、grammar/算术/nominal namespaces 以及历史/远端/范围，最终均为 `PASS`，未留 P1/P2。本文档级 PASS
+不替代后续对精确提交/CI 的正式验收，也不提前关闭 #127。该判断只是 `d4fb19f` 当时的历史快照，已被上方
+2026-09-03 follow-up 的三条可判别反例推翻；当前状态以上方根修及其重新验证为准。
+
+## 2026-09-02 · #126 post-close review 的入口矩阵与 domain selector 根修
+
+**复核结论**：post-close review 的两条 P2 都是真实缺陷。§17.3 虽要求 composite 对完整
+`{domain,payload}` envelope 计 typed/output 预算，follow-up 新增的 at/+1 表却没有把 bare canonical 与
+composite 两种入口分开；`nest(64)`、`arr(1,048,575)`、`obj(262,144)` 作为 payload 包装后分别变成 depth
+`65`、`1,048,578` nodes、`262,146` members，和“at-limit 必须接受”冲突。domain 反例又把未登记 `/v2`
+literal 放入 key slot；同时接受正规 key 与**已登记** `/v1` literal alias 的错误实现仍会拒绝 `/v2`，因而能
+通过现有 vectors。两条都不是实现偏好，错误实现可以违反正文却保持既有向量全绿。
+
+**反复性与共同根因**：资源缺口由 `ce57a43` 同一轮 direct typed 预算修复引入，说明只补“完整 envelope
+也计数”的正文、再照抄 bare raw 数值，没有闭合 `bare | composite × budget axis`；domain 缺口来自
+`b5c3838` 的首版向量，并复发 `1304872` 已处理的“用全局未知值无法证明 nominal axis 隔离”模式。#124 当时
+已因全局未知 root version 无法淘汰跨 root allowlist，改为 `R × (U − V(r))` known-but-wrong-axis 门。本轮共同
+根因仍是全称谓词与手写 witness 分开维护，没有从入口变换和 registry 当前 snapshot 推导正交判别矩阵；不是
+分别漏减两个 node 或写错一个版本尾缀。
+
+**根因修复**：§17.3 现把 bare canonical 与 conformance composite 拆成两张独立矩阵。对当前登记 domain，
+完整 `E(P)` 相对 payload 固定增加 `1` depth、`2` nodes、`2` members 与 `66` canonical bytes，并据此物化
+depth `nest(63/64)`、node `arr(1,048,573/1,048,574)`、member `obj(262,142/262,143)` 及完整 document
+`67,108,864/67,108,865` bytes 的 composite at/+1；per-string/int64 也明确在两种入口分别执行。domain
+selector 则对每个登记映射 `key → literal` 强制把**已登记 literal**放进 key slot 并拒绝；当前具体 `/v1`
+witness 会淘汰 dual-entry alias，实现不能再靠拒绝不存在的 `/v2` 假通过，也没有为测试凭空登记 fake domain。
+
+**范围判断**：两项都直接属于 #126 拥有的 canonical/composite 预算与 digest-domain dispatch vectors，修复
+只修改 §17.3 和必要进度事实源；未改变 §17.2 数值、既有 reason/domain、业务 root/payload、#127 error
+envelope、schema、CLI、oracle、实现或测试，不是不必要范围膨胀。#126 的关闭与依赖关系是既成远端事实，
+本轮没有评论、重开、关闭或修改任何 GitHub Issue/关系；本地修订尚未提交或 push。
+
+**验证**：wrapper 与六条 composite 预算轴由 Python、Node 和独立向量审计分别复算一致；除上述 headline
+数值外，depth/node/member plus-one 的其他结构与输出预算均合法，string envelope 精确为 `16,777,284`/
+`50,331,716` bytes，output vectors 均为 `7` nodes、`2` members、depth `2`。目标文档 `typos`、Markdown
+链接、secret scan、`git diff --check` 与 scoped pre-commit 全部通过，后者的文档、secret、商业许可门均为
+`Passed`。三路独立只读终审分别复核规范、历史/范围和完整算术，最终一致 `PASS`，未留 P1/P2。
+
+## 2026-09-02 · #126 正式验收收口并保留 #128 AND gate
+
+**验收结论**：[#126 canonical JSON、数组语义与摘要域](https://github.com/lyty1997/DocRestore-pro/issues/126)
+的唯一交付边界、五项必须谓词、正反例、完成定义与非目标逐项验收为 `PASS`；永久证据见
+[#126 正式验收评论](https://github.com/lyty1997/DocRestore-pro/issues/126#issuecomment-5508203535)。主设计提交为
+[`b5c3838`](https://github.com/lyty1997/DocRestore-pro/commit/b5c38388b7fb4bd29b7ced17eea890208935534c)，
+follow-up 根修提交为
+[`ce57a43`](https://github.com/lyty1997/DocRestore-pro/commit/ce57a43a8b2a31c738dcf1b4132d84a9104d7cd5)；精确
+[push CI `33616967147`](https://github.com/lyty1997/DocRestore-pro/actions/runs/33616967147) 的 `headSha` 与后者
+完全一致，run 为 `completed/success`，Quality、Diagram、Python 3.11、Android 四项 job 均为
+`completed/success`。Issue 随后以 `completed` 关闭，远端回读关闭时间为 `2026-09-02T10:34:06Z`。
+
+**完成定义复核**：§17.3 已完整冻结 closed canonical value 代数、NFC/scalar key comparator、逐字节 UTF-8/
+escape/分隔符、sequence-default 与 descriptor-owned set、复合 key/missing/equal/nested 行为、registry-owned
+versioned composite digest、exact-bytes digest 的 nominal 分型和非泄漏拒绝；公共 31/51/68/85/94-byte、
+signed integer 两端、sequence 顺序差异及两类 digest 双向误用 vectors 均可由规范独立写出。follow-up 又以
+113-byte OpenAI wire positive twin 关闭合法 non-NFC/fraction 被 canonical 误拒的问题，以唯一 raw float 首拒
+关闭 §17.1/§17.2 冲突，并让 direct typed canonical 继承完整 tree/output 预算、alias/cycle 与 64 MiB at/+1。
+三路独立只读审计最终一致为 `PASS`，其中向量审计执行 `49` 项独立检查。
+
+**范围与根因**：两份交付相对 #125 基线只修改 `docs/zh/managed-local-llm-design.md` 与必要的本进度事实源；
+未列 #108–#113 业务 domain/payload 全集，未定义后续 error envelope/schema/CLI/oracle，也未实现 serializer、
+代码、测试或 fixture。§17.1 的小范围修订是 #124/#125 已冻结结果间的必要一致性纠错，没有新增 version
+literal/reason、放宽 strict parser 或进入 #127，不属于无关范围膨胀。反复问题的共同根因已收口为 D0 raw
+contract、internal typed canonical 与 OpenAI wire 三种表示混淆，以及分节验收缺少跨层组合复核，而非用
+normalize、fixed-point 或单一长度判断继续打局部补丁。
+
+**原生关系与外部状态复核**：#126 在父项 #115 的九个原生 Sub-issues 中已为 `closed`，唯一 `blocked by`
+仍是已关闭 #124，唯一直接 `blocking` 仍是开放 #128；没有删除历史依赖边。#128 的原生 `blocked_by` 精确保留
+`#125 closed + #126 closed + #127 open`，其 active blocker 因而只剩 #127，关闭 #126 没有提前放行 #128、
+关闭 #115 或跳过 AND gate。远端只新增上述一条 PASS 评论并把 #126 以 completed 关闭；未修改标签、负责人、
+milestone、父子关系或依赖边，无超时重试或不确定写入。
+
+上述 `PASS` 是关闭当时的历史快照，后来被本页上方 post-close review 的两条可判别反例推翻；Issue 的关闭
+动作仍是历史事实，但不能把该评论当成本轮修订已经验收的证据。
+
+## 2026-09-02 · #126 follow-up review 的入口分层与 typed 预算根修
+
+**复核结论**：后续 review 的一条 P1、两条 P2 都是真实缺陷。§7.5 把实际 OpenAI request object 直接送入
+NFC-only/no-float canonical v1，会拒绝合法的 U+0065 U+0301 message 和 `0.7`/`0.95` sampling，normalize/
+定点改写又会改变真实请求；§17.1 把 raw `1.0` 同时指定给 version dispatcher，而 §17.2 要求它更早在
+bounded scan 终止；§17.3 的 direct typed adapter 只有“封闭/有限”字样，没有继承 depth/node/member/string
+与总输出预算，仍可能先触发 recursion/OOM。三条都能以单轴输入重现，不是实现偏好或误报。
+
+**反复性与共同根因**：`b99cec90` 已把 OpenAI wire object 误称为 canonical JSON，旧 `169d2bc` 仅用
+`*_millionths` 局部避开 float，却仍让 non-NFC 用户正文落入 canonical 拒绝；同源 fixture 又只有 NFC 文本和
+整数 sampling，没有合法 wire positive twin。随后 #124、#125 分别冻结 version dispatcher 与 raw parser，
+却未做两层首次拒绝的笛卡尔复核；#125 把资源预算精确限定到 raw 路径后，#126 恢复 direct typed 入口时又
+丢失“所有 canonical 调用共享有界 normalization”的跨 sibling 不变量。根因是把 D0 raw contract、internal
+typed canonical material 与上游 OpenAI wire bytes 三种表示混为一体，并继续按小节独立验收，而非只漏一个
+float 或 `max_depth` 条件。
+
+**根因修复**：§7.5 现先冻结实际出站 immutable bytes `B`，以 exact-bytes SHA-256 得到 `H(B)`，socket 必须
+发送同一份 `B`；request-body 独立 composite domain 只在 canonical-safe payload 中承诺 nominal `H(B)`，
+不再 canonicalize 原始 message/float。fractional sampling 的 inference material 必须由后续 descriptor 登记
+无损 typed 表示和到 wire token 的唯一映射，禁止复用历史比例或静默 round。§17.1 的 version 类型矩阵明确
+只覆盖通过 strict scan 的六类 JSON value，删除不可达 float 分支，并固定 raw `1.0/1e0` 唯一为
+`bounded-json-scan / protocol-json-float-forbidden`。§17.3 新增三入口表和统一 typed preflight：复用 §17.2
+的 depth/node/member/per-string/int64 口径，完整 composite envelope 计数，canonical document 另以 64 MiB
+为 inclusive 上限；无环 tree、alias occurrence 与 cycle 行为也已冻结，partial bytes/digest 不得发布。
+
+**独立向量与范围判断**：新增四字符串 sequence 的 canonical 输出 at/+1，精确为 `67,108,864`/
+`67,108,865` bytes，其他 node/member/string/depth 轴均合法；alias `[child,child]` 计 `5` nodes，self-cycle
+拒绝。OpenAI boundary vector 保留 U+0065 U+0301 和两个 fraction，精确为 `113` bytes，hex 明示内容，
+SHA-256 由 Node、GNU `sha256sum` 与 OpenSSL 独立复算为
+`1c92f2510ce6788264f70392ba3b520f8ddb2d5224a02834bd7fd925b8fd76fe`。P1 与 typed 预算本来就在 #126 的
+canonical/exact-digest 边界；float 首拒是已关闭 #124/#125 之间的必要一致性纠错，虽修改 §17.1，却没有新增
+version 行为/reason、放宽 §17.2 或进入 #127 的 error envelope，因此是显式的跨叶修复，不是不必要范围膨胀。
+本轮未定义业务 root/domain 全表、schema/CLI/oracle、实现或测试，也未修改 GitHub Issue/关系。
+
+**验证**：目标两文档的 `typos`、Markdown 链接、secret scan、`git diff --check` 与 scoped pre-commit 全部
+通过；pre-commit 的文档、secret 与商业许可门均为 `Passed`，非文档 hook 按路径正确跳过。三路独立只读终审
+分别复核历史/范围、跨层首次拒绝和所有 bytes/预算算术，最终均为 `PASS`，未留 P1/P2。本轮仅形成未提交的
+本地文档改动，没有 commit、push、Issue 评论/关闭或依赖关系写入。
+
+## 2026-09-02 · #126 canonical JSON、数组语义与摘要域
+
+**结论**：推进 [#126](https://github.com/lyty1997/DocRestore-pro/issues/126) 的 docs-only 设计叶子，在
+`managed-local-llm-design.md` 新增 §17.3。canonical v1 现已冻结为封闭 JSON typed-value 代数、Unicode
+17.0.0 NFC 只验证不修复、按 Unicode scalar sequence 排 object key、精确 UTF-8/escape/分隔符/零空白/零
+末尾换行的逐字节算法；bool 与 integer 分型，float、非 string key、宿主类型和隐式 adapter 转换均不进入
+值域。§7.1 的“数组排序”歧义已改为 sequence 默认保序，§7.5 的两处 `a | b | c` 摘要示意改为 §17.3
+closed typed payload + versioned domain-separated envelope，并要求 inference/operation/request/cache-key
+四类业务摘要各自登记独立 domain。
+
+**数组与摘要边界**：canonicalizer 不重排任何 array。只有精确 root/version descriptor 完整登记的 array
+slot 才是 set，且输入必须按登记 composite key 严格递增并拒绝 missing/equal key；nested array 不继承外层
+set，业务 root 后续必须逐 slot 登记，公共层不猜字段、comparator 或业务 domain。composite digest 精确为
+`SHA-256(canonical-v1({"domain": D, "payload": P}))`，domain 只能来自中央 registry 并自带 `/vN`；raw
+exact-bytes SHA-256 使用独立语义/API，不 decode、canonicalize 或加 envelope。两类结果虽同为 64 个小写 hex，
+typed field 不得混用或在 mismatch 后换算法兜底。本轮只登记 vector 专用
+`managed-local-llm/canonical-conformance/v1`，未枚举 #108–#113 的业务 payload/domain。
+
+**独立 vectors**：canonical 正例覆盖 null、空 object/array、typed zero、signed integer 两端、两种 sequence
+次序、完整 escape、能区分 UTF-16 默认排序的 U+E000/U+1F600 key，以及 synthetic descriptor 下的预排序
+set 和“首 component 相同、次 component 决胜”；单轴反例覆盖误排序 sequence、unsorted/duplicate/missing-key set、non-NFC、float、非 string key、
+unsupported host type、错误 domain/version 和两类 digest 混用。94-byte composite envelope 先按规范手工
+写定，再由 Node `crypto` 与 GNU `sha256sum` 独立复算为
+`2d3b4bb599dc1f391198817304a85d69d583ae206d31314e4f289d7044c9060c`；顺序改为 `["a","b"]` 后独立值为
+`e442e75c66e17cc989e074f42183feeafa89270d6013d461380aa106aa13a028`。exact `{}`、`{} + LF` 与
+composite empty payload 也分别冻结不同 digest，预期值不来自 Python candidate/exporter。
+
+**历史根因与范围**：旧 `169d2bc` 曾由 candidate 的 Python `json.dumps` 和 exporter 自行生成 expected
+bytes，隐式接受 `Enum`/`BaseModel`/宿主 sequence，并允许任意 domain string；后续 WIT 又只系统化覆盖
+parser 资源轴，未独立冻结 escape、array 或 digest envelope。这是“实现、golden 与 oracle 同源”的反复验收
+根因，不是缺少一个局部 vector。本轮没有恢复旧代码/业务 domain 表，也未修改 §17.1/§17.2 的 version/raw
+reason、后续稳定错误 envelope、root/schema/CLI/oracle、roadmap、known-issues、代码、测试或 fixture。
+
+**DAG、验证与外部状态**：#126 唯一原生前置仍是已完成的 #124，自身继续直接 blocking #128；#128 的 AND
+gate 仍为 `#125 closed + #126 open + #127 open`，本轮没有评论、关闭或修改任何 Issue/关系。文档改动已通过
+`typos`、Markdown 链接、secret scan、`git diff --check` 与两文件 scoped pre-commit；独立只读复核
+逐项复算全部 bytes/digest，并在补齐四 domain、lexicographic 次级 key、S shape/binding 和双向 digest 混用
+后曾报告未留 P1/P2；该判断后来被本页上方 follow-up review 的入口/跨层反例推翻，以新条目为准。未读取、
+复制或上传用户图书、客户内容、模型或运行时数据。#126 保持开放，待提交/push 与后续正式验收。
+
+## 2026-09-02 · #125 正式验收收口并保留 #128 AND gate
+
+**验收结论**：[#125 strict JSON 资源预算与拒绝层](https://github.com/lyty1997/DocRestore-pro/issues/125)
+完成定义逐项验收为 `PASS`；永久证据见
+[#125 验收评论](https://github.com/lyty1997/DocRestore-pro/issues/125#issuecomment-5503878392)。交付提交为
+[`37ab25c`](https://github.com/lyty1997/DocRestore-pro/commit/37ab25c30e9de75b6ca08014078d66a90034b34c)，
+精确 [push CI `33582237674`](https://github.com/lyty1997/DocRestore-pro/actions/runs/33582237674) 的
+`headSha` 与该提交一致，run 为 `completed/success`，Diagram、Python 3.11、Quality、Android 四项 job 均为
+`completed/success`。Issue 随后以 `completed` 正式关闭，远端回读为 `CLOSED`，关闭时间为
+`2026-09-02T03:28:44Z`。
+
+**完成定义与范围复核**：§17.2 已同时冻结精确数值/单位、root/depth/node/member/key/array/string/integer
+计数、decode 前 raw byte gate、解析后层次、固定非泄漏 `protocol-json-*` reason，以及最小/at/plus-one 与
+小型单轴反例；用户已确认提高容量，图书源文件/完整正文仍走文件、页/chunk、摘要或受管引用而不内嵌为无界
+JSON。提交只修改允许的 `managed-local-llm-design.md` 与当轮 `progress.md`；未规定 canonical output bytes，
+未修改错误 envelope、root/schema/CLI/oracle、roadmap、代码、测试或 fixture。历史 `169d2bc` 只保留为失败
+证据，没有恢复旧数值或递归 parser 为规范。
+
+**原生关系复核**：#125 在父项 #115 的原生 Sub-issues 中已为 `closed`；自身唯一 `blocked by` 仍是已关闭的
+#124，唯一直接 blocking 仍是开放的 #128。#128 的原生 `blocked_by` 精确保持为 `#125 closed + #126 open +
+#127 open`，因此关闭 #125 只满足三项 AND gate 中的一项，没有删除依赖边或提前放行 #128。#126、#127 可
+继续并行推进，#115/#128 及其后续节点均未关闭。
+
+**外部状态与边界**：远端只新增一条 #125 PASS 评论并将该 Issue 以 completed 关闭；未修改标签、负责人、
+milestone、父子关系或依赖边。关闭后逐项回读 Issue、父项 Sub-issues、#125 双向 dependencies 与 #128
+`blocked_by` 均成功，无超时重试或不确定写入。本轮验收未修改设计、代码、schema、fixture、CLI 或 oracle，
+未读取、复制或上传用户图书、客户内容、模型或运行时数据。
+
+## 2026-09-02 · #125 strict JSON 输入预算与拒绝层
+
+**结论与产品取舍**：完成 [#125](https://github.com/lyty1997/DocRestore-pro/issues/125) 的 docs-only 本地设计
+边界。用户考虑纸书/图书批量录入后明确要求提高容量；§17.2 最终冻结单份 raw JSON 为 64 MiB、root depth
+从 `0` 起且最大 `64`、value node 为 `1,048,576`、全文 object member 为 `262,144`、单个 key/value string
+为 `16,777,216` 个 Unicode scalar value 且 strict UTF-8 不超过 48 MiB，integer 保持 signed 64-bit。node
+计 root/container/scalar value 而不计 key，member 跨所有嵌套 object 累加，array item 只按 value node 计；
+调用方不得按入口/root 覆盖这些数值。
+
+**图书容量的根因边界**：提高协议上限不等于把整本书塞入 JSON。照片、PDF/PPTX、逐页 OCR、完整
+Markdown、图片和知识库正文仍走文件、页/chunk、摘要或受管引用；源文件与最终文档可以超过 64 MiB，未来
+内容 root 也必须按 operation token/chunk 预算分块。这样同时保留大规模录入能力和可审计的 parser 内存面，
+避免用继续调高 recursion、单字符串或无界 DOM 掩盖错误的数据面设计。图书页数不会要求更深对象或更宽整数，
+因此 depth 64 与 signed 64-bit 没有随容量误放宽。
+
+**拒绝协议与见证**：首次拒绝顺序固定为 `raw-byte-gate → encoding-gate → bounded-json-scan → version →
+typed → semantic → canonical`；byte cap 在 UTF-8 decode 前执行，其余预算在完整物化前执行，不依赖 Python
+recursion、Pydantic、`MemoryError` 或 OOM。稳定 `protocol-json-*` reason 覆盖 raw plus-one、BOM、invalid/
+truncated UTF-8、truncated JSON、depth/node/member、任意深度 duplicate、孤立 surrogate、string code-point/
+byte、non-NFC、float、NaN/Infinity 与 signed integer overflow，且不携带 key/value/path/raw bytes/底层异常。
+NFC 判定固定使用 Unicode 17.0.0 / UAX #15 Revision 57 数据，不随宿主 Python/Unicode database 漂移；raw
+parser 不拒绝 unknown field，closed typed schema 才拥有该分类。五类预算分别冻结最小、at-limit 和只让目标
+轴越界的 plus-one generator，小型单轴反例另逐项给出唯一 stage/reason。
+
+**反复性、历史与范围判断**：历史 `169d2bc` 曾使用 16 MiB、depth 64、100,000 nodes 和 8 Mi character 等
+Python 常量，但没有独立 member/string-byte 预算、完整计数算法或稳定 reason，并在 `json.loads` 后递归遍历，
+会让语言 recursion/异常文本先于协议拒绝；旧数值和实现只保留为失败证据，不恢复为规范。此次用一份计数表、
+一份拒绝表和生成式边界矩阵共同拥有全称谓词，针对的是旧 #78 多轮 review 中“正文要求与手写 witness 漂移”
+的根因。只新增 strict JSON 小节并修正 §7.1、§14.2、§17 直接导航；没有修改 canonical、错误 envelope、
+root/schema/CLI/oracle、roadmap、代码、测试或 fixture，不属于不必要的范围膨胀。
+
+**验证与外部状态**：`typos docs/zh/managed-local-llm-design.md docs/zh/progress.md`、
+`python3 scripts/check_docs_links.py`、`python3 scripts/check_secrets.py` 与 `git diff --check` 均退出 0；独立算术
+复核确认 raw、node、member、string code-point/byte 的 at/plus-one 构造彼此仍在其他公共预算内；changed-files
+`pre-commit` 的 typos、secret、文档链接/索引与商业许可边界全部通过，其余非文档 hook 按路径正确跳过。
+GitHub 只读确认 #125 为 OPEN 且前置 #124 为 CLOSED；未修改 Issue、父子/依赖、标签、负责人或 milestone，
+#125 等待本地变更审查、提交后再正式收口。未读取、复制或上传用户图书、客户内容、模型或运行时数据。
+
 ## 2026-09-01 · #124 正式收口并放行并行设计叶子
 
 **结论**：[#124 契约族、版本与升级规则](https://github.com/lyty1997/DocRestore-pro/issues/124) 已在
