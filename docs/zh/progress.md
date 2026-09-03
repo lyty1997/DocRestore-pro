@@ -9,6 +9,54 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-03 · #127 正式验收收口并放行 #128
+
+**验收结论**：[#127 安全标量、稳定错误与脱敏参数](https://github.com/lyty1997/DocRestore-pro/issues/127)
+的唯一交付边界、五项必须谓词、正反例、完成定义与非目标逐项验收为 `PASS`。主设计提交为
+[`d4fb19f`](https://github.com/lyty1997/DocRestore-pro/commit/d4fb19f6894691824c0463aa6c39bddf0f335329)，
+可达性/确定性首拒/nominal witness 根修为
+[`c3757d2`](https://github.com/lyty1997/DocRestore-pro/commit/c3757d24511458e6aec140577a885b023a6d116a)；二者已由
+[#135](https://github.com/lyty1997/DocRestore-pro/pull/135) 合入 main merge commit
+[`7cecbc8`](https://github.com/lyty1997/DocRestore-pro/commit/7cecbc8244c3005c09a87c9659dea7ac999f5bf0)。目标两文档在
+`c3757d2` 与 `7cecbc8` 的 tree 内容完全相同，main 精确
+[CI `33714368437`](https://github.com/lyty1997/DocRestore-pro/actions/runs/33714368437) 的 `headSha` 等于
+`7cecbc8244c3005c09a87c9659dea7ac999f5bf0`，run 为 `completed/success`，Quality、Diagram、Python 3.11、
+Android API 36 debug/native 与 Android 17 compatibility probe 全部 `completed/success`。
+
+**完成定义复核**：§17.4 已为 protocol version、root/domain、registry key/canonical algorithm、reason、
+stage/action、enum/param key、business/capability code、opaque ID、SHA-256、nonnegative integer 与 strict
+boolean 冻结完整 grammar、大小写、segment、inclusive min/max 和单轴反例。stable protocol error 是恰含六个
+required field 的 closed record，category/source-role/spec tuple、retry/action、canonical order 与 327-byte
+保守上界唯一；params registry 只有 `empty`、`protocol-reason`、`revision-conflict` 三种 exact flat shape，
+没有自由 string、嵌套、path、exception、secret 或 raw value 旁路。`layer|before|after × 14 observations` 的
+42 项 durable-state matrix 全部归一为逐字节相同 `protocol-state-unknown`；未知 spec/非法 override/params 走
+预验证 singleton，不会递归触发 Pydantic/host exception。
+
+**可判别性与根因验收**：source role 在首 byte/value 前固定，contract、invocation 与 internal failure 不会
+混淆；producer/error registry 满足 §17.1–§17.3 `(stage,reason)` 闭合关系，consumer 首拒、深度不可变和脱敏
+审计面均已冻结。follow-up 以唯一 requiredness owner 让 set missing-key 通过所有前置层，以宿主无关
+preflight/set encounter order 和 `D/A/K/U/S-order` 多缺陷 vectors 固定首次 reason，并以生产 target validator
+实际复用、oracle 独立 expected 的 `M(T,l)` 淘汰跨 namespace 共用 membership allowlist。每个 guard witness
+还必须满足“前层可达、只改目标轴、错误接受 mutant 会改变结果”，从机制上收口历史反复出现的 masked
+witness，而不是再补一个 sentinel 或最终 `REJECT` 示例。
+
+**范围与原生关系（写入前）**：提交只修改允许的 `managed-local-llm-design.md` 与本进度；§11.4 只做
+business/protocol projection owner 消歧，未补齐业务错误码全表，也未实现异常类、Pydantic model、parser、
+root/schema/CLI/oracle runner 或 fixture。§17.3 的 follow-up 是保证 #127 稳定首拒可执行的必要跨叶一致性
+修复，不改变合法 canonical bytes、预算、reason/version 或业务 root/domain，不是不必要范围膨胀。
+#127 原生父项是开放 #115、无 Sub-issues，唯一 `blocked by` 是已 completed 的 #124，唯一 `blocking` 是开放
+#128；#128 的 AND gate 写入前精确为 `#125 closed + #126 closed + #127 open`。关闭 #127 后只能令 #128
+无活动 blocker 并可开始，不能自动关闭 #128、#115、#107，也不删除任何历史依赖边。
+
+**验证与外部状态**：Issue 明列的 `typos`、Markdown link/index、secret scan、`git diff --check` 本轮重跑
+全部通过；此前 scoped pre-commit、三路独立终审及 dev/PR/main 三轮精确 CI 也全部成功。永久证据见
+[#127 正式验收评论](https://github.com/lyty1997/DocRestore-pro/issues/127#issuecomment-5521790848)；评论回读
+确认内容与作者后，Issue 以 `completed` 关闭，远端回读为 `CLOSED`，关闭时间
+`2026-09-03T06:54:41Z`。关闭后 #127 的 `blocked by #124` 与 `blocking #128` 原生边均保留；#115 仍 OPEN，
+九个 Sub-issues 精确为 #124–#127 四项 completed、#128–#132 五项 open，汇总 `4/9 (44%)`；#128 仍 OPEN，
+三项 `#125/#126/#127` blocked-by 历史边全部 completed、活动 blocker 为 `0`；#107 仍 OPEN。本轮远端只新增
+一条 PASS 评论并关闭 #127，没有修改标签、负责人、milestone、父子关系或依赖边，也未关闭任何父项/下游。
+
 ## 2026-09-03 · #126/#127 follow-up review 的可达性、首拒与可判别见证根修
 
 **复核结论**：最新三条 P2 都是真实契约缺陷，不是实现偏好。conformance descriptor S 同时把 `id` 设为
