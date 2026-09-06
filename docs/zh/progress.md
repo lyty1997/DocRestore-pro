@@ -9,6 +9,138 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-06 23:53 +08:00 · #115 消融完成：两处设计闭合缺口
+
+**结果**：一轮消融及交叉复核已完成；对“八节设计足以唯一建立 oracle”的本轮复核结论为 **FAIL**。
+在未消融的基线中复现两处缺口：§17.4 最低反例表与合法 error tuple 的 expected 冲突；§17.5 的 A1 空
+capability 见证无法满足 §17.8 的同 snapshot 单轴合法正例要求。两项应在 #116 正式物化前完成所属设计
+修复与复核。下方旧 #115/#132 PASS 记录是当时的验收事实，本条保留后来发现的反证，不将历史记录改写
+为当时已知。本轮 GitHub 只读，远端 #115/#132 仍是 completed；没有把本地 FAIL 冒充已经更新的原生 gate。
+
+**基线与方法**：固定 commit `3d61f39981ad41a9b795d194f084da06c7b50205`，设计见
+[公共机器协议 §17](managed-local-llm-design.md)。设计文件为 `305,308` bytes，实验前后 SHA-256 均为
+`f3dfe705b311546fedd4748cc2bbd109840e85d73dc0ae53c13d43fa3bb844e5`。使用 Python `3.13.5`、
+离线 `jsonschema 4.23.0`、`typos-cli 1.44.0` 和 Git `2.43.0`；只用合成值和标准工具，没有读取 candidate
+模块、历史 golden 或用户内容。先确定文字推导的正例与见证，再对局部条件做单项移除；两个独立分段审查
+的结果由主审交叉核对。没有完成人工材料审定，临时探针不是 #116 正式 oracle，正式 candidate executed
+始终为 `0`，oracle-selfcheck 未运行。
+
+**F1：合法 error tuple 被反例表笼统列为拒绝**。以 §17.4 已给出的合法 error 为正例：
+
+```json
+{"action":"none","category":"contract-invalid","params":{},"reason_code":"protocol-version-missing","retryable":false,"stage":"root-dispatch"}
+```
+
+仅把 `stage` 改为 `canonical-dispatch`，其余五字段完全不变。中央 registry 显式允许
+`P(value_role)` 的 external-document 投影与 canonical version dispatcher 的四个版本 reason；consumer
+又规定按完整 tuple 查表，因此该 record 仍合法。局部查表实测为 accept；但同节最低单轴矩阵把“换成另一个
+spec 的 stage/category”无条件规定为 `protocol-error-envelope-invalid`。这不是消融造成的缺口，而是完整
+规范的两个 expected 不一致。修复边界应为 §17.4：区分“改后 tuple 未登记”的负例和“改后仍命中另一合法
+spec”的正例，再核对版本影响；不能让 #116 自行选择一边或扩大拒绝范围。
+
+**F2：A1 capability 负例没有符合自身协议的 positive twin**。固定 H 中 A1 的
+`document={schema_version:1,authority_id:"subject-01"}` 与 `contexts=[]`。§17.5 要求顶层 complete 因
+capability `[]` 拒绝；§17.8 同时要求每个 complete negative 的 twin 使用相同 snapshot，仅改一个轴，且
+在同次 candidate/run 中先 final-valid。实际用标准 Draft 验证器检查 H 的七个 descriptor：
+
+| descriptor | 固定 A1 document 的 Draft 结果 | complete capability | 空 inventory 匹配 | 可作 final-valid twin |
+| --- | --- | --- | --- | --- |
+| S | reject | 有 | 是 | 否 |
+| A1 | accept | 无 | 是 | 否 |
+| A2 | reject（const=2） | 无 | 是 | 否 |
+| AX | accept | 无 | 是 | 否 |
+| P | reject | 无 | 是 | 否 |
+| B1 | reject | 有 | 否 | 否 |
+| B2 | reject | 有 | 否 | 否 |
+
+A1/A2 共用 root_name，H 实际只有六个不同 root selector；固定 document version=1 时 A2 是不可达的额外
+枚举行。仅改 root selector 的六种选择都无正例；仅改其他输入，A1 capability 仍为空；修改 capability 则
+改变 snapshot，违反 twin 的同 snapshot 条件。忽略 capability guard 后 A1 可以 final-valid 是规范推断，
+不能把这个 guard-lift 当成原始 candidate 必须先 passed 的正例。应建立明确的 scoped 设计修复：由
+§17.5/§17.8 owner 决定可物化的 twin/snapshot 关系，若扩充 H，同步检查 §17.6 的 B-H 和 §17.8 最低矩阵。
+本轮不擅自新增 H root 或放宽 positive gate。
+
+**局部消融观察**：共运行下列 14 个窄范围探针，覆盖八节；正例控制均保留原观察。表中“放行/拒绝”只指
+所列局部条件或标准工具，不表示已运行完整协议。不同观察面不能合成一个 candidate mutation score。
+
+| ID / owner | 移除或错误替代的条件 | 见证与完整条件下的观察 | 消融后的实测与限制 |
+| --- | --- | --- | --- |
+| E1 / §17.1 | 精确 integer 类型 | `1→true`：dispatcher 拒绝 | Python membership 错选 v1；后续 Draft/typed 仍可拒绝，需观察首拒 |
+| E2 / §17.2 | 形成 map 前检查重复 key | H-S document 再加同值 `schema_version:1`：重复拒绝 | 默认 JSON 折叠成原合法 object；后层不能恢复重复信息 |
+| E3 / §17.3 | sequence 保序 | `['b','a']` 的 canonical bytes 保持原序 | 错误排序变成 `['a','b']` 的 bytes；两输入均合法，须比较 bytes |
+| E4 / §17.3 | domain key/literal 隔离 | 用完整 literal 冒充 API key：未知 domain | alias 实现产生同一 94-byte 规范摘要输入和相同 SHA-256；key 来源信息已丢失 |
+| E5 / §17.4 | stage namespace membership | 将 reason `protocol-version-missing` 当 stage：M 拒绝 | 混合 allowlist 的 M 放行，但完整 tuple 仍拒绝；仅证明 isolated seam |
+| T1 / §17.5 | 尊重 P context binder 的 reject | B2 的 `allow:true→false`：trace 只有 P reject | 小模型继续 A1/B2 并接受；B2 未重复 P.allow，未被该层其他谓词遮蔽 |
+| T2 / §17.6 | exporter 保留声明顺序 | B2 的 `[policy,authority]` 被词法排序：顺序错 | 局部 snapshot equality 为 false；按规范 loader 仍应拒绝，未运行真实 loader |
+| T3 / §17.7 | argv 禁止缩写 | `--stdin→--std`：严格 argparse 拒绝 | 默认 allow_abbrev 接受；未启动真实 CLI，后续成功只是条件推断 |
+| T4 / §17.8 | required 分母来自 policy | 删除 required case：材料 closure 失败 | 改用发现数仍不能绕过 closure；不能据此证明分母 guard 独立必要 |
+| L1 / §17.2、§17.6 | raw integer token 门 | `1→1.0`：精确 token 类型条件拒绝 | 标准 Draft integer/const:1 接受；没有运行 bounded scanner |
+| L2 / §17.6 | B0 顶层 `not:{}` | 直接整包验证 `{}`、null、1：全部拒绝 | 去 not 后标准 validator 全接受；两份 bundle 仍 metaschema-valid，真实 loader 应另拒缺字段 |
+| L3 / §17.6 | artifact 完整 bytes equality | B0 少一个 LF，`226→225` bytes：drift | parse 后 equality 看不见差异；未调用 production exporter/check |
+| L4 / §17.7 | stdout 完整 bytes equality | success 少一个 LF，`53→52` bytes：不匹配 | parse 后 equality 相同；未启动 CLI 进程 |
+| L5 / §17.7 | valid 与 exit 的一致性 | success bytes 不变，仅 exit `0→1`：不匹配 | 只看 valid 会放行；为固定结果消费小模型 |
+
+L2 没有合法的 direct-instance 正例，控制项是 B0 的 metaschema 有效性，不把它登记为有完整 positive twin
+的正式 negative。E1/E5、T2/T4 也保留后层拒绝或遮蔽证据，不将它们包装成 full-pipeline 逃逸。另有一处
+**待澄清措辞**：§17.8 前段允许 guard-lift 后进入明确更后层/trace，末项控制试验却笼统否定“仍由另一 guard
+拒绝”；应区分首次 stage/trace 已改变与观察完全不变。本轮只列澄清项，不增加确定缺陷计数。
+
+**文档门敏感性**：从固定 commit 用 `git archive` 导出全部 `691` 个 tracked 文件，只在隔离副本逐节清空
+§17.1–§17.8 正文，保留该三级标题和其他所有字节；每份变体独立从基线生成，不累计删除。每次按下列顺序
+运行四门，基线与八份变体共 `36` 次有效调用均 exit `0`：
+
+```bash
+typos --config _typos.toml docs/zh/managed-local-llm-design.md
+python3 scripts/check_docs_links.py
+python3 scripts/check_secrets.py
+git diff --check -- docs/zh/managed-local-llm-design.md
+```
+
+| 正文消融 | 净删除 UTF-8 bytes | 拼写 / 链接 / 密钥 / 空白 exit |
+| --- | ---: | --- |
+| baseline | 0 | 0 / 0 / 0 / 0 |
+| §17.1 | 15,454 | 0 / 0 / 0 / 0 |
+| §17.2 | 14,259 | 0 / 0 / 0 / 0 |
+| §17.3 | 30,488 | 0 / 0 / 0 / 0 |
+| §17.4 | 38,877 | 0 / 0 / 0 / 0 |
+| §17.5 | 26,804 | 0 / 0 / 0 / 0 |
+| §17.6 | 17,310 | 0 / 0 / 0 / 0 |
+| §17.7 | 14,155 | 0 / 0 / 0 / 0 |
+| §17.8 | 24,403 | 0 / 0 / 0 / 0 |
+
+四门对这组语义删除的检出率为 `0/8`；它们只检查拼写、链接存在性/索引、密钥模式与空白，结果不能证明
+这些约束冗余。第四门使用独立 snapshot 内无 commit 的临时 Git index；没有修改真实仓库 index。首轮
+`git diff --no-index --check` 因隐含差异退出语义，对八份变体返回 `1` 且无输出；原始结果单独保留，改用
+上述等价空白门复跑后才形成此表，未把差异 exit 当成语义检出。初始目录探测误用不存在的 `src/docrestore`
+与 `.typos.toml`，已按实际 `backend` 和 `_typos.toml` 更正。
+
+**复跑证据**：下列临时脚本与 JSON 均保留在本机 `/tmp`，不属于持久 oracle 资产，清理临时目录后不保证
+继续存在；本条的精确 commit、构造方式、见证和结果表作为持久实验记录。没有提交 Python/schema/fixture/
+runner，也没有增加生产入口。
+
+```bash
+python3 /tmp/docrestore-115-ablation-early/probe.py
+python3 /tmp/docrestore-115-ablation-late/replay.py
+python3 /tmp/docrestore-115-ablation-local/probes.py
+python3 /tmp/docrestore-115-ablation-gates/run_ablation.py
+```
+
+early 的结果是同目录 `result.json`；late/local/gates 是 `results.json`，其中 late 脚本把可重建结果写到
+stdout。gates 的 JSON 包含各命令完整 argv、cwd、退出码、输出、删除边界和九份文件的 SHA-256；首轮结果
+另存 `results-no-index.json`。本轮没有模型推理、联网用户资料、资源上限全量向量、真实 CLI/loader/binder
+执行或正式 conformance 验收；这是一轮设计消融，不是八节全量正确性证明。
+
+**执行清单**：
+
+- [x] 复核八节的独立消融见证、正例与遮蔽关系。
+- [x] 运行基线与八份文档消融副本的四项文档门，保留退出码和哈希。
+- [x] 交叉复核 F1/F2；保留 FAIL，不直接修改冻结设计或重录 expected。
+- [x] 本条 typos、Markdown links/index、secret scan、license boundary 与 `git diff --check` 全部通过；
+  按既有分批提交要求只提交本轮实验记录。
+
+**交付边界**：本轮仅修改本进度条目；设计 SHA-256、旧进度记录与生产文件不变。没有 push、PR、合并或
+远端 Issue/依赖写入，因此没有新增远端 CI run；本地文档门通过与上方设计复核 FAIL 是两个独立结果。
+
 ## 2026-09-06 22:57 +08:00 · #115 按 DAG 全部收口，九项 completed
 
 **最终结果**：[#115 公共机器协议设计包](https://github.com/lyty1997/DocRestore-pro/issues/115) 已于
