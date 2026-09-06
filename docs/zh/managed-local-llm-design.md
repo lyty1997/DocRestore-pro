@@ -1495,9 +1495,9 @@ Linux 路径。其他证据缺失时不能把对应模型放入 production catal
 本节是 D0.1 所有 contract document、validation envelope、schema bundle、canonical algorithm、机器验证 CLI
 和独立 oracle 共用的协议事实源。§17.1 冻结契约族、版本身份、升级触发器和命名空间所有权，§17.2 冻结
 strict JSON 输入预算与拒绝层，§17.3 冻结 canonical bytes、sequence/set 数组语义与两类 SHA-256，§17.4
-冻结安全标量、稳定错误 record、参数 allowlist 与未知值归一；root/context binding、Draft bundle、CLI I/O 与
-oracle 治理由本节后续小节冻结。后续小节可以引用这里的版本轴、raw parser、canonical/digest 与错误结果，
-不能改写或合并它们。
+冻结安全标量、稳定错误 record、参数 allowlist 与未知值归一，§17.5 冻结 root/context binding 与验证层，
+§17.6 冻结 Draft bundle/export/check，§17.7 冻结 CLI invocation、机器输出与退出码，§17.8 冻结独立 oracle
+与证据变更协议。各小节可以引用已有版本轴、raw parser、canonical/digest 与错误结果，不能改写或合并它们。
 
 ### 17.1 契约族、版本与升级
 
@@ -2969,6 +2969,173 @@ annotation、order 与层间分歧 vectors 均需要 positive twin 和可观察�
 mutation 不能冒充单轴覆盖。历史同源 exporter/golden 只说明为什么需要独立审定，不提供本节 `$id`、布局或
 bytes 的默认值。单一 bundle wrapper、显式覆盖 annotation 与纯比较 check 足以界定本任务；不在这个设计包
 引入另一套业务 schema 或自建 JSON Schema validator。
+
+### 17.7 机器验证 CLI
+
+本小节冻结 validation CLI protocol v1，不选择 binary/package entry point。下文 `VALIDATOR` 仅表示将来
+承载该协议的程序；它唯一执行 §17.5 的 public `complete`，不运行 HTTP/SQLite、读取真实 registry 或提供
+schema 导出、canonical-only、typed-only、binding bypass 等第二种验证模式。CLI wrapper 与 machine result
+均由 `cli_protocol_version` 定版，不能借 package version 或 nested validation version 隐式升级。
+
+#### 调用形态与输入 authority
+
+去掉 executable 后，argv 的完整 allowlist 只有 `['--stdin']` 和 `['--file', PATH]`，顺序与 arity 精确。
+PATH 是一个非空 OS 路径参数，仅用于打开输入文件；没有无参数默认、位置参数、inline JSON、`--json`、
+`--root`、`--context`、`--version`、`--help`、环境参数或选项缩写/别名。其他形态全部在读取首 byte 前得到
+`invocation-invalid / invocation-dispatch / protocol-invocation-invalid`；尤其多个 source、重复 flag、缺
+PATH、额外 argument 和降级 flag 不采用“最后一个胜出”或 stdin/file 优先级。
+
+`--stdin` 只读 stdin，直到 EOF 或预算加一；`--file` 只打开 PATH 指向的一个普通可读文件，不探测 stdin。
+相对路径按 OS cwd 寻址，symlink 可指向该普通文件，但打开后必须按同一个 handle 读取，不按名字二次打开。
+缺文件、无权限、不是普通文件、无法将 PATH 表示为 OS 路径等**已识别的渠道准入失败**同样归
+invocation-dispatch/invocation-invalid；不得输出 PATH、basename、cwd、errno 或异常。成功打开后发生读取
+I/O 故障、或未识别的宿主故障，固定为 `internal-failure / internal-boundary / protocol-internal-failure`。
+不把半份 stream 当成 EOF 交给 JSON parser，也不失败后改读其他 source。正常 EOF 的空文件/空 stdin 才是
+§17.2 的 JSON syntax-invalid。
+
+inline payload 不进入 argv；除系统进程启动本身无法由程序控制的 OS 参数编码外，所有 **document bytes**
+都来自上述 binary stream，在任何 UTF-8 decode 前执行同一个 `67,108,864` raw-byte cap。不得先以 text mode
+读取、自动去 BOM、转 CRLF、trim 或把文件大小 stat 当作实际读取预算。source 只决定 bytes 从何而来，不能
+提供 root、version、context、snapshot 或 error authority。相同 bytes 与同一受信 descriptor snapshot，在
+stdin/file、不同文件位置、cwd、locale/timezone 下必须有相同输出；文件内容若不同，不以路径相同宣称输入相同。
+
+#### CLI invocation v1 与唯一编排
+
+所选 stream 恰有一个完整 raw JSON invocation，顶层是只有两个 required member 的 closed object：
+
+```json
+{
+  "cli_protocol_version": 1,
+  "validation_envelope": {
+    "validation_envelope_version": 1,
+    "root_name": "managed-local-llm/validation-standalone",
+    "document": {"schema_version": 1, "subject_id": "subject-01"},
+    "contexts": []
+  }
+}
+```
+
+这份正例仅在 §17.5 H 的 harness snapshot 下 valid；生产路径不会因为文档出现了 H 名字就注册它。嵌套
+`validation_envelope` 是 §17.5 四字段原样结构，必须显式给出 target/document/contexts；wrapper 不另复制
+root/context/version，也不把裸 document 或裸 validation envelope 自动包成 CLI invocation。
+
+CLI invocation 的 raw source role 在读首 byte 前固定为 `invocation`，嵌入 target/context 解包后固定为
+`external-document`；candidate machine result 的 consumer 则固定为 `runtime-owned`。没有 flag、路径或
+field 可以切换 role，也没有 runtime-owned validation-envelope 重读入口。
+
+执行顺序精确为：
+
+1. 校验上述 argv/source 准入；失败时不读取 document、不加载目标 descriptor；
+2. 对**完整 CLI invocation**执行一次 §17.2 raw-byte/encoding/bounded scan。外层两个 member、version value
+   与 embedded envelope 的全部 nodes、members、strings、depth 同计预算；JSON root depth 为 `0`，嵌套
+   validation envelope depth 为 `1`，不为内层重置额度；
+3. `cli-protocol-dispatch` 按 §17.1 派发 `cli_protocol_version`。root value 不是 object 时视为该 member
+   缺失；只携带其他版本轴时仍走 axis-mismatch。禁止查看 nested envelope 来补 CLI version；
+4. CLI wrapper Draft 校验 exact 两字段，version 为 integer literal `1`，`validation_envelope` 只要求
+   object；随后执行无 coercion/default 的 wrapper typed shape。这里没有额外 typed-only predicate，不在
+   outer wrapper 展开 target/context schema；
+5. 把步骤 2 得到、已携带整份 scan 成功证据的不可变 envelope subtree 送入 §17.5 **步骤 3–8**，依次完成
+   validation-envelope-dispatch、envelope Draft/typed、root dispatch、全 document Draft barrier、全 typed
+   barrier、inventory、context binders 与 target binder；不重新 stringify/scan 或取得第二份 64 MiB 额度；
+6. 唯一 final-valid 或首个稳定失败经下方关闭结果投影，先完整构造有界 bytes，再输出一次并退出。
+
+相对于直接 public complete 的裸 envelope，CLI 外层自身确实消耗预算；harness 必须以实际 raw invocation
+计算 at/plus-one，不能给一个恰占完裸 envelope 额度的输入再无预算包装。raw CLI 中任意位置的 float、坏
+UTF-8、重复 key 或 oversize 均先成为 `invocation` role 的 §17.2 错误；只有 scan 与 wrapper 成功后，嵌入
+document 的版本/shape/binding 错误才归 `external-document`。raw 先于 CLI version；CLI version 先于 wrapper
+shape；其余首次顺序完全沿用 §17.5，不因 file/stdin 或错误发生在某个 context 而改变。
+
+#### Machine JSON、stderr 与退出码
+
+stdout 正常终止时恰是一份 machine result 的 §17.3 canonical UTF-8 bytes，**再附加唯一 LF `0A`**，没有
+BOM、空格、缩进、ANSI、banner、usage、进度、第二条 JSON 或额外空行。顶层 exact 三字段：
+
+| 字段 | 精确值/约束 |
+|---|---|
+| `cli_protocol_version` | integer literal `1`，是 producer 支持的结果协议；拒绝请求 version `2` 时也不回显 `2` |
+| `error` | 成功时为 JSON null；失败时为 §17.4 的完整六字段 stable record，所有当前 specs 的 params 都是 `{}` |
+| `valid` | strict boolean；当且仅当 §17.5 产生 final-valid 才为 `true`，且与 `error == null` 等价 |
+
+顶层 key 顺序精确为 `cli_protocol_version,error,valid`；error 内顺序精确为
+`action,category,params,reason_code,retryable,stage`。root/context 名、payload、path、exception、输入摘要、
+动态计数、时钟、backend/library 名称以及未知输入的原文/截断/编码变体均无输出 slot。一个合法 final-valid
+调用的全部 stdout bytes 为下一行再加 LF：
+
+```json
+{"cli_protocol_version":1,"error":null,"valid":true}
+```
+
+所有失败 stdout 唯一由公式 `C({cli_protocol_version:1,error:E,valid:false}) + 0A` 产生，其中 C 是 canonical
+v1、E 是首个错误的 immutable registry record；不能重新按字符串/category 猜 reason。数字退出码只由结果
+决定，没有可配置映射：
+
+| 完整结果 | exit code | 包含的情况 |
+|---|---:|---|
+| `valid:true,error:null` | `0` | standalone 或完整 bound validation 的 final-valid |
+| `valid:false`，E.category=`contract-invalid` | `1` | 已解包 target/context 的 root version、Draft、typed、document binder 拒绝 |
+| `valid:false`，E.category=`invocation-invalid` | `2` | argv/source、全部 raw CLI、两层 wrapper、未知 root selector、缺/错/多 context inventory、无公开 capability |
+| `valid:false`，E.category=`internal-failure` | `3` | snapshot/binder 缺失、validator/binder 异常、读流故障、结果构造失败 |
+
+例如缺 context inventory 的全部 stdout 为下一行再加 LF，exit 精确为 `2`：
+
+```json
+{"cli_protocol_version":1,"error":{"action":"none","category":"invocation-invalid","params":{},"reason_code":"protocol-binding-invalid","retryable":false,"stage":"semantic-binding"},"valid":false}
+```
+
+同一 B1 的 `subject_id` 不存在于合法 authority 时，E.category 换成 `contract-invalid`，其余 E 字段相同，
+exit 为 `1`；缺少注册 binder 时则使用 §17.5 的 root-registry-invalid E，exit 为 `3`。三者不可合并成一个
+“validation failed”默认退出码。
+
+正常 success、invocation/contract invalid 以及可正常输出 record 的 internal failure，stderr 均为**零 bytes**。
+预构造输出有界：§17.4 的最大 error record 是 `327` bytes，完整失败 result（包括 LF）最多 `377` bytes；
+先验证 valid/error/exit 的关系并完成 serialization，再触碰 stdout。结果构造/冻结/序列化失败时只使用
+§17.4 预验证 `protocol-error-construction-failed` record 对应的预生成 result，exit `3`，不递归调用失败
+builder。未知普通内部异常则使用 `protocol-internal-failure` 的预生成 result，不能透传异常文本。
+
+若 stdout 自身不可写或在写/flush 中失败，不能承诺已交付完整 JSON：停止输出、exit `3`，不得再拼接一条
+fallback JSON；stderr 此时唯一允许尝试写固定 ASCII `docrestore-validation-output-unavailable` 加一个 LF，
+stderr 也失败则停止，不输出 exception。进程被 OS 强制终止或宿主崩溃没有完整 machine result，是消费方的
+harness/transport failure，绝不是 contract reject 或 PASS。consumer 必须同时确认一条完整 JSON、精确结果
+version/shape/error registry、canonical 加 LF 的 bytes、valid/error 关系及 exit 映射；只看 exit `0`、只看
+`valid:true`、忽略多行/截断/异常 stderr 均不得放行。消费 candidate result 时 role 是 runtime-owned，未知
+result version 使用 §17.4 的 CLI version dispatch 内部失败投影，不归罪于测试输入。
+
+#### 正例、边界与单轴反例
+
+H 的 S、B1、B2 完整 envelope 分别包入上述两字段 invocation，在 harness 注入同一个 H snapshot 后，各自
+使用 `--stdin` 和 `--file` 执行：三种正例、两种渠道共六次都必须得到同一个 success stdout 与 exit `0`、
+空 stderr。重复运行、改变 JSON member/合法 context wire 顺序、或把相同 bytes 放入另一个虚构输入文件，
+结果仍 byte-identical；snapshot injection 只在 harness seam，不增加 production CLI flag。
+
+raw-byte 边界以紧凑 S invocation 的实际 UTF-8 长度 N 为基线：前置 `sp(67,108,864-N)` 恰在 cap，必须
+final-valid；只再加一个 space 为 raw-byte plus-one。其他 raw 预算可以直接使用 §17.2 的生成式作用于完整
+invocation root；若 at-limit 只证明 scan PASS 而后续 wrapper 拒绝，必须分别记录 scan 的 accept 与最终
+invocation reject，不能把低层 accept 写成 CLI valid。
+
+| 相对合法调用的单轴变化 | 唯一 E.category / stage / reason_code | exit |
+|---|---|---:|
+| 两个 source flag、重复 flag、缺 PATH、inline payload、额外/降级 flag | `invocation-invalid / invocation-dispatch / protocol-invocation-invalid`，读输入次数为零 | `2` |
+| 唯一 `--file` 的目标不存在/无权限/非普通文件 | 同上，stdin 不被读取 | `2` |
+| raw S invocation 超 cap 一个 space | `invocation-invalid / raw-byte-gate / protocol-json-raw-bytes-exceeded`，decode 次数为零 | `2` |
+| raw invocation 前加 BOM、嵌入坏 UTF-8、截断 JSON、重复 member、float | `invocation-invalid` 与 §17.2 各自唯一 stage/reason；不得先派发任何 version | `2` |
+| 只删除 CLI version、换类型或改成 integer `2` | `invocation-invalid / cli-protocol-dispatch /` §17.1 对应 version reason | `2` |
+| 只给 CLI wrapper 加 unknown member，或把 envelope 改成非 object | `invocation-invalid / draft-validation / protocol-structural-invalid` | `2` |
+| 只把 nested validation version 改成 integer `2` | `invocation-invalid / validation-envelope-dispatch / protocol-version-unsupported` | `2` |
+| 只把 target root 改成未登记的 `managed-local-llm/validation-unknown` | `invocation-invalid / root-dispatch / protocol-root-unknown` | `2` |
+| 只把 S document 的 `schema_version` 改成 integer `3` | `contract-invalid / root-dispatch / protocol-version-unsupported` | `1` |
+| 只给 S document 加 unknown member；只把 id 改成 `bad/id` | 前者 `contract-invalid / draft-validation / protocol-structural-invalid`；后者 Draft PASS 后 `contract-invalid / typed-validation / protocol-scalar-invalid` | `1` |
+| B1 只删除 authority、复制 wrapper、改 role、换成 AX 或 A2 | `invocation-invalid / semantic-binding / protocol-binding-invalid`，精确沿用 H 的可达 inventory vectors | `2` |
+| B1 只把 subject 改成合法的 `missing-01` | `contract-invalid / semantic-binding / protocol-binding-invalid` | `1` |
+| B2 只把 P.allow 改成 false | 同上，context binder trace 只含 P reject；A1/target binder 未运行 | `1` |
+| 只从 H snapshot 删除 B1 binder 注册 | `internal-failure / root-dispatch / protocol-root-registry-invalid` | `3` |
+| 只让已解析 binder 抛出带虚构敏感文本的异常或返回非法结果 | `internal-failure / internal-boundary / protocol-internal-failure`，文本不进入 stdout/stderr | `3` |
+| 只让 result builder 失败 | `internal-failure / error-construction / protocol-error-construction-failed`，使用预生成 result | `3` |
+| 只让 stdout sink 拒绝写入 | 无完整 machine JSON；stderr 仅固定 output-unavailable token，消费方记 harness failure | `3` |
+
+表中每个 E 的 action/retryable/params 继续由 §17.4 唯一投影；没有未定义的 CLI error field 或自由参数。
+H 的空 capability 与多层 barrier/order witnesses 还必须经 CLI 同一入口重放，结果/trace 不因包装改变。
+该两字段 invocation 与三字段 result 足以隔离调用、契约与内部故障；不引入输入渠道优先级、另一份 registry
+或同义验证入口。历史 CLI 的 typed-valid 跨文档旁路是拒绝降级模式的依据，不能恢复成 v1 compatibility。
 
 ## 18. 上游依据与相关事实源
 
