@@ -25,6 +25,22 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 已知问题
 
+## #115 公共协议正反例不闭合（2026-09-07，设计已修复）
+
+**现象**：设计消融发现，§17.4 的最低反例表把仍已登记的跨 spec tuple 笼统列为拒绝；§17.5 的 A1 空
+capability 负例又缺少 §17.8 所要求的同 snapshot、单轴、先 final-valid 的合法正例。普通文档门通过无法
+排除这些语义矛盾，完整实验与修复证据见 [开发进度](progress.md)。
+
+**处理**：[公共机器协议设计](managed-local-llm-design.md) 以完整 error tuple 为准，明确合法替换与未登记
+组合的不同 expected，同时保留 producer 不可覆盖派生字段的边界。H 追加独立公开 root AP，保留旧七项
+descriptor；AP→A1 只改顶层 selector，为 capability guard 提供可达正反例。新 H 使用独立材料身份，B-H、
+CLI 与 oracle 最低覆盖同步，不放宽同 snapshot、正例先 passed 或既有 root 同版本 observable 约束。
+
+**可复用约束**：反例先从权威 registry/关系式求出非法差集，不能只凭“来自另一 spec”判负；每个完整链路
+负例先证明同材料 snapshot 内存在合法 twin，再核对单轴变化及移除目标 guard 后的精确观察。后层仍 reject
+时检查首次拒绝/必须 trace 是否按设计改变，不能只看最终布尔值。文档语义复核、普通文档门与正式 oracle
+执行分别记录；本次只闭合上述两项设计缺口，未运行正式 candidate/runner。
+
 ## #41 identity 坐标空间重复保存 bbox 底图（2026-07-22，已修复）
 
 **现象**：structure/VL 即使关闭 UVDoc、方向分类也固定关闭，仍把

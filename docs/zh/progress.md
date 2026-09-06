@@ -9,6 +9,44 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-07 00:15 +08:00 · #115 F2 修复：同 snapshot 的 capability 正反例
+
+**结果**：本轮已修复上次消融发现的 F1/F2 两处设计缺口。F1 先独立提交为
+`8afe3f593ab501dcf4842bc04308c2392e29d0c0`；本批在
+[§17.5–§17.8](managed-local-llm-design.md) 为 H 新增 AP=`managed-local-llm/validation-authority-public` v1，
+与 A1 共用相同 document shape/version，但显式公开 `complete`。AP 正例先 final-valid，负例仅将顶层
+root selector 换成 A1，document、contexts、operation、source-role 与 snapshot 全部固定，A1 仍在 capability
+门拒绝且 target Draft/typed/binder 均零调用。guard-lift 后 A1 调用一次 accept binder 并 final-valid，
+不能把此消融结果充当未消融候选的合法正例。
+
+**最小范围与版本**：选择新增 AP，避免把 AX v1 的 capability 改为 complete 而改变既有 root observable。
+旧七项 descriptor 逐字段保留；新 H 为八个 descriptor、七个 root selector，独立材料 identity 是
+`validation-h-public-authority-v1`。四条完整正例 S/AP/B1/B2 同步到八项 B-H metadata、CLI 两渠道八次正例
+及 §17.8 最低矩阵；AP→A1 的 CLI 负例同样只改 selector。production root/bundle 集合、五个 wire version
+及现有算法不变，新 H 是不同注入输入，旧 H/导出 bytes/实验/已审定 policy 保留原身份。同步澄清 guard-lift
+后进入明确更后层/trace 与观察不变的 masked case，继续要求精确 expected；同 snapshot 和正例先 passed
+规则保持。相关复用经验已写入 [已知问题](known-issues.md)。
+
+**独立复核与实测范围**：两名独立审查者核对新增 AP、版本约束及四节引用一致性，未发现本次补丁的阻断项。
+主审从 `e2cf5bb` 读取旧文档，实际比较七行 descriptor 全部字节相同、唯一新增为 AP；上轮进度与 FAIL 记录
+也保持原字节。`/tmp/docrestore-115-f2-ap-probe/replay.py` 在合成数据上完成标准 Draft、opaque-id grammar、
+单字段差异及八项 annotation shape 检查；AX context 仍通过 Draft，但不匹配 B1 required identity。该脚本
+的 stdout 可重建同目录 `results.json`，完整协议 trace 在这份材料中明确标为规范推断。标准库还复算
+success stdout 为 53 bytes、capability error 为 203 bytes（均含 LF），后者规范 exit 为 2；没有实际启动 CLI
+进程或 loader。临时材料不属于 #116 的正式 oracle。
+
+另用 `/tmp/docrestore-115-f2-execution-model/model.py` 实际运行六项局部模型观察：AP 与其 capability
+guard-lift 控制项相同，target Draft/typed/binder 计数各 1；A1 负例各 0，单独移除 capability 门后各 1 并
+accept；B1/A1 正例的 context/target binder 各 1，B1/AX inventory 反例的两类 binder 均 0。计数来自该窄模型
+的实际分支执行；模型只接收预先合法的已解析合成值，使用局部 shape 谓词，没有实现 raw/wrapper/dispatch、
+标准 Draft 引擎或完整协议。脚本 Ruff、strict mypy 与主审复跑通过，JSON 结果保存在同目录 `results.json`。
+
+**验证与边界**：设计、台账、进度的 typos、文档链接、secret scan、license boundary 与 `git diff --check`
+通过。没有添加生产代码、schema、fixture 或正式 runner，formal candidate executed 仍为 0；本轮针对两项
+缺口的复核通过，不替代八节全量审定、oracle-selfcheck 或 candidate conformance PASS。仍需另行明确的点是
+既有“删除 binder registry 项”故障注入与同 snapshot 材料身份的映射；本批没有为它扩大 snapshot 例外。
+没有 push、PR、远端 Issue/依赖写入或启动 #116；用户已有 `AGENTS.md` 修改保留且不纳入提交。
+
 ## 2026-09-07 00:10 +08:00 · #115 F1 修复：error tuple 正反例与 registry 一致
 
 **结果**：修正 [§17.4](managed-local-llm-design.md) 的最低反例表：更换 stage/category 后，只在完整 tuple
