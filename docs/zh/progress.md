@@ -9,6 +9,53 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-04 · #128 正式验收关闭，#129 未实施并保持开放
+
+**#128 验收结论**：[#128 root、context envelope 与验证层](https://github.com/lyty1997/DocRestore-pro/issues/128)
+的唯一交付边界、五项必须谓词、正反例、完成定义与非目标逐项验收为 `PASS`。主设计提交为
+[`76705b2`](https://github.com/lyty1997/DocRestore-pro/commit/76705b2515d170db3efc9f98ad896791a670edbd)，
+入口归责与 descriptor guard closure 根修为
+[`16b0ac5`](https://github.com/lyty1997/DocRestore-pro/commit/16b0ac5dc25480242b8935db9627029e39b25d7b)；
+二者已由 [#136](https://github.com/lyty1997/DocRestore-pro/pull/136) 合入 main merge commit
+[`4ed64d3`](https://github.com/lyty1997/DocRestore-pro/commit/4ed64d39bf06b0453462264064f7d6ac72fcecb3)。
+main 精确 [CI `33772998515`](https://github.com/lyty1997/DocRestore-pro/actions/runs/33772998515) 的
+`headSha` 等于该 merge commit，run 与 Quality、Python 3.11、Diagram、Android API 36 debug/native、Android
+17 compatibility probe 均为 `completed/success`。
+
+**完成定义复核**：§17.5 已让 `(root_name,schema_version)` descriptor 原子拥有 Draft/typed shape、
+standalone/bound、完整 required context identity、semantic binder 与 public capability；validation envelope v1
+精确携带 target/context document，没有路径、环境或“当前 registry”旁路。全 envelope raw scan、outer
+dispatch/Draft/typed、document dispatch、全 Draft barrier、全 typed barrier、inventory、context binders 与
+target binder 的顺序唯一，公开成功只来自 `complete/final-valid`。conformance-only H 同时覆盖 standalone、
+单/多 context 正例以及 unknown root/version、inventory、binder、authority 和跳层反例，并用空 capability、
+同形异 root、standalone binder reject 与反词法 declaration-order trace 淘汰忽略 descriptor metadata 的实现；
+所有失败继续复用 §17.4 稳定脱敏错误，未定义的 runtime-owned envelope 路径没有被扩成半套协议。
+
+**#129 验收结论**：[#129 Draft 2020-12 bundle 与 byte-drift 协议](https://github.com/lyty1997/DocRestore-pro/issues/129)
+为 `NOT READY`，保持 OPEN，不能以 `completed` 误关。当前 main 在 §17.5 后直接进入 §18，§11.3 仍把 schema
+bundle 指向“§17 后续所属小节”，§17.5 还明确不提前定义 #129 的 Draft annotation；Issue 无交付评论、无关联
+PR。Draft dialect、bundle id/version、`$defs`/roots/descriptor metadata、portable/typed/semantic annotation、
+确定性排序与编码/newline、只比较不改写的 byte-drift check，以及三层 validator/binder 分歧时的 fail-closed
+vectors 均尚未冻结，故“仅凭规范实现 exporter/gate”的完成定义不成立。永久未通过证据见
+[#129 评论](https://github.com/lyty1997/DocRestore-pro/issues/129#issuecomment-5528678274)；本轮没有用关闭状态
+掩盖未实施工作。
+
+**DAG 与远端写入复核**：关闭前 #128 的 `blocked by #125/#126/#127` 均已 completed，直接 blocking 开放
+#129/#130；[PASS 评论](https://github.com/lyty1997/DocRestore-pro/issues/128#issuecomment-5528652634) 回读
+确认后，#128 以 `completed` 关闭，时间为 `2026-09-03T16:17:30Z`。关闭后所有历史依赖边保留，#129/#130
+的活动 blocker 均为 0；二者继续共同 blocking #131，故 #131 仍有两个活动 blocker，#132 继续受 #131 阻塞，
+#115 继续受 #132 阻塞并 blocking #116。#115 与父项 #107 均 OPEN；其九个 Sub-issues 精确为 #124–#128
+五项 completed、#129–#132 四项 open，汇总 `5/9 (56%)`。远端只新增 #128 PASS 评论并关闭 #128、在 #129
+新增 NOT READY 评论；未修改标签、负责人、milestone、父子或依赖关系，也未关闭 #129/#130/#131/#132/
+#115/#107。
+
+**验证与本地状态**：Issue 指定的 `typos`、Markdown link/index、secret scan 与从前一 main 基线到
+`4ed64d3` 的 `git diff --check` 本轮复跑全部通过；独立 completion assertion 明确得到
+`#128 PASS / #129 subsection ABSENT`；本进度写入前 main 与 dev 上目标两文档 tree 一致。进度写入后的
+scoped pre-commit 进一步通过 typos、secret、docs link/index 与 commercial license boundary。验收前 main
+相对 `7cecbc8` 只修改允许的 `managed-local-llm-design.md` 与本进度，没有业务 root/schema/CLI/oracle/fixture
+或实现改动。未读取用户内容或修改其他外部状态；本进度同步尚未 commit/push。
+
 ## 2026-09-03 · #128 review follow-up 的入口归责与 descriptor guard 闭包
 
 **复核结论**：五条 P2 均为真实契约缺陷，不是实现偏好。§17.5 一面允许 `runtime-owned` envelope 重读，
