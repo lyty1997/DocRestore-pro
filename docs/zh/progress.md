@@ -9,6 +9,29 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-06 20:59 +08:00 · #131 独立 oracle 治理设计
+
+**DAG 本地前置**：#129 已由 `874d0a1` 完成本地设计提交，#130 已由 `c7e56e1` 完成本地设计提交，两批均通过
+普通与 commit-msg hooks。以这两份已验证设计继续 #131；远端三项仍未关闭，提交不冒充已合入 main 的正式
+交付证据。
+
+**#131 交付**：只新增 `managed-local-llm-design.md` §17.8 并在 §14 加最小验收引用。冻结人工审定设计/vector
+作为 expected 的唯一来源、六字段 policy、十二字段 case record、六字段 expected observation、正例前置与
+guard-lift 证据、八种互斥状态及两条计数等式。明确 oracle-selfcheck 与 candidate-conformance 分开、前者
+可以在 production package 不存在时通过，但 candidate executed/pass 必须仍为零。设计 → oracle → candidate
+分三个提交边界；混改 expected/candidate 默认禁止。
+
+**控制试验闭合**：故意破坏传输并验证 harness_error 的试验单独进入固定 control suite，不加入普通 required
+cases；真实 candidate 仍必须重放 stdout sink failure，控制证据不增加 executed/pass。正常 case 意外遇到同类
+故障仍记 harness_error/FAIL，不能挪到控制试验消除失败。来源独立、单轴与人工审定不能只靠自报 review_id
+证明；材料 digest 只证明完整性，禁止从不受信实际输出生成内容/路径/异常的 equality oracle。
+
+**验证**：typos、Markdown link/index、secret scan、`git diff --check` 通过；独立文档 shape/算术复核确认
+示例 exact `12` 个 case member、`6` 个 expected member，`required = 六种未执行状态 + executed` 与
+`executed = passed + failed` 一致。全部通过、混合八状态和“一条失败正例加两条阻塞负例”的计数均符合定义。
+按 `c7e56e1` 比较，§17.1–§17.7 原文未改，业务设计与 roadmap 未改；没有创建 fixture/runner、运行 candidate
+或读写用户数据。#116 的 oracle 物化与真实 conformance 验收仍属于后续任务。
+
 ## 2026-09-06 20:56 +08:00 · #130 CLI 设计与分批提交
 
 **顺序与提交**：按用户“分批提交改动”的要求，先以 `1b58d84` 保存原工作区 #128 正式验收记录，再以
