@@ -9,6 +9,24 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-07 00:10 +08:00 · #115 F1 修复：error tuple 正反例与 registry 一致
+
+**结果**：修正 [§17.4](managed-local-llm-design.md) 的最低反例表：更换 stage/category 后，只在完整 tuple
+未登记时拒绝；完整 record 仍命中合法 spec 时必须接受。新增三个精确向量：最小 contract error 的
+`root-dispatch→canonical-dispatch` 仍合法；`root-dispatch→semantic-binding` 与
+`contract-invalid→invocation-invalid`（stage 保持 root-dispatch）均为 envelope-invalid。producer 仍禁止对
+同一 spec override 派生字段，即使覆盖结果碰巧是另一合法 spec。
+
+**验证**：独立审查与 `/tmp/docrestore-115-f1-repair/verify.py` 的局部查表复验通过；两个合法跨 spec 替换
+accept，两个字段自身已登记但 tuple 未登记的替换 reject，四项 positive control 均先 accept。脚本的 Ruff、
+strict mypy 通过，结果保存在同目录 `result.json`；这些是临时静态模型，不是正式 consumer/oracle 执行。
+设计与进度的 typos、文档链接、secret scan、license boundary、`git diff --check` 通过。
+
+**范围与版本**：本批只修设计 owner 与记录，registry entry、consumer 算法及其定义的 bytes 不变，五个 wire
+version 不升级；后续 oracle 必须绑定修订后的设计 commit。保留上轮 FAIL 和旧实验材料。F2 此时仍待修，
+本批不声称 #115 重新获得正式 PASS；没有 push、PR、Issue 写入或 #116 实现。工作区已有的用户
+`AGENTS.md` 修改保留且不纳入本批提交。
+
 ## 2026-09-06 23:53 +08:00 · #115 消融完成：两处设计闭合缺口
 
 **结果**：一轮消融及交叉复核已完成；对“八节设计足以唯一建立 oracle”的本轮复核结论为 **FAIL**。

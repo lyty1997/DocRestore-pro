@@ -2493,10 +2493,27 @@ shape/key/value。因此含非法 tuple 与非法 params 的同一 record 先得
 
 以下单轴矩阵是独立 oracle 的最低覆盖；每个 mutation 都以本节合法 error 或 params positive twin 为基线：
 
+consumer 判断的是**变更后的完整 record**，不是字段是否来自另一个 spec。只改一个 stage/category 后，若
+完整 tuple 仍已登记且 retryable/action/params 也满足该 spec，就仍是正例；只有改后 tuple 未登记或其固定
+字段不匹配才是反例。以下三项都从上方最小 contract error 出发，其余五字段保持完全相同：
+
+| consumer 的单字段替换 | 完整 tuple 与唯一结果 |
+|---|---|
+| `stage:root-dispatch→canonical-dispatch` | `contract-invalid / canonical-dispatch / protocol-version-missing` 已由 `P(value_role)` 登记；必须 accept，canonical bytes 仅替换 stage 的 string value |
+| `stage:root-dispatch→semantic-binding` | stage 与 reason 分别已登记，但 `contract-invalid / semantic-binding / protocol-version-missing` 未登记；必须返回 `error-envelope-validation / protocol-error-envelope-invalid` |
+| `category:contract-invalid→invocation-invalid` | category 自身已登记，但 `invocation-invalid / root-dispatch / protocol-version-missing` 未登记；必须返回同一 envelope-invalid |
+
+三项分别作为合法跨 spec 替换正例、stage tuple 反例与 category tuple 反例物化；不能只测独立字段的
+membership，也不能把第一项计入拒绝覆盖。producer 的 `make_error(spec_id, typed_params)` 仍禁止调用方
+override 任一派生字段，即使覆盖后的 record 恰好匹配另一合法 spec；consumer accept 不授予 producer 字段
+覆盖权限。本次修正使反例表服从既有 registry 与 consumer 算法，不增删 registry entry、不改变这两者已定义
+的 accept/reject、error shape 或 machine bytes，故按 §17.1 不升 wire version；oracle 材料按 §17.8 绑定修订后的
+design commit，不原地覆盖旧 expected。
+
 | 单轴 mutation | 唯一结果 |
 |---|---|
 | 分别删除六个 required field；新增 `exception`/`detail`/`path` 任一 field；把任一 strict field 改为 null/错类型 | consumer 返回 `error-envelope-validation / protocol-error-envelope-invalid` |
-| reason grammar 正确但未登记；换成另一个 spec 的 stage/category；`retryable:false→true`；`action:none→repair` | consumer 返回 `error-envelope-validation / protocol-error-envelope-invalid` |
+| reason grammar 正确但未登记；只改 stage/category 且改后完整 tuple 未登记；`retryable:false→true`；`action:none→repair` | consumer 返回 `error-envelope-validation / protocol-error-envelope-invalid` |
 | category/stage/reason/action 任一 string 分别改为空、上限加一、uppercase、slash、U+000A 或 U+0000 | consumer 一律返回 `error-envelope-validation / protocol-error-envelope-invalid`，不旁路成普通 scalar/enum reason |
 | `{}` 增加 unknown key；`protocol-reason` 改成 grammar-safe 但未登记 reason；`revision-conflict` 少/多一 key或含负数/bool/string | consumer 返回 `error-envelope-validation / protocol-error-params-invalid` |
 | 任一 params value 改成 nested object/array、exception text、slash path、control string 或 secret-shaped string | consumer 返回 `error-envelope-validation / protocol-error-params-invalid` |
