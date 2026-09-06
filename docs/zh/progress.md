@@ -9,6 +9,24 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-06 20:56 +08:00 · #130 CLI 设计与分批提交
+
+**顺序与提交**：按用户“分批提交改动”的要求，先以 `1b58d84` 保存原工作区 #128 正式验收记录，再以
+`874d0a1` 单独提交 #129 的 §17.6、§11.3 引用与该项进度。两批普通/commit-msg hook 全部通过；#130/#131
+保持为后续独立批次。当前只做本地 commit，未 push、合并 PR 或修改远端 Issue 状态。
+
+**#130 交付**：只新增 `managed-local-llm-design.md` §17.7 并更新 §17 的直接导航。冻结显式且互斥的
+stdin/file source、拒绝 inline/降级参数、两字段 CLI invocation、整份 raw scan 共用预算、复用 §17.5 的
+完整验证 barrier，以及三字段 canonical machine result 加一个 LF。退出码唯一为 success `0`、contract
+invalid `1`、invocation/raw invalid `2`、internal failure `3`；缺 context、binder 正常拒绝与 binder 缺失的
+类别不混用。stdout sink 失败只允许固定 stderr token，不拼接第二条 JSON。
+
+**验证**：typos、Markdown link/index、secret scan、license boundary、scoped pre-commit 与
+`git diff --check` 通过。独立标准库复算文档示例：紧凑 S invocation `209` bytes、success stdout `53` bytes、
+inventory failure stdout `197` bytes（均含 LF），完整错误输出上界 `327 + 50 = 377` bytes；JSON shape、
+canonical key 顺序与所有 reason 的 §17.4 owner 引用一致。上游 §17.1–§17.5 逐字未改；没有创建或执行
+production CLI、binder、fixture，也没有读取用户内容。远端验收与 #132 的最终提交证据另行收口。
+
 ## 2026-09-06 20:35 +08:00 · #115 剩余 DAG：#129 bundle 设计与本地验证
 
 **执行清单**：远端原生 Sub-issues 回读为 #124–#128 completed、#129–#132 OPEN；#129/#130 的唯一直接
