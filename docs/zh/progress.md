@@ -9,6 +9,54 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-06 22:57 +08:00 · #115 按 DAG 全部收口，九项 completed
+
+**最终结果**：[#115 公共机器协议设计包](https://github.com/lyty1997/DocRestore-pro/issues/115) 已于
+`2026-09-06T14:57:11Z` 以 `completed` 关闭，九个原生 Sub-issues #124–#132 全部 completed，汇总为
+`9/9 (100%)`。[#132 正式 PASS 审计](https://github.com/lyty1997/DocRestore-pro/issues/132#issuecomment-5560021590)
+先于包级关闭完成；[#115 包级 PASS 证据](https://github.com/lyty1997/DocRestore-pro/issues/115#issuecomment-5560042849)
+已回读，正文中过期的“当前唯一 ready 是 #124”也已更新为实际收口与 gate 导航。
+
+**分批交付**：按用户“分批提交改动”的要求，原工作区 #128 验收记录先由 `1b58d84` 单独保存；本轮三个
+design leaf 各自独立提交、独立 PR，并按 DAG 完成 main 验收与 Issue 关闭：
+
+| Issue / owner | 设计提交 | PR / main merge | main CI 与正式验收 |
+|---|---|---|---|
+| #129 / §17.6 bundle | [`874d0a1`](https://github.com/lyty1997/DocRestore-pro/commit/874d0a1bbdf76a859aad3180c289b3dd4c444889) | [#137](https://github.com/lyty1997/DocRestore-pro/pull/137) / `40394555f907a2f8678a2c19811c6f267c2bf1bf` | [CI 34036671362](https://github.com/lyty1997/DocRestore-pro/actions/runs/34036671362)、[PASS](https://github.com/lyty1997/DocRestore-pro/issues/129#issuecomment-5559750912)；`14:07:48Z` completed |
+| #130 / §17.7 CLI | [`c7e56e1`](https://github.com/lyty1997/DocRestore-pro/commit/c7e56e1ed7fd177599f0e1c07ee2a97a15fd967a) | [#138](https://github.com/lyty1997/DocRestore-pro/pull/138) / `92b9983c997b8e94191e85ab72b7004f529a9208` | [CI 34037110986](https://github.com/lyty1997/DocRestore-pro/actions/runs/34037110986)、[PASS](https://github.com/lyty1997/DocRestore-pro/issues/130#issuecomment-5559805729)；`14:16:15Z` completed |
+| #131 / §17.8 oracle 治理 | [`b0c62a4`](https://github.com/lyty1997/DocRestore-pro/commit/b0c62a45ac0be7b68a3efc1b0fd7104daf2daa56) | [#139](https://github.com/lyty1997/DocRestore-pro/pull/139) / `64e807948904f832e98b1b06fa5c4ffa467ae522` | [CI 34038802206](https://github.com/lyty1997/DocRestore-pro/actions/runs/34038802206)、[PASS](https://github.com/lyty1997/DocRestore-pro/issues/131#issuecomment-5559990318)；`14:46:17Z` completed |
+
+#129/#130 同层的 PR 可先运行检查；#131 保持 draft，直到两个原生前置都正式 completed 后才解除 draft 并
+合入。#132 只做审计与进度记录，于 `14:51:41Z` 因明确 PASS 关闭，没有在 gate 内改设计或放宽谓词。表内
+时间均为 2026-09-06 UTC，三次 main run 的 `headSha` 分别精确匹配各自 merge commit，run 与所有 job 均为
+`completed/success`；最终 main 的 Android API 36 与 API 37 两个平台步骤也均成功。四个分批提交已同步 dev，
+精确 b0c62a4 的 [dev CI 34036039591](https://github.com/lyty1997/DocRestore-pro/actions/runs/34036039591) 为
+`completed/success`。最终收口记录另作独立进度提交。
+
+**设计与证据**：新增三节分别冻结 schema 包装/annotation/export/check、CLI invocation/bytes/exit 与独立
+oracle 的来源/manifest/计数/变更顺序。逐提交 exact-scope 复核确认只新增所属小节及允许的 §11.3、§17 导航
+或 §14 引用；去掉这些范围后与各自父提交逐字相等，上游五节未改。各 main design blob 又分别与对应设计
+提交相等，原有 #128 记录及其后的历史进度逐字保留。独立内存复核覆盖 14 个 JSON blocks、B0 的 226 bytes、
+B-H 七个 root 的离线 Draft refs、CLI 的 209/53/197-byte 示例与 377-byte 上界，以及十二字段 case、六字段
+expected 和八状态计数。上述是设计/标准 validator/算术核验，不是 #116 runner 或 production candidate 执行。
+
+**正式文档门**：#132 的 typos（design/roadmap/progress）、Markdown link/index、secret scan、commercial
+license boundary、scoped pre-commit 与 `git diff --check` 全部实际复跑退出 `0`；另核对从 `16b0ac5` 到最终
+main 的 commit-range diff。普通与 commit-msg hooks 均通过，没有绕过门禁；全量代码、前端与 Android
+检查由上述精确 CI 成功证据覆盖。
+
+**最终原生 DAG**：关闭后再次逐节点回读 #115、#124–#132 和 #116 的 blocked-by；包内仍为 10 节点、12 条
+最小直接边，无缺失、无重复、无自依赖和环：`#124 → (#125,#126,#127) → #128 → (#129,#130) → #131 →
+#132 → #115`。所有历史前置均 completed，`#115 → #116` 边保留且 #116 的活动 blocker 为 `0`。
+#115 的原生父项仍是 OPEN #107，其汇总为 `1/9 (11%)`；没有提前关闭 #107/#116。本轮只放行 #116 的独立
+oracle 物化，不自动开始该任务，也不宣称业务 contract、托管 LLM 或 F0/L1-START/W0/C0 已完成。
+
+**外部状态与边界**：远端变更限于私有 DocRestore-pro 的 dev/临时 PR 分支、三次 PR/main 合入、#129–#132
+与 #115 的 PASS 评论/关闭及 #115 两行状态导航；未改标签、负责人、milestone、父子归属或依赖边。旧 `gh pr
+edit` 的 Projects classic 查询失败后，先回读再改用 REST 更新 PR base；TLS 超时也只补查/补做确认未成功的
+请求，没有重复发评论或创建 PR。没有修改 Python、schema、fixture、runner、exporter、CLI、数据库、API/UI
+或模型，没有处理用户资料；提交与 CI 均仅服务本轮 docs-only 设计交付。
+
 ## 2026-09-06 20:59 +08:00 · #131 独立 oracle 治理设计
 
 **DAG 本地前置**：#129 已由 `874d0a1` 完成本地设计提交，#130 已由 `c7e56e1` 完成本地设计提交，两批均通过
