@@ -1337,6 +1337,9 @@ path/secret/sentinel 扫描。日志轮换和磁盘配额复用 logs-root 策略
 
 ## 14. 质量、安全与故障注入验收
 
+D0.1 公共协议验收必须遵守 §17.8 的独立 oracle 来源、case manifest、正例前置、执行计数和证据变更协议；
+candidate schema/golden 一致或测试进程退出成功均不能替代该门。以下业务/质量矩阵继续由各自所属任务验收。
+
 ### 14.1 模型质量门
 
 catalog 按**精确 GGUF 字节**认证，不按模型家族或上游名称认证。质量 identity 包含原始权重 revision、
@@ -3136,6 +3139,281 @@ invocation reject，不能把低层 accept 写成 CLI valid。
 H 的空 capability 与多层 barrier/order witnesses 还必须经 CLI 同一入口重放，结果/trace 不因包装改变。
 该两字段 invocation 与三字段 result 足以隔离调用、契约与内部故障；不引入输入渠道优先级、另一份 registry
 或同义验证入口。历史 CLI 的 typed-valid 跨文档旁路是拒绝降级模式的依据，不能恢复成 v1 compatibility。
+
+### 17.8 独立 oracle 与证据变更协议
+
+本小节是 #116 的输入契约，只冻结 oracle 所有权、policy/case manifest、计数、材料边界和变更顺序；不物化
+fixture、runner、candidate 或 #108–#113 业务矩阵。§17.1–§17.7 是语义 owner，本节不能补改它们的预算、
+grammar、版本、首拒、bytes 或退出码。oracle 自检通过与 candidate conformance 通过是两种独立结论，不能
+因前者 PASS 就把尚不存在的实现计为 executed。
+
+#### 所有权、允许来源与可离线自检
+
+oracle 的唯一语义来源是已冻结的设计 snapshot 和据此**人工审定**的 vector。每个 expected 必须能从设计
+谓词、显式构造步骤、手算 bytes/计数或公开标准中的适用规则重建；公开标准只能支持设计采用的 primitive，
+不能覆盖 DocRestore 的更严格语义。候选 package/module、adapter、exporter、checked-in candidate
+schema/golden、候选运行结果及其异常/日志都是被测对象或故障证据，禁止直接或间接生成 expected。
+
+这一隔离也覆盖“先生成再人工点击接受”、复制 candidate 常量、从 export tree 反推 schema expected、从
+测试快照更新命令重写输出，以及用同一 production helper 同时算 actual/expected。候选的稳定错误 enum 或
+root registry 也不能被 oracle import 以避免手写；oracle 必须从设计的 normative snapshot 独立抄录并审定。
+§17.4 允许 candidate 生成自身的 membership M，不允许 expected 再调用同一个 M。
+
+允许使用标准 UTF-8/整数运算、独立 SHA-256 实现和标准 Draft 2020-12 validator 核对已手工规定的输入；
+使用工具必须保留推导与审定证据，工具输出本身不成为语义来源。大向量可由独立的 repeat/concatenate/
+integer-key/包装构造步骤生成，但必须先自证实际 raw bytes、depth、node/member 与 string 两种长度；不能
+从 candidate budget 常量读取上限，不能只保存压缩表示后把未展开样本计为执行。host graph/cycle 与 direct
+typed 输入使用审定的构造材料，不偷偷通过 JSON stringify 改变类型或 graph shape。
+
+每份 oracle 材料有一个逻辑 `review_id`，指向私仓的人工审定记录及其精确设计/材料 commits；manifest 不含
+个人姓名、账户或本机路径。审定记录确认语义来源与推导，不能只写“看起来合理”或附一个 candidate PASS。
+未审定的生成草稿可用于开发，但不能进入 required corpus 或得到 oracle-selfcheck PASS。历史 `169d2bc` 与
+WIT 只作缺口索引，不能恢复为当前 approved fixture、expected 或覆盖计数。
+
+#116 的 selfcheck 必须在 production managed-contract package 不存在、不可 import，且没有 candidate
+exporter/golden 的隔离环境中通过；oracle 材料和对公开标准的离线依赖必须足够。candidate conformance 则
+通过独立 adapter 调用被测入口，adapter 只把输出转为下面的关闭 observation，不能参与 expected 构造。
+两条路径禁止共享 production 的 parser/canonical/error/registry helper；复用标准库并不免除上述来源审计。
+
+#### Policy、case manifest 与资产身份
+
+以下是 oracle 内部审计材料的精确逻辑 shape，不是新增 public contract root 或第六个 wire version 轴。
+`policy_id` 是 registry-key grammar 的不可变材料身份，首份为
+`managed-local-llm-public-oracle-v1`；同一 id 对应的 bytes 不得原地变更。后续设计/材料变化建立新的 policy
+id 并保留旧快照，不能据 id 的数字后缀推断 CLI、bundle 或 root version。
+
+policy 是恰有下列 required member 的 closed object；没有外部环境默认：
+
+| member | 精确内容 |
+|---|---|
+| `policy_id` | 上述不可变 registry-key |
+| `design_commit` | 被审定设计 snapshot 的完整 lowercase Git SHA-1，精确 `40` hex；不能是 branch、短 SHA 或 `HEAD` |
+| `review_id` | 审定记录的逻辑 registry-key；必须能解析到针对本 policy/manifest/assets 的完整审定，不是 user token |
+| `predicates` | 非空 predicate record array，按 `predicate_id` scalar order 严格递增 |
+| `required_case_ids` | 非空、唯一、按 scalar order 严格递增的 case-id array，精确列出本门全部必需 case |
+| `assets` | 按 `asset_id` scalar order 严格递增的 asset record array，每项恰有 `asset_id`、`byte_length`、`content_digest` |
+
+`predicate` record 恰含 `predicate_id`、`design_section`、`required_case_ids`；前者为 registry-key，section
+精确为 `17.1` 至 `17.7` 之一，case-id list 非空且严格递增。谓词粒度由设计中的独立 guard 决定，不能把整节
+起一个名字后用一个 happy path 冒充全覆盖。下方最低矩阵中的每个量化位置必须展开并关联到明确的 predicate。
+所有 predicate 的 case-id 并集必须精确等于 policy.required_case_ids；一个 case 只归一个 primary predicate，
+交叉复用只能作为导航，不能重复增加 required/coverage 计数。
+
+所有 case/asset/snapshot/predicate 逻辑 id 使用 §17.4 registry-key grammar；operation 使用下表的固定 enum
+literal。asset 的
+`byte_length` 使用 nonnegative-i63，`content_digest` 是完整 lowercase exact-bytes SHA-256；其内容只能是
+已审定的虚构输入、构造步骤、手工输出 bytes 或静态 trace。id 由离线资产索引解析，不能是路径/URL、glob、
+可执行表达式或“读取当前文件”的命令。存储目录由 #116 的实现安排，不改变这些逻辑身份，且解析器不得借
+asset id 越过该只读材料包。policy/manifest/report 本身不列入 assets，避免自摘要循环。hash 只证明材料未漂移，
+不证明其语义正确或来源独立。
+
+case manifest 是按 case_id scalar order 严格递增、identity 唯一的 array，每项恰有：
+
+| member | 精确内容 |
+|---|---|
+| `case_id` | 不可变 case identity，属于 policy.required_case_ids |
+| `predicate_id` | 精确命中 policy 的唯一 primary predicate |
+| `case_kind` | `positive`、`negative` 或 `ordering`，三个登记 literal |
+| `operation` | `raw_scan`、`version_dispatch`、`nominal_membership`、`canonical`、`digest`、`error_record`、`complete`、`bundle_load`、`schema_export`、`schema_check` 或 `cli` |
+| `source_role` | `external-document`、`invocation` 或 `runtime-owned`；必须等于所测入口静态 descriptor 的 role，不能让 case 给 production 入口改 role |
+| `snapshot_id` | 有限已审定的 injection snapshot id，或在操作无需 descriptor 时显式 null；不能从 candidate 自动发现 |
+| `input_asset_id` | 必须解析到 policy.assets 的一个输入/构造材料 |
+| `mutation_axis` | positive 为 null；negative 为该 guard 唯一变化轴的 registry-key；ordering 固定为 `encounter-order` |
+| `positive_twin_id` | positive 为 null；negative/ordering 必须指向同一 policy 中实际存在的 positive case |
+| `target_layer` | 当前操作中被观测的唯一层 identity；使用 §17.1–§17.7 已命名的 dispatcher/stage、`final-valid`，或下文的两个 isolated seam identity |
+| `expected` | 下述完整 closed observation，禁止从实际结果填空 |
+| `guard_witness_asset_id` | negative 必须指向审定的 guard-lift 构造与预期；positive/ordering 显式 null |
+
+`expected` 恰有六个 required member：`outcome`、`error`、`exit_code`、`output_asset_id`、
+`stderr_asset_id`、`trace_asset_id`。`outcome` 只能 `accept|reject`；accept 时 error 为 null，reject 时为
+§17.4 的完整静态 error record。只有 §17.4 的 isolated `nominal-membership` seam 允许 reject/error-null，
+因为该 seam 只返回 membership 布尔值、不构造协议错误。另一个 isolated identity `schema-export` 只验证
+§17.6 exporter 的返回 bytes，其正常结果是 accept；已分类失败使用该节相应 error stage。`version_dispatch`
+操作仍必须喂 raw fragment 并通过 §17.2，不构造绕开 raw scan 的 direct-typed version 入口。
+
+exit_code 对 `cli` 必须是 §17.7 的 `0/1/2/3` 之一，对 `schema_check` 必须是 §17.6 的 `0/1`，其他操作
+必须为 null。output/stderr/trace asset ref 各自只能是存在的 asset id 或显式 null：有 bytes 契约的 canonical、
+digest、error_record、schema_export、cli 必须给出完整 expected output asset；没有 output 的拒绝用空 bytes
+asset，不能用 null 掩盖 partial output。CLI 的 stderr 必须引用 empty bytes asset；trace 在设计要求观察 binder
+调用顺序/零调用时必须引用完整静态 trace asset，不用“最后都 reject”代替。digest output asset 固定为
+§17.3 规定的 64 个 lowercase ASCII hex bytes，无 LF；error_record bytes 不附 LF，CLI/schema_export 按
+所属协议附 LF。CLI 的 output_asset_id 保存**完整 stdout**，不能只保存顶层 valid 或 error 子集。
+
+positive twin 必须使用相同 operation、snapshot、source-role 的静态 entry descriptor，并通过目标 guard 的
+全部前置层。negative 输入和 twin 仅在 mutation_axis 指定的位置/预算/nominal tag 上不同；guard-lift 材料
+还必须规定：只把这个 guard 替换成错误接受后，观察结果变为 accept，或进入设计已经明确的更后层/trace。
+实际 conformance 必须证明这一差异；仍被另一 guard 拦住的 masked negative 不计目标覆盖，需回 owner 修
+vector/requiredness，不能换一个更宽泛 reason 蒙混。ordering vectors 可以故意含多个缺陷，但必须明确其
+encounter order 与首拒，只计顺序谓词，不能再当多个 single-axis negative 使用。
+
+policy、case manifest 与审定输入都只读；candidate/runner 不得在运行过程中注册 case、删除失败 case、改
+expected、更新 digest 或缩小 required set。报告只能写入独立输出位置。针对不完整 manifest，缺失的 required
+case 仍必须在报告中以该静态 case id 留一条 missing 记录，不能按已发现文件数缩小分母。
+
+下面是一条完整的 positive case record，用来明确显式 null 与资产引用；它不是全 corpus，也不替代实际
+review_id 审定。`canonical-empty-input` 的构造是“向 canonical direct typed adapter 提供空 object”，
+`canonical-empty-output` 精确是两个 ASCII bytes `7B 7D`，无 LF；expected 从 §17.3 手工确定：
+
+```json
+{
+  "case_id": "canonical-empty-object",
+  "predicate_id": "canonical-empty-object",
+  "case_kind": "positive",
+  "operation": "canonical",
+  "source_role": "external-document",
+  "snapshot_id": null,
+  "input_asset_id": "canonical-empty-input",
+  "mutation_axis": null,
+  "positive_twin_id": null,
+  "target_layer": "canonical-preflight",
+  "expected": {
+    "outcome": "accept",
+    "error": null,
+    "exit_code": null,
+    "output_asset_id": "canonical-empty-output",
+    "stderr_asset_id": null,
+    "trace_asset_id": null
+  },
+  "guard_witness_asset_id": null
+}
+```
+
+source_role 是 harness 的静态入口核对字段，不能变成 product 参数。`complete/cli` 必须为 invocation，
+`bundle_load/schema_export/schema_check` 必须为 runtime-owned；其他操作只选 §17.4 允许的静态入口，
+identity 不匹配使 manifest closure 失败。内部 operation 名使用下划线，不与 stage/registry-key 的 lower-kebab
+namespace 混用。材料允许记录受信 trace 的静态 binder key，但 §17.5/§17.7 的公开错误仍禁止回显它。
+
+#### 执行状态、正例前置与 PASS 的唯一含义
+
+每次运行先固定 policy/manifest/assets 的精确 bytes 和 candidate identity，再完成材料 closure 与 harness
+selfcheck；同一运行中不重新加载“最新”材料或 candidate。candidate identity 以完整 commit 记录；若工作树
+相对此 commit 有任何受测改动，必须另有经审定的 patch asset identity，否则不能声称测试了该 commit。
+不存在 candidate 时 identity 为 null，oracle-selfcheck 可以通过，candidate gate 保持 NOT_READY。
+
+每个 required case 在一个 report 中恰有一个最终 status，含义冻结如下：
+
+| status | 唯一语义 | 是否计 executed |
+|---|---|---|
+| `planned` | 本次未调度，仍留在 required 分母中 | 否 |
+| `missing` | 缺 case、输入/expected/trace 资产、所需 adapter 或 candidate；不能从扫描目录的结果删掉它 | 否 |
+| `blocked` | 材料存在，但同一运行的 positive twin 或某个必须前置没有 passed，故未调用目标负例 | 否 |
+| `harness_error` | runner/adapter/传输异常，timeout、进程异常终止、不可解析/多条/截断/非法 result、异常 stderr 或 valid/error/exit 不一致，无法取得可信完整 observation | 否 |
+| `skip` | 工具或调用者显式跳过；不能当作平台已覆盖 | 否 |
+| `xfail` | 工具或调用者标为预期失败，包括其 XPASS 情况；该 waiver 不满足本门 | 否 |
+| `passed` | 真实调用目标层并取得可信 observation，accept/reject、error、exit、完整 bytes、必须 trace 与 guard witness **全部**等于人工 expected | 是 |
+| `failed` | 真实调用目标层并取得可信 observation，但至少一项不等于 expected | 是 |
+
+材料 closure 失败时全局 gate FAIL，并将尚不能执行的项记 missing/blocked，不能启动 candidate 来“补事实”。
+材料完整后的单 case 调度顺序为：未调度→planned；已调度但缺所需材料/adapter→missing；显式 skip/xfail→
+对应 status；negative/ordering 的 positive twin 未 passed→blocked；其余才运行，按是否取得可信 observation
+区分 harness_error 与 passed/failed。不允许先运行负例，再用其失败反推 positive gate 已经过。
+
+每个 negative/ordering 的 twin 必须在**同一 policy、candidate、run**中先 passed；上次通过、另一候选通过、
+仅 scan PASS 或被另一层提前拒绝均不能替代。这里的 positive 是目标 operation/layer 的正例：例如 raw at-limit
+可在 raw_scan 操作 accept，即使把同一 scalar 当 complete document 会在更后层拒绝；不能为了 CLI valid
+伪造低层边界。对 §17.5/§17.7 全链 negative，twin 则必须实际 final-valid。缺某个 root/context 的合法基线时，
+其负例全部保留 blocked，不宣称 binding 或 grammar 已覆盖。
+
+report 的 aggregate counts 精确满足：
+
+```text
+required = planned + missing + blocked + harness_error + skip + xfail + executed
+executed = passed + failed
+```
+
+required 是 policy.required_case_ids 的长度，不是收集/运行到的 case 数；所有数都是 nonnegative-i63。正常
+reject 且精确匹配 negative expected 计 passed；任意异常不因“也没有 valid=true”就计 reject/pass。重复运行、
+参数化 wrapper、guard-lift probe、控制试验和同一 case 多次日志不增加 required/executed，只更新本次该 case
+唯一结果；不同设计量化位置必须先有不同 approved case id，才能成为不同覆盖项。
+
+candidate gate PASS 当且仅当：材料 closure 与独立来源审计、自检全部通过，required 非零且最低矩阵完全
+展开，所有 required case 均 passed、所有必须 guard/trace 可观察，并且上述其他六种未执行状态和 failed
+均为 `0`。合法跑完一个不完整集合最多是 NOT_READY；实际不一致、材料/来源破坏或 harness_error 为 FAIL，
+都保持终点 gate OPEN。测试框架退出 `0`、report 已写完、GitHub Issue 普通 `completed` 均不等于这个 PASS。
+
+oracle-selfcheck 的 PASS 只证明独立材料可恢复、完整、内部一致且 runner 的控制试验成立；其报告字段必须
+明确 `phase:oracle_selfcheck`、candidate identity=null、candidate `executed/passed/failed` 均为 `0`，完整
+required corpus 此时记 planned。之后的 `phase:candidate_conformance` 才能按上述规则累计真实执行。不能
+把 selfcheck 控制试验个数加进 candidate executed，或用 selfcheck PASS 关闭 production conformance gate。
+
+report 只记录 phase、不可变 policy/review/candidate identity、受信 policy/manifest 完整性 digest、静态 case
+id、status、规范化 error tuple、exit code 以及 bytes/trace/guard 是否相等的布尔证据；没有 raw actual、
+input/output hash、路径或 exception 字段。候选输出若含敏感字段，即使整体可解析也不得复制进报告，归
+harness_error；人工审定的静态 expected 可经 asset id 导航，异常实际内容不能成为新资产。
+
+#### 最低覆盖与 runner 控制试验
+
+case inventory 必须由下表和各 owner 原文逐项展开，不能由 candidate 提供的函数列表决定。表中“全部”包括
+owner 定义的原始输入/typed 入口、正例、边界与单轴反例及有意的首拒顺序组；不把尚未登记的业务 root 或
+未来触发式义务伪造成当前覆盖：
+
+| 设计 owner | #116 必须能独立物化和自检的材料 |
+|---|---|
+| §17.1 | 五轴版本矩阵及 `5 × 4` 有序冒充对、每轴 wrong-type/unknown、raw float 首拒、root-local version 差集与其他命名空间隔离；当前 production 差集为空时显式记录空集推导，H 的 A2 另属 H snapshot |
+| §17.2 | 七预算行的最小/at/plus-one，depth 两 shape、member 两 shape、string value/key placements、integer 两端，以及 BOM/UTF-8/duplicate/surrogate/NFC/float/nonfinite 等全部显式 vectors |
+| §17.3 | 手工 canonical UTF-8/hex/长度、bare/composite 分开计数、exact/composite nominal provenance、S 的 secondary key/sequence/缺失 owner、graph/cycle 与指定多缺陷遍历顺序 |
+| §17.4 | 每个 nominal grammar 的边界、适用 mutation、known-in-other-namespace M 及集成、所有 role 投影、immutable error/params、总函数未知状态 `3 × 14`、构造失败 singleton 与反泄漏 |
+| §17.5 | H 的 S/A1/A2/AX/P/B1/B2、三条完整正例、capability、role/root/version inventory、context/target binder、声明顺序与完整 Draft/typed barrier 的 guard-witness closure |
+| §17.6 | B0/B-H、dialect/id/ref/version/annotation closure、portable 与 typed-only/binder 区分、集合导出排序与 sequence 保序、重复导出、只读 byte-drift 和分层错误实现的否决 |
+| §17.7 | 三条完整 H 正例 × stdin/file、相同 bytes 输出、文档 S invocation 的 209-byte 紧凑形式与 raw cap 包装、所有渠道/version/raw/inventory/binder/internal 分类、53-byte success/197-byte inventory error 和 377-byte result 上界 |
+
+最低覆盖不使用历史 WIT 的 case 总数。#116 必须从展开后的 approved manifest 计算实际 required；当前设计
+只给生成量词和唯一推导，不允许随意挑一个“足够大的”数量。添加 descriptor guard、registry member 或新
+量化位置时，先按所属设计/version 规则登记，再在同一材料版本加入对应 cases；不得把新增 guard 留到未来
+测试补齐。
+
+harness 自检另有一组**不计 candidate executed**的控制试验，使用虚构 adapter/只读材料副本，不修改真正
+policy。控制试验的 PASS 表示 runner 正确否决了下列破坏，绝不把其中预设的 FAIL 当 candidate PASS：
+
+| 控制试验的唯一变化 | 自检必须观察到的结果 |
+|---|---|
+| 删除一个 required case 或一个 expected asset | missing 保留分母，gate 非 PASS；不按发现数缩小 required |
+| 让一个 positive twin 返回可信但错误的结果 | positive=failed/executed，所属所有 negative/ordering=blocked；负例 adapter 调用数为零 |
+| 让一个 target adapter 缺失、异常、timeout 或返回截断/多行 CLI | 前者 missing，其余 harness_error；executed 不增，异常文本不进入报告 |
+| 只给一个 required case 标 skip 或 xfail | 对应 bucket 加一、executed 不增，即使底层工具返回成功也不能 gate PASS |
+| 只把 blocked 的显示标签/汇总改成 passed 或 executed | counts 与逐项状态不一致，自检失败；禁止宽松容错 |
+| 只让 negative 额外改变第二个独立轴，或删掉 positive_twin_id | manifest/来源审计失败，不能运行并宣称单轴覆盖 |
+| 只把 expected 的 provenance 换成 exporter、candidate golden 或 actual capture | 来源审计失败；即使 bytes 与手工 expected 偶然相等也不放行 |
+| 只让候选尝试改写 policy/expected，或运行中替换其 bytes | 只读边界拒绝，运行作废并 gate FAIL；不更新 digest 接受新材料 |
+| 在 CLI 输出中只加入 payload/path/exception/secret-shaped 字段，或只令 stdout sink 失败 | 消费方记录 harness_error，完整错误内容不复制进 report；不把它计成 contract reject |
+| 只让目标 guard 错误 accept，但 negative 仍由另一个 guard 拒绝 | guard witness 未成立，目标 coverage 不成立；不能凭最终 reject 计 passed |
+
+来源、单轴与人工语义审定包含必须由审阅者核实的事实，runner 不能从一个自报 `review_id` 证明独立性。
+报告 PASS 需要审定记录与机械 selfcheck 同时成立，不能把 provenance 字段存在当作 provenance 正确。
+
+有意破坏 stdout/传输以证明 harness_error 归类的项目属于上述固定 control suite，不加入普通
+required_case_ids；否则“必须观察 harness_error”与“所有 required case passed”会形成不可满足的门。
+control suite 每行按表中变化轴分别展开，以静态 control id 记录布尔控制断言，全部必须成立。存在 candidate
+时还必须用真实 candidate 的 stdout sink injection 重放 §17.7 的 output-unavailable 情形，确认 exit `3`、
+固定 stderr 和无完整 JSON；它仍只记 control 证据，不增加 candidate executed/pass。普通 case **意外**发生
+同样故障则仍是 harness_error/gate FAIL，不能挪进 control suite 消除失败。
+
+#### 设计、oracle 与 candidate 的变更顺序
+
+正常变更必须在同一审计链留下三个有先后关系的独立提交边界：
+
+1. **设计 leaf**：先在该谓词的唯一 owner 改设计、按 §17.1 决定受影响版本、补正/反/首拒推导并完成审定；
+   跨 owner 缺口拆成 scoped fix，不在验收 gate 中顺手补设计；
+2. **oracle 材料**：依据已冻结的设计 commit 人工更新 policy/vector/manifest，重新审定来源、bytes/计数与
+   positive/guard 闭包，建立新的不可变 policy id；这一提交不改 candidate，也不运行 snapshot update；
+3. **candidate**：最后修改实现，只消费前一步只读 oracle 并跑 conformance；实现失败只修改实现，不能反向
+   修改 expected。若暴露设计缺陷，回到步骤 1，保留旧 FAIL 证据，不就地重录 PASS。
+
+同一 commit 同时改 expected 与 candidate **默认禁止**。确有不可分离的迁移时，必须先取得针对该精确补丁的
+显式例外授权，并留下额外独立审计：审阅者先在不可见 candidate 的材料副本中从设计重建 expected，记录独立
+推导/材料 digest，随后另审 candidate 的 diff 和 conformance；仅在 PR 中勾选“已审阅”、同一生成器两次运行
+或同一作者自报一致不满足例外。没有这份证据就拆提交，不能放宽门。
+
+所有 fixture/构造材料、stdout/stderr expected、trace 和报告只能使用虚构内容与静态登记 token；禁止真实
+系统/用户路径、token、prompt、书页/用户内容和 exception text。反泄漏试验仅使用可识别的虚构 sentinel，
+actual 出现它也只记录 mismatch/harness_error，不把内容、截断、base64、hash/HMAC 写进日志或新 expected。
+policy/已审定合成资产的完整性 digest 与禁止对不受信实际内容生成 equality oracle 是两个不同用途，不能用
+“需要审计”扩大后者。
+
+#132 只审计八节设计是否足以建立这样的独立 oracle；#116 才物化和自检，后续 candidate gate 才证明真实实现。
+任一设计 owner 有缺口或证据不足，#132 保持 OPEN 并原生挂 scoped fix；八节已冻结、全部文档门退出 `0`、
+逐项 PASS 与精确 commits 留证后才以 completed 关闭 #132 和 #115。F0、L1-START、W0、C0 及 #123/#114 的
+业务/发行门继续独立存在。本协议通过只放行 #116，不宣称托管 LLM、业务 contract 或生产验证器已经实现。
 
 ## 18. 上游依据与相关事实源
 
