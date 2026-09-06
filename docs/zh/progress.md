@@ -9,6 +9,28 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-09-06 20:35 +08:00 · #115 剩余 DAG：#129 bundle 设计与本地验证
+
+**执行清单**：远端原生 Sub-issues 回读为 #124–#128 completed、#129–#132 OPEN；#129/#130 的唯一直接
+前置均为 completed #128。按 `#129 → #130 → #131 → #132 → #115` 逐项推进，其中 #129/#130 实为同一
+拓扑层，#131 仍须二者全部完成。当前 #129 设计和本地门禁完成，#130/#131 待实施，#132 待最终审计；正式
+关闭还需要可追溯提交与远端验收证据，不能把本地草稿写成 gate PASS。
+
+**#129 交付**：只新增 `managed-local-llm-design.md` §17.6 并修正 §11.3 直接引用。冻结七字段 Draft
+2020-12 bundle、独立 version/id、包内 ref graph、完整 root descriptor annotation、portable/typed/semantic
+覆盖、集合排序与声明顺序保留、canonical UTF-8 加一个 LF，以及只比较不改写的 byte-drift check。错误全部
+引用 §17.4 静态 spec；受信 bundle 损坏归 internal failure，instance 仍保持 §17.5 首拒层与 authority 归责。
+没有恢复历史 candidate 常量、业务 root、schema/exporter/CLI/oracle 或 fixture。
+
+**验证**：Issue 指定的 typos、Markdown link/index、secret scan、`git diff --check` 均退出 `0`。仅在内存中
+用标准 `jsonschema 4.23.0` 核验文档虚构向量：B0 包装精确 `226` bytes（包括 LF）；Draft 接受合法 root，拒绝
+unknown member、错 literal version 与 boolean ID，同时接受留给 typed 的 `bad/id`、留给 raw 的 `1.0` 与
+留给 binder 的 `missing-01`；删 annotation 仍能 Draft PASS，证明必须由 bundle loader 单独检查。只替换/删除
+末尾 LF 保持 JSON 值不变却改变 bytes。独立片段比较确认 §17.1–§17.5 原文完全未改。
+
+**边界**：保留工作区原有的 2026-09-04 #128 验收记录。当前改动未 commit/push，尚无本轮 CI；GitHub 只有
+只读查询，没有关闭 Issue、修改 DAG 或发送评论。未读取用户内容或操作 OCR/LLM/数据库/外部服务。
+
 ## 2026-09-04 · #128 正式验收关闭，#129 未实施并保持开放
 
 **#128 验收结论**：[#128 root、context envelope 与验证层](https://github.com/lyty1997/DocRestore-pro/issues/128)

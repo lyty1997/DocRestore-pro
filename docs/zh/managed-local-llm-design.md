@@ -1157,8 +1157,8 @@ SSE/WebSocket 第二套进度协议。
 
 本节 JSON 只作业务字段导航；任何机器 root 都必须先按 §17.1 的独立 `root_name + schema_version` 身份派发，
 不得从 bundle、CLI、文件名或“当前版本”反推 root version。root validation descriptor、versioned validation
-envelope、required context 与跨文档 binding 的具体结构由 §17.5 冻结；schema bundle 仍由 §17 后续所属小节
-冻结，均不能由这里的示意 JSON 代替。
+envelope、required context 与跨文档 binding 的具体结构由 §17.5 冻结；Draft bundle、覆盖 annotation、确定性
+导出与 byte-drift check 由 §17.6 冻结，均不能由这里的示意 JSON 代替。
 
 创建 operation 的 union 不接受自由参数字典。示意：
 
@@ -2785,6 +2785,190 @@ context version / standalone binder reject / declaration order` 保持上述 gua
 目标 guard 会改变最终结果或精确 trace。新增 descriptor-owned guard 时必须在同一变更补齐这一闭包，不能只写
 prose 或用仍会被另一 guard 拒绝的 masked vector 代替；本节不恢复旧 Python、schema、fixture、WIT 或任一
 业务 binder。
+
+### 17.6 Schema bundle、确定性导出与 byte-drift
+
+本小节只拥有 bundle 的包装、portable projection、覆盖 annotation、导出 bytes 与比较协议。输入是由设计
+显式登记的 immutable descriptor snapshot 及其 portable schema tree；不是把任意语言模型的自动 exporter 输出
+直接定为规范。root、typed shape、binder 与 canonical set 的语义仍分别由 §17.1、§17.3–§17.5 和所属业务
+设计拥有。本小节不登记完整 D0.1 业务 root 集合，也不创建 schema、exporter 或 oracle 文件。
+
+#### Bundle identity、引用闭合与覆盖 metadata
+
+bundle 是一份 JSON Schema document，顶层**恰有七个 required member**：
+
+| member | v1 的精确值或 shape |
+|---|---|
+| `$schema` | `https://json-schema.org/draft/2020-12/schema`，不得缺省或换成其他 dialect |
+| `$id` | `urn:docrestore:managed-local-llm:schema-bundle:1`；是不可解引用的包身份，不是下载地址 |
+| `schema_bundle_version` | strict integer `1`；先由 `schema-bundle-dispatch` 派发，不能从 `$id` 反推 |
+| `canonical_algorithm` | `docrestore-canonical-json-v1`；独立走 `canonical-dispatch` |
+| `$defs` | `draft_root_key` 或显式登记的共享 `registry-key` 到 portable schema object 的 map |
+| `roots` | root entry array；每项恰含 `root_name`、`schema_version`、`$ref`，无 optional/unknown member |
+| `not` | 精确 `{}`；直接把整个 bundle 当作 instance schema 必须拒绝，consumer 必须先选 root |
+
+root entry 的 identity 是精确 `(root_name,schema_version)`，每个已登记 descriptor 恰出现一次，包括没有
+public `complete` capability 的 context root。其 `$ref` 精确为 `#/$defs/` 加 descriptor 的
+`draft_root_key`；该 key 是 §17.4 的 ASCII registry-key，不含需转义的 slash/tilde。不同 root descriptor 不得
+共用同一 root definition，即使 portable shape 相同也各自保留 root identity 与 annotation。共享子定义可以被
+多处引用，但 key 必须由 snapshot 显式给定，不能由类名、import 顺序、路径或 hash 临时生成。
+
+所有 `$ref` 都只允许上述指向本包 `$defs` 直接 member 的形式，并且 target 必须是 schema object；禁止外部
+URI、相对文件、anchor、`$dynamicRef`、嵌套 `$id/$schema/$defs`、悬空引用以及引用 metadata/普通 JSON
+value。reference graph 必须无环，所有共享 definition 均从至少一个 root 可达；不允许不同 validator 自行联网
+补引用或回退 dialect。标准 validator 使用内存中的完整 bundle resource 解析 root `$ref`，不能取出裸子树后
+丢掉其 `$defs` 解析上下文。空 root snapshot 的 `$defs` 必须同时为空；它只能检验包装，不构成业务覆盖。
+
+每个 root definition 恰带一个必填 annotation `x-docrestore-validation`，其 value 是下列 closed record；
+共享子定义禁止携带该 root annotation：
+
+| member | 必填内容与 owner |
+|---|---|
+| `descriptor` | §17.5 八字段 validation projection 的完整值；与根 registry 同源投影，不能另维护一份表 |
+| `typed_only` | 按该 typed shape 的**声明顺序**排列的 assertion record array；每项恰含 `predicate_key`（registry-key）与 `reason_code`（§17.4 登记的 typed reason），key 唯一；没有附加 typed predicate 时必须显式 `[]` |
+| `semantic_required` | strict boolean literal `true`；standalone 的显式 accept binder 也不能标为 false |
+| `canonical_set_keys` | 当前 root 拥有的完整 §17.3 set declaration 的 registry-key 集合，未声明 set 时显式 `[]` |
+
+`typed_only` 每个 key 必须在同一 snapshot 解析到所属 typed shape 中一个已由设计冻结、包含作用 slot、执行
+顺序和首次 reason 的谓词；不能登记自由文本、不明 callable 或“剩余检查”。它列出 portable projection 没有
+表达的**全部** typed assertions，不把 Draft 已拥有的 structural guard 再列成第二个首拒 owner。
+`canonical_set_keys` 必须精确覆盖该 root 的 set declarations；每个 key 的 slot、item shape、composite
+components/comparator/方向、missing owner、equal-key 与 nested-array 语义都必须满足 §17.3 的闭合条件。
+annotation 只引用这些 owner，不另造一种 set 比较器；没有声明的 array 继续是 sequence。
+
+bundle loader 在任何 instance validation 前检查顶层 exact shape、dialect/id、ref graph、root inventory、
+annotation exact shape 与全部 descriptor 引用闭合，并对照同一 snapshot 验证每项值及声明顺序。metadata 只能
+随源码/release 的受信 snapshot 供应，公开 CLI 不接受调用方提供 bundle 来修改规则。缺 annotation、删掉某个
+typed assertion、把 `semantic_required` 改成 false 或留下无法解析的 set key，均使整个 bundle 无效；标准
+validator 忽略 annotation 并返回 structural PASS 不能绕过 loader。
+
+bundle 的 source role 静态固定为 `runtime-owned`。读取 bytes 先执行 §17.2；随后按 bundle version、canonical
+algorithm、上述 bundle closure 的顺序检查。version/algorithm 失败使用 §17.1 对应 dispatcher 与
+`P(runtime-owned)`；其他 bundle closure/metadata/标准 metaschema 不合法统一为
+`internal-failure / root-dispatch / protocol-root-registry-invalid / false / repair / {}`。不能归为用户 document
+的 `protocol-structural-invalid`，也不能利用标准 validator 的 error text 生成新 reason。
+
+#### Portable、typed 与 semantic 的分层职责
+
+portable tree 只编码已冻结的 JSON data-model assertions：object/container 类型、required/closed members、
+literal root `schema_version`、scalar 类型、显式范围/长度、有限 enum 与明确的结构 union。每个业务 object
+branch 必须在自身 `properties` 列完字段、带 `required` 和 `additionalProperties:false`；不能在封闭 branch
+之外通过 `allOf` 偷加字段。root 的 `schema_version` 必须是必填的 `{"type":"integer","const":V}`，V 精确
+等于 descriptor version。union 的每个 branch 同样封闭，不生成靠 optional/default 猜 kind 的自由字典。
+envelope 的 embedded document 保留 §17.5 明确允许的 object hole；wrapper schema 不收紧其业务字段或
+context inventory。这是专门的编排边界，不是允许业务 root open-object 的例外模板。
+
+raw integer token、duplicate member、Unicode 17.0.0 NFC、资源预算由 §17.2 执行，不能声称 Draft 的
+`integer` 可以拒绝 raw `1.0/1e0`。nominal membership、跨 namespace/provenance、schema 没有表达的安全
+grammar 与 immutable typed value 由明确的 typed predicate 执行；set 顺序与 digest 继续走 §17.3。authority
+存在性、context identity 与 cross-document 等式由 §17.5 inventory/binder 执行。`format` 不作为 assertion，
+不启用 coercion、default insertion、unknown member removal 或 vendor extension 来模拟这些检查。
+
+[Draft 2020-12 Core](https://json-schema.org/draft/2020-12/json-schema-core)规定未知 keyword 按 annotation
+处理；[Validation](https://json-schema.org/draft/2020-12/json-schema-validation)中的 `integer` 是数学整数，
+默认 format annotation 也不是应用语义验证。因此本包的 annotation 是 DocRestore loader 的强制契约，标准
+validator 只对 portable tree 给出布尔 structural 结果；三者不能相互冒充。
+
+对一个通过 raw/dispatch 的输入，允许的观测关系是：
+
+| 标准 Draft | strict typed | binder | complete 的结果 |
+|---|---|---|---|
+| reject | 未运行 | 未运行 | 原输入所属 role 的 `draft-validation / protocol-structural-invalid` |
+| accept | reject，且命中声明的 typed-only predicate | 未运行 | 原输入所属 role 的登记 typed reason |
+| accept | accept | 正常 reject | 按 §17.5 inventory/document role 得到 `semantic-binding / protocol-binding-invalid` |
+| accept | accept | accept，inventory 也精确 | `final-valid` |
+
+分层结果不同本身不等于实现分歧；例如 B1 authority 不存在本来就应结构/typed PASS、binder FAIL。conformance
+gate 必须分别与人工审定的该层 expected 比较。Draft 错拒一个 portable 正例、typed 接受一个已声明的
+typed-only 反例、binder 错接受 authority 反例，或 exporter 漏掉 structural guard，均为 gate FAIL。
+生产路径遇到已知的 snapshot/portable projection 不一致按 root-registry-invalid 拒绝；validator/binder
+异常、不可识别返回或其他无法归类的执行故障使用
+`internal-failure / internal-boundary / protocol-internal-failure`。不为了“让三层相同”而执行被前层阻断的
+binder，也不按多数票、较新文件或 candidate 自报 PASS 放行。
+
+#### 唯一导出算法与只读 check
+
+export 的输入必须是已通过上述 closure 的 snapshot。先按下面规则建立独立输出 tree，再使用 §17.3
+canonical v1 编码，最后**恰附加一个 byte `0A`**。UTF-8、key comparator、escape、无 BOM/缩进/空白都沿用
+canonical v1；这里的末尾 LF 属 bundle framing，不改变 canonical algorithm，也不进入任一 composite
+digest payload。exact-bytes digest 若用于 bundle 文件，则覆盖包括 LF 的完整文件。
+
+| 导出位置 | 唯一排序/保序规则 |
+|---|---|
+| 所有 object，包括 `$defs`、`properties` 与 metadata | 递归使用 §17.3 Unicode scalar key order |
+| `roots` | 按 `(root_name 的 scalar order, schema_version 的整数数值)` 严格递增；重复 identity 拒绝 |
+| `required`、`dependentRequired` 的各个 string array、`type` 的 string array、`canonical_set_keys` | 按 scalar order 严格递增；重复拒绝 |
+| `enum` | 对每个合法 canonical value 取 canonical bytes，按 unsigned byte lexicographic order 排序；canonical bytes 相等即重复并拒绝，不按宿主 boolean/integer 相等性去重 |
+| `required_contexts`、`typed_only`、set composite components | 保留 owner 声明顺序；尤其 B2 的 `policy,authority` 不能被排序为 `authority,policy` |
+| 其他 array，包括 `oneOf/anyOf/allOf/prefixItems`、嵌入 const value 和业务 sequence | 保留已冻结 tree 的原 index，不因看似集合而排序 |
+
+这里排序的都是 exporter 拥有的 schema/metadata 集合；绝不修改待验证 document 的 set array。业务 set 输入
+必须预排序，反序仍按 §17.3 拒绝。exporter 不根据 `$ref` 访问先后命名或重排 definitions，不展开/合并 branch
+来换一种“语义等价”表示；语言生成的 `title/description/default/examples/$comment`、时间戳、平台/工具
+版本和 source path 不进入投影。portable schema tree 的结构本身由 descriptor owner 冻结，只有上表明示的
+集合位置允许排序；并非任意等价 schema 都能导出同一个 v1 bundle。
+
+完整导出文件（包括 LF）仍不得超过 §17.2 的 `67,108,864` raw-byte cap；实现发布前使用有界 sink 对整份文件
+计数，超限固定为 `internal-failure / raw-byte-gate / protocol-json-raw-bytes-exceeded`，无 partial artifact。
+canonical tree 自身的 depth/node/member/string/output budget 仍先按 §17.3 执行，不能用末尾 LF 规则扩大额度。
+给定同一 snapshot，反转 map 插入顺序、重启进程或改变 cwd/locale/timezone 后连续导出两次都必须逐字节相同。
+
+`check(snapshot, checked_in_bytes)` 的抽象操作顺序固定为：
+
+1. 只读取得 checked-in artifact；输入文件不存在/不可读是 `internal-boundary / protocol-internal-failure`，
+   不自动创建。读到 raw cap 加一立即按上方 runtime-owned raw-byte reason 终止；
+2. 由 candidate exporter 在内存或独立临时位置重新导出 snapshot；重复导出一次自检确定性，二者不等即
+   `internal-failure / schema-byte-check / protocol-schema-byte-drift`；
+3. 将 candidate bytes 与**未经 parse、重排或换行修复**的 checked-in bytes 做完整 byte equality 比较；任一
+   byte/长度不同仍为同一个 schema-byte-drift record，check 返回非零；完全相等才 check PASS/返回 `0`。
+
+本节固定 check 的成功为 `0`、任何失败为 `1`；它是 artifact 比较任务的状态，不是 §17.7 validation CLI 的
+退出码。check 不调用业务 binder、不重写 checked-in 文件，也不 update golden/policy/expected；读入的乱码、
+空文件、BOM 或无末尾 LF 只作为比较对象产生 drift，不进入 document parser 误改首拒。受信 bundle loader
+单独读取同一文件时仍执行上方 raw/version/closure 顺序，两种入口职责不同。失败不得输出内容 diff、路径、
+原始 bytes、exception 或 hash 形式的输入指纹，只输出对应 §17.4 固定错误。
+
+candidate schema 与 checked-in candidate golden 即使 byte-identical 也仅证明二者一致，不能证明 portable
+projection 或 binding 正确；独立 oracle 的人工 expected 必须另行验证三层与 export/check 行为。
+
+#### 可独立物化的正例与单轴反例
+
+空 snapshot 的包装 vector B0 精确输出下面一行 UTF-8 **再加一个 LF**，不是生产业务 bundle 的完成声明：
+
+```json
+{"$defs":{},"$id":"urn:docrestore:managed-local-llm:schema-bundle:1","$schema":"https://json-schema.org/draft/2020-12/schema","canonical_algorithm":"docrestore-canonical-json-v1","not":{},"roots":[],"schema_bundle_version":1}
+```
+
+非空 positive twin B-H 在 harness 内从 §17.5 H 的七个 descriptor 构造，不能把 H 登记进 production bundle
+或公开 selector。每个 root definition 固定为 `type:"object"`、`additionalProperties:false`，properties 只含
+H 表中两个字段，`schema_version` 用 integer/const，`subject_id/authority_id` 用 `type:"string"`，`allow` 用
+`type:"boolean"`；两个字段都 required。annotation 的 descriptor 精确抄自 H，`semantic_required:true`、
+`canonical_set_keys:[]`；P 的 `typed_only:[]`，其余按 id 字段分别使用唯一 assertion
+`conformance-subject-id-opaque-v1` 或 `conformance-authority-id-opaque-v1`，reason 为
+`protocol-scalar-invalid`，谓词只检查该字段的 §17.4 opaque-id grammar。没有其他 definition/keyword/member。
+这样只依据文字即可写出全 B-H tree；标准 validator 的 portable 正例用 H 的 S/B1/B2 文档，complete 正例
+继续使用 H 的三份完整 envelope。B-H 仅是注入 seam 的虚构 export 试件，不是 checked-in production schema。
+
+| 从 B0/B-H 或 H 正例出发的单轴变化 | 唯一预期，未列字段均来自 §17.4 静态 spec |
+|---|---|
+| 正向：B-H 导出两次；只反转输入 map 插入顺序或调换 `roots` 源集合枚举顺序 | bytes 完全相同，annotation 全保留；不能改变 required declaration order |
+| loader：只把 `$schema` 改成 Draft 7；或只把 `$id` 尾部改成 `2`，version 仍为 `1` | `internal-failure / root-dispatch / protocol-root-registry-invalid` |
+| loader：只把 `schema_bundle_version` 改成 integer `2` | `internal-failure / schema-bundle-dispatch / protocol-version-unsupported`，不进入 closure |
+| loader：只把 root `$ref` 改成不存在的 definition、外部 URI 或 metadata pointer | `internal-failure / root-dispatch / protocol-root-registry-invalid`，网络调用数为零 |
+| loader：只把 S definition 的 version const 从 `1` 改成 `2` | 同上；root entry/descriptor/version literal 必须一致 |
+| instance：只给 H 的 S document 增加 unknown member | `contract-invalid / draft-validation / protocol-structural-invalid`，typed/binder 未运行 |
+| instance：只把 S 的 `subject_id` 改成 grammar-invalid string `bad/id` | Draft PASS；`contract-invalid / typed-validation / protocol-scalar-invalid`，binder 未运行 |
+| loader：只删除 annotation、其中一个 required member/typed assertion，或只把 semantic flag 改成 false | `internal-failure / root-dispatch / protocol-root-registry-invalid`；标准 validator 忽略 metadata 不构成 PASS |
+| artifact：只交换两个 `$defs` member 或两个 roots entry 的**输出 bytes**顺序 | loader 可结构通过；check 必须 `schema-byte-check / protocol-schema-byte-drift`、exit `1`，不回写 |
+| artifact：B0 只把结尾 `0A` 换成 `20`（单 byte），或只删掉 LF | 同上；“解析值相等”不构成 bytes 相等 |
+| instance：B1 只把 `subject_id` 改为合法的 `missing-01`，authority 不变 | Draft/typed PASS；`contract-invalid / semantic-binding / protocol-binding-invalid`，不能宣布 final-valid |
+| gate：从某个已审定正/反例只改变一个 validator/binder/exporter 的观测结果 | 与该层 expected 不等即 FAIL；不重生成 expected 或选择较新的 candidate golden |
+
+B-H 的 H 名字只在 conformance seam 受信注入；生产入口遇到它们仍按 §17.5 未登记 root 拒绝。上述 ref、
+annotation、order 与层间分歧 vectors 均需要 positive twin 和可观察的目标 guard；有其他 closure 失败挡住的
+mutation 不能冒充单轴覆盖。历史同源 exporter/golden 只说明为什么需要独立审定，不提供本节 `$id`、布局或
+bytes 的默认值。单一 bundle wrapper、显式覆盖 annotation 与纯比较 check 足以界定本任务；不在这个设计包
+引入另一套业务 schema 或自建 JSON Schema validator。
 
 ## 18. 上游依据与相关事实源
 
