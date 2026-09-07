@@ -220,6 +220,7 @@ docs/zh/
 - [Pipeline 级并行设计](backend/references/pipeline-parallel.md)
 - [流式并行 Pipeline 设计](backend/references/streaming-pipeline.md)
 - [性能观测与吞吐优化工具链](backend/performance_toolkit.md)
+- [Codex 提示词链路精简](codex-prompt-design.md) - workflow、rules、skills 的按需加载与验证依据
 - [已知问题](known-issues.md)
 - [开发进度](progress.md)
 - [开发进度归档（2026-03 ~ 2026-05-11）](../progress.archive.md)

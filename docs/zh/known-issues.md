@@ -25,6 +25,12 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 已知问题
 
+## Codex 提示词重复加载与确认门漂移（2026-09-07，已修复）
+
+旧 AGENTS / global / workflow 重复加载要求，global 将条件确认扩大为一律确认，Claude 入口还保留旧
+产品方向。通用要求已合并到 AGENTS，专项按实际操作加载；skills 保留脚本约束与真实验证。维护时核对
+约束归属与任务读取集合，避免再次复制；评估及证据见 [提示词链路精简](codex-prompt-design.md)。
+
 ## #115 公共协议正反例不闭合（2026-09-07，设计已修复）
 
 **现象**：设计消融发现，§17.4 的最低反例表把仍已登记的跨 spec tuple 笼统列为拒绝；§17.5 的 A1 空

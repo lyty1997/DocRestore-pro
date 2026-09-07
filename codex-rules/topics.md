@@ -3,23 +3,27 @@ SPDX-FileCopyrightText: 2026 lyty1997
 SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 -->
 
-# DocRestore 规则主题路由
+# 按操作加载规则
 
-只读取与当前任务直接相关的行。跨主题任务可组合多行；“可能有用”不构成加载理由。设计文档的细粒度
-入口仍以 [docs/README.md](../docs/README.md) 与对应中文索引为准。
+只读命中行；关键词被提及不等于触发操作。跨主题取并集，同一文件只读一次。有改动再读
+[质量门禁](rules/quality-gates.md)；只读问答直接查事实源，不加载编码 / 提交 / 验证流程。
 
-| 主题 / 触发词 | 必读规则 | 优先设计真相源 |
+| 实际操作 | 专项规则 | 事实源入口（目标已知则直接读目标） |
 |---|---|---|
-| 通用执行、设计、诊断、验证、交付或工具失败 | [codex 工作流](rules/codex-workflow.md)、[质量门禁](rules/quality-gates.md) | [docs/README.md](../docs/README.md) |
-| Python、后端、API、OCR、LLM、文件处理、异步、线程或子进程 | [Python 与资源安全](rules/python-coding-rules.md)、[质量门禁](rules/quality-gates.md) | [后端索引](../docs/zh/backend/README.md) 与对应模块文档 |
-| TypeScript、JavaScript、React、前端状态或 UI | [TypeScript / 前端](rules/typescript-coding-rules.md)、[质量门禁](rules/quality-gates.md) | [前端索引](../docs/zh/frontend/README.md) 与对应功能文档 |
-| Markdown、设计文档、链接、PlantUML 图表 | [Markdown 文档](rules/markdown-docs.md)、[质量门禁](rules/quality-gates.md) | 待修改文档、[架构](../docs/zh/architecture.md) |
-| 商业、闭源、开源、许可、版权、商标、依赖合规、安装包或发行物 | [codex 工作流](rules/codex-workflow.md)、[Markdown 文档](rules/markdown-docs.md)、[质量门禁](rules/quality-gates.md) | [开源基线与商业闭源边界](../docs/zh/commercial-boundary.md) |
-| 测试、fixture、OCR 样本、文件名或数据集断言 | [测试数据](rules/test-data-rules.md)、对应语言规则、[质量门禁](rules/quality-gates.md) | 当前测试、输入 fixture 与对应模块文档 |
-| Git、分支、commit、push、PR 或 CI | [Git 工作流](rules/git-workflow.md) | 仓库 hook、[CI workflow](../.github/workflows/ci.yml) |
-| GitHub Issue、Epic、Sub-issue、任务拆解、依赖或 DAG | [GitHub Issue 工作流](rules/github-issues.md)、[codex 工作流](rules/codex-workflow.md) | 对应设计文档、[开发进度](../docs/zh/progress.md) |
+| Python / 后端实现、诊断；异步、线程、子进程生命周期 | [Python 与资源安全](rules/python-coding-rules.md) | [后端索引](../docs/zh/backend/README.md) |
+| TypeScript / JavaScript / React 实现、诊断与 UI 修改 | [前端](rules/typescript-coding-rules.md) | [前端索引](../docs/zh/frontend/README.md) |
+| Markdown / 设计文档编辑、链接或图表修改 | [Markdown](rules/markdown-docs.md) | 待修改文档；架构变更另读 [架构](../docs/zh/architecture.md) |
+| 新功能、许可、商业或发行改动 | 按实际文件类型组合 | [商业边界](../docs/zh/commercial-boundary.md) |
+| 编写测试、使用图片样本 / fixture / 数据集断言 | [测试数据](rules/test-data-rules.md) 及对应语言规则 | 当前输入、测试与模块契约 |
+| 分支 / commit / push / PR 操作，CI 排障 | [Git](rules/git-workflow.md) | 仓库 hook、[CI](../.github/workflows/ci.yml) |
+| GitHub Issue 拆解、父子 / 依赖 / gate 维护 | [Issue](rules/github-issues.md) | 专项设计与远端原生关系 |
 
-## 问题入口
+## 技能
 
-- 当前有效问题和可复用处理策略：[`docs/zh/known-issues.md`](../docs/zh/known-issues.md)。
-- 迭代流水与完成记录：[`docs/zh/progress.md`](../docs/zh/progress.md)，不是设计契约。
+本仓任务使用以下仓库路径，避免再加载个人目录的同名实现。未触发时不读正文。
+
+- 新增、修改或修复 PlantUML：[plantuml-in-markdown](../.codex/skills/plantuml-in-markdown/SKILL.md)。
+- 查看 TIFF、高位深、超大或解码失败的图像：[view-gel-image](../.codex/skills/view-gel-image/SKILL.md)。
+
+当前设计在 `docs/zh/`；`progress.md` 是流水，AGE / `references/` 默认是历史材料，只有索引明确列为
+当前事实源才使用。维护提示词链路时读 [精简设计](../docs/zh/codex-prompt-design.md)，日常任务不读。
