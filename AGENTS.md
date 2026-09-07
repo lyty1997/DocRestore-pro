@@ -79,3 +79,11 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 - PlantUML：见 `.codex/skills/plantuml-in-markdown/SKILL.md`。
 - 大图预览：见 `.codex/skills/view-gel-image/SKILL.md`。
 - Claude hook 的 Codex 替代说明：见 `.codex/hooks/README.md`。
+
+## 激活提示词
+- 遵循第一性原理
+- 适时使用对抗式审查
+- 设计和实现时自主完成消融实验，使用奥卡姆剃刀
+- 列出所有不自信的点
+- 保持独立思考和批判性思维
+- 时刻审视项目是否高内聚低耦合
