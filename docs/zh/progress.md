@@ -9,6 +9,339 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-11-28 · 修复 CI 系统 Python 基线漂移
+
+PR #142 首次运行中，GitHub `ubuntu-latest` 已变为 Ubuntu 26.04，Quality 与 Python 3.11 lane 在
+固定 rootfs Python 3.12 的前置断言处退出，未执行测试。将这两个 lane 固定为 `ubuntu-24.04`，保留
+原有 alias、符号链接及可执行文件校验；Android 与图表 lane 继续使用原配置。远端复验结果以对应
+提交的 CI 终态为准。
+
+## 2026-11-28 · Paddle basic 旧运行时兼容检查
+
+**结果**：basic 显式选用 PP-OCRv6 时，worker 在模型构造前检查实际加载的 PaddleOCR 和 PaddleX
+版本；低于 3.7 或版本不可识别时返回升级指引，既不自动修改环境，也不静默切换模型。开发调用方仍可
+显式选择 v5 检测与识别模型；缓存配置区分模型名，握手继续绑定实际运行时版本。生产 profile 的固定
+模型与运行时校验不变。设计见 [OCR 层](backend/ocr.md)。
+
+**验证**：相关 worker 和 OCR 测试 146 项通过，覆盖模拟的旧版、混装、预发布、未知版本与显式 v5
+配置；受影响 Python 文件的 mypy strict 和 Ruff 通过。当前机器为 PaddleOCR 3.7，未在真实 3.6
+环境进行推理或端到端复现；升级指引须由使用者在开发环境自行执行。
+
+## 2026-11-28 00:02 +08:00 · 核查与对齐 PaddleOCR v6 / VL-1.6 模型链路
+
+**核查结果**：确认 PyPI/GitHub 当前最新稳定版为 `paddleocr==3.7.0` / `paddlex==3.7.2`（PP-OCRv6
+与 PaddleOCR-VL-1.6，尚无 PP-OCRv7 / VL-1.7+）；本机 `ppocr_client` 与 `ppocr_vlm` Conda 环境及
+`~/.paddlex/official_models/` 缓存均已具备 `PP-OCRv6_medium_det`、`PP-OCRv6_medium_rec`、
+`PaddleOCR-VL-1.6`、`PP-DocLayoutV3`、`PP-DocLayout_plus-L` 与 `UVDoc`。
+
+**改动**：
+- [paddle_ocr.py](../../backend/docrestore/ocr/paddle_ocr.py)：开发模式下 `basic` pipeline 也显式向
+  worker 透传 `basic_text_det_model` / `basic_text_rec_model`；`_geometry_config_fingerprint()` 中
+  `basic_profile` 由 `"PP-OCRv5-default"` 改为 `"explicit-models"` 并绑定检测/识别模型名。
+- [paddle_ocr_worker.py](../../scripts/paddle_ocr_worker.py)：`handle_initialize()` 的 `basic` 分支
+  在未提供 `*_model_dir` 时也向 `PaddleOCR()` 显式传 `text_detection_model_name` /
+  `text_recognition_model_name`，消除对隐式默认映射的依赖；同步 `config.py`、`pipeline.py` 与
+  前后端文档中残留的 `PP-OCRv5` 描述。
+- 补充 `test_paddle_ocr.py` 与 `test_paddle_ocr_worker_profile.py` 单元测试，并将本机 `docrestore`
+  Conda 环境 editable origin 重新对齐至当前 checkout。
+
+**验证**：`mypy --strict backend tests scripts`、`ruff check backend tests scripts`、`check_secrets.py`、
+`check_docs_links.py`、`check_license_boundary.py`、`check_python_checkout.py`、`git diff --check`、
+338 项 OCR/配置/worker 单元测试，以及 RTX 4070 SUPER（`gpu_balanced`）上 `PP-OCRv6_medium`（`basic`）
+与 `PaddleOCR-VL-1.6-0.9B`（`vl`）实图冒烟全部通过（未处理 `/mnt/TrueNAS_Share` 业务数据）。
+
+## 2026-11-02 21:00 +08:00 · 历史公开快照分享素材
+
+**结果**：按用户指定使用 `test_images/screen_photos/`，选取项目 README 首页实拍；Git blob 比对确认
+与公开基线 `19ca6b1:test_images/1.jpg` 字节一致。使用该快照未经修改的 OCR worker、本地 PP-OCRv5
+basic / CPU 复跑成功；显式关闭 oneDNN 以避开当前依赖的 PIR 兼容问题，未调用 LLM，保留真实识别误差。
+展示页并列输入与原始输出第 4–14 行，明确标为处理结果展示排版；未将其冒充历史应用截图或完整链路验收。
+
+**交付**：本地生成目录 `output/public-share/docrestore-20260703/` 包含主图、替代分享稿、来源说明、公开
+核对记录、元数据和验证回执；分享稿已登记 `previewImage` / `previewImageAlt` / `previewImageSource`。
+主图为 `1600×1000`、单帧静态 WebP、`106,056` 字节，无 EXIF/XMP/ICC；已查看最终画面，未见隐私或
+真实凭证。目录按现有规则作为本地产物忽略，不纳入源码或安装包分发；可复用来源说明和精确哈希留在
+交付目录。没有修改业务代码、历史公开仓或外部文章。
+
+**公开边界**：替代稿能力按 `2026-07-03 / 19ca6b1` 的本地 Git 源码核对，明确其余模式/导出未在本轮
+实测。未取得既有正文，不能声称其逐句审阅通过；素材实际权属及公开用途仍待提供者确认，元数据保持
+`approved: false`。本轮未发布、提交或推送，也未改变商业安装包 `C0` 状态。
+
+**验证**：主图尺寸、字节上限、单帧/元数据、源图未变及公开 blob 一致、节选逐字一致检查通过；改动
+文档 typos、文档链接、密钥扫描、许可边界和 diff 检查通过。分享输出目录另做补充密钥扫描，通过。
+运行兼容经验已写入 [已知问题](known-issues.md)。没有运行前后端全量测试。
+
+## 2026-09-07 10:07 +08:00 · 提交 GPT-6 Astra 提示词精简
+
+按用户“提交并推送”授权，将本轮 19 个文件的提示词精简、评估和记录组成一批提交，目标为私有仓库
+`origin/dev`。`pre-commit run --all-files` 全部通过，覆盖 mypy、Ruff、typos、前端 typecheck / lint /
+Vitest、密钥、文档链接和许可边界；技能专项验证见下条记录。本条仅记录提交前证据，推送结果和对应
+commit 的 CI 终态随本轮交付报告给出，不预写成功。
+
+## 2026-09-07 10:00 +08:00 · GPT-6 Astra 提示词链路精简
+
+**结果**：完成仓库 workflow、rules、skills 评估与精简，依据及静态对照见
+[提示词链路设计](codex-prompt-design.md)。15 份固定提示词源文本从 `32,791` 降至 `20,378` bytes
+（减少 `37.9%`）；启动读取从 4 份 / `16,582` B 降至 2 份 / `6,429` B（减少 `61.2%`）。这些是含许可头
+的 UTF-8 体积，不代表 API token 或实际时延。评估、索引与本记录不计入该固定集合。
+
+**改动**：AGENTS 持有项目边界与通用工作流，旧 global / workflow / Claude / hook 入口仅保留导航；
+topics 按实际操作加载专项，修正条件确认漂移与旧产品事实。语言、Git / Issue、Markdown 和技能移除
+重复说明，保留用户六项工作原则、隐私 / 许可 / Q6、资源回收、原生 gate 和实际验证要求；两个公开基线
+skill 补充 Apache 来源与商业修改声明。全局同名技能只评估，仓库通过路径明确选择本地实现。
+
+**验证**：typos、文档链接、密钥扫描、许可边界与 diff 检查通过；两个 skill 元数据和隐藏文件的补充
+密钥检查通过。合成 PlantUML 经失败见证、修复写回、最终两图编译与查看；合成 16-bit TIFF 预览为
+`1280×256` uint8，已查看且原图哈希不变。六种执行 / 授权情境完成静态复核，未执行模型 A/B。
+未改变辅助脚本、业务 OCR/LLM prompt、模型配置或 CI；本轮无 commit、push 或外部状态写入。
+
+## 2026-09-07 08:26 +08:00 · 提交用户工作原则并交付 #115 修复
+
+**改动**：按用户“提交并推送”要求，将工作区已有的 `AGENTS.md` 六条工作原则原样纳入独立提交，包含
+第一性原理、对抗审查、自主消融、列明不确定性、独立思考与高内聚低耦合。本次交付同时包含此前已分批
+提交的消融记录 `e2cf5bb`、F1 修复 `8afe3f593ab501dcf4842bc04308c2392e29d0c0` 与 F2 修复 `2373ad4`，
+目标为私有仓库的 `origin/dev`。
+
+**提交前验证**：规则与进度的 typos、文档链接、secret scan、license boundary 和 `git diff --check` 通过。
+本条记录提交前已取得的证据；推送结果及最终精确 head 的远端 CI 终态随本轮交付报告给出，不预写成功。
+本批只归档工作规则和进度，不改变 #115 的设计内容，也不启动 #116 或修改远端 Issue/依赖关系。
+
+## 2026-09-07 00:15 +08:00 · #115 F2 修复：同 snapshot 的 capability 正反例
+
+**结果**：本轮已修复上次消融发现的 F1/F2 两处设计缺口。F1 先独立提交为
+`8afe3f593ab501dcf4842bc04308c2392e29d0c0`；本批在
+[§17.5–§17.8](managed-local-llm-design.md) 为 H 新增 AP=`managed-local-llm/validation-authority-public` v1，
+与 A1 共用相同 document shape/version，但显式公开 `complete`。AP 正例先 final-valid，负例仅将顶层
+root selector 换成 A1，document、contexts、operation、source-role 与 snapshot 全部固定，A1 仍在 capability
+门拒绝且 target Draft/typed/binder 均零调用。guard-lift 后 A1 调用一次 accept binder 并 final-valid，
+不能把此消融结果充当未消融候选的合法正例。
+
+**最小范围与版本**：选择新增 AP，避免把 AX v1 的 capability 改为 complete 而改变既有 root observable。
+旧七项 descriptor 逐字段保留；新 H 为八个 descriptor、七个 root selector，独立材料 identity 是
+`validation-h-public-authority-v1`。四条完整正例 S/AP/B1/B2 同步到八项 B-H metadata、CLI 两渠道八次正例
+及 §17.8 最低矩阵；AP→A1 的 CLI 负例同样只改 selector。production root/bundle 集合、五个 wire version
+及现有算法不变，新 H 是不同注入输入，旧 H/导出 bytes/实验/已审定 policy 保留原身份。同步澄清 guard-lift
+后进入明确更后层/trace 与观察不变的 masked case，继续要求精确 expected；同 snapshot 和正例先 passed
+规则保持。相关复用经验已写入 [已知问题](known-issues.md)。
+
+**独立复核与实测范围**：两名独立审查者核对新增 AP、版本约束及四节引用一致性，未发现本次补丁的阻断项。
+主审从 `e2cf5bb` 读取旧文档，实际比较七行 descriptor 全部字节相同、唯一新增为 AP；上轮进度与 FAIL 记录
+也保持原字节。`/tmp/docrestore-115-f2-ap-probe/replay.py` 在合成数据上完成标准 Draft、opaque-id grammar、
+单字段差异及八项 annotation shape 检查；AX context 仍通过 Draft，但不匹配 B1 required identity。该脚本
+的 stdout 可重建同目录 `results.json`，完整协议 trace 在这份材料中明确标为规范推断。标准库还复算
+success stdout 为 53 bytes、capability error 为 203 bytes（均含 LF），后者规范 exit 为 2；没有实际启动 CLI
+进程或 loader。临时材料不属于 #116 的正式 oracle。
+
+另用 `/tmp/docrestore-115-f2-execution-model/model.py` 实际运行六项局部模型观察：AP 与其 capability
+guard-lift 控制项相同，target Draft/typed/binder 计数各 1；A1 负例各 0，单独移除 capability 门后各 1 并
+accept；B1/A1 正例的 context/target binder 各 1，B1/AX inventory 反例的两类 binder 均 0。计数来自该窄模型
+的实际分支执行；模型只接收预先合法的已解析合成值，使用局部 shape 谓词，没有实现 raw/wrapper/dispatch、
+标准 Draft 引擎或完整协议。脚本 Ruff、strict mypy 与主审复跑通过，JSON 结果保存在同目录 `results.json`。
+
+**验证与边界**：设计、台账、进度的 typos、文档链接、secret scan、license boundary 与 `git diff --check`
+通过。没有添加生产代码、schema、fixture 或正式 runner，formal candidate executed 仍为 0；本轮针对两项
+缺口的复核通过，不替代八节全量审定、oracle-selfcheck 或 candidate conformance PASS。仍需另行明确的点是
+既有“删除 binder registry 项”故障注入与同 snapshot 材料身份的映射；本批没有为它扩大 snapshot 例外。
+没有 push、PR、远端 Issue/依赖写入或启动 #116；用户已有 `AGENTS.md` 修改保留且不纳入提交。
+
+## 2026-09-07 00:10 +08:00 · #115 F1 修复：error tuple 正反例与 registry 一致
+
+**结果**：修正 [§17.4](managed-local-llm-design.md) 的最低反例表：更换 stage/category 后，只在完整 tuple
+未登记时拒绝；完整 record 仍命中合法 spec 时必须接受。新增三个精确向量：最小 contract error 的
+`root-dispatch→canonical-dispatch` 仍合法；`root-dispatch→semantic-binding` 与
+`contract-invalid→invocation-invalid`（stage 保持 root-dispatch）均为 envelope-invalid。producer 仍禁止对
+同一 spec override 派生字段，即使覆盖结果碰巧是另一合法 spec。
+
+**验证**：独立审查与 `/tmp/docrestore-115-f1-repair/verify.py` 的局部查表复验通过；两个合法跨 spec 替换
+accept，两个字段自身已登记但 tuple 未登记的替换 reject，四项 positive control 均先 accept。脚本的 Ruff、
+strict mypy 通过，结果保存在同目录 `result.json`；这些是临时静态模型，不是正式 consumer/oracle 执行。
+设计与进度的 typos、文档链接、secret scan、license boundary、`git diff --check` 通过。
+
+**范围与版本**：本批只修设计 owner 与记录，registry entry、consumer 算法及其定义的 bytes 不变，五个 wire
+version 不升级；后续 oracle 必须绑定修订后的设计 commit。保留上轮 FAIL 和旧实验材料。F2 此时仍待修，
+本批不声称 #115 重新获得正式 PASS；没有 push、PR、Issue 写入或 #116 实现。工作区已有的用户
+`AGENTS.md` 修改保留且不纳入本批提交。
+
+## 2026-09-06 23:53 +08:00 · #115 消融完成：两处设计闭合缺口
+
+**结果**：一轮消融及交叉复核已完成；对“八节设计足以唯一建立 oracle”的本轮复核结论为 **FAIL**。
+在未消融的基线中复现两处缺口：§17.4 最低反例表与合法 error tuple 的 expected 冲突；§17.5 的 A1 空
+capability 见证无法满足 §17.8 的同 snapshot 单轴合法正例要求。两项应在 #116 正式物化前完成所属设计
+修复与复核。下方旧 #115/#132 PASS 记录是当时的验收事实，本条保留后来发现的反证，不将历史记录改写
+为当时已知。本轮 GitHub 只读，远端 #115/#132 仍是 completed；没有把本地 FAIL 冒充已经更新的原生 gate。
+
+**基线与方法**：固定 commit `3d61f39981ad41a9b795d194f084da06c7b50205`，设计见
+[公共机器协议 §17](managed-local-llm-design.md)。设计文件为 `305,308` bytes，实验前后 SHA-256 均为
+`f3dfe705b311546fedd4748cc2bbd109840e85d73dc0ae53c13d43fa3bb844e5`。使用 Python `3.13.5`、
+离线 `jsonschema 4.23.0`、`typos-cli 1.44.0` 和 Git `2.43.0`；只用合成值和标准工具，没有读取 candidate
+模块、历史 golden 或用户内容。先确定文字推导的正例与见证，再对局部条件做单项移除；两个独立分段审查
+的结果由主审交叉核对。没有完成人工材料审定，临时探针不是 #116 正式 oracle，正式 candidate executed
+始终为 `0`，oracle-selfcheck 未运行。
+
+**F1：合法 error tuple 被反例表笼统列为拒绝**。以 §17.4 已给出的合法 error 为正例：
+
+```json
+{"action":"none","category":"contract-invalid","params":{},"reason_code":"protocol-version-missing","retryable":false,"stage":"root-dispatch"}
+```
+
+仅把 `stage` 改为 `canonical-dispatch`，其余五字段完全不变。中央 registry 显式允许
+`P(value_role)` 的 external-document 投影与 canonical version dispatcher 的四个版本 reason；consumer
+又规定按完整 tuple 查表，因此该 record 仍合法。局部查表实测为 accept；但同节最低单轴矩阵把“换成另一个
+spec 的 stage/category”无条件规定为 `protocol-error-envelope-invalid`。这不是消融造成的缺口，而是完整
+规范的两个 expected 不一致。修复边界应为 §17.4：区分“改后 tuple 未登记”的负例和“改后仍命中另一合法
+spec”的正例，再核对版本影响；不能让 #116 自行选择一边或扩大拒绝范围。
+
+**F2：A1 capability 负例没有符合自身协议的 positive twin**。固定 H 中 A1 的
+`document={schema_version:1,authority_id:"subject-01"}` 与 `contexts=[]`。§17.5 要求顶层 complete 因
+capability `[]` 拒绝；§17.8 同时要求每个 complete negative 的 twin 使用相同 snapshot，仅改一个轴，且
+在同次 candidate/run 中先 final-valid。实际用标准 Draft 验证器检查 H 的七个 descriptor：
+
+| descriptor | 固定 A1 document 的 Draft 结果 | complete capability | 空 inventory 匹配 | 可作 final-valid twin |
+| --- | --- | --- | --- | --- |
+| S | reject | 有 | 是 | 否 |
+| A1 | accept | 无 | 是 | 否 |
+| A2 | reject（const=2） | 无 | 是 | 否 |
+| AX | accept | 无 | 是 | 否 |
+| P | reject | 无 | 是 | 否 |
+| B1 | reject | 有 | 否 | 否 |
+| B2 | reject | 有 | 否 | 否 |
+
+A1/A2 共用 root_name，H 实际只有六个不同 root selector；固定 document version=1 时 A2 是不可达的额外
+枚举行。仅改 root selector 的六种选择都无正例；仅改其他输入，A1 capability 仍为空；修改 capability 则
+改变 snapshot，违反 twin 的同 snapshot 条件。忽略 capability guard 后 A1 可以 final-valid 是规范推断，
+不能把这个 guard-lift 当成原始 candidate 必须先 passed 的正例。应建立明确的 scoped 设计修复：由
+§17.5/§17.8 owner 决定可物化的 twin/snapshot 关系，若扩充 H，同步检查 §17.6 的 B-H 和 §17.8 最低矩阵。
+本轮不擅自新增 H root 或放宽 positive gate。
+
+**局部消融观察**：共运行下列 14 个窄范围探针，覆盖八节；正例控制均保留原观察。表中“放行/拒绝”只指
+所列局部条件或标准工具，不表示已运行完整协议。不同观察面不能合成一个 candidate mutation score。
+
+| ID / owner | 移除或错误替代的条件 | 见证与完整条件下的观察 | 消融后的实测与限制 |
+| --- | --- | --- | --- |
+| E1 / §17.1 | 精确 integer 类型 | `1→true`：dispatcher 拒绝 | Python membership 错选 v1；后续 Draft/typed 仍可拒绝，需观察首拒 |
+| E2 / §17.2 | 形成 map 前检查重复 key | H-S document 再加同值 `schema_version:1`：重复拒绝 | 默认 JSON 折叠成原合法 object；后层不能恢复重复信息 |
+| E3 / §17.3 | sequence 保序 | `['b','a']` 的 canonical bytes 保持原序 | 错误排序变成 `['a','b']` 的 bytes；两输入均合法，须比较 bytes |
+| E4 / §17.3 | domain key/literal 隔离 | 用完整 literal 冒充 API key：未知 domain | alias 实现产生同一 94-byte 规范摘要输入和相同 SHA-256；key 来源信息已丢失 |
+| E5 / §17.4 | stage namespace membership | 将 reason `protocol-version-missing` 当 stage：M 拒绝 | 混合 allowlist 的 M 放行，但完整 tuple 仍拒绝；仅证明 isolated seam |
+| T1 / §17.5 | 尊重 P context binder 的 reject | B2 的 `allow:true→false`：trace 只有 P reject | 小模型继续 A1/B2 并接受；B2 未重复 P.allow，未被该层其他谓词遮蔽 |
+| T2 / §17.6 | exporter 保留声明顺序 | B2 的 `[policy,authority]` 被词法排序：顺序错 | 局部 snapshot equality 为 false；按规范 loader 仍应拒绝，未运行真实 loader |
+| T3 / §17.7 | argv 禁止缩写 | `--stdin→--std`：严格 argparse 拒绝 | 默认 allow_abbrev 接受；未启动真实 CLI，后续成功只是条件推断 |
+| T4 / §17.8 | required 分母来自 policy | 删除 required case：材料 closure 失败 | 改用发现数仍不能绕过 closure；不能据此证明分母 guard 独立必要 |
+| L1 / §17.2、§17.6 | raw integer token 门 | `1→1.0`：精确 token 类型条件拒绝 | 标准 Draft integer/const:1 接受；没有运行 bounded scanner |
+| L2 / §17.6 | B0 顶层 `not:{}` | 直接整包验证 `{}`、null、1：全部拒绝 | 去 not 后标准 validator 全接受；两份 bundle 仍 metaschema-valid，真实 loader 应另拒缺字段 |
+| L3 / §17.6 | artifact 完整 bytes equality | B0 少一个 LF，`226→225` bytes：drift | parse 后 equality 看不见差异；未调用 production exporter/check |
+| L4 / §17.7 | stdout 完整 bytes equality | success 少一个 LF，`53→52` bytes：不匹配 | parse 后 equality 相同；未启动 CLI 进程 |
+| L5 / §17.7 | valid 与 exit 的一致性 | success bytes 不变，仅 exit `0→1`：不匹配 | 只看 valid 会放行；为固定结果消费小模型 |
+
+L2 没有合法的 direct-instance 正例，控制项是 B0 的 metaschema 有效性，不把它登记为有完整 positive twin
+的正式 negative。E1/E5、T2/T4 也保留后层拒绝或遮蔽证据，不将它们包装成 full-pipeline 逃逸。另有一处
+**待澄清措辞**：§17.8 前段允许 guard-lift 后进入明确更后层/trace，末项控制试验却笼统否定“仍由另一 guard
+拒绝”；应区分首次 stage/trace 已改变与观察完全不变。本轮只列澄清项，不增加确定缺陷计数。
+
+**文档门敏感性**：从固定 commit 用 `git archive` 导出全部 `691` 个 tracked 文件，只在隔离副本逐节清空
+§17.1–§17.8 正文，保留该三级标题和其他所有字节；每份变体独立从基线生成，不累计删除。每次按下列顺序
+运行四门，基线与八份变体共 `36` 次有效调用均 exit `0`：
+
+```bash
+typos --config _typos.toml docs/zh/managed-local-llm-design.md
+python3 scripts/check_docs_links.py
+python3 scripts/check_secrets.py
+git diff --check -- docs/zh/managed-local-llm-design.md
+```
+
+| 正文消融 | 净删除 UTF-8 bytes | 拼写 / 链接 / 密钥 / 空白 exit |
+| --- | ---: | --- |
+| baseline | 0 | 0 / 0 / 0 / 0 |
+| §17.1 | 15,454 | 0 / 0 / 0 / 0 |
+| §17.2 | 14,259 | 0 / 0 / 0 / 0 |
+| §17.3 | 30,488 | 0 / 0 / 0 / 0 |
+| §17.4 | 38,877 | 0 / 0 / 0 / 0 |
+| §17.5 | 26,804 | 0 / 0 / 0 / 0 |
+| §17.6 | 17,310 | 0 / 0 / 0 / 0 |
+| §17.7 | 14,155 | 0 / 0 / 0 / 0 |
+| §17.8 | 24,403 | 0 / 0 / 0 / 0 |
+
+四门对这组语义删除的检出率为 `0/8`；它们只检查拼写、链接存在性/索引、密钥模式与空白，结果不能证明
+这些约束冗余。第四门使用独立 snapshot 内无 commit 的临时 Git index；没有修改真实仓库 index。首轮
+`git diff --no-index --check` 因隐含差异退出语义，对八份变体返回 `1` 且无输出；原始结果单独保留，改用
+上述等价空白门复跑后才形成此表，未把差异 exit 当成语义检出。初始目录探测误用不存在的 `src/docrestore`
+与 `.typos.toml`，已按实际 `backend` 和 `_typos.toml` 更正。
+
+**复跑证据**：下列临时脚本与 JSON 均保留在本机 `/tmp`，不属于持久 oracle 资产，清理临时目录后不保证
+继续存在；本条的精确 commit、构造方式、见证和结果表作为持久实验记录。没有提交 Python/schema/fixture/
+runner，也没有增加生产入口。
+
+```bash
+python3 /tmp/docrestore-115-ablation-early/probe.py
+python3 /tmp/docrestore-115-ablation-late/replay.py
+python3 /tmp/docrestore-115-ablation-local/probes.py
+python3 /tmp/docrestore-115-ablation-gates/run_ablation.py
+```
+
+early 的结果是同目录 `result.json`；late/local/gates 是 `results.json`，其中 late 脚本把可重建结果写到
+stdout。gates 的 JSON 包含各命令完整 argv、cwd、退出码、输出、删除边界和九份文件的 SHA-256；首轮结果
+另存 `results-no-index.json`。本轮没有模型推理、联网用户资料、资源上限全量向量、真实 CLI/loader/binder
+执行或正式 conformance 验收；这是一轮设计消融，不是八节全量正确性证明。
+
+**执行清单**：
+
+- [x] 复核八节的独立消融见证、正例与遮蔽关系。
+- [x] 运行基线与八份文档消融副本的四项文档门，保留退出码和哈希。
+- [x] 交叉复核 F1/F2；保留 FAIL，不直接修改冻结设计或重录 expected。
+- [x] 本条 typos、Markdown links/index、secret scan、license boundary 与 `git diff --check` 全部通过；
+  按既有分批提交要求只提交本轮实验记录。
+
+**交付边界**：本轮仅修改本进度条目；设计 SHA-256、旧进度记录与生产文件不变。没有 push、PR、合并或
+远端 Issue/依赖写入，因此没有新增远端 CI run；本地文档门通过与上方设计复核 FAIL 是两个独立结果。
+
+## 2026-09-06 22:57 +08:00 · #115 按 DAG 全部收口，九项 completed
+
+**最终结果**：[#115 公共机器协议设计包](https://github.com/lyty1997/DocRestore-pro/issues/115) 已于
+`2026-09-06T14:57:11Z` 以 `completed` 关闭，九个原生 Sub-issues #124–#132 全部 completed，汇总为
+`9/9 (100%)`。[#132 正式 PASS 审计](https://github.com/lyty1997/DocRestore-pro/issues/132#issuecomment-5560021590)
+先于包级关闭完成；[#115 包级 PASS 证据](https://github.com/lyty1997/DocRestore-pro/issues/115#issuecomment-5560042849)
+已回读，正文中过期的“当前唯一 ready 是 #124”也已更新为实际收口与 gate 导航。
+
+**分批交付**：按用户“分批提交改动”的要求，原工作区 #128 验收记录先由 `1b58d84` 单独保存；本轮三个
+design leaf 各自独立提交、独立 PR，并按 DAG 完成 main 验收与 Issue 关闭：
+
+| Issue / owner | 设计提交 | PR / main merge | main CI 与正式验收 |
+|---|---|---|---|
+| #129 / §17.6 bundle | [`874d0a1`](https://github.com/lyty1997/DocRestore-pro/commit/874d0a1bbdf76a859aad3180c289b3dd4c444889) | [#137](https://github.com/lyty1997/DocRestore-pro/pull/137) / `40394555f907a2f8678a2c19811c6f267c2bf1bf` | [CI 34036671362](https://github.com/lyty1997/DocRestore-pro/actions/runs/34036671362)、[PASS](https://github.com/lyty1997/DocRestore-pro/issues/129#issuecomment-5559750912)；`14:07:48Z` completed |
+| #130 / §17.7 CLI | [`c7e56e1`](https://github.com/lyty1997/DocRestore-pro/commit/c7e56e1ed7fd177599f0e1c07ee2a97a15fd967a) | [#138](https://github.com/lyty1997/DocRestore-pro/pull/138) / `92b9983c997b8e94191e85ab72b7004f529a9208` | [CI 34037110986](https://github.com/lyty1997/DocRestore-pro/actions/runs/34037110986)、[PASS](https://github.com/lyty1997/DocRestore-pro/issues/130#issuecomment-5559805729)；`14:16:15Z` completed |
+| #131 / §17.8 oracle 治理 | [`b0c62a4`](https://github.com/lyty1997/DocRestore-pro/commit/b0c62a45ac0be7b68a3efc1b0fd7104daf2daa56) | [#139](https://github.com/lyty1997/DocRestore-pro/pull/139) / `64e807948904f832e98b1b06fa5c4ffa467ae522` | [CI 34038802206](https://github.com/lyty1997/DocRestore-pro/actions/runs/34038802206)、[PASS](https://github.com/lyty1997/DocRestore-pro/issues/131#issuecomment-5559990318)；`14:46:17Z` completed |
+
+#129/#130 同层的 PR 可先运行检查；#131 保持 draft，直到两个原生前置都正式 completed 后才解除 draft 并
+合入。#132 只做审计与进度记录，于 `14:51:41Z` 因明确 PASS 关闭，没有在 gate 内改设计或放宽谓词。表内
+时间均为 2026-09-06 UTC，三次 main run 的 `headSha` 分别精确匹配各自 merge commit，run 与所有 job 均为
+`completed/success`；最终 main 的 Android API 36 与 API 37 两个平台步骤也均成功。四个分批提交已同步 dev，
+精确 b0c62a4 的 [dev CI 34036039591](https://github.com/lyty1997/DocRestore-pro/actions/runs/34036039591) 为
+`completed/success`。最终收口记录另作独立进度提交。
+
+**设计与证据**：新增三节分别冻结 schema 包装/annotation/export/check、CLI invocation/bytes/exit 与独立
+oracle 的来源/manifest/计数/变更顺序。逐提交 exact-scope 复核确认只新增所属小节及允许的 §11.3、§17 导航
+或 §14 引用；去掉这些范围后与各自父提交逐字相等，上游五节未改。各 main design blob 又分别与对应设计
+提交相等，原有 #128 记录及其后的历史进度逐字保留。独立内存复核覆盖 14 个 JSON blocks、B0 的 226 bytes、
+B-H 七个 root 的离线 Draft refs、CLI 的 209/53/197-byte 示例与 377-byte 上界，以及十二字段 case、六字段
+expected 和八状态计数。上述是设计/标准 validator/算术核验，不是 #116 runner 或 production candidate 执行。
+
+**正式文档门**：#132 的 typos（design/roadmap/progress）、Markdown link/index、secret scan、commercial
+license boundary、scoped pre-commit 与 `git diff --check` 全部实际复跑退出 `0`；另核对从 `16b0ac5` 到最终
+main 的 commit-range diff。普通与 commit-msg hooks 均通过，没有绕过门禁；全量代码、前端与 Android
+检查由上述精确 CI 成功证据覆盖。
+
+**最终原生 DAG**：关闭后再次逐节点回读 #115、#124–#132 和 #116 的 blocked-by；包内仍为 10 节点、12 条
+最小直接边，无缺失、无重复、无自依赖和环：`#124 → (#125,#126,#127) → #128 → (#129,#130) → #131 →
+#132 → #115`。所有历史前置均 completed，`#115 → #116` 边保留且 #116 的活动 blocker 为 `0`。
+#115 的原生父项仍是 OPEN #107，其汇总为 `1/9 (11%)`；没有提前关闭 #107/#116。本轮只放行 #116 的独立
+oracle 物化，不自动开始该任务，也不宣称业务 contract、托管 LLM 或 F0/L1-START/W0/C0 已完成。
+
+**外部状态与边界**：远端变更限于私有 DocRestore-pro 的 dev/临时 PR 分支、三次 PR/main 合入、#129–#132
+与 #115 的 PASS 评论/关闭及 #115 两行状态导航；未改标签、负责人、milestone、父子归属或依赖边。旧 `gh pr
+edit` 的 Projects classic 查询失败后，先回读再改用 REST 更新 PR base；TLS 超时也只补查/补做确认未成功的
+请求，没有重复发评论或创建 PR。没有修改 Python、schema、fixture、runner、exporter、CLI、数据库、API/UI
+或模型，没有处理用户资料；提交与 CI 均仅服务本轮 docs-only 设计交付。
+
 ## 2026-09-06 20:59 +08:00 · #131 独立 oracle 治理设计
 
 **DAG 本地前置**：#129 已由 `874d0a1` 完成本地设计提交，#130 已由 `c7e56e1` 完成本地设计提交，两批均通过

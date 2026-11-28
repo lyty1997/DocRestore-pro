@@ -416,6 +416,8 @@ def test_cpu_profile_hides_cuda_and_requests_cpu_device() -> None:
 
     assert env["CUDA_VISIBLE_DEVICES"] == ""
     assert init_cmd["pipeline"] == "basic"
+    assert init_cmd["basic_text_det_model"] == "PP-OCRv6_medium_det"
+    assert init_cmd["basic_text_rec_model"] == "PP-OCRv6_medium_rec"
     assert init_cmd["device"] == "cpu"
     assert init_cmd["cpu_threads"] == 8
     assert init_cmd["paddle_use_doc_unwarping"] is False
@@ -804,6 +806,30 @@ def test_geometry_config_fingerprint_contains_unwarping_policy() -> None:
     assert (
         disabled._geometry_config_fingerprint()
         != enabled._geometry_config_fingerprint()
+    )
+
+
+def test_geometry_config_fingerprint_tracks_basic_model_names() -> None:
+    """basic 模型名变化必须使缓存指纹失效。"""
+    default_v6 = PaddleOCREngine(OCRConfig(paddle_pipeline="basic"))
+    small_v6 = PaddleOCREngine(OCRConfig(
+        paddle_pipeline="basic",
+        paddle_basic_text_det_model="PP-OCRv6_small_det",
+        paddle_basic_text_rec_model="PP-OCRv6_small_rec",
+    ))
+    legacy_v5 = PaddleOCREngine(OCRConfig(
+        paddle_pipeline="basic",
+        paddle_basic_text_det_model="PP-OCRv5_server_det",
+        paddle_basic_text_rec_model="PP-OCRv5_server_rec",
+    ))
+
+    assert (
+        default_v6._geometry_config_fingerprint()
+        != small_v6._geometry_config_fingerprint()
+    )
+    assert (
+        default_v6._geometry_config_fingerprint()
+        != legacy_v5._geometry_config_fingerprint()
     )
 
 

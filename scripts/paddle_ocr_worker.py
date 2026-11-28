@@ -50,6 +50,7 @@ from pathlib import PurePosixPath
 from typing import Protocol, cast
 
 import yaml  # type: ignore[import-untyped]
+from packaging.version import InvalidVersion, Version
 
 # 禁用 PaddleOCR 的模型源连接检查，加速启动
 os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
@@ -809,6 +810,30 @@ def _runtime_ocr_versions() -> dict[str, str]:
     return versions
 
 
+def _validate_basic_model_runtime(det_model: str, rec_model: str) -> None:
+    """在构造 v6 basic 模型前检查实际加载的运行时，避免旧环境隐式降级。"""
+    if not any(name.startswith("PP-OCRv6_") for name in (det_model, rec_model)):
+        return
+    for module_name in ("paddleocr", "paddlex"):
+        module = importlib.import_module(module_name)
+        raw_version = getattr(module, "__version__", None)
+        try:
+            version = Version(str(raw_version))
+        except InvalidVersion as exc:
+            raise RuntimeError(
+                f"无法确认 {module_name} 运行时版本，PP-OCRv6 需要 "
+                "PaddleOCR 和 PaddleX 3.7.0 或更新版本；"
+                "请检查环境或运行 bash scripts/setup_paddle_ocr.sh --client-only 升级"
+            ) from exc
+        if version < Version("3.7.0"):
+            raise RuntimeError(
+                f"PP-OCRv6 需要 PaddleOCR 和 PaddleX 3.7.0 或更新版本；"
+                f"当前 {module_name} 为 {version}。请运行 "
+                "bash scripts/setup_paddle_ocr.sh --client-only 升级开发环境，"
+                "或显式配置 PP-OCRv5 检测和识别模型"
+            )
+
+
 def _installed_distribution_versions() -> dict[str, str]:
     """枚举当前隔离解释器的完整 distribution 集。"""
     versions: dict[str, str] = {}
@@ -1523,7 +1548,7 @@ class Worker:
             server_url: vllm-server URL（vl pipeline 启用 server 模式）
             server_model_name: server 端模型名称（vl 用）
             pipeline: ``vl``（PaddleOCR-VL，文档默认）或 ``basic``
-                （PP-OCRv5 行级 bbox，IDE 代码场景）
+                （PP-OCRv6 行级 bbox，IDE 代码场景）
             pipeline_version: PaddleOCR-VL 版本（``v1`` / ``v1.5`` / ``v1.6``，
                 仅 vl pipeline 生效）；VL-1.5 已废弃，默认 ``v1.6``
             device: PaddleOCR 设备选择；CPU profile 传入 ``cpu``，避免 Paddle
@@ -1660,9 +1685,12 @@ class Worker:
                     use_doc_unwarping=paddle_use_doc_unwarping,
                 )
             if pipeline == "basic":
-                # PP-OCRv5 基础 pipeline：DBNet text_det + CRNN text_rec
+                # PP-OCRv6 基础 pipeline：DBNet text_det + SVTR/CTC text_rec
                 # 输出行级 rec_boxes + texts + scores（填充 PageOCR.text_lines）
                 # 不需要 vllm-server。参数来自项目内低显存调优结果。
+                _validate_basic_model_runtime(
+                    basic_text_det_model, basic_text_rec_model,
+                )
                 from paddleocr import PaddleOCR
 
                 ocr_kwargs: dict[str, object] = {
@@ -1672,11 +1700,13 @@ class Worker:
                     "text_det_box_thresh": 0.3,
                     "text_det_unclip_ratio": 1.8,
                 }
-                if basic_text_det_model_dir:
+                if basic_text_det_model:
                     ocr_kwargs["text_detection_model_name"] = basic_text_det_model
+                if basic_text_det_model_dir:
                     ocr_kwargs["text_detection_model_dir"] = basic_text_det_model_dir
-                if basic_text_rec_model_dir:
+                if basic_text_rec_model:
                     ocr_kwargs["text_recognition_model_name"] = basic_text_rec_model
+                if basic_text_rec_model_dir:
                     ocr_kwargs["text_recognition_model_dir"] = basic_text_rec_model_dir
                 if device:
                     ocr_kwargs["device"] = device
@@ -1830,7 +1860,7 @@ class Worker:
 
             for res in output:
                 if pipeline_kind == "basic":
-                    # PP-OCRv5 行级输出：res.json 含 rec_boxes + rec_texts +
+                    # PP-OCRv6 行级输出：res.json 含 rec_boxes + rec_texts +
                     # rec_scores 一一对应。无 markdown，写空 raw_text 由主进程
                     # 自行处理。
                     text_lines = self._extract_text_lines(res)
@@ -2076,7 +2106,7 @@ class Worker:
 
     @staticmethod
     def _extract_text_lines(res: object) -> list[dict[str, object]]:
-        """从 PP-OCRv5 basic 结果对象提取行级 (bbox, text, score)。
+        """从 PP-OCRv6 basic 结果对象提取行级 (bbox, text, score)。
 
         ``res.json`` 结构：``{"res": {"rec_boxes": [[x1,y1,x2,y2], ...],
         "rec_texts": [...], "rec_scores": [...]}}``。

@@ -200,7 +200,7 @@ class OCRConfig(BaseModel):
     #: PaddleOCR pipeline 选择
     #: - ``vl``：PaddleOCR-VL（vllm-server 模式），文档场景默认；输出 markdown
     #:   + 块级 layout（``parsing_res_list``），需先拉 ppocr-server 进程
-    #: - ``basic``：PP-OCRv5（DBNet+CRNN），AGE-8 IDE 代码场景；输出**行级**
+    #: - ``basic``：PP-OCRv6（DBNet+SVTR），AGE-8 IDE 代码场景；输出**行级**
     #:   ``rec_boxes``+text+score（填充到 ``PageOCR.text_lines``），不需要
     #:   vllm-server，纯本地推理
     #: - ``structure``：PP-StructureV3 CPU"甜点"配置（issue #1），版面检测 + 轻量
@@ -456,7 +456,7 @@ class CodeRestoreConfig(BaseModel):
     """AGE-8 IDE 代码照片 → 源文件还原配置
 
     enable=True 时启用 IDE 代码场景，pipeline 自动切换：
-      - OCR 切到 ``basic`` pipeline（PP-OCRv5 行级 bbox）
+      - OCR 切到 ``basic`` pipeline（PP-OCRv6 行级 bbox）
       - 走行号列锚点 + 栏代码组装的 IDE 专用流程
     """
 

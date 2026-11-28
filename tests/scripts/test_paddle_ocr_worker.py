@@ -177,10 +177,15 @@ def test_basic_initialize_passes_cpu_device(
 
     class FakePaddleOCRModule(types.ModuleType):
         PaddleOCR: type[FakePaddleOCR]
+        __version__: str
 
     fake_paddleocr = FakePaddleOCRModule("paddleocr")
     fake_paddleocr.PaddleOCR = FakePaddleOCR
+    fake_paddleocr.__version__ = "3.7.0"
+    fake_paddlex = _FakePaddleXModule("paddlex")
+    fake_paddlex.__version__ = "3.7.2"
     monkeypatch.setitem(sys.modules, "paddleocr", fake_paddleocr)
+    monkeypatch.setitem(sys.modules, "paddlex", fake_paddlex)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
 
     module = _load_worker_module()

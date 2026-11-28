@@ -461,6 +461,13 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         }:
             init_cmd["device"] = "cpu"
             init_cmd["cpu_threads"] = self._config.ocr_cpu_threads
+        if self._config.paddle_pipeline == "basic":
+            init_cmd["basic_text_det_model"] = (
+                self._config.paddle_basic_text_det_model
+            )
+            init_cmd["basic_text_rec_model"] = (
+                self._config.paddle_basic_text_rec_model
+            )
         if self._config.paddle_pipeline == "structure":
             # structure 甜点模型档位透传给 worker（轻 OCR + 大版面，见 issue #1）
             init_cmd["structure_layout_model"] = (
@@ -663,9 +670,15 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 ),
             },
             "basic_profile": {
-                # worker 构造 PaddleOCR() 的默认 PP-OCRv5 模型族；具体默认映射
+                # worker 构造 PaddleOCR() 的显式模型配置；具体映射
                 # 再由三项运行时包版本锁定，不能把遗留 provider ID 当真实模型名。
-                "model_profile": "PP-OCRv5-default",
+                "model_profile": "explicit-models",
+                "text_detection_model_name": (
+                    self._config.paddle_basic_text_det_model
+                ),
+                "text_recognition_model_name": (
+                    self._config.paddle_basic_text_rec_model
+                ),
                 "use_doc_orientation_classify": False,
                 "use_doc_unwarping": False,
                 "use_textline_orientation": False,

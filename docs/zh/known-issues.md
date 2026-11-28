@@ -25,6 +25,38 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 已知问题
 
+## 历史快照复跑受到新 OCR 默认值影响（2026-11-02，运行参数规避）
+
+为分享素材复跑公开基线 `19ca6b1` 的 OCR worker 时，当前 PaddleOCR `3.7.0` 默认选择 PP-OCRv6，
+CPU 推理触发 oneDNN/PIR 的 `ConvertPirAttribute2RuntimeAttribute` 错误；仅设置 MKLDNN 环境变量
+未能关闭该路径。保持历史 worker 文件不改，由临时运行包装显式指定 `ocr_version=PP-OCRv5`、
+`device=cpu`、`enable_mkldnn=false` 和 4 线程后，指定样例的实际 OCR 成功。
+
+历史源码 SHA 不足以复现旧运行环境，宣传与评测须同时记录依赖版本、显式参数和真实产物，不能把当前
+依赖的复跑描述为旧环境的完整重建。本次参数规避不修改生产实现，也不代表完整 Pipeline 已通过。
+
+## Codex 提示词重复加载与确认门漂移（2026-09-07，已修复）
+
+旧 AGENTS / global / workflow 重复加载要求，global 将条件确认扩大为一律确认，Claude 入口还保留旧
+产品方向。通用要求已合并到 AGENTS，专项按实际操作加载；skills 保留脚本约束与真实验证。维护时核对
+约束归属与任务读取集合，避免再次复制；评估及证据见 [提示词链路精简](codex-prompt-design.md)。
+
+## #115 公共协议正反例不闭合（2026-09-07，设计已修复）
+
+**现象**：设计消融发现，§17.4 的最低反例表把仍已登记的跨 spec tuple 笼统列为拒绝；§17.5 的 A1 空
+capability 负例又缺少 §17.8 所要求的同 snapshot、单轴、先 final-valid 的合法正例。普通文档门通过无法
+排除这些语义矛盾，完整实验与修复证据见 [开发进度](progress.md)。
+
+**处理**：[公共机器协议设计](managed-local-llm-design.md) 以完整 error tuple 为准，明确合法替换与未登记
+组合的不同 expected，同时保留 producer 不可覆盖派生字段的边界。H 追加独立公开 root AP，保留旧七项
+descriptor；AP→A1 只改顶层 selector，为 capability guard 提供可达正反例。新 H 使用独立材料身份，B-H、
+CLI 与 oracle 最低覆盖同步，不放宽同 snapshot、正例先 passed 或既有 root 同版本 observable 约束。
+
+**可复用约束**：反例先从权威 registry/关系式求出非法差集，不能只凭“来自另一 spec”判负；每个完整链路
+负例先证明同材料 snapshot 内存在合法 twin，再核对单轴变化及移除目标 guard 后的精确观察。后层仍 reject
+时检查首次拒绝/必须 trace 是否按设计改变，不能只看最终布尔值。文档语义复核、普通文档门与正式 oracle
+执行分别记录；本次只闭合上述两项设计缺口，未运行正式 candidate/runner。
+
 ## #41 identity 坐标空间重复保存 bbox 底图（2026-07-22，已修复）
 
 **现象**：structure/VL 即使关闭 UVDoc、方向分类也固定关闭，仍把
@@ -1557,6 +1589,11 @@ launcher basename 优先选中该路径，使 `sys._base_executable` 偏离冻�
 lane 都先移除该 alias，并断言 `/usr/bin/python3 -> python3.12` 与版本化 executable 存在，而不是把
 隐式路径加入 allowlist；production 继续复核终端 hash/size/mode、stdlib 与 ELF 身份，未放宽 rootfs
 边界。
+
+**2026-11-28 runner 漂移**：`ubuntu-latest` 切换到 Ubuntu 26.04 后，PR #142 的 Quality 和 Python
+3.11 lane 在上述系统 Python 3.12 契约检查处失败，尚未进入依赖安装或测试。两个 lane 固定使用
+`ubuntu-24.04`，保留原有路径及 alias 断言；其他不依赖该契约的 lane 不变。固定 runner 版本是选择
+匹配的系统基线，不代替 CI 实际运行与最终 production rootfs 验收。
 
 ## 本机质量脚本曾混合不同 checkout 的源码与发行身份（已根修 2026-09-01）
 

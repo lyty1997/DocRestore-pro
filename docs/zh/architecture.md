@@ -151,6 +151,9 @@ docrestore/
 - **统一子进程架构**：两个引擎均以 subprocess worker 运行在各自的 conda 环境中，通过 JSON Lines 协议通信，后端不直接依赖 torch/vllm
 - **EngineManager**：按需切换引擎，同一时刻只有一个引擎占用 GPU。前端选择引擎后，后端自动启动/关闭对应 worker 和 ppocr-server
 - OCR Router：统一工厂函数，根据模型标识符创建对应引擎
+- **basic 模型兼容**：开发环境显式选择 PP-OCRv6 时，worker 在构造模型前检查 PaddleOCR 与
+  PaddleX 均不低于 3.7；不兼容时报告升级方式，不静默切换模型。开发者可显式配置受旧环境支持的
+  v5 模型；模型名和真实运行时版本均进入缓存指纹。生产环境继续以固定 profile 校验运行时与模型。
 - **文档去畸变策略**：PaddleOCR 的 UVDoc 是面向卷曲纸页的神经网络非线性重映射，不是屏幕照片的
   通用透视校正。任务字段 `paddle_use_doc_unwarping` 默认 `false`；屏幕拍摄、平整纸页、扫描件和
   PDF 渲染页保持关闭；明显卷曲书页先裁到单页正文，再由用户按首尾行/相邻页结果考虑显式开启。

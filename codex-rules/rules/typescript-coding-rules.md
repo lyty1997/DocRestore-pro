@@ -5,26 +5,16 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
 # TypeScript / JavaScript 与前端验证
 
-## TypeScript / JavaScript
+## 编码
 
-- `tsconfig.json` 必须启用 strict 系列约束，包括 `strict`、`noUncheckedIndexedAccess`、
-  `exactOptionalPropertyTypes`、`noImplicitOverride`、`noFallthroughCasesInSwitch`、
-  `forceConsistentCasingInFileNames`、`verbatimModuleSyntax`、`noPropertyAccessFromIndexSignature`。
-- 禁止 `any`；使用 `unknown` 后收窄。禁止 `@ts-ignore`；确需例外时使用带说明的 `@ts-expect-error`。
-- 函数返回值显式标注；泛型必须有约束。
-- 外部输入、环境变量和文件解析结果必须用 zod schema 校验，并从 schema 派生类型。
-- 禁止空 `catch {}`；`catch (err: unknown)` 必须收窄后处理或重新抛出。
-- 禁止 fire-and-forget async；必须 `await` 或 `.catch()`。
-- 事件监听器、定时器、stream 和数据库连接必须在作用域结束时清理。
-- 禁止 `eval()`、`new Function()`、`innerHTML`；URL 用 `URLSearchParams`，SQL 用参数化查询。
-- 测试优先使用 Vitest，文件名 `*.test.ts`，异步测试必须 await 断言。
+- 保持 `frontend/tsconfig*.json` 的 strict 系列约束，不降低现有检查。禁用 `any` / `@ts-ignore`，用
+  `unknown` 收窄；确需类型例外用带说明的 `@ts-expect-error`。返回值显式标注，泛型有约束。
+- 外部输入、环境变量与文件解析结果用 zod 校验并派生类型；catch 收窄后处理或重抛，不吞错。
+- async 必须 await 或 catch；监听器、定时器、stream 和连接在作用域结束时回收。
+- 禁止 `eval`、`new Function`、`innerHTML`；URL 参数用 `URLSearchParams`，SQL 参数化。
+- 测试用 Vitest、`*.test.ts`，异步断言须 await。
 
-## UI 验证
+## UI
 
-每次修改 UI 后必须完成视觉验证：
-
-1. 确认开发服务器正在运行，例如 `npm run dev`。
-2. 运行 `node scripts/screenshot.js http://localhost:3000/你修改的页面`。
-3. 查看 `screenshots/current.png`。
-4. 发现问题立即修复并再次截图。
-5. 没有截图验证的 UI 修改视为未完成。
+UI 修改后，确认开发服务可达，执行 `node scripts/screenshot.js <修改页面的URL>` 并查看
+`screenshots/current.png`；发现问题修复后重新截图。未查看实际截图不算完成。

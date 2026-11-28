@@ -7,75 +7,44 @@ This file contains material from the public DocRestore baseline at
 DocRestore Pro modifications made after 2026-07-03 are proprietary.
 -->
 
-# DocRestore Codex 工作流
+# DocRestore 工作约定
 
-本文件定义项目边界和规则入口。详细执行规范按主题维护在 `codex-rules/`，避免在多个入口重复并漂移。
-对话、说明、提交信息默认使用中文；代码注释和 docstring 使用中文，保留标准英文术语。
+对话、文档和提交说明默认中文；代码注释与 docstring 使用中文，保留标准英文术语。
+遵循第一性原理与奥卡姆剃刀，独立审视证据与高内聚低耦合；设计和实现自主做有判别力的消融，
+适时做对抗审查，列明不确定性。保证内容还原、格式保真、隐私与可审计失败，不用静默降级掩盖问题。
 
-## 核心原则
+## 项目边界
 
-**先设计，后编码；先验证，后交付。** 处理文档照片时，优先保证内容还原、格式保真、隐私保护和可审计的
-失败形态，不为赶进度引入掩盖真实问题的兜底。
+- `docrestore` 将连续文档照片、PDF/PPTX 还原为 Markdown / 结构化产物，保留批量、跨页去重与归并能力。
+  目标与优先级以 [个人移动图书馆](docs/zh/personal-library-product.md) 为准，现有代码模式按已交付能力维护。
+- 首先验证每次快门保存系统相册与 App 加密队列、同一 LAN 后台同步已配对本地服务、结束拍摄生成暂存
+  文档、用户明确选择录入；再做资料库、检索与有来源的问答。R0/R1 只实现和验收 Android，HarmonyOS
+  待真实需求成立后另做 spike、不承诺兼容；iOS 不进入路线、代码或 CI。
+- 移动采集主链仅连接同一 LAN 的已配对服务。R0/R1 不做公网发现、NAT 穿透或中继，DocRestore 不运营
+  中继；未来异地接入只提供用户自管基础设施所需工具，见 [移动连接](docs/zh/mobile-connectivity.md)。
+- PaddleOCR 主用、DeepSeek-OCR-2 备用；通用 LLM 可配置云端或本地。`lab_report` 等保密 profile 锁定
+  本地 OCR/LLM，禁止云端自动回退。系统相册可能同步云端，**该 profile 编码前须按产品文档 Q6 取得
+  用户确认**；服务端 `local_only` 不代表全链零外流。
+- 用户确认录入前不得建立 Source、索引或 embedding；问答须定位来源证据，实验数值、单位和样品标识
+  不得静默猜测。原图、暂存产物、索引与 embedding 均按用户内容保护；不读取、打印或写入密钥，
+  真实用户内容仅按授权处理。
+- 本仓为全闭源商业后继，公开前身冻结于 `19ca6b1`，不得自动同步公开仓。新功能或许可 / 发行改动前读
+  [商业边界](docs/zh/commercial-boundary.md)：新文件默认 `LicenseRef-DocRestore-Commercial`，公开基线
+  文件保留 Apache 来源与显著修改声明；`C0` 仍待正式 EULA、依赖 / 模型审计、SBOM 与真实安装包复核。
 
-## 项目上下文
+## 执行
 
-- 项目名：`docrestore`。
-- 目标产品：把相机、文件和批量资料持续变成可搜索、可追溯、可问答的个人移动图书馆；产品设计事实源为
-  `docs/zh/personal-library-product.md`。
-- 当前核心资产：处理连续拍摄的文档照片、PDF/PPTX 等输入，还原为格式化 Markdown/结构化产物；批量
-  处理、跨页去重和连续内容归并仍是产品差异化能力。
-- OCR 引擎：PaddleOCR 为主，DeepSeek-OCR-2 作为备用。
-- LLM 整理：可配置接口，支持云端 API 和本地 LLM；当前通用任务默认可走云端，但移动采集主链只连接
-  与手机处于同一局域网的已配对本地服务端，`lab_report` 等保密 profile 必须锁定本地 OCR/LLM 且禁止
-  云端自动回退。
-- 产品开发优先级：先验证“每次快门同时保存系统相册与 App 加密队列 → 同一局域网后台同步已配对服务 →
-  结束拍摄后生成暂存文档 → 用户明确选择是否录入知识库”的垂直闭环，再建设个人资料库、全文检索和
-  带来源引用的智能问答，随后产品化课堂 PPT、实验报告和纸书批量电子化；现有代码模式作为已交付能力
-  维护，不再是下一阶段主线。R0/R1 不建设公网发现、NAT 穿透或中继；DocRestore 不运营中继，未来异地
-  接入只提供用户自有 VPN、公网网关或自建中继所需的安全接入与部署工具，专项事实源为
-  `docs/zh/mobile-connectivity.md`。
-- 移动平台范围：R0/R1 只实现和验收 Android。HarmonyOS 仅在后续真实需求成立后另做技术 spike，不
-  预先承诺 React Native、原生模块或安装包兼容；iOS 不进入当前路线、任务、代码和 CI。
-- 信任边界：用户确认录入前不得建立 Source、索引或 embedding；问答必须定位来源证据；实验数值、
-  单位与样品标识不得由 LLM 静默猜测；原图、暂存产物、索引与 embedding 均按用户内容保护。
-- 未决安全门：系统相册可能自动同步云端，与 `lab_report` 的严格本地承诺冲突；该 profile 编码前必须按
-  `docs/zh/personal-library-product.md` Q6 取得用户确认，不得只凭服务端 `local_only` 宣称全链零外流。
-- 商业边界：公开前身冻结在 `19ca6b1`；本仓采用全闭源商业后继，仓库级许可证和文件头已完成工程迁移，
-  但对外发行 `C0` 仍受正式 EULA、依赖/模型审计、SBOM 与真实安装包复核阻塞。新功能开发或许可/发行
-  改动前必须先读取 `docs/zh/commercial-boundary.md`；新文件默认使用
-  `LicenseRef-DocRestore-Commercial`，修改公开基线文件时必须保留 Apache 来源和显著修改声明，不得
-  向公开仓自动同步。
+1. 检查工作区并保留已有改动；按 [topics](codex-rules/topics.md) 读取命中的规则和设计，已在上下文中的
+   内容不重复读。当前设计以 `docs/zh/` 为准；位置不明才查 [文档索引](docs/README.md)。执行前在
+   [已知问题](docs/zh/known-issues.md) 按任务关键词检索，只读相关条目，大文件先定位再读局部。
+2. 架构、部署、数据模型、OCR/LLM 链路、API、隐私、状态机或长期资源契约变更，先读
+   [架构](docs/zh/architecture.md) 与模块文档并更新设计；核对上下游输入输出，联调前用合成参数验证契约。
+   仅未决取舍或缺少授权时确认，已有确认持续有效，常规实现自行推进。
+3. 手工编辑用 `apply_patch`；复杂任务维护计划，恢复时核对计划与 diff。工具失败先定位原因再调整调用，
+   补丁冲突先重读目标，不用整文件覆盖绕开冲突。commit / push 仅在用户要求时执行。
+4. 有改动时按 [质量门禁](codex-rules/rules/quality-gates.md) 验证并更新 [进度](docs/zh/progress.md)，
+   可复用修复经验写入唯一已知问题台账。交付说明结果、验证与遗留，未运行不写成通过。
 
-## 执行流程
-
-1. 检查工作区状态，读取本文件、`docs/README.md` 和 `codex-rules/global-AGENTS.md`。
-2. 按 `codex-rules/topics.md` 只加载与当前任务相关的专项规则和设计文档。
-3. 涉及架构、数据模型、OCR / LLM 链路、对外 API、隐私边界或长期运行资源时，先更新设计文档并在需要
-   取舍时取得用户确认。
-4. 按改动范围完成验证，汇报证据与遗留问题，并更新 `docs/zh/progress.md`。
-
-## 文档与事实源
-
-- 文档入口：`docs/README.md`；当前实现设计以 `docs/zh/` 为主。
-- 中文文档：`docs/zh/`；English docs：`docs/en/`；开发进度：`docs/zh/progress.md`。
-- 架构变更前必须查看 `docs/zh/architecture.md` 和对应模块文档。
-- 当前已知问题的唯一台账为 `docs/zh/known-issues.md`；执行前先按任务关键词检索相关条目，修复沉淀出
-  可复用经验时更新相关条目，不另建重复台账。
-- 开源基线、商业资产、第三方/客户资产与商业许可生效门的唯一事实源为
-  `docs/zh/commercial-boundary.md`。
-- 冲突优先级：系统 / 开发者 / 用户显式指令 → 本文件 → 已确认的专项设计 → `codex-rules/rules/` 专项
-  规则 → 已知问题经验。冲突时采用更保守、对用户数据和外部状态影响更小的方案。
-
-## 规则分层
-
-- `codex-rules/global-AGENTS.md`：规则加载顺序、优先级和上下文控制。
-- `codex-rules/topics.md`：任务主题到专项规则与设计真相源的路由。
-- `codex-rules/rules/`：Codex 工作流、质量门禁、GitHub Issue、Python、TypeScript / 前端、
-  Markdown / PlantUML、测试数据和 Git 工作流等细则。
-- `CLAUDE.md` 仅为 Claude Code 兼容导航，不是独立规则真相源。
-
-## Codex 技能
-
-- PlantUML：见 `.codex/skills/plantuml-in-markdown/SKILL.md`。
-- 大图预览：见 `.codex/skills/view-gel-image/SKILL.md`。
-- Claude hook 的 Codex 替代说明：见 `.codex/hooks/README.md`。
+优先级：系统 / 开发者 / 用户显式指令 → 本文件 → 已确认设计 → 专项规则与 skills → 已知问题经验。
+未能消解的冲突选对用户数据和外部状态影响更小的方案并说明。`CLAUDE.md`、旧 global / workflow
+文件仅作兼容导航；技能由 topics 按实际任务选择。

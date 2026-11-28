@@ -69,6 +69,7 @@ DocRestore 不运营中继，后续远程接入只使用用户自管基础设施
 - `docs/zh/managed-local-llm-design.md` 冻结尚未实现的 L1 组件、registry、事务、sandbox、管理 API、
   Pipeline 身份与恢复契约。
 - `docs/zh/progress.md` 是迭代流水，不是接口契约。旧进度条目可能已被后续实现覆盖。
+- Codex 提示词维护见 [链路精简设计](zh/codex-prompt-design.md)，仅维护 workflow / rules / skills 时读取。
 - AGE 文档和 `references/` 目录默认视为历史设计记录；只有中文索引明确列为当前事实源时才按当前实现使用。
 
 ## Directory Structure / 目录结构

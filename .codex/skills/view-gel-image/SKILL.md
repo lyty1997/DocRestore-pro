@@ -1,47 +1,32 @@
 ---
 name: view-gel-image
-description: 查看超大、16-bit 或非常规格式图片时使用，例如凝胶电泳胶图、显微镜 TIFF、扫描大图、伪装成 .jpg 的 TIFF，避免直接读取原图造成上下文或位深问题。
+description: 查看 TIFF、高位深、超大或解码失败的科学图像时生成预览；可直接查看的普通 PNG/JPEG 不触发。
 ---
 
-# View Gel Image
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
 
-## 必用场景
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
 
-- 用户要求查看 `.tif` / `.tiff` / 实为 TIFF 的 `.jpg`。
-- PNG/JPG 大于 2 MB，或长边很大。
-- 已知图片为 16-bit 或非 uint8 位深。
-- 直接读取图片失败，提示文件过大或位深不支持。
-- 需要批量查看图像质量、ROI、lane、band、扫描结果。
+# 科学图像预览
 
-## 原则
+先查真实格式、尺寸、mode 与页数；`.jpg` 也可能是 TIFF，文件字节数不能决定位深或是否需要转换。
+只处理任务相关图像；普通可解码图像直接查看，其余先生成预览。
 
-不要直接读取原图。先把原图压缩为 uint8 PNG 预览图，再查看预览图。预览图只用于人工检查，不得作为算法输入。
-
-## 命令
+从仓库根目录执行，显式给出单图或已筛选目录：
 
 ```bash
-python3 .codex/skills/view-gel-image/scripts/compress_for_preview.py path/to/image.jpg
-python3 .codex/skills/view-gel-image/scripts/compress_for_preview.py path/to/dir
-LONG_EDGE=1536 python3 .codex/skills/view-gel-image/scripts/compress_for_preview.py path/to/dir
+python3 .codex/skills/view-gel-image/scripts/compress_for_preview.py path/to/image.tiff
 ```
 
-输出默认写入：
-
-```text
-outputs/preview/<stem>.png
-```
-
-## 工作流
-
-1. 用户指定单张图片时只压缩该图。
-2. 用户指定目录时批量压缩目录中的图像文件。
-3. 优先查看已生成且比原图更新的预览图，避免重复压缩。
-4. 一次最多查看少量预览图，避免上下文膨胀。
-5. 如果预览太暗或看不清细节，调高 `LONG_EDGE` 或改用分位数归一化。
-
-## 常见坑点
-
-- `.jpg` 可能实际是 TIFF；用 PIL 按魔数读取，不要按扩展名假设。
-- RGBA 图片要丢弃 alpha 后再取灰度，避免 alpha 污染。
-- 全局 min-max 归一化可能被极亮离群值压暗；必要时改为 P1/P99 分位数。
-- 压缩图只用于查看，不能用于 ROI 检测或其他算法流程。
+- 依赖 NumPy、Pillow、scikit-image；输出在仓库 `outputs/preview/<stem>.png`，默认长边 1280，
+  用 `LONG_EDGE` 调整。目录仅处理直接子文件；同 stem 会覆盖，来源不同须隔离输出，不能覆盖旧图。
+- 脚本取首帧、RGB 均值灰度（丢弃 alpha）、min-max 归一化为 uint8 并下采样。多页、颜色 / 透明度
+  重要时须另查对应页或原图局部；离群高亮压暗时可另做分位数拉伸并说明变换。
+- 用图片查看工具打开实际产物后再回答；旧预览仅在来源、页码和参数一致且比原图新时复用。
+- 保留原图；预览不能用于定量比较、ROI 检测或正式算法输入。不自动上传私有图像，说明所看页 / 区域、
+  关键变换和无法判断之处。
