@@ -1590,6 +1590,11 @@ lane 都先移除该 alias，并断言 `/usr/bin/python3 -> python3.12` 与版�
 隐式路径加入 allowlist；production 继续复核终端 hash/size/mode、stdlib 与 ELF 身份，未放宽 rootfs
 边界。
 
+**2026-11-28 runner 漂移**：`ubuntu-latest` 切换到 Ubuntu 26.04 后，PR #142 的 Quality 和 Python
+3.11 lane 在上述系统 Python 3.12 契约检查处失败，尚未进入依赖安装或测试。两个 lane 固定使用
+`ubuntu-24.04`，保留原有路径及 alias 断言；其他不依赖该契约的 lane 不变。固定 runner 版本是选择
+匹配的系统基线，不代替 CI 实际运行与最终 production rootfs 验收。
+
 ## 本机质量脚本曾混合不同 checkout 的源码与发行身份（已根修 2026-09-01）
 
 **历史现象**：2026-07-10 至 2026-08-31，直接运行 `bash scripts/check_quality.sh` 时，末尾裸

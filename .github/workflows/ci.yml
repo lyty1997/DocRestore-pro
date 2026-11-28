@@ -16,7 +16,8 @@ permissions:
 jobs:
   quality:
     name: Quality gates
-    runs-on: ubuntu-latest
+    # 固定 system Python 3.12，和 production rootfs 基线一致。
+    runs-on: ubuntu-24.04
     env:
       TYPOS_VERSION: "1.44.0"
       TYPOS_SHA256: "1b788b7d764e2f20fe089487428a3944ed218d1fb6fcd8eac4230b5893a38779"
@@ -78,7 +79,8 @@ jobs:
 
   python311:
     name: Python 3.11 compatibility
-    runs-on: ubuntu-latest
+    # 测试解释器为 3.11，系统 Python 仍需满足固定 rootfs 契约。
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout

@@ -9,6 +9,13 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-11-28 · 修复 CI 系统 Python 基线漂移
+
+PR #142 首次运行中，GitHub `ubuntu-latest` 已变为 Ubuntu 26.04，Quality 与 Python 3.11 lane 在
+固定 rootfs Python 3.12 的前置断言处退出，未执行测试。将这两个 lane 固定为 `ubuntu-24.04`，保留
+原有 alias、符号链接及可执行文件校验；Android 与图表 lane 继续使用原配置。远端复验结果以对应
+提交的 CI 终态为准。
+
 ## 2026-11-28 · Paddle basic 旧运行时兼容检查
 
 **结果**：basic 显式选用 PP-OCRv6 时，worker 在模型构造前检查实际加载的 PaddleOCR 和 PaddleX
