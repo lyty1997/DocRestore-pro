@@ -447,7 +447,7 @@ def _ocr_config_for_code_mode(
 ) -> OCRConfig | None:
     """代码模式所需的有效 OCR 配置：强制 PaddleOCR basic（产出行级 bbox）。
 
-    basic(PP-OCRv5) 才产 ``text_lines``（行级 bbox）；vl 不产，代码模式会因无可
+    basic(PP-OCRv6) 才产 ``text_lines``（行级 bbox）；vl 不产，代码模式会因无可
     组装内容而失败。统一强制使任何代码模式请求都走 basic（B4 H5）。
     """
     return _ocr_config_force_pipeline(ocr, default_ocr, "basic")
@@ -460,7 +460,7 @@ def _ocr_config_for_ppt_mode(
     """PPT 模式所需的有效 OCR 配置：强制 PaddleOCR-VL。
 
     官方文档结论：PPT 还原所需输出（带格式 markdown + LaTeX 公式 + 化学结构/
-    图表裁图 + 阅读序）只有 PaddleOCR-VL 端到端产出；basic(PP-OCRv5) 仅纯文本
+    图表裁图 + 阅读序）只有 PaddleOCR-VL 端到端产出；basic(PP-OCRv6) 仅纯文本
     行、PP-StructureV3 无 markdown/无 VLM 语义。强制 ``paddle_pipeline="vl"`` 防止
     默认或误配 basic 让 PPT 静默降级为纯文字拼接（与代码模式强制 basic 对称）。
     """

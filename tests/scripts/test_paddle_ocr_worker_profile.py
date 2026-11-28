@@ -999,3 +999,92 @@ def test_vl_profile_binds_server_model_and_pipeline_version(
     assert response["ok"] is False
     assert "模型与 pipeline version" in cast(str, response["error"])
     assert constructed["count"] == 0
+
+
+def test_dev_basic_pipeline_forwards_ppocr_v6_model_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """开发模式下 basic 也必须显式传入 PP-OCRv6 检测与识别模型名。"""
+    module = _load_worker_module()
+    constructed = _install_fake_runtime(monkeypatch)
+
+    response = module.Worker().handle_initialize(
+        pipeline="basic",
+        basic_text_det_model="PP-OCRv6_medium_det",
+        basic_text_rec_model="PP-OCRv6_medium_rec",
+        geometry_cache_fingerprint="a" * 64,
+    )
+
+    assert response["ok"] is True
+    assert constructed["count"] == 1
+    constructor_kwargs = cast(dict[str, object], constructed["kwargs"])
+    assert constructor_kwargs["text_detection_model_name"] == (
+        "PP-OCRv6_medium_det"
+    )
+    assert constructor_kwargs["text_recognition_model_name"] == (
+        "PP-OCRv6_medium_rec"
+    )
+    assert "text_detection_model_dir" not in constructor_kwargs
+    assert "text_recognition_model_dir" not in constructor_kwargs
+
+
+@pytest.mark.parametrize(
+    ("package", "version", "detector", "recognizer"),
+    [
+        ("paddleocr", "3.6.0", "PP-OCRv6_medium_det", "PP-OCRv6_medium_rec"),
+        ("paddlex", "3.6.2", "PP-OCRv6_medium_det", "PP-OCRv6_medium_rec"),
+        ("paddlex", "3.6.2", "PP-OCRv5_server_det", "PP-OCRv6_medium_rec"),
+        ("paddleocr", "3.7.0rc1", "PP-OCRv6_medium_det", "PP-OCRv5_server_rec"),
+        ("paddleocr", "unknown", "PP-OCRv6_medium_det", "PP-OCRv6_medium_rec"),
+    ],
+)
+def test_basic_v6_rejects_incompatible_runtime_before_construction(
+    monkeypatch: pytest.MonkeyPatch,
+    package: str,
+    version: str,
+    detector: str,
+    recognizer: str,
+) -> None:
+    """旧版、混装或未知版本必须在加载模型前给出升级指引。"""
+    module = _load_worker_module()
+    constructed = _install_fake_runtime(monkeypatch)
+    monkeypatch.setattr(sys.modules[package], "__version__", version)
+
+    response = module.Worker().handle_initialize(
+        pipeline="basic",
+        basic_text_det_model=detector,
+        basic_text_rec_model=recognizer,
+    )
+
+    assert response["ok"] is False
+    error = cast(str, response["error"])
+    assert package in error
+    assert "3.7.0" in error
+    assert "scripts/setup_paddle_ocr.sh --client-only" in error
+    assert constructed["count"] == 0
+
+
+def test_basic_v5_can_be_explicitly_selected_on_legacy_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """开发者显式指定 v5 时，旧环境仍能按所选模型初始化。"""
+    module = _load_worker_module()
+    constructed = _install_fake_runtime(monkeypatch)
+    monkeypatch.setattr(sys.modules["paddleocr"], "__version__", "3.6.0")
+    monkeypatch.setattr(sys.modules["paddlex"], "__version__", "3.6.0")
+
+    response = module.Worker().handle_initialize(
+        pipeline="basic",
+        basic_text_det_model="PP-OCRv5_server_det",
+        basic_text_rec_model="PP-OCRv5_server_rec",
+        geometry_cache_fingerprint="a" * 64,
+    )
+
+    assert response["ok"] is True
+    assert response["runtime_versions"] == {
+        "paddleocr": "3.6.0", "paddlex": "3.6.0", "paddlepaddle": "3.3.0",
+    }
+    assert constructed["count"] == 1
+    kwargs = cast(dict[str, object], constructed["kwargs"])
+    assert kwargs["text_detection_model_name"] == "PP-OCRv5_server_det"
+    assert kwargs["text_recognition_model_name"] == "PP-OCRv5_server_rec"

@@ -48,6 +48,12 @@ Linux production 的 Paddle-only 发行形态不使用开发 Conda 自动探测�
 [Paddle runtime 与模型供应链契约](../paddle-runtime-supply-chain.md)：client/server 两套固定 Python 3.12
 离线环境、basic/structure/VL 全部显式模型目录，以及聚合 profile 的精确 readiness 握手。
 
+开发模式的 basic 默认显式使用 PP-OCRv6；若 PaddleOCR 或 PaddleX 低于 3.7，初始化会在加载模型前
+报错并提示运行 `bash scripts/setup_paddle_ocr.sh --client-only` 升级开发环境。需要暂时保留旧环境时，
+可在构造 `OCRConfig` 时显式将 `paddle_basic_text_det_model` 和 `paddle_basic_text_rec_model` 分别设为
+`PP-OCRv5_server_det` 和 `PP-OCRv5_server_rec`；这不改变生产 profile。两项模型名与运行时版本
+均参与缓存指纹，不自动降级或自动安装依赖。
+
 ## 3. 对外接口
 
 ### 3.1 OCREngine Protocol（ocr/base.py）

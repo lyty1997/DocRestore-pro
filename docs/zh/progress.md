@@ -9,6 +9,61 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 开发进度
 
+## 2026-11-28 · Paddle basic 旧运行时兼容检查
+
+**结果**：basic 显式选用 PP-OCRv6 时，worker 在模型构造前检查实际加载的 PaddleOCR 和 PaddleX
+版本；低于 3.7 或版本不可识别时返回升级指引，既不自动修改环境，也不静默切换模型。开发调用方仍可
+显式选择 v5 检测与识别模型；缓存配置区分模型名，握手继续绑定实际运行时版本。生产 profile 的固定
+模型与运行时校验不变。设计见 [OCR 层](backend/ocr.md)。
+
+**验证**：相关 worker 和 OCR 测试 146 项通过，覆盖模拟的旧版、混装、预发布、未知版本与显式 v5
+配置；受影响 Python 文件的 mypy strict 和 Ruff 通过。当前机器为 PaddleOCR 3.7，未在真实 3.6
+环境进行推理或端到端复现；升级指引须由使用者在开发环境自行执行。
+
+## 2026-11-28 00:02 +08:00 · 核查与对齐 PaddleOCR v6 / VL-1.6 模型链路
+
+**核查结果**：确认 PyPI/GitHub 当前最新稳定版为 `paddleocr==3.7.0` / `paddlex==3.7.2`（PP-OCRv6
+与 PaddleOCR-VL-1.6，尚无 PP-OCRv7 / VL-1.7+）；本机 `ppocr_client` 与 `ppocr_vlm` Conda 环境及
+`~/.paddlex/official_models/` 缓存均已具备 `PP-OCRv6_medium_det`、`PP-OCRv6_medium_rec`、
+`PaddleOCR-VL-1.6`、`PP-DocLayoutV3`、`PP-DocLayout_plus-L` 与 `UVDoc`。
+
+**改动**：
+- [paddle_ocr.py](../../backend/docrestore/ocr/paddle_ocr.py)：开发模式下 `basic` pipeline 也显式向
+  worker 透传 `basic_text_det_model` / `basic_text_rec_model`；`_geometry_config_fingerprint()` 中
+  `basic_profile` 由 `"PP-OCRv5-default"` 改为 `"explicit-models"` 并绑定检测/识别模型名。
+- [paddle_ocr_worker.py](../../scripts/paddle_ocr_worker.py)：`handle_initialize()` 的 `basic` 分支
+  在未提供 `*_model_dir` 时也向 `PaddleOCR()` 显式传 `text_detection_model_name` /
+  `text_recognition_model_name`，消除对隐式默认映射的依赖；同步 `config.py`、`pipeline.py` 与
+  前后端文档中残留的 `PP-OCRv5` 描述。
+- 补充 `test_paddle_ocr.py` 与 `test_paddle_ocr_worker_profile.py` 单元测试，并将本机 `docrestore`
+  Conda 环境 editable origin 重新对齐至当前 checkout。
+
+**验证**：`mypy --strict backend tests scripts`、`ruff check backend tests scripts`、`check_secrets.py`、
+`check_docs_links.py`、`check_license_boundary.py`、`check_python_checkout.py`、`git diff --check`、
+338 项 OCR/配置/worker 单元测试，以及 RTX 4070 SUPER（`gpu_balanced`）上 `PP-OCRv6_medium`（`basic`）
+与 `PaddleOCR-VL-1.6-0.9B`（`vl`）实图冒烟全部通过（未处理 `/mnt/TrueNAS_Share` 业务数据）。
+
+## 2026-11-02 21:00 +08:00 · 历史公开快照分享素材
+
+**结果**：按用户指定使用 `test_images/screen_photos/`，选取项目 README 首页实拍；Git blob 比对确认
+与公开基线 `19ca6b1:test_images/1.jpg` 字节一致。使用该快照未经修改的 OCR worker、本地 PP-OCRv5
+basic / CPU 复跑成功；显式关闭 oneDNN 以避开当前依赖的 PIR 兼容问题，未调用 LLM，保留真实识别误差。
+展示页并列输入与原始输出第 4–14 行，明确标为处理结果展示排版；未将其冒充历史应用截图或完整链路验收。
+
+**交付**：本地生成目录 `output/public-share/docrestore-20260703/` 包含主图、替代分享稿、来源说明、公开
+核对记录、元数据和验证回执；分享稿已登记 `previewImage` / `previewImageAlt` / `previewImageSource`。
+主图为 `1600×1000`、单帧静态 WebP、`106,056` 字节，无 EXIF/XMP/ICC；已查看最终画面，未见隐私或
+真实凭证。目录按现有规则作为本地产物忽略，不纳入源码或安装包分发；可复用来源说明和精确哈希留在
+交付目录。没有修改业务代码、历史公开仓或外部文章。
+
+**公开边界**：替代稿能力按 `2026-07-03 / 19ca6b1` 的本地 Git 源码核对，明确其余模式/导出未在本轮
+实测。未取得既有正文，不能声称其逐句审阅通过；素材实际权属及公开用途仍待提供者确认，元数据保持
+`approved: false`。本轮未发布、提交或推送，也未改变商业安装包 `C0` 状态。
+
+**验证**：主图尺寸、字节上限、单帧/元数据、源图未变及公开 blob 一致、节选逐字一致检查通过；改动
+文档 typos、文档链接、密钥扫描、许可边界和 diff 检查通过。分享输出目录另做补充密钥扫描，通过。
+运行兼容经验已写入 [已知问题](known-issues.md)。没有运行前后端全量测试。
+
 ## 2026-09-07 10:07 +08:00 · 提交 GPT-6 Astra 提示词精简
 
 按用户“提交并推送”授权，将本轮 19 个文件的提示词精简、评估和记录组成一批提交，目标为私有仓库

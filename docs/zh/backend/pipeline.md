@@ -397,7 +397,7 @@ render 流水。实际并发度由底层锁决定：
 
 ### 10.1 OCR 引擎强制 basic
 
-代码模式强制把 OCR 切到 PaddleOCR `basic` pipeline（PP-OCRv5），因为只有 basic 输出行级 `text_lines`（含 bbox + 文本），代码栏组装依赖该输入；VL pipeline 不产 text_lines，启用代码模式会因无可组装内容而失败。请求级 `ocr` 覆盖经 `_ocr_config_for_code_mode` 统一改写，避免每个调用点重复判断（B4 H5）。
+代码模式强制把 OCR 切到 PaddleOCR `basic` pipeline（PP-OCRv6），因为只有 basic 输出行级 `text_lines`（含 bbox + 文本），代码栏组装依赖该输入；VL pipeline 不产 text_lines，启用代码模式会因无可组装内容而失败。请求级 `ocr` 覆盖经 `_ocr_config_for_code_mode` 统一改写，避免每个调用点重复判断（B4 H5）。
 
 ### 10.2 编排流程图（OCR 生产者 → 代码消费者顺序执行）
 

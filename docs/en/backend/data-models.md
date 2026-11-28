@@ -450,7 +450,7 @@ class PIIConfig(BaseModel):
 
 ### 4.8 CodeRestoreConfig
 
-AGE-8 IDE code-photo → source file configuration. When `enable=True`, Pipeline auto-switches: OCR falls back to PaddleOCR `basic` pipeline (PP-OCRv5 line-level bbox), and the IDE-specific chain (line-number anchors + column code assembly) takes over.
+AGE-8 IDE code-photo → source file configuration. When `enable=True`, Pipeline auto-switches: OCR falls back to PaddleOCR `basic` pipeline (PP-OCRv6 line-level bbox), and the IDE-specific chain (line-number anchors + column code assembly) takes over.
 
 ```python
 class CodeRestoreConfig(BaseModel):

@@ -25,6 +25,16 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 
 # 已知问题
 
+## 历史快照复跑受到新 OCR 默认值影响（2026-11-02，运行参数规避）
+
+为分享素材复跑公开基线 `19ca6b1` 的 OCR worker 时，当前 PaddleOCR `3.7.0` 默认选择 PP-OCRv6，
+CPU 推理触发 oneDNN/PIR 的 `ConvertPirAttribute2RuntimeAttribute` 错误；仅设置 MKLDNN 环境变量
+未能关闭该路径。保持历史 worker 文件不改，由临时运行包装显式指定 `ocr_version=PP-OCRv5`、
+`device=cpu`、`enable_mkldnn=false` 和 4 线程后，指定样例的实际 OCR 成功。
+
+历史源码 SHA 不足以复现旧运行环境，宣传与评测须同时记录依赖版本、显式参数和真实产物，不能把当前
+依赖的复跑描述为旧环境的完整重建。本次参数规避不修改生产实现，也不代表完整 Pipeline 已通过。
+
 ## Codex 提示词重复加载与确认门漂移（2026-09-07，已修复）
 
 旧 AGENTS / global / workflow 重复加载要求，global 将条件确认扩大为一律确认，Claude 入口还保留旧

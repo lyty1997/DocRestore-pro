@@ -367,7 +367,7 @@ When `PipelineConfig.code.enable=True`, after launching the OCR producer `_strea
 
 ### 10.1 OCR Engine Forced to `basic`
 
-Code mode forces the OCR engine to PaddleOCR's `basic` pipeline (PP-OCRv5), because only `basic` produces line-level `text_lines` (with bbox + text) and code-column assembly depends on that input; the VL pipeline does not emit `text_lines`, so enabling code mode would fail with nothing to assemble. Request-level `ocr` overrides are rewritten through `_ocr_config_for_code_mode` so the check is centralized rather than duplicated at every call site (B4 H5).
+Code mode forces the OCR engine to PaddleOCR's `basic` pipeline (PP-OCRv6), because only `basic` produces line-level `text_lines` (with bbox + text) and code-column assembly depends on that input; the VL pipeline does not emit `text_lines`, so enabling code mode would fail with nothing to assemble. Request-level `ocr` overrides are rewritten through `_ocr_config_for_code_mode` so the check is centralized rather than duplicated at every call site (B4 H5).
 
 ### 10.2 Orchestration Flow Diagram (OCR Producer → Code Consumer, Sequential)
 
