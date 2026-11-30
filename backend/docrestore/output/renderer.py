@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """输出渲染器
 
 将精修后的文档渲染为最终输出：汇总插图、重写引用、写入 document.md。
@@ -19,15 +26,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import re
 import shutil
+from collections.abc import Iterable, Set
+from heapq import merge
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import aiofiles
 
-from docrestore.models import MergedDocument
+from docrestore.models import MergedDocument, PageOCR
 from docrestore.pipeline.config import OutputConfig
+from docrestore.privacy.aliases import display_aliases, source_aliases
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +50,210 @@ logger = logging.getLogger(__name__)
 #: （水合会从磁盘重读 markdown，若只有剥除版 document.md 则锚点全失）。
 #: dot 前缀=内部文件，不进下载 zip（zip 只收 document.md + images/）。
 ANCHORED_DOCUMENT_FILENAME = ".document.anchored.md"
+PUBLISHED_IMAGES_FILENAME = ".published_images"
+PAGE_MARKER_RE = re.compile(r"<!--\s*page:\s*(.+?)\s*-->")
+
+# 和实际复制使用同一组源引用，保护路径和定界符，保留可编辑的替代文字。
+_CROP_PATH = r"(?P<raw>images/\d+\.(?P<ext>\w+))"
+_MD_IMAGE_RE = re.compile(
+    r"!\[(?P<alt>[^\]]*)\]\((?:(?P<stem>[^/)\r\n]+)_OCR/)?" + _CROP_PATH + r"\)",
+)
+_HTML_IMAGE_RE = re.compile(
+    r"""(?<![\w:-])src\s*=\s*(?P<quote>["'])"""
+    r"(?:(?P<stem>(?:(?!(?P=quote))[^/<>\r\n])+)_OCR/)?"
+    + _CROP_PATH + r"(?P=quote)", re.IGNORECASE,
+)
+_OCR_LINK_TARGET = re.compile(
+    r"\]\((?P<stem>[^/)\r\n]+)_OCR/" + _CROP_PATH + r"\)",
+)
+_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff",
+                   ".webp", ".avif", ".svg"}
+
+
+class PageReferences:
+    """为本次文档登记原页、请求页名和裁图来源；发布路径由实际复制点记录。"""
+
+    def __init__(self, *, private: bool, page_names: Iterable[str] = ()) -> None:
+        self.private = private
+        self.source_names: dict[str, str] = {}
+        self._request_names: dict[str, str] = {}
+        self._directory_keys: dict[str, str] = {}
+        self._directories: dict[str, tuple[Path, str]] = {}
+        self._request_crops: dict[tuple[str, str], str] = {}
+        self._crop_sources: dict[str, dict[str, str]] = {}
+        self._images: dict[tuple[str, str], str] = {}
+        self._published: set[str] = set()
+        for name in page_names:
+            self.page_key(name)
+
+    def page_key(self, name: str) -> str:
+        if name not in self._request_names:
+            index = len(self._request_names) + 1
+            request = f"page-{index:06}.img" if self.private else name
+            self.source_names[request] = name
+            self._request_names[name] = request
+        return self._request_names[name]
+
+    def register(self, page: PageOCR) -> tuple[str, str]:
+        name = page.image_path.name
+        request = self.page_key(name)
+        if name not in self._directory_keys:
+            directory = (page.output_dir.absolute() if page.output_dir is not None
+                         else Path(f"{page.image_path.stem}_OCR"))
+            index = len(self._directory_keys) + 1
+            key = f"figure_{index:06}_OCR" if self.private else directory.name
+            self._directory_keys[name] = key
+            self._directories[key] = directory, key.removesuffix("_OCR")
+            if self.private and "images/" in page.text.lower():
+                page.cleaned_text = self._bind_page_crops(page.text, key)
+        return request, self._directory_keys[name]
+
+    def _request_crop(self, key: str, raw: str) -> str:
+        """登记本页裁图。请求与下载均使用顺序号，实际源文件名仅保存在本机。"""
+        if not self.private:
+            return raw
+        identity = key, raw
+        if identity not in self._request_crops:
+            sources = self._crop_sources.setdefault(key, {})
+            suffix = Path(raw).suffix.lower()
+            public_suffix = suffix if suffix in _IMAGE_SUFFIXES else ".img"
+            request = f"images/{len(sources)}{public_suffix}"
+            sources[request] = raw
+            self._request_crops[identity] = request
+        return self._request_crops[identity]
+
+    def _bind_page_crops(self, body: str, key: str) -> str:
+        """在正文检查前把相对裁图目标绑定到本页，保留图注和周围的正文。"""
+        parts: list[str] = []
+        cursor = 0
+        for match in merge(_MD_IMAGE_RE.finditer(body), _HTML_IMAGE_RE.finditer(body),
+                           key=lambda m: m.start()):
+            if match["stem"] is not None or match.start() < cursor:
+                continue
+            left, right = match.span("raw")
+            target = self._request_crop(key, match["raw"])
+            parts.extend((body[cursor:left], f"{key}/{target}"))
+            cursor = right
+        parts.append(body[cursor:])
+        return "".join(parts)
+
+    def bind_markdown_directory(self, stem: str, root: Path) -> None:
+        """独立渲染已有 Markdown 时，从完整目录引用绑定本地源和交付名称。"""
+        key = stem + "_OCR"
+        if key in self._directories:
+            return
+        local = source_aliases(stem)
+        if Path(local).name != local:
+            return
+        public = stem if stem == local else (
+            "figure_" + hashlib.sha256(local.encode()).hexdigest()[:32]
+        )
+        self._directories[key] = root.absolute() / f"{local}_OCR", public
+
+    def request_name(self, value: str) -> str:
+        """模型回显的编号或已登记的来源代号都可用于本地查页。"""
+        if value in self.source_names:
+            return value
+        return self._request_names.get(source_aliases(value), value)
+
+    def request_ranges(self, text: str, start: int = 0) -> tuple[tuple[int, int], ...]:
+        """在请求材料中定位已登记页锚点和裁图目标。图注与同形正文照常检查。"""
+        if not self.private:
+            return ()
+        ranges = [m.span() for m in PAGE_MARKER_RE.finditer(text, start)
+                  if m[1] in self.source_names]
+        for pattern in (_OCR_LINK_TARGET, _HTML_IMAGE_RE):
+            ranges.extend(m.span() for m in pattern.finditer(text, start)
+                          if m["stem"] and m["raw"] in self._crop_sources.get(
+                              m["stem"] + "_OCR", {},
+                          ))
+        return tuple(sorted(ranges))
+
+    def original_markers(self, text: str) -> str:
+        """预览锚点使用原图键，下载时会整体移除。"""
+        return PAGE_MARKER_RE.sub(
+            lambda m: f"<!-- page: {self.source_names[m[1]]} -->"
+            if m[1] in self.source_names else m.group(), text,
+        )
+
+    def copy_image(self, key: str, raw: str, output: Path) -> str:
+        existing = self._images.get((key, raw))
+        if existing is not None:
+            return existing
+        entry = self._directories.get(key)
+        if entry is None or not re.fullmatch(r"images/[\w-]+\.\w+", raw):
+            logger.warning("裁图引用与本次已登记的来源不符")
+            return ""
+        directory, public_stem = entry
+        public = f"images/{public_stem}_{Path(self._request_crop(key, raw)).name}"
+        source = output / directory / raw
+        if source.is_file():
+            shutil.copy2(source, output / public)
+            self._published.add(public)
+        else:
+            logger.warning("图片源缺失，引用 %s 无法交付", public)
+            if self.private:
+                public = ""
+        self._images[key, raw] = public
+        return public
+
+    def copy_requested(self, key: str, request: str, output: Path) -> str:
+        """按请求目标取回已登记来源；模型提供的其他编号没有对应文件。"""
+        raw = self._crop_sources.get(key, {}).get(request) if self.private else request
+        if raw is None:
+            logger.warning("无法交付未登记的裁图引用")
+            return ""
+        return self.copy_image(key, raw, output)
+
+    def layout_image(self, page: PageOCR, raw: str) -> str:
+        return self._images.get((self._directory_keys[page.image_path.name], raw), "")
+
+    def finish(self, pages: list[PageOCR], output: Path) -> None:
+        """定位导出可使用正文未引用的裁图。清单只含这次实际发布的文件。"""
+        (output / "images").mkdir(parents=True, exist_ok=True)
+        for page in pages:
+            _, key = self.register(page)
+            for region in page.layout_regions:
+                if region.image_ref:
+                    self.copy_image(key, region.image_ref, output)
+        manifest = output / PUBLISHED_IMAGES_FILENAME
+        if self.private:
+            with NamedTemporaryFile(dir=output, mode="w", encoding="utf-8",
+                                    delete=False) as temporary:
+                temporary.writelines(path + "\n" for path in sorted(self._published))
+            Path(temporary.name).replace(manifest)
+        else:
+            manifest.unlink(missing_ok=True)
+
+
+def published_images(directory: Path, root: Path) -> frozenset[str] | None:
+    """读取该交付文档的插图清单。空清单也是完整发布结果。"""
+    manifest = directory / PUBLISHED_IMAGES_FILENAME
+    if manifest.is_symlink():
+        raise ValueError("脱敏插图清单不可读取")
+    try:
+        resolved = manifest.resolve(strict=True)
+    except FileNotFoundError:
+        return None
+    if not resolved.is_relative_to(root.resolve()) or not resolved.is_file():
+        raise ValueError("脱敏插图清单不可读取")
+    names = frozenset(resolved.read_text("utf-8").splitlines())
+    if not all(re.fullmatch(r"images/[\w-]+\.\w+", p) for p in names):
+        raise ValueError("脱敏插图清单格式无效")
+    return names
+
+
+def publish_manual_image(directory: Path, name: str) -> None:
+    """显式重截成功后登记新图；单次追加可保留同时完成的其他裁图。"""
+    if not re.fullmatch(r"manual_\d+\.jpg", name):
+        raise ValueError("无效的手动裁图名")
+    try:
+        fd = os.open(directory / PUBLISHED_IMAGES_FILENAME,
+                     os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd, "ab") as manifest:
+        manifest.write(f"images/{name}\n".encode())
 
 
 def strip_page_markers(markdown: str) -> str:
@@ -60,6 +277,7 @@ class Renderer:
         document: MergedDocument,
         output_dir: Path,
         ocr_root_dir: Path | None = None,
+        *, references: PageReferences | None = None,
     ) -> tuple[Path, str]:
         """渲染流程：
 
@@ -74,19 +292,21 @@ class Renderer:
         ocr_root_dir: OCR 输出所在的根目录（多文档时与 output_dir 不同）。
                       为 None 时回退到 output_dir。
         """
-        images_dir = output_dir / "images"
-        images_dir.mkdir(parents=True, exist_ok=True)
-
-        # OCR 子目录在根目录下，多文档时 output_dir 是子目录
-        root = ocr_root_dir if ocr_root_dir is not None else output_dir
-
-        # 扫描并重写图片引用（此时 markers 还在）
-        markdown_with_markers = self._rewrite_and_copy_images(
-            document.markdown, root, images_dir
+        markdown, _ = self.resolve_images(
+            document.markdown, output_dir, ocr_root_dir=ocr_root_dir,
+            references=references,
         )
+        markdown = display_aliases(markdown)
+        if references is not None:
+            markdown = references.original_markers(markdown)
+        return await self.write_markdown(markdown, output_dir)
+
+    @staticmethod
+    async def write_markdown(markdown: str, output_dir: Path) -> tuple[Path, str]:
+        """将已绑定插图的正文写成下载版和带页锚点的预览版。"""
         # 清理多余空行（保留 markers）
         markdown_with_markers = re.sub(
-            r"\n{3,}", "\n\n", markdown_with_markers,
+            r"\n{3,}", "\n\n", markdown,
         ).strip() + "\n"
 
         # 磁盘版：去掉 page markers（下载用户不需要看到 HTML 注释）
@@ -109,72 +329,43 @@ class Renderer:
 
         return doc_path, markdown_with_markers
 
-    def _rewrite_and_copy_images(
-        self,
-        markdown: str,
-        ocr_root_dir: Path,
-        images_dir: Path,
-    ) -> str:
-        """扫描图片引用，复制文件并重写路径。
+    @staticmethod
+    def resolve_images(
+        markdown: str, output_dir: Path, *, ocr_root_dir: Path | None = None,
+        known_dirs: Set[str] = frozenset(),
+        references: PageReferences | None = None,
+    ) -> tuple[str, tuple[tuple[int, int], ...]]:
+        """从原文绑定 OCR 插图，返回重写后的正文及已知本地引用在其中的区间。"""
+        root = output_dir if ocr_root_dir is None else ocr_root_dir
+        images_dir = output_dir / "images"
+        images_dir.mkdir(parents=True, exist_ok=True)
 
-        支持两种格式：
-        - markdown: ![alt]({stem}_OCR/images/0.jpg)
-        - HTML: <img src="{stem}_OCR/images/0.jpg" ...>
-
-        ocr_root_dir: OCR 输出 ({stem}_OCR/) 所在的根目录。
-        """
-        def _copy_image(
-            stem: str, idx: str, ext: str,
-        ) -> str:
-            """复制图片到输出目录，返回新文件名。"""
-            src = (
-                ocr_root_dir / f"{stem}_OCR" / "images" / f"{idx}.{ext}"
-            )
-            new_name = f"{stem}_{idx}.{ext}"
-            dst = images_dir / new_name
-
-            if src.exists() and not dst.exists():
-                shutil.copy2(src, dst)
-            elif not src.exists() and not dst.exists():
-                # 引用仍会被重写成 images/{new_name}，但源图缺失（OCR 未产出 /
-                # stem 映射错 / resume 清了 OCR 目录），该引用将指向不存在的文件。
-                # 不能静默：否则用户拿到"看着有图、实际全裂"的 document.md。
-                logger.warning(
-                    "图片源缺失，document.md 中该引用将失效: %s", src,
-                )
-
-            return new_name
-
-        # markdown 格式：![alt]({stem}_OCR/images/0.jpg)
-        md_pattern = re.compile(
-            r"!\[([^\]]*)\]\("
-            r"([^/)]+)_OCR/images/"  # stem 排除 / )，兼容中文/Unicode 文件名
-            r"(\d+)\.(\w+)"
-            r"\)"
+        images = references or PageReferences(private=False)
+        parts: list[str] = []
+        protected: list[tuple[int, int]] = []
+        cursor = shift = 0
+        matches = merge(
+            _MD_IMAGE_RE.finditer(markdown), _HTML_IMAGE_RE.finditer(markdown),
+            key=lambda match: match.start(),
         )
-
-        def replace_md(m: re.Match[str]) -> str:
-            """替换 markdown 图片引用。"""
-            alt, stem, idx, ext = (
-                m.group(1), m.group(2), m.group(3), m.group(4),
-            )
-            new_name = _copy_image(stem, idx, ext)
-            return f"![{alt}](images/{new_name})"
-
-        markdown = md_pattern.sub(replace_md, markdown)
-
-        # HTML 格式：src="{stem}_OCR/images/0.jpg"
-        html_pattern = re.compile(
-            r'src="'
-            r"([^/]+)_OCR/images/"  # stem 排除 /，兼容中文/Unicode 文件名
-            r"(\d+)\.(\w+)"
-            r'"'
-        )
-
-        def replace_html(m: re.Match[str]) -> str:
-            """替换 HTML img src 引用。"""
-            stem, idx, ext = m.group(1), m.group(2), m.group(3)
-            new_name = _copy_image(stem, idx, ext)
-            return f'src="images/{new_name}"'
-
-        return html_pattern.sub(replace_html, markdown)
+        for match in matches:
+            stem = match["stem"]
+            if stem is None or match.start() < cursor:
+                continue
+            key = f"{stem}_OCR"
+            if references is None:
+                images.bind_markdown_directory(stem, root)
+            path = images.copy_requested(key, match["raw"], output_dir)
+            start, end = match.start("stem"), match.end("ext")
+            parts.extend((markdown[cursor:start], path))
+            known = bool(path) if references is not None else key in known_dirs
+            left = match.start() + shift
+            if known and match.re is _MD_IMAGE_RE:
+                protected.append((left, match.start("alt") + shift))
+                left = match.end("alt") + shift
+            shift += len(path) - (end - start)
+            if known:
+                protected.append((left, match.end() + shift))
+            cursor = end
+        parts.append(markdown[cursor:])
+        return "".join(parts), tuple(protected)

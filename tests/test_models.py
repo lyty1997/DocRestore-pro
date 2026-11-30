@@ -64,7 +64,8 @@ class TestPageOCR:
             image_size=(1603, 1720),
             raw_text="# 标题\n正文",
         )
-        assert page.cleaned_text == ""
+        assert page.cleaned_text is None
+        assert page.text == page.raw_text
         assert page.regions == []
         assert page.output_dir is None
         assert page.has_eos is True

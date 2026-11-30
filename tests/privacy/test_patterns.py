@@ -12,15 +12,111 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """结构化 PII 正则检测测试"""
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
+from itertools import product
+from pathlib import Path
+
+import pytest
+
 from docrestore.pipeline.config import PIIConfig
+from docrestore.privacy.markup import markdown_blocks
 from docrestore.privacy.patterns import (
     redact_structured_pii,
     redact_tokens_only_pii,
 )
+
+
+def test_table_rows_match_frontend_gfm_across_container_boundaries() -> None:
+    """用项目预览实际安装的解析器对照表头、分隔行和数据行各自的容器。"""
+    frontend = Path(__file__).resolve().parents[2] / "frontend"
+    node = shutil.which("node")
+    if node is None or not all((frontend / "node_modules" / name).is_dir()
+                               for name in ("remark-gfm", "remark-math")):
+        pytest.skip("跨解析器对照需要本地前端依赖")
+    samples = [
+        "\n".join((lead, a + "A | B", b + divider, c + 'Password: "one|two"'))
+        for lead, prefixes in [
+            ("- intro", ("", " ", "  ", "    ")),
+            ("1. intro", ("", "  ", "   ", "    ")),
+            ("> intro", ("", "> ", ">   ", "    ", "\t")),
+            ("> - intro", ("", "> ", ">   ", "  ")),
+            ("intro", ("", "  ", "    ")),
+        ]
+        for a, b, c in product(prefixes, repeat=3)
+        for divider in ("--- | ---", "- | -")
+    ]
+    table = "A|B\n---|---\npassword=one|two"
+    for lead in ("> ", "- ", "> - ", "> > "):
+        prefix = lead.replace("- ", "  ")
+        first = lead + "A|B\n" + prefix + "---|---"
+        for tail in ("", "\n" + prefix + "cell|note"):
+            for boundary in ("\n", "\n\n", "\nintro\n", "\n# heading\n"):
+                samples.append(first + tail + boundary + table)
+    for tag in (
+        '<img src="images/0.png">', "</x-widget>", "<widget foo='val' />",
+        "<span>inline</span>", "<widget", "<!--comment-->", "<div>", "2. item",
+    ):
+        for lead in ("", "> ", "- "):
+            prefix = "  " if lead == "- " else lead
+            samples.append(lead + ("\n" + prefix).join(
+                ["A|B", "---|---", tag, "password=secret|tail"],
+            ))
+    for marker, close in [
+        ("$$", "$$"), ("$$$ meta", "$$\n$$$$"), ("  $$ meta", "   $$"),
+        ("$$", ""), ("$x$", "$x$"), ("$$x$$", "$$x$$"), ("`$$`", "`$$`"),
+    ]:
+        for prefix in ("", "> ", "  "):
+            lines = (marker, *table.splitlines(), close)
+            block = "\n".join(prefix + line for line in lines)
+            samples.append(f"{table}\n{block}\n\n{table}")
+    samples.extend([
+        f"{table}\n[^note]: password=one|two",
+        f"{table}\n[^two words]: password=one|two",
+        f"{table}\n[^escaped\\]]: password=one|two",
+        "[^x]: A|B\n    ---|---\n    password=one|two",
+        "[^x]: A|B\n---|---\npassword=one|two",
+        f"- $$\n  A|B\n  ---|---\n  password=one|two\n  $$\n\n{table}",
+        f"> $$\n> A|B\n> ---|---\n> password=one|two\n\n{table}",
+        f"```\n$$\n```\n{table}",
+    ])
+    script = """
+import {json} from 'node:stream/consumers';
+import {unified} from 'unified';
+import parse from 'remark-parse';
+import gfm from 'remark-gfm';
+import math from 'remark-math';
+const md = unified().use(parse).use(gfm).use(math);
+function rows(node) {
+  if (node.type === 'table') {
+    return node.children.map((row, i) => [row.position.start.line, i === 0]);
+  }
+  return (node.children ?? []).flatMap(rows);
+}
+const samples = await json(process.stdin);
+process.stdout.write(JSON.stringify(samples.map(s => rows(md.parse(s)))));
+"""
+    reference = subprocess.run(  # noqa: S603 — 固定本地程序，合成样本仅从 stdin 读取
+        [node, "--input-type=module", "-e", script], cwd=frontend,
+        input=json.dumps(samples), capture_output=True, text=True,
+        check=True, timeout=30,
+    )
+    for source, expected in zip(samples, json.loads(reference.stdout), strict=True):
+        rows = markdown_blocks(source).table_rows
+        assert [[source.count("\n", 0, row.start) + 1, row.is_header]
+                for row in rows] == expected, source
 
 
 class TestPhoneRedaction:
@@ -217,6 +313,65 @@ class TestCredentialRedaction:
         r2, _ = redact_structured_pii('password = "my secret pass"', cfg)
         assert "my secret pass" not in r2
 
+    @pytest.mark.parametrize(
+        ("prefix", "value", "suffix"),
+        [
+            ("Password: ", "fixture-prefix|fixture-suffix", "\n下一行"),
+            ("Password\u3000:\u3000", "fixture-prefix|fixture-suffix", "\n下一行"),
+            ('password:\r\n\t  "', "fixture value", '" # 保留注释'),
+            ("Password:\n  ", "fixture-prefix|fixture-suffix", "\n下一行"),
+            ("password = `", "fixture value", "` 后续说明"),
+            ('token = "', "https://example.test/fixture-value", '"'),
+            ('```python\npassword = "', 'fixture-\\"value', '" # comment\n```'),
+            ("label | note\n--- | ---\npassword=", "fixture-value", "| keep"),
+            (
+                "| label | note |\n| --- | --- |\n| password=",
+                r"fixture\|value", "| keep |",
+            ),
+            ('```text\nlabel | note\n--- | ---\npassword=', "fixture|value", '\n```'),
+            ("    label | note\n    --- | ---\n    password=", "fixture|value", ""),
+            ("\tlabel | note\n\t--- | ---\n\tpassword=", "fixture|value", ""),
+            ('label | note\n--- | ---\nsingle cell\npassword="', "fixture", " | keep"),
+            ("label | note\n--- | ---\n---\npassword=", "fixture|value", ""),
+            ("| label |\n---\npassword=", "fixture|value", ""),
+            ("# Password: ", "fixture|value", "\n--- | ---"),
+            ("> label | note\n> --- | ---\n> password=", "fixture", "| keep"),
+            ("label\n| --- |\npassword=", "fixture", "|"),
+            ("label | note\n--- | ---\n# Password: ", "fixture|value", "\n说明"),
+            ("label | note\n--- | ---\n- Password: ", "fixture|value", "\n说明"),
+            ("label | note\n--- | ---\n1. Password: ", "fixture|value", "\n说明"),
+            ("password='", "fixture\\", "' # 保留注释"),
+            ("password='", "fixture\\", "' make TARGET='demo'"),
+            ("password='", "fixture\\", "'\tprintf '%s' ok"),
+            ("password='", r"one'\''two", "' make TARGET='demo'"),
+            ('- intro\nA | B\n  --- | ---\nPassword: "', "prefix|suffix", '"'),
+            ('- intro\nA | B\n  --- | ---\n  Password: "', "prefix", '|note'),
+            ('> intro\nA | B\n> --- | ---\nPassword: "', "prefix|suffix", '"'),
+            ('> intro\nA | B\n> --- | ---\n> Password: "', "prefix", '|note'),
+            ("password='", r"fixture\'value", "' # 保留注释"),
+            ("password='", r"fixture\' more", "' # 保留注释"),
+            ("password='", "fixture\\", "' make TARGET=' quoted argument'"),
+            ("#!/bin/sh\npassword='", "fixture\\", "' printf ' first\nsecond'"),
+            ("~~~sh\npassword='", "fixture\\", "' printf ' first\nsecond'\n~~~"),
+            ("```python\npassword='", r"fixture\' more", "'.strip()\n```"),
+            ('password="', "fixture value", "\n# 保留下一行"),
+            (
+                'label | note\n--- | ---\npassword="', "fixture-value",
+                '| 保留 "说明"',
+            ),
+        ],
+    )
+    def test_preserves_credential_delimiters(
+        self, prefix: str, value: str, suffix: str,
+    ) -> None:
+        """正文允许凭据含竖线，表格分隔符、引号及尾注释留在原位置。"""
+        cfg = PIIConfig(enable=True)
+        result, records = redact_structured_pii(prefix + value + suffix, cfg)
+        assert result == prefix + cfg.credential_placeholder + suffix
+        assert [record.kind for record in records] == ["credential"]
+        assert records[0].count == 1
+        assert redact_structured_pii(result, cfg)[0] == result
+
     def test_url_basic_auth(self) -> None:
         """URL 内联 user:pass@ 凭据，保留 scheme 与 host"""
         cfg = PIIConfig(enable=True)
@@ -338,6 +493,39 @@ class TestHostTargetRedaction:
 class TestInternalUrlRedaction:
     """内部 URL 脱敏：私有 IP 的 URL（零配置）+ 配置域名后缀的 URL。"""
 
+    @pytest.mark.parametrize("target", [
+        "http://192.168.1.8/private", "http://[fd00::8]/private",
+        "http://reader:fixture@192.168.1.8/private",
+        "hidden.example.test/private", "https://hidden.example.test/private?a=1",
+    ])
+    def test_public_redirect_checks_each_parameter(self, target: str) -> None:
+        email = "person@example.test"
+        cfg = PIIConfig(enable=True, sensitive_url_domains=["hidden.example.test"])
+        source = f"https://docs.example.test/?contact={email}&next={target}&view=brief"
+        expected = source.replace(email, cfg.email_placeholder).replace(
+            target, cfg.internal_url_placeholder,
+        )
+        result, records = redact_structured_pii(source, cfg)
+        assert result == expected
+        assert {r.kind for r in records} == {"email", "internal_url"}
+        assert redact_structured_pii(result, cfg)[0] == result
+
+    @pytest.mark.parametrize("credential", [True, False])
+    def test_all_rules_stop_at_cell_boundary(self, *, credential: bool) -> None:
+        cfg = PIIConfig(enable=True, redact_credential=credential)
+        target = "https://192.168.1.8/13812345678"
+        source = f"A|B\n---|---\n{target}|retain\nretain|{target}"
+        expected = source.replace(target, cfg.internal_url_placeholder)
+        result, records = redact_structured_pii(source, cfg)
+        assert result == expected
+        assert [(r.kind, r.count) for r in records] == [("internal_url", 2)]
+
+    def test_domain_shaped_folder_in_public_path_is_literal(self) -> None:
+        domain = "hidden.example.test"
+        cfg = PIIConfig(enable=True, sensitive_url_domains=[domain])
+        public = f"https://docs.example.test/samples/{domain}/192.168.1.8/schema.md"
+        assert redact_structured_pii(public, cfg) == (public, [])
+
     def test_private_ip_url_redacted(self) -> None:
         """私有内网 IP 的 URL 零配置即脱。"""
         cfg = PIIConfig(enable=True)
@@ -396,12 +584,60 @@ class TestInternalUrlRedaction:
         assert cfg.internal_url_placeholder in result
         assert any(r.kind == "internal_url" for r in records)
 
+    def test_domain_suffixes_and_delimited_address_ranges(self) -> None:
+        domain = "corp.example"
+        cfg = PIIConfig(enable=True, sensitive_url_domains=[domain])
+        source = f"NO_PROXY=.{domain},*.{domain},other.example,uncorp.example"
+        assert redact_structured_pii(source, cfg)[0] == source.replace(
+            "." + domain, "." + cfg.internal_url_placeholder,
+        )
+        left, right = "[fd00::1]", "[fd00::3]"
+        public = "[2606:4700:4700::1111]"
+        source = f"{left}-{right} {public}-{right} app-10.0.0.1.example"
+        expected = source.replace(left, cfg.internal_url_placeholder).replace(
+            right, cfg.internal_url_placeholder,
+        )
+        assert redact_structured_pii(source, cfg)[0] == expected
+
     def test_subdomain_match(self) -> None:
         """配置 antfin.com 时其子域 wiki.antfin.com 也命中。"""
         cfg = PIIConfig(enable=True, sensitive_url_domains=["antfin.com"])
         text = "http://wiki.antfin.com/page/123"
         result, _ = redact_structured_pii(text, cfg)
         assert result == cfg.internal_url_placeholder
+
+    def test_redacts_entire_link_when_path_contains_phone(self) -> None:
+        """短命中不能截断整条敏感链接，也不能吞掉 Markdown 链接定界符。"""
+        domain = "private.example.test"
+        phone = "13912345678"
+        cfg = PIIConfig(enable=True, sensitive_url_domains=[domain])
+        prefix, suffix = "[内部说明](", ") 后续正文"
+        url = f"https://{domain}/records/{phone}/details"
+        result, records = redact_structured_pii(prefix + url + suffix, cfg)
+        assert result == prefix + cfg.internal_url_placeholder + suffix
+        assert [record.kind for record in records] == ["internal_url"]
+        assert records[0].count == 1
+
+    def test_redacts_email_autolink_without_consuming_brackets(self) -> None:
+        """自动链接本身不豁免已明确命中的邮箱。"""
+        cfg = PIIConfig(enable=True)
+        email = "person@example.test"
+        source = f"发信给 <{email}> 或 [联系](mailto:{email})。"
+        result, _ = redact_structured_pii(source, cfg)
+        assert result == source.replace(email, cfg.email_placeholder)
+
+    @pytest.mark.parametrize("key", ["", "Password: "])
+    @pytest.mark.parametrize("ticks", ["`", "``"])
+    def test_internal_url_preserves_code_delimiters(self, key: str, ticks: str) -> None:
+        """内部 URL 命中不会吞掉行内代码的闭合反引号。"""
+        cfg = PIIConfig(enable=True)
+        url = "https://192.168.1.1/fixture-path"
+        prefix, suffix = key + ticks, ticks + " 保留说明"
+        result, _ = redact_structured_pii(prefix + url + suffix, cfg)
+        placeholder = (
+            cfg.credential_placeholder if key else cfg.internal_url_placeholder
+        )
+        assert result == prefix + placeholder + suffix
 
     def test_public_url_preserved(self) -> None:
         """非私有 / 非配置域名的公网链接不动。"""

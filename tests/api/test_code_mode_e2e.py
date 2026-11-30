@@ -37,8 +37,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI
@@ -47,16 +50,21 @@ from httpx import ASGITransport, AsyncClient
 from docrestore.api import routes
 from docrestore.api.routes import router, set_task_manager
 from docrestore.api.upload import UploadRuntime, upload_router
-from docrestore.pipeline.config import LLMConfig, PipelineConfig
+from docrestore.pipeline.config import (
+    CodeRestoreConfig, CustomWord, LLMConfig, OCRConfig, PIIConfig, PipelineConfig,
+)
 from docrestore.pipeline.pipeline import Pipeline
 from docrestore.pipeline.task_manager import TaskManager
+from docrestore.processing.code_diagnostics import diagnose_text
 
 from tests.support.code_ocr_engine import CodeFixtureOCREngine
 
 _FIXTURE_STEM = "code_fixture_page"
 
 
-def _write_code_fixture(tmp_path: Path) -> tuple[Path, Path]:
+def _write_code_fixture(
+    tmp_path: Path, code_lines: list[str] | None = None,
+) -> tuple[Path, Path]:
     """在 tmp_path 内构造代码模式所需图片和 OCR lines，不依赖 output。"""
     from PIL import Image
 
@@ -75,7 +83,7 @@ def _write_code_fixture(tmp_path: Path) -> tuple[Path, Path]:
         "text": "app > core > widget > foo.cc",
         "score": 0.99,
     }]
-    code_lines = [
+    code_lines = code_lines or [
         "#include <stdint.h>",
         "namespace media {",
         "int WidgetValue() {",
@@ -93,6 +101,87 @@ def _write_code_fixture(tmp_path: Path) -> tuple[Path, Path]:
         encoding="utf-8",
     )
     return image_dir, lines_root
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="需要本机 g++ 比较 C++ 诊断")
+@pytest.mark.parametrize("worse", [False, True])
+async def test_private_code_repair_compiles_local_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, worse: bool,
+) -> None:
+    """两个标识符共用展示代号，真实编译器分别审核修复及审计补丁。"""
+    first, second, display = "private_left", "private_right", "sample_value"
+    lines = [
+        "int left() {", f"int {first} = 1;", f"return {first};", "}",
+        "int right() {", f"int {second} = 2;", f"return {second}", "}",
+    ]
+    images, line_dir = _write_code_fixture(tmp_path, lines)
+    llm = LLMConfig(provider="cloud", model="stub", api_key="fixture")
+    cfg = PipelineConfig(
+        llm=llm, ocr=OCRConfig(model="stub", enable_content_crop=False),
+    )
+    pipe = Pipeline(cfg)
+    pipe.set_ocr_engine(CodeFixtureOCREngine(line_dir))
+    pii = PIIConfig(enable=True, ner_backend="none", custom_sensitive_words=[
+        CustomWord(word=word, code=display) for word in (first, second)
+    ])
+    sent: list[str] = []
+    wire_lines: dict[int, str] = {}
+
+    async def echo(*, messages: list[dict[str, str]], **_: object) -> SimpleNamespace:
+        user = messages[-1]["content"]
+        sent.append(user)
+        data = json.loads(user)
+        if "edit_range" in data:
+            for numbered in data["local_lines"]:
+                n, text = numbered.split(": ", 1)
+                wire_lines[int(n)] = text
+            changed = wire_lines[7] + ";"
+            if worse:
+                changed += "\nint = ;\nint = ;\nint = ;"
+            reply = {"patch": {"start_line": 7, "end_line": 7,
+                               "replacement_lines": changed.splitlines()},
+                     "unresolved": [{"line": 2, "note": "核对数值"}]}
+        else:
+            reply = {"patches": [{
+                "start_line": 2, "end_line": 2,
+                "replacement_lines": [wire_lines[2].replace("= 1", "= 7")],
+            }]}
+        return SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content=json.dumps(reply)), finish_reason="stop",
+        )])
+
+    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", echo)
+    out = tmp_path / "out"
+    with patch(
+        "docrestore.llm.code_repair.diagnose_text", wraps=diagnose_text,
+    ) as compiler:
+        await pipe.process_many(
+            images, out, llm=llm, pii=pii, code=CodeRestoreConfig(enable=True),
+        )
+    assert len(sent) == 2
+    for message in sent:
+        assert all(term not in message for term in (first, second, display))
+        for diagnostic in json.loads(message)["diagnostics"]:
+            assert diagnostic["summary"] == ""
+            assert all(item["message"] == "" for item in diagnostic["items"])
+            assert diagnostic["status"]
+    assert compiler.call_count == (2 if worse else 3)
+    for call in compiler.call_args_list:
+        local = call.kwargs["text"]
+        assert first in local
+        assert second in local
+        assert display not in local
+    files = json.loads((out / "files-index.json").read_text("utf-8"))
+    assert len(files) == 1
+    flags = files[0]["flags"]
+    assert ("code.repair.reject_diagnostic_worse" in flags) is worse
+    assert "code.audit.patches=1" in flags
+    published = (out / "files" / files[0]["path"]).read_text("utf-8")
+    assert first not in published
+    assert second not in published
+    assert published.count(display) == 4
+    assert f"{display} = 7;" in published
+    assert published.count(f"return {display};") == (1 if worse else 2)
 
 
 @pytest.fixture

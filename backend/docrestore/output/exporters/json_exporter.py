@@ -17,15 +17,22 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
 from docrestore.output.block_geo_match import match_block
 from docrestore.output.doc_meta_sidecar import load_doc_meta
 from docrestore.output.doc_meta_sidecar import to_dict as _doc_meta_to_dict
-from docrestore.output.layout_sidecar import DOC_LAYOUT_FILENAME, load_doc_layout
-from docrestore.output.ppt_layout import PPT_LAYOUT_FILENAME, load_ppt_layout
+from docrestore.output.layout_sidecar import DOC_LAYOUT_FILENAME
+from docrestore.output.layout_sidecar import from_dict as parse_doc_layout
+from docrestore.output.layout_sidecar import to_dict as doc_layout_dict
+from docrestore.output.ppt_layout import PPT_LAYOUT_FILENAME
+from docrestore.output.ppt_layout import from_dict as parse_ppt_layout
+from docrestore.output.ppt_layout import to_dict as ppt_layout_dict
+from docrestore.output.renderer import (
+    ANCHORED_DOCUMENT_FILENAME, PageReferences, published_images,
+)
 from docrestore.output.sidecar_common import load_json_sidecar
 
 #: 对外 JSON schema 版本
@@ -33,8 +40,6 @@ SCHEMA_VERSION = 1
 #: 顶层格式标识
 _FORMAT = "docrestore.document"
 
-#: 带页锚点的预览版 markdown（镜像 ``renderer.ANCHORED_DOCUMENT_FILENAME``）
-_ANCHORED_DOCUMENT_FILENAME = ".document.anchored.md"
 #: 代码模式产物标识（存在任一即判 code，JSON 不适用）
 _CODE_MARKERS: tuple[str, ...] = ("files-index.json", ".code_layout.json")
 
@@ -298,12 +303,14 @@ def _safe_relative_asset(doc_dir: Path, rel_path: str) -> Path | None:
 
 
 def _asset_records(
-    doc_dir: Path, refs: list[ImageRef],
+    doc_dir: Path, refs: list[ImageRef], published: frozenset[str] | None,
 ) -> tuple[list[dict[str, object]], set[str]]:
     """按引用生成 asset 记录（去重），返回记录列表 + 已引用路径集合。"""
     records: list[dict[str, object]] = []
     seen: set[str] = set()
     for ref in refs:
+        if published is not None and ref.path not in published:
+            continue
         if ref.path in seen:
             continue
         seen.add(ref.path)
@@ -320,16 +327,20 @@ def _asset_records(
 
 def _unreferenced_assets(
     doc_dir: Path, assets_dir: Path, referenced: set[str],
+    published: frozenset[str] | None,
 ) -> list[dict[str, object]]:
     """列出 images/ 中存在但未被 markdown 引用的文件。"""
     if not assets_dir.is_dir():
         return []
     records: list[dict[str, object]] = []
-    for path in sorted(assets_dir.rglob("*")):
+    paths = (sorted(assets_dir.rglob("*")) if published is None else
+             [doc_dir / name for name in sorted(published - referenced)])
+    for path in paths:
         if not path.is_file():
             continue
         rel = path.relative_to(doc_dir).as_posix()
-        if rel in referenced:
+        if (rel in referenced or path.is_symlink()
+                or _safe_relative_asset(doc_dir, rel) is None):
             continue
         records.append({"path": rel, "size_bytes": _safe_size(path)})
     return records
@@ -367,13 +378,20 @@ def _detect_mode(doc_dir: Path) -> Literal["doc", "ppt", "code"]:
 
 
 def _load_geometry(
-    doc_dir: Path, mode: Literal["doc", "ppt"],
-) -> dict[str, _PageGeo]:
-    """加载并归一化版面几何：page filename → _PageGeo（缺失 → 空 dict）。"""
+    doc_dir: Path, mode: Literal["doc", "ppt"], references: PageReferences,
+    *, include_layout: bool,
+) -> tuple[dict[str, _PageGeo], object | None]:
+    """从同一份版面生成块匹配索引与导出视图，两者共用页键。"""
+    filename = PPT_LAYOUT_FILENAME if mode == "ppt" else DOC_LAYOUT_FILENAME
+    raw = load_json_sidecar(doc_dir / filename)
+    layout = None if references.private else raw
     geo: dict[str, _PageGeo] = {}
     if mode == "ppt":
-        ppt = load_ppt_layout(doc_dir)
+        ppt = parse_ppt_layout(raw)
         if ppt is not None:
+            ppt = replace(ppt, pages=[
+                replace(p, filename=references.page_key(p.filename)) for p in ppt.pages
+            ])
             for ppt_page in ppt.pages:
                 geo[ppt_page.filename] = _PageGeo(
                     image_size=ppt_page.image_size,
@@ -382,9 +400,14 @@ def _load_geometry(
                         for r in ppt_page.regions
                     ],
                 )
-        return geo
-    doc = load_doc_layout(doc_dir)
+            if include_layout and references.private:
+                layout = ppt_layout_dict(ppt)
+        return geo, layout
+    doc = parse_doc_layout(raw)
     if doc is not None:
+        doc = replace(doc, pages=[
+            replace(p, filename=references.page_key(p.filename)) for p in doc.pages
+        ])
         for doc_page in doc.pages:
             geo[doc_page.filename] = _PageGeo(
                 image_size=doc_page.image_size,
@@ -393,13 +416,9 @@ def _load_geometry(
                     for b in doc_page.blocks
                 ],
             )
-    return geo
-
-
-def _load_raw_layout(doc_dir: Path, mode: Literal["doc", "ppt"]) -> object | None:
-    """原样透传对应模式几何 sidecar（供 Wiki 二次结构化 / 图书馆系统直取）。"""
-    filename = PPT_LAYOUT_FILENAME if mode == "ppt" else DOC_LAYOUT_FILENAME
-    return load_json_sidecar(doc_dir / filename)
+        if include_layout and references.private:
+            layout = doc_layout_dict(doc)
+    return geo, layout
 
 
 def _geometry_dict(
@@ -539,20 +558,29 @@ def build_document_json(
 
     markdown = doc_md.read_text(encoding="utf-8")
     # 块解析优先用带页锚点的预览版（定精确源页），缺失退剥除版 document.md
-    anchored = doc_dir / _ANCHORED_DOCUMENT_FILENAME
+    anchored = doc_dir / ANCHORED_DOCUMENT_FILENAME
     block_source = (
         anchored.read_text(encoding="utf-8") if anchored.is_file() else markdown
     )
+    published = published_images(doc_dir, doc_dir)
+    references = PageReferences(private=published is not None)
+    if references.private:
+        block_source = _PAGE_MARKER_RE.sub(
+            lambda m: f"<!-- page: {references.page_key(m[1].strip())} -->",
+            block_source,
+        )
     blocks = _parse_blocks(block_source)
-    geo = _load_geometry(doc_dir, mode)
     include_geometry = detail == "full"
+    geo, layout = _load_geometry(
+        doc_dir, mode, references, include_layout=include_geometry,
+    )
     block_dicts = [
         _block_to_dict(b, i, geo, include_geometry=include_geometry)
         for i, b in enumerate(blocks)
     ]
 
     refs = _image_refs(markdown)
-    assets, referenced = _asset_records(doc_dir, refs)
+    assets, referenced = _asset_records(doc_dir, refs, published)
     meta = load_doc_meta(doc_dir)
     meta_dict = _doc_meta_to_dict(meta) if meta is not None else {}
 
@@ -567,15 +595,15 @@ def build_document_json(
         },
         "pages": _pages_summary(geo),
         "assets": assets,
-        "unreferenced_assets": _unreferenced_assets(doc_dir, assets_dir, referenced),
+        "unreferenced_assets": _unreferenced_assets(
+            doc_dir, assets_dir, referenced, published,
+        ),
         "warnings": meta_dict.get("warnings", []),
         "gaps": meta_dict.get("gaps", []),
         "redaction_summary": meta_dict.get("redaction_summary", []),
     }
-    if detail == "full":
-        layout = _load_raw_layout(doc_dir, mode)
-        if layout is not None:
-            result["layout"] = layout
+    if include_geometry and layout is not None:
+        result["layout"] = layout
     return result
 
 

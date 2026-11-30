@@ -21,18 +21,31 @@
 
 """结构化 PII 正则检测与替换
 
-处理顺序：凭据/token → 身份证 → 邮箱 → user@host 连接目标 → 手机号
-→ 银行卡 → 内部 URL（避免 18 位身份证被银行卡候选吞掉；邮箱先于 host
-吃掉带 TLD 的 user@domain.tld，host 只接 IP 与无 TLD 主机名残留）。
+各规则读取原文，以原文位置合并相交命中，再一次性替换。
 """
 
 from __future__ import annotations
 
 import ipaddress
 import re
+import shlex
+from bisect import bisect_left
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, replace
+from itertools import chain
 
 from docrestore.models import RedactionRecord
 from docrestore.pipeline.config import PIIConfig
+from docrestore.privacy.aliases import RedactedText, generated_ranges
+from docrestore.privacy.markup import (
+    MarkdownBlocks,
+    contains_source_range,
+    editable_source_ranges,
+    multiline_content_ranges,
+    structured_blocks,
+    structured_value_ranges,
+)
 
 # --- 正则模式 ---
 
@@ -68,13 +81,34 @@ _BANK_CARD_RE = re.compile(
 # 凭据键值对：label 锚定（password=/token:/账号: 等），只替换 value、保留 label。
 # label 全锚定，避免误伤普通词；value 支持引号包裹，未包裹时止于空白/引号/分隔符。
 # 不收纳裸 ``key``/``user``（"key features"/"user manual" 等高频正文误报）。
-_CRED_KV_RE = re.compile(
-    r"(?P<key>password|passwd|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key"
+_CRED_LABEL_RE = re.compile(
+    r"(?:password|passwd|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key"
     r"|token|username|account|密码|口令|私钥|密钥|用户名|账号|账户)"
-    r"(?P<sep>\s*[:：=]\s*)"
-    r"""(?P<val>"[^"\n]*"|'[^'\n]*'|[^\s'";,&]+)""",
+    r"\s*[:：=]",
     re.IGNORECASE,
 )
+_SHELL_WORD_PART = (
+    r"(?:'[^'\r\n]*'|"
+    r'"(?:[^"\\\r\n]|\\[^\r\n])*"'
+    r"""|\\[^\r\n]|[^\s'"`\\;,&|<>()#\]}])"""
+)
+_SHELL_WORD_END = r"""(?=$|[\s`;,&|<>)#\]}])"""
+_ESCAPED_SINGLE = r"""'(?P<single>(?:[^'\\\r\n]|\\[^\r\n])*)'"""
+_ESCAPED_LITERAL = re.compile(_ESCAPED_SINGLE)
+_ESCAPED_SINGLE_VALUE = re.compile(_ESCAPED_SINGLE + _SHELL_WORD_END)
+_LINE_END = re.compile(r"[\r\n]")
+_CRED_VALUE_RE = re.compile(
+    r"\s*"
+    r'(?:"(?P<double>(?:[^"\\\r\n]|\\[^\r\n])*)"'
+    # POSIX 赋值由相邻的引号片段与裸字符组成一个词。单引号内部没有转义。
+    rf"|(?P<shell>'[^'\r\n]*'{_SHELL_WORD_PART}*){_SHELL_WORD_END}"
+    # 文档也包含使用反斜杠转义撇号的字符串，不能构成完整 shell 词时按该语法读取。
+    rf"|{_ESCAPED_SINGLE}"
+    r"|(?P<ticks>`+)(?!`)(?P<code>[^\r\n]+?)(?<!`)(?P=ticks)(?!`)"
+    r"""|['"`]+(?P<unclosed>[^\r\n]*)"""
+    r"""|(?P<raw>[^\s'";,&]+))""",
+)
+
 
 # URL 内联凭据：替换 user:pass，保留 scheme 和 @host。
 # 形如 scheme://user:pass@host  pragma: allowlist secret
@@ -115,17 +149,18 @@ _HOST_TARGET_RE = re.compile(
 # sensitive_url_domains（用户配置后缀，如 antfin.com）的也脱。支持无 scheme 的
 # 裸域名（OCR 文档常无 http://）。回调按 host 判定，非私有 / 非敏感域名原样保留，
 # 不误伤公网链接。host 域名分支要求 ≥1 个点（FQDN），避免吞普通词。
-_URL_LIKE_RE = re.compile(
-    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*://)?"
+_URL_HOST_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])"
+    r"""(?:(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*://)(?:[^/\s"'@`<>?#]+@)?|(?P<suffix>\*?\.))?"""
     r"(?P<host>"
     r"\[[0-9A-Fa-f:.]+\]"                       # [IPv6] 含 :: 压缩 / IPv4-mapped
-    r"|\d{1,3}(?:\.\d{1,3}){3}"                 # IPv4
+    r"|\d{1,3}(?:\.\d{1,3}){3}(?![a-zA-Z0-9_]|\.[\w-]|-(?!\d))"  # IPv4
     r"|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"  # FQDN（≥1 点）
     r")"
     r"(?::\d{1,5})?"
-    r"(?:[/?#][^\s\"'<>)）】\]]*)?"
 )
+_URL_TAIL_RE = re.compile(r"""[/?#](?:\[[0-9A-Fa-f:.]+\]|[^\s"'`<>)）】\]])*""")
 
 
 def _host_matches_domains(host: str, domains: list[str]) -> bool:
@@ -186,67 +221,235 @@ def _luhn_check(card_number: str) -> bool:
 def redact_structured_pii(
     text: str,
     config: PIIConfig,
+    *,
+    extra_spans: Iterable[RedactionSpan] = (),
+    applied_spans: list[RedactionSpan] | None = None,
+    blocks: MarkdownBlocks | None = None,
+    protected_ranges: tuple[tuple[int, int], ...] = (),
 ) -> tuple[str, list[RedactionRecord]]:
     """正则替换结构化 PII，返回 (脱敏文本, 记录列表)。
 
-    处理顺序：凭据/token → 身份证 → 邮箱 → user@host → 手机号 → 银行卡
-    → 内部 URL。凭据先行避免 ``password=13800001111`` 的值被当手机号等误分类；
-    邮箱先于 host，吃掉带 TLD 的 ``user@domain.tld``（host 只接 IP 与无 TLD 主机名
-    残留）；内部 URL 最后，host step 已先把 ``user@IP`` 整体脱掉。已替换位置为
-    占位符，后续模式不会再匹配到。
+    相交命中共用一个替换区间。覆盖范围最大的规则决定占位符，范围相同则按
+    凭据、身份证、邮箱、连接目标、手机号、银行卡、内链的既有优先级决定。
     """
-    records: list[RedactionRecord] = []
+    if blocks is None:
+        blocks = structured_blocks(text)
+    editable = tuple(editable_source_ranges(len(text), protected_ranges))
+    spans = list(structured_spans_in(text, config, blocks, editable))
+    spans.extend(
+        span for span in extra_spans
+        if contains_source_range(editable, span.start, span.end)
+    )
+    return apply_redaction_spans(text, spans, applied_spans=applied_spans)
 
-    # (是否启用, 替换函数 (text, config) -> (text, count), 记录 kind, 占位符)
+
+def structured_spans_in(
+    text: str, config: PIIConfig, blocks: MarkdownBlocks,
+    ranges: Iterable[tuple[int, int]],
+) -> Iterator[RedactionSpan]:
+    """按来源范围收集结构化命中，保留整份输入的坐标。"""
+    for start, end in ranges:
+        for left, right in structured_value_ranges(blocks.table_rows, start, end):
+            yield from _structured_spans(text, config, blocks, left, right)
+
+
+def _structured_spans(
+    text: str, config: PIIConfig, blocks: MarkdownBlocks, start: int, end: int,
+) -> Iterator[RedactionSpan]:
+    """只在当前可编辑区间识别结构化值，保留原文坐标。"""
+    auth_ranges: list[tuple[int, int]] = []
+    if config.redact_credential:
+        auth_ranges = [
+            match.span("cred") for match in _URL_CRED_RE.finditer(text, start, end)
+        ]
+        for left, right in chain(
+            _credential_ranges(text, blocks, start, end), auth_ranges,
+        ):
+            yield RedactionSpan(
+                left, right, "credential", config.credential_placeholder,
+            )
     steps = (
+        (config.redact_id_card, _ID_CARD_RE, "id_card", config.id_card_placeholder),
+        (config.redact_email, _EMAIL_RE, "email", config.email_placeholder),
+        (config.redact_host, _HOST_TARGET_RE, "host", config.host_placeholder),
+        (config.redact_phone, _PHONE_RE, "phone", config.phone_placeholder),
         (
-            config.redact_credential, _replace_credentials,
-            "credential", config.credential_placeholder,
-        ),
-        (
-            config.redact_id_card, _replace_id_card,
-            "id_card", config.id_card_placeholder,
-        ),
-        (
-            config.redact_email, _replace_email,
-            "email", config.email_placeholder,
-        ),
-        (
-            config.redact_host, _replace_host,
-            "host", config.host_placeholder,
-        ),
-        (
-            config.redact_phone, _replace_phone,
-            "phone", config.phone_placeholder,
-        ),
-        (
-            config.redact_bank_card, _replace_bank_card,
+            config.redact_bank_card, _BANK_CARD_RE,
             "bank_card", config.bank_card_placeholder,
         ),
-        (
-            config.redact_internal_url, _replace_internal_url,
-            "internal_url", config.internal_url_placeholder,
-        ),
     )
-
-    for enabled, replace_fn, kind, placeholder in steps:
+    for enabled, pattern, kind, placeholder in steps:
         if not enabled:
             continue
-        text, count = replace_fn(text, config)
-        if count > 0:
-            records.append(
-                RedactionRecord(
-                    kind=kind, method="regex",
-                    placeholder=placeholder, count=count,
-                )
+        yield from (
+            RedactionSpan(match.start(), match.end(), kind, placeholder)
+            for match in pattern.finditer(text, start, end)
+            if _valid_structured_match(kind, match)
+            and not (
+                kind in {"email", "host"}
+                and _inside_url_auth(match.start(), auth_ranges)
+            )
+        )
+    if config.redact_internal_url:
+        for left, right in _internal_url_ranges(text, config, start, end):
+            yield RedactionSpan(
+                left, right, "internal_url", config.internal_url_placeholder,
             )
 
-    return text, records
+
+def _ipv4(host: str) -> bool:
+    try:
+        ipaddress.IPv4Address(host)
+    except ipaddress.AddressValueError:
+        return False
+    return True
+
+
+def _internal_url_ranges(
+    text: str, config: PIIConfig, start: int, end: int,
+) -> Iterator[tuple[int, int]]:
+    """逐个检查主机。公开 URL 内显式嵌入的地址仍在当前扫描范围中。"""
+    position = start
+    query_start = outer_end = start
+    ipv4_range_start = -1
+    while match := _URL_HOST_RE.search(text, position, end):
+        position = match.end()
+        host = match.group("host")
+        after_hyphen = match.start() > start and text[match.start() - 1] == "-"
+        if (after_hyphen and not host.startswith("[")
+                and (match.start() != ipv4_range_start or not _ipv4(host))):
+            continue
+        ipv4_range_start = (
+            position + 1 if text.startswith("-", position) and _ipv4(host) else -1
+        )
+        if match.start() < outer_end and not match.group("scheme"):
+            # 公网路径里的 IP 形文件名或域名形目录仍属于该路径。无 scheme 的
+            # 嵌套目标须从参数值起始处独立成址。
+            if match.start() < query_start or text[match.start() - 1] not in "=?&":
+                continue
+        if _is_internal_ip(host) or _host_matches_domains(
+            host, config.sensitive_url_domains,
+        ):
+            limit = end
+            if query_start <= match.start() < outer_end:
+                # 外层查询参数中的明文目标止于其参数边界，后续参数独立检查。
+                amp = text.find("&", position, outer_end)
+                limit = amp if amp >= 0 else outer_end
+            tail = _URL_TAIL_RE.match(text, position, limit)
+            if tail:
+                position = tail.end()
+            # 代理列表的点和通配符属于配置语法，保留它们，只替换主机值。
+            yield match.start("host") if match["suffix"] else match.start(), position
+        elif match.start() >= outer_end:
+            tail = _URL_TAIL_RE.match(text, position, end)
+            outer_end = tail.end() if tail else position
+            query = text.find("?", position, outer_end)
+            query_start = query + 1 if query >= 0 else outer_end
+
+
+def _inside_url_auth(position: int, ranges: list[tuple[int, int]]) -> bool:
+    """URL 中的 pass@host 是认证语法，不能当作邮箱或 SSH 目标吞掉公开主机名。"""
+    index = bisect_left(ranges, (position + 1,)) - 1
+    return index >= 0 and position < ranges[index][1]
+
+
+@dataclass(frozen=True)
+class RedactionSpan:
+    """已确认的原文替换范围。"""
+
+    start: int
+    end: int
+    kind: str
+    placeholder: str
+    method: str = "regex"
+
+
+def _merged_spans(spans: Iterable[RedactionSpan]) -> Iterator[RedactionSpan]:
+    """相交命中归并为一个逻辑值，取最长命中的类别和占位符。"""
+    ordered = sorted(spans, key=lambda span: (span.start, -span.end))
+    index = 0
+    while index < len(ordered):
+        chosen = ordered[index]
+        start, end = chosen.start, chosen.end
+        index += 1
+        while index < len(ordered) and ordered[index].start < end:
+            candidate = ordered[index]
+            end = max(end, candidate.end)
+            if candidate.end - candidate.start > chosen.end - chosen.start:
+                chosen = candidate
+            index += 1
+        yield replace(chosen, start=start, end=end)
+
+
+def apply_redaction_spans(
+    text: str, spans: list[RedactionSpan],
+    *, applied_spans: list[RedactionSpan] | None = None,
+) -> tuple[str, list[RedactionRecord]]:
+    """按逻辑命中计数，按实际可编辑的物理区间写回并投影。"""
+    previous = generated_ranges(text)
+    matches = _merged_spans(
+        span for span in spans if text[span.start:span.end] != span.placeholder
+        and not contains_source_range(previous, span.start, span.end)
+    )
+    edits: list[RedactionSpan] = []
+    counts: Counter[tuple[str, str, str]] = Counter()
+    for hit in matches:
+        if hit.kind != "custom_word" and _LINE_END.search(text, hit.start, hit.end):
+            edits.extend(
+                replace(hit, start=a, end=b)
+                for a, b in multiline_content_ranges(text, hit.start, hit.end)
+            )
+        else:
+            edits.append(hit)
+        counts[hit.kind, hit.placeholder, hit.method] += 1
+    if not edits:
+        return text, []
+    if applied_spans is not None:
+        applied_spans.extend(edits)
+    parts: list[str] = []
+    generated: list[tuple[int, int]] = []
+    copied = prior = shift = 0
+    for edit in edits:
+        start, end = edit.start, edit.end
+        parts.extend((text[copied:start], edit.placeholder))
+        while prior < len(previous) and previous[prior][1] <= start:
+            left, right = previous[prior]
+            generated.append((left + shift, right + shift))
+            prior += 1
+        while prior < len(previous) and previous[prior][0] < end:
+            prior += 1
+        if edit.placeholder:
+            generated.append((start + shift, start + shift + len(edit.placeholder)))
+        shift += len(edit.placeholder) - (end - start)
+        copied = end
+    parts.append(text[copied:])
+    generated.extend((left + shift, right + shift) for left, right in previous[prior:])
+    return RedactedText("".join(parts), generated), [
+        RedactionRecord(
+            kind=kind,
+            method=method,
+            placeholder=placeholder,
+            count=count,
+        )
+        for (kind, placeholder, method), count in counts.items()
+    ]
+
+
+def _valid_structured_match(kind: str, match: re.Match[str]) -> bool:
+    """过滤需要额外校验的正则候选。"""
+    if kind == "phone":
+        return _is_valid_phone(match.group())
+    if kind == "bank_card":
+        digits = _normalize_digits(match.group())
+        return len(digits) >= 16 and _luhn_check(digits)
+    return True
 
 
 def redact_tokens_only_pii(
     text: str,
     config: PIIConfig,
+    *, extra_spans: Iterable[RedactionSpan] = (),
+    applied_spans: list[RedactionSpan] | None = None,
 ) -> tuple[str, list[RedactionRecord]]:
     """仅替换高置信密钥 token（``sk-`` / ``gh?_`` / ``AKIA`` / JWT），其余正则不跑。
 
@@ -255,158 +458,56 @@ def redact_tokens_only_pii(
     ``password = get_secret()`` 之类正常代码改坏（见 pii-unification.md §4.2），
     故正文不跑。受 ``config.redact_credential`` 开关控制（token 属凭据类）。
     """
-    if not config.redact_credential:
-        return text, []
-    count = 0
-
-    def _repl(_m: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
-        return config.credential_placeholder
-
-    text = _TOKEN_FORMAT_RE.sub(_repl, text)
-    records: list[RedactionRecord] = []
-    if count > 0:
-        records.append(
-            RedactionRecord(
-                kind="credential", method="regex",
-                placeholder=config.credential_placeholder, count=count,
-            )
-        )
-    return text, records
+    spans = [
+        RedactionSpan(m.start(), m.end(), "credential", config.credential_placeholder)
+        for m in _TOKEN_FORMAT_RE.finditer(text)
+    ] if config.redact_credential else []
+    spans.extend(extra_spans)
+    return apply_redaction_spans(text, spans, applied_spans=applied_spans)
 
 
-def _replace_id_card(
-    text: str, config: PIIConfig,
-) -> tuple[str, int]:
-    """替换身份证号。"""
-    count = 0
-
-    def _repl(_m: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
-        return config.id_card_placeholder
-
-    text = _ID_CARD_RE.sub(_repl, text)
-    return text, count
-
-
-def _replace_email(
-    text: str, config: PIIConfig,
-) -> tuple[str, int]:
-    """替换邮箱。"""
-    count = 0
-
-    def _repl(_m: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
-        return config.email_placeholder
-
-    text = _EMAIL_RE.sub(_repl, text)
-    return text, count
+def _shell_value_range(
+    text: str, blocks: MarkdownBlocks, left: int, right: int, end: int,
+) -> tuple[int, int, int]:
+    """优先保留完整 shell 词后的命令。另一种引号语法可解释 shell 无法闭合的行。"""
+    style = blocks.quote_style(left)
+    if style == "escaped" and (literal := _ESCAPED_LITERAL.match(text, left, end)):
+        start, stop = literal.span("single")
+        return start, stop, literal.end()
+    if text[right - 1] != "'":
+        return left, right, right
+    if style is None and text[right - 2:right] == "\\'" and right < end:
+        escaped = _ESCAPED_SINGLE_VALUE.match(text, left, end)
+        if escaped and escaped.end() > right:
+            # 两种词法均找到了闭引号，检查剩下的是完整 shell 命令还是字符串的后半段。
+            newline = _LINE_END.search(text, right, end)
+            remainder = text[right:newline.start() if newline else end]
+            try:
+                shlex.split(remainder, comments=True)
+            except ValueError:
+                start, stop = escaped.span("single")
+                return start, stop, escaped.end()
+    return left + 1, right - 1, right
 
 
-def _replace_phone(
-    text: str, config: PIIConfig,
-) -> tuple[str, int]:
-    """替换手机号。"""
-    count = 0
-
-    def _repl(m: re.Match[str]) -> str:
-        nonlocal count
-        if _is_valid_phone(m.group()):
-            count += 1
-            return config.phone_placeholder
-        return m.group()
-
-    text = _PHONE_RE.sub(_repl, text)
-    return text, count
-
-
-def _replace_bank_card(
-    text: str, config: PIIConfig,
-) -> tuple[str, int]:
-    """替换银行卡号（需通过 Luhn 校验）。"""
-    count = 0
-
-    def _repl(m: re.Match[str]) -> str:
-        nonlocal count
-        digits = _normalize_digits(m.group())
-        if len(digits) < 16 or not _luhn_check(digits):
-            return m.group()
-        count += 1
-        return config.bank_card_placeholder
-
-    text = _BANK_CARD_RE.sub(_repl, text)
-    return text, count
-
-
-def _replace_credentials(
-    text: str, config: PIIConfig,
-) -> tuple[str, int]:
-    """替换凭据：label 锚定键值对 + URL 内联凭据 + 已知 token 格式。
-
-    键值对只替换 value、保留 label；URL 只替换 user:pass；token 整段替换。
-    顺序：先键值对（避免其 value 吞掉后续替换出的占位符），再 URL，再 token。
-    """
-    count = 0
-
-    def _kv_repl(m: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
-        return (
-            f"{m.group('key')}{m.group('sep')}"
-            f"{config.credential_placeholder}"
-        )
-
-    def _url_repl(m: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
-        return f"{m.group('scheme')}{config.credential_placeholder}@"
-
-    def _token_repl(_m: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
-        return config.credential_placeholder
-
-    text = _CRED_KV_RE.sub(_kv_repl, text)
-    text = _URL_CRED_RE.sub(_url_repl, text)
-    text = _TOKEN_FORMAT_RE.sub(_token_repl, text)
-    return text, count
-
-
-def _replace_host(
-    text: str, config: PIIConfig,
-) -> tuple[str, int]:
-    """替换 user@host 连接目标（user@IP / user@主机名），整体含 user 一并脱。"""
-    count = 0
-
-    def _repl(_m: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
-        return config.host_placeholder
-
-    text = _HOST_TARGET_RE.sub(_repl, text)
-    return text, count
-
-
-def _replace_internal_url(
-    text: str, config: PIIConfig,
-) -> tuple[str, int]:
-    """替换内部 URL：私有 IP 的 URL + host 命中敏感域名后缀的 URL。
-
-    非私有 / 非敏感域名的 URL 原样保留（回调返回 ``m.group(0)``），不误伤公网链接。
-    """
-    count = 0
-    domains = config.sensitive_url_domains
-
-    def _repl(m: re.Match[str]) -> str:
-        nonlocal count
-        host = m.group("host")
-        if _is_internal_ip(host) or _host_matches_domains(host, domains):
-            count += 1
-            return config.internal_url_placeholder
-        return m.group(0)
-
-    text = _URL_LIKE_RE.sub(_repl, text)
-    return text, count
+def _credential_ranges(
+    text: str, blocks: MarkdownBlocks, start: int, end: int,
+) -> Iterator[tuple[int, int]]:
+    """在调用方已经划定的文本范围内解析凭据的键和值。"""
+    position = start
+    while (label := _CRED_LABEL_RE.search(text, position, end)) is not None:
+        position = label.end()
+        match = _CRED_VALUE_RE.match(text, position, end)
+        if match is None:
+            continue
+        position = match.end()
+        group = match.lastgroup
+        assert group is not None
+        left, right = match.span(group)
+        if group == "shell":
+            left, right, position = _shell_value_range(text, blocks, left, right, end)
+        if group == "unclosed":
+            right = left + len(text[left:right].rstrip(" \t"))
+        if left < right:
+            yield left, right
+    yield from (match.span() for match in _TOKEN_FORMAT_RE.finditer(text, start, end))

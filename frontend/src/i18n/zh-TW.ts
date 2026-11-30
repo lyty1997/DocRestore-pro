@@ -248,6 +248,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskDetail.warnings.engine_degraded": "OCR 引擎降級：{reason}",
   "taskDetail.warnings.segment_truncated": "段 {index} 精修輸出疑似被截斷",
   "taskDetail.warnings.document_truncated": "整篇文件級精修輸出疑似被截斷",
+  "taskDetail.warnings.pii_entity_check_incomplete": "人名和機構名稱去識別檢查未完成，文件可能仍含敏感內容",
   "taskDetail.warnings.gap_unfilled": "缺口（{after_image} 之後）未能自動補充",
   "taskDetail.warnings.code_files_summary": "程式碼模式：{files} 個檔案，{skipped} 個略過",
   "taskDetail.warnings.code_pages_missing_lines": "程式碼模式：{count} 頁缺行級 OCR 輸出被略過（{pages}），成品缺這些頁的程式碼，請檢查這些頁的 OCR",

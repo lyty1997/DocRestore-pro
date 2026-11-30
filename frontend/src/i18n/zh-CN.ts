@@ -265,6 +265,7 @@ export const zhCN = {
   "taskDetail.warnings.engine_degraded": "OCR 引擎降级：{reason}",
   "taskDetail.warnings.segment_truncated": "段 {index} 精修输出疑似被截断",
   "taskDetail.warnings.document_truncated": "整篇文档级精修输出疑似被截断",
+  "taskDetail.warnings.pii_entity_check_incomplete": "人名和机构名脱敏检查未完成，文档可能仍含敏感内容",
   "taskDetail.warnings.gap_unfilled": "缺口（{after_image} 之后）未能自动补充",
   "taskDetail.warnings.code_files_summary": "代码模式：{files} 个文件，{skipped} 个跳过",
   "taskDetail.warnings.code_pages_missing_lines": "代码模式：{count} 页缺行级 OCR 输出被跳过（{pages}），成品缺这些页的代码，请检查这些页的 OCR",

@@ -2,11 +2,19 @@
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """诊断驱动 scoped code repair 单元测试。"""
 
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -30,6 +38,8 @@ from docrestore.llm.code_repair import (
     parse_repair_response,
 )
 from docrestore.pipeline.config import LLMConfig, PIIConfig
+from docrestore.pipeline.pipeline import _make_regex_redactor
+from docrestore.privacy.aliases import CodeRequestAliases
 from docrestore.privacy.guard import PIIGuard
 from docrestore.privacy.redactor import EntityLexicon, PIIRedactor
 from docrestore.processing.code_assembly import CodeColumn, CodeLine
@@ -108,6 +118,35 @@ def _base(content: str, finish_reason: str = "stop") -> BaseLLMRefiner:
 
 
 class TestRepairContext:
+    @pytest.mark.parametrize("audit", [False, True])
+    async def test_columns_follow_the_request_source(self, *, audit: bool) -> None:
+        word = "Foo"
+        line = f"int {word} = {word} + ;"
+        aliases = CodeRequestAliases()
+        offsets = [line.index(word), line.rindex(word)]
+        projected = aliases.encode(line, ((i, i + len(word), "Name") for i in offsets))
+        source = _source(projected)
+        diag = replace(_diag(1), items=[
+            CodeDiagnosticItem(line=1, column=col)
+            for col in (1, offsets[0] + 2, line.index(";") + 1)
+        ])
+        base = _base("{}")
+        if audit:
+            await CodeConsistencyAuditor(base, request_aliases=aliases).audit(
+                source, [diag],
+                previous_result=CodeRefineResult(refined_text=projected),
+            )
+        else:
+            repairer = DiagnosticCodeRepairer(base, request_aliases=aliases)
+            await repairer.repair(source, [diag])
+        assert isinstance(base._call_llm, AsyncMock)
+        assert base._call_llm.await_args
+        messages = base._call_llm.await_args.args[0]["messages"]
+        payload = json.loads(messages[-1]["content"])
+        columns = [item["column"] for item in payload["diagnostics"][0]["items"]]
+        assert columns == [1, 0, projected.index(";") + 1]
+        assert diag.items[-1].column == line.index(";") + 1
+
     def test_context_contains_edit_range_and_readonly_metadata(self) -> None:
         source = _source("def run():\n    return (")
         contexts = build_repair_contexts(
@@ -486,6 +525,26 @@ class TestRepairConvergenceBounds:
 
 
 class TestConsistencyAudit:
+    def test_related_snippet_sanitizes_nested_url_in_one_pass(self) -> None:
+        cfg = PIIConfig(enable=True)
+        email, target = "person@example.test", "http://192.168.1.8/private"
+        url = f"https://docs.example.test/?contact={email}&next={target}&mode=brief"
+        source = _source("return helper()")
+        related = _source(f"# reference {url}")
+        related.path = "src/helper.py"
+        context = build_consistency_audit_context(
+            source, [],
+            previous_result=CodeRefineResult(refined_text=source.merged_text),
+            related_sources=[related], redact=_make_regex_redactor(cfg),
+        )
+        payload = json.loads(context.to_prompt_json())
+        expected = url.replace(email, cfg.email_placeholder).replace(
+            target, cfg.internal_url_placeholder,
+        )
+        assert payload["related_snippets"] == [
+            f"file: {related.path}\n# reference {expected}",
+        ]
+
     def test_audit_context_uses_editable_and_readonly_excerpts(self) -> None:
         source = _source("H0ST = 1\nHOST = 2\nprint(HOST)\n")
         context = build_consistency_audit_context(

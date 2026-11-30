@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """相邻页重叠检测与合并
 
 使用 difflib.SequenceMatcher 做模糊匹配，滚动合并所有页面。
@@ -35,7 +42,7 @@ from docrestore.pipeline.config import DedupConfig
 logger = logging.getLogger(__name__)
 
 
-def rewrite_image_refs_to_ocr_dir(page: PageOCR) -> str:
+def rewrite_image_refs_to_ocr_dir(page: PageOCR, ocr_dirname: str | None = None) -> str:
     """把单页 markdown 里的相对图片引用 ``images/N`` 加上该页 OCR 目录前缀
     （``{ocr_dir}/images/N``），供多页合并后 ``Renderer`` 统一复制与重写。
 
@@ -44,22 +51,21 @@ def rewrite_image_refs_to_ocr_dir(page: PageOCR) -> str:
     ``output_dir`` 为 None 时回退 ``{stem}_OCR``。文档模式与 PPT 模式共用，
     确保图片引用重写规则单一真相源。
     """
-    if page.output_dir is not None:
-        ocr_dirname = page.output_dir.name
-    else:
-        ocr_dirname = f"{page.image_path.stem}_OCR"
-    text = page.cleaned_text or page.raw_text
+    if ocr_dirname is None:
+        ocr_dirname = (page.output_dir.name if page.output_dir
+                       else f"{page.image_path.stem}_OCR")
+    text = page.text
     # markdown 格式：![alt](images/...) → ![alt]({ocr_dirname}/images/...)
     text = re.sub(
         r"!\[([^\]]*)\]\(images/",
-        rf"![\1]({ocr_dirname}/images/",
+        lambda m: f"![{m[1]}]({ocr_dirname}/images/",
         text,
     )
     # HTML 格式：src="images/..." → src="{ocr_dirname}/images/..."
     return re.sub(
-        r'src="images/',
-        f'src="{ocr_dirname}/images/',
-        text,
+        r"""(?<![\w:-])(src\s*=\s*["'])images/""",
+        lambda m: f"{m[1]}{ocr_dirname}/images/",
+        text, flags=re.IGNORECASE,
     )
 
 
@@ -120,7 +126,7 @@ class PageDeduplicator:
                 return k
         return 0
 
-    def merge_two_pages(  # noqa: C901 — 合并分支必要
+    def merge_two_pages(
         self, text_a: str, text_b: str
     ) -> MergeResult:
         """合并两页文本，检测并去除重叠区域。
@@ -143,23 +149,28 @@ class PageDeduplicator:
         # 提取 markers 和纯内容
         a_markers, a_content_lines = self._extract_markers_and_content(lines_a)
         b_markers, b_content_lines = self._extract_markers_and_content(lines_b)
+        overlap, similarity = self._match_overlap(a_content_lines, b_content_lines)
+        if not overlap:
+            return MergeResult(text_a + "\n\n" + text_b, 0, similarity)
+        return self._assemble_merge(
+            a_markers, a_content_lines, b_markers, b_content_lines, overlap, similarity,
+        )
 
+    def source_overlap(self, first: PageOCR, following: PageOCR) -> int:
+        """只比较清洗原页的物理行；同名裁图按本地目录区分。"""
+        left = rewrite_image_refs_to_ocr_dir(first).splitlines()
+        right = rewrite_image_refs_to_ocr_dir(following).splitlines()
+        return self._match_overlap(left, right)[0]
+
+    def _match_overlap(
+        self, a_content_lines: list[str], b_content_lines: list[str],
+    ) -> tuple[int, float]:
         # 路径 1：suffix-prefix 精确锚定
         sp_overlap = self._find_suffix_prefix_overlap(
             a_content_lines, b_content_lines,
         )
         if sp_overlap > 0:
-            overlap_end_in_a = len(a_content_lines)
-            overlap_end_in_b = sp_overlap
-            match_size_for_report = sp_overlap
-            similarity = 1.0
-            return self._assemble_merge(
-                text_a, text_b,
-                a_markers, a_content_lines,
-                b_markers, b_content_lines,
-                overlap_end_in_a, overlap_end_in_b,
-                match_size_for_report, similarity,
-            )
+            return sp_overlap, 1.0
 
         # 路径 2：对纯内容做 SequenceMatcher 最长块检测
         ratio = self._config.search_ratio
@@ -175,10 +186,7 @@ class PageDeduplicator:
         )
 
         if match.size == 0:
-            combined = text_a + "\n\n" + text_b
-            return MergeResult(
-                text=combined, overlap_lines=0, similarity=0.0
-            )
+            return 0, 0.0
 
         # **关键约束**：匹配块必须同时锚定 A 真尾部和 B 真头部。
         # - match.a + match.size == len(tail_a)：块贴在 tail_a 末尾
@@ -187,10 +195,7 @@ class PageDeduplicator:
         anchored_at_a_tail = (match.a + match.size) == len(tail_a)
         anchored_at_b_head = match.b == 0
         if not (anchored_at_a_tail and anchored_at_b_head):
-            combined = text_a + "\n\n" + text_b
-            return MergeResult(
-                text=combined, overlap_lines=0, similarity=0.0
-            )
+            return 0, 0.0
 
         # 检查匹配区域中非空行数量，太少则视为无效重叠
         matched_lines = tail_a[match.a : match.a + match.size]
@@ -198,10 +203,7 @@ class PageDeduplicator:
             1 for line in matched_lines if line.strip()
         )
         if non_empty_count < 2:
-            combined = text_a + "\n\n" + text_b
-            return MergeResult(
-                text=combined, overlap_lines=0, similarity=0.0
-            )
+            return 0, 0.0
 
         # 计算匹配区域的相似度
         matched_a = "\n".join(matched_lines)
@@ -213,47 +215,22 @@ class PageDeduplicator:
         ).ratio()
 
         if similarity < self._config.similarity_threshold:
-            combined = text_a + "\n\n" + text_b
-            return MergeResult(
-                text=combined,
-                overlap_lines=0,
-                similarity=similarity,
-            )
+            return 0, similarity
+        return match.size, similarity
 
-        # 计算重叠位置（在纯内容中）
-        overlap_start_in_a = len(a_content_lines) - tail_count + match.a
-        overlap_end_in_a = overlap_start_in_a + match.size
-        overlap_end_in_b = match.b + match.size
-
-        return self._assemble_merge(
-            text_a, text_b,
-            a_markers, a_content_lines,
-            b_markers, b_content_lines,
-            overlap_end_in_a, overlap_end_in_b,
-            match.size, similarity,
-        )
-
-    def _assemble_merge(  # noqa: PLR0913 — 参数都是重组合并位置索引
+    def _assemble_merge(
         self,
-        text_a: str,
-        text_b: str,
         a_markers: list[tuple[int, str]],
         a_content_lines: list[str],
         b_markers: list[tuple[int, str]],
         b_content_lines: list[str],
-        overlap_end_in_a: int,
-        overlap_end_in_b: int,
         match_size: int,
         similarity: float,
     ) -> MergeResult:
         """根据给定的重叠索引，拼接合并后的文本 + 重插 page markers。"""
-        _ = text_a, text_b  # 调用方保留原文本仅供签名兼容
 
         # 合并纯内容：A 的全部（含重叠部分的 A 版本） + B 的非重叠部分
-        merged_content = (
-            a_content_lines[:overlap_end_in_a]
-            + b_content_lines[overlap_end_in_b:]
-        )
+        merged_content = a_content_lines + b_content_lines[match_size:]
 
         # 重新插入所有 page markers
         result_lines: list[str] = []
@@ -268,7 +245,7 @@ class PageDeduplicator:
 
         # 插入 B 的 markers（位置需要调整：减去重叠部分）
         for pos, marker in b_markers:
-            adjusted_pos = len(a_content_lines) + pos - overlap_end_in_b
+            adjusted_pos = len(a_content_lines) + pos - match_size
             while content_idx < adjusted_pos and content_idx < len(merged_content):
                 result_lines.append(merged_content[content_idx])
                 content_idx += 1
@@ -351,14 +328,19 @@ class IncrementalMerger:
         self._page_names: list[str] = []
         self._all_regions: list[Region] = []
 
-    def add_page(self, page: PageOCR) -> None:
+    def add_page(
+        self, page: PageOCR, *, page_name: str | None = None,
+        ocr_dirname: str | None = None, source_join: str | None = None,
+    ) -> None:
         """合并新页到累积文本，更新 page_names / regions 记录。"""
-        marker = f"<!-- page: {page.image_path.name} -->"
-        body = self._dedup._rewrite_image_refs(page)  # noqa: SLF001
+        marker = f"<!-- page: {page_name or page.image_path.name} -->"
+        body = rewrite_image_refs_to_ocr_dir(page, ocr_dirname)
         new_page_text = f"{marker}\n{body}"
 
         if not self._merged_markdown:
             self._merged_markdown = new_page_text
+        elif source_join is not None:
+            self._merged_markdown += source_join + new_page_text
         else:
             result = self._dedup.merge_two_pages(
                 self._merged_markdown, new_page_text,

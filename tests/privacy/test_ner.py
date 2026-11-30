@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """privacy/ner.py 单测：注入 fake nlp，不下载真实 spaCy 模型。
 
 覆盖：实体标签映射（PERSON/ORG）、跨模型并集去重、惰性加载只一次、不可用
@@ -35,6 +42,11 @@ class _FakeSpan:
 
     text: str
     label_: str
+    start_char: int = 0
+
+    @property
+    def end_char(self) -> int:
+        return self.start_char + len(self.text)
 
 
 @dataclass(frozen=True)
@@ -46,6 +58,8 @@ class _FakeDoc:
 
 class _FakeNLP:
     """假 spaCy pipeline：忽略输入文本，返回预置实体（结构满足 ner._SpacyNLP）。"""
+
+    max_length = 1_000_000
 
     def __init__(self, ents: Sequence[_FakeSpan]) -> None:
         """记录预置实体。"""
@@ -111,6 +125,47 @@ def test_detector_unavailable_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     assert det.available is False
     with pytest.raises(ner.NERUnavailableError):
         det.detect("张三")
+
+
+def test_occurrence_windows_keep_offsets_and_mask_whole_structure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一个名字只交付检测位置，跨窗实体及最后一窗都能被完整识别。"""
+    name = "Morgan Reed"
+    org = "Orchard Labs"
+    seen: list[str] = []
+
+    class BoundedNLP:
+        max_length = 64
+
+        def __call__(self, text: str) -> _FakeDoc:
+            assert len(text) <= self.max_length
+            seen.append(text)
+            spans = []
+            for label, field, value in (
+                ("PERSON", "Author: ", name), ("ORG", "Affiliation: ", org),
+            ):
+                start = text.find(field + value)
+                if start >= 0:
+                    spans.append(_FakeSpan(value, label, start + len(field)))
+            return _FakeDoc(tuple(spans))
+
+    monkeypatch.setattr(ner, "_load_models", lambda _: [BoundedNLP()])
+    text = (
+        "a" * 47 + "\n" + f"Author: {name}\n{name} protocol\n"
+        + "```text\n" + "x" * 70 + f"\nAuthor: {name}\n```\n"
+        + f"Affiliation: {org}"
+    )
+    detector = ner.SpacyEntityDetector(["fixture"])
+    offsets = (
+        (text.index(name), name, "person_name"),
+        (text.index(org), org, "org_name"),
+    )
+    assert len(seen) == 0
+    result = detector.detect_occurrences(text)
+    assert len(seen) > 2
+    observed = [(hit.start, text[hit.start:hit.end], hit.kind) for hit in result]
+    assert observed == list(offsets)
 
 
 def test_detector_lazy_loads_once(monkeypatch: pytest.MonkeyPatch) -> None:

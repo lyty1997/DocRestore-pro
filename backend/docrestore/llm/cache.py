@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """LLM 精修结果的磁盘缓存 — 让失败任务 resume 时跳过已完成的 LLM 调用。
 
 设计要点
@@ -41,6 +48,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from docrestore.models import Gap, RefinedResult
+from docrestore.privacy.aliases import active_aliases
 
 logger = logging.getLogger(__name__)
 
@@ -174,7 +182,13 @@ class LLMCache:
         h.update(b"\0")
         h.update(prompt_body.encode("utf-8"))
         h.update(b"\0")
-        h.update(text.encode("utf-8"))
+        aliases = active_aliases.get()
+        if aliases is None:
+            h.update(text.encode("utf-8"))
+        else:
+            # 摘要包含代号配置及文本/引用的类型，原文与生成的同形代号具有不同的键。
+            h.update(b"\xffalias2\0")
+            h.update(json.dumps([aliases.entries, aliases.pack(text)]).encode("utf-8"))
         # 32 字符足够防冲突（2^128），同时文件名不过长
         return h.hexdigest()[:32]
 
@@ -202,14 +216,22 @@ class LLMCache:
             return None
 
         try:
-            gaps = [Gap(**g) for g in data.get("gaps", [])]
+            aliases = active_aliases.get()
+            markdown = data["markdown"]
+            gaps = data.get("gaps", [])
+            if aliases is not None:
+                markdown = aliases.unpack(markdown)
+                gaps = [
+                    {k: v if k == "filled" else aliases.unpack(v) for k, v in g.items()}
+                    for g in gaps
+                ]
             return RefinedResult(
-                markdown=data["markdown"],
-                gaps=gaps,
+                markdown=markdown,
+                gaps=[Gap(**g) for g in gaps],
                 # 命中的都是 put 时未截断的（put 已过滤），这里稳妥取字段
                 truncated=bool(data.get("truncated", False)),
             )
-        except (KeyError, TypeError) as exc:
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
             logger.warning("LLM 缓存格式不合法（忽略）: %s (%s)", path, exc)
             return None
 
@@ -231,9 +253,14 @@ class LLMCache:
             kind, model=model, api_base=api_base, text=text,
         )
         path = self._path(kind, key)
+        aliases = active_aliases.get()
+        gaps = [asdict(g) for g in result.gaps]
         payload = {
-            "markdown": result.markdown,
-            "gaps": [asdict(g) for g in result.gaps],
+            "markdown": aliases.pack(result.markdown) if aliases else result.markdown,
+            "gaps": [
+                {k: aliases.pack(v) if isinstance(v, str) else v for k, v in g.items()}
+                for g in gaps
+            ] if aliases else gaps,
             "truncated": result.truncated,
             "input_len": len(text),
         }

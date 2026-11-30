@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """PIIGuard：PII 脱敏统一闸口。
 
 把原本分散在 producer / 代码路径 / 各云端边界的脱敏逻辑收进**单一抽象**，模式
@@ -27,10 +34,17 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Collection
 from typing import Literal
 
 from docrestore.pipeline.config import PIIConfig
+from docrestore.privacy.aliases import CodeRequestAliases, source_aliases
+from docrestore.privacy.document import (
+    DocumentRedaction, check_source_fields, redact_document,
+)
+from docrestore.privacy.markup import MarkdownBlocks, markdown_blocks
 from docrestore.privacy.ner import NERUnavailableError, get_detector
+from docrestore.privacy.patterns import RedactionSpan
 from docrestore.privacy.redactor import EntityLexicon, PIIRedactor
 
 logger = logging.getLogger(__name__)
@@ -51,10 +65,14 @@ class PIIGuard:
       ``privacy/ner.py``），取代原云端 ``refiner.detect_pii_entities``——名字不出本机。
     """
 
-    def __init__(self, pii_cfg: PIIConfig) -> None:
+    def __init__(
+        self, pii_cfg: PIIConfig, *,
+        reference_ranges: Callable[[str], tuple[tuple[int, int], ...]] | None = None,
+    ) -> None:
         """用请求级 PII 配置构造。"""
         self._cfg = pii_cfg
         self._redactor = PIIRedactor(pii_cfg)
+        self._reference_ranges = reference_ranges
 
     @property
     def enabled(self) -> bool:
@@ -63,6 +81,7 @@ class PIIGuard:
 
     def redact_structured(
         self, text: str, *, profile: RedactProfile = "full",
+        blocks: MarkdownBlocks | None = None,
     ) -> str:
         """本地正则结构化脱敏（+ 自定义敏感词），不调用 LLM/NER，幂等。
 
@@ -74,7 +93,10 @@ class PIIGuard:
         if profile == "tokens_only":
             text_out, _ = self._redactor.redact_tokens_only(text)
             return text_out
-        text_out, _ = self._redactor.redact_regex_only(text)
+        protected = self._reference_ranges(text) if self._reference_ranges else ()
+        text_out, _ = self._redactor.redact_regex_only(
+            text, blocks=blocks, protected_ranges=protected,
+        )
         return text_out
 
     def redact_for_cloud(
@@ -83,6 +105,8 @@ class PIIGuard:
         lexicon: EntityLexicon | None = None,
         *,
         profile: RedactProfile = "full",
+        request_aliases: CodeRequestAliases | None = None,
+        page_names: Collection[str] = (),
     ) -> str:
         """送云端调用前的统一脱敏闸口：结构化（按 profile）+ 实体（lexicon 非空）。
 
@@ -91,12 +115,78 @@ class PIIGuard:
         被二次匹配）。``lexicon=None`` 时退化为仅结构化（代码路径用，正文不替实体以
         保护标识符）。
         """
+        edits: list[RedactionSpan] | None = [] if request_aliases is not None else None
+        if request_aliases is not None:
+            text = request_aliases.protected_text(text)
         if profile == "tokens_only":
             # tokens_only 不做实体替换（保护标识符），lexicon 被忽略
-            text_out, _ = self._redactor.redact_tokens_only(text)
-            return text_out
-        text_out, _ = self._redactor.redact_snippet(text, lexicon)
+            text_out, _ = self._redactor.redact_tokens_only(
+                text, applied_spans=edits,
+            )
+        else:
+            # 在本地还原已配置的原词，再统一决定整名和较短显式词的覆盖范围。
+            if lexicon is not None and (lexicon.person_names or lexicon.org_names):
+                text = source_aliases(text)
+            blocks = (
+                markdown_blocks(text, page_names=page_names) if page_names else None
+            )
+            protected = self._reference_ranges(text) if self._reference_ranges else ()
+            checked = check_source_fields(
+                text, self._cfg, self._redactor, blocks, protected, lexicon,
+            )
+            text_out = checked.text
+            if edits is not None:
+                edits.extend(checked.applied_spans)
+        if request_aliases is not None and edits:
+            return request_aliases.encode(
+                text, ((e.start, e.end, e.placeholder) for e in edits),
+            )
         return text_out
+
+    def redact_document(
+        self, text: str, *, for_review: bool = False,
+        protected_ranges: tuple[tuple[int, int], ...] = (),
+        page_names: Collection[str] = (),
+    ) -> DocumentRedaction:
+        """按原文位置脱敏。保留本地调用方声明的有序内部元数据区间。"""
+        return redact_document(
+            text, self._cfg, self._redactor, for_review=for_review,
+            protected_ranges=protected_ranges,
+            page_names=page_names,
+        )
+
+    def redact_checked_segment(
+        self, text: str, lexicon: EntityLexicon,
+    ) -> str:
+        """页正文已有结构化检查，实体匹配仍以本地恢复的原词为准。"""
+        source = source_aliases(text)
+        protected = self._reference_ranges(source) if self._reference_ranges else ()
+        return self._redactor.redact_checked_segment(source, lexicon, protected)
+
+    def redact_page_range(
+        self, text: str, blocks: MarkdownBlocks, start: int, end: int,
+    ) -> str:
+        """在连续原文上确认命中，再投影本页负责发布的范围。"""
+        checked = self.check_source_fields(text, blocks)
+        def project(offset: int) -> int:
+            shift = 0
+            for edit in checked.applied_spans:
+                if edit.start >= offset:
+                    break
+                shift += len(edit.placeholder) - (min(edit.end, offset) - edit.start)
+            return offset + shift
+
+        return checked.text[project(start):project(end)]
+
+    def check_source_fields(
+        self, text: str, blocks: MarkdownBlocks | None = None,
+        *, lexicon: EntityLexicon | None = None,
+    ) -> DocumentRedaction:
+        """只使用输入已有的字段和规则证据，可在本地 NER 就绪前执行。"""
+        protected = self._reference_ranges(text) if self._reference_ranges else ()
+        return check_source_fields(
+            text, self._cfg, self._redactor, blocks, protected, lexicon,
+        )
 
     def redact_entities_only(
         self, text: str, lexicon: EntityLexicon | None,
@@ -129,7 +219,7 @@ class PIIGuard:
         if cfg.ner_backend == "none":
             return None
         try:
-            persons, orgs = get_detector(cfg.ner_models).detect(text)
+            persons, orgs = get_detector(cfg.ner_models).detect(source_aliases(text))
         except NERUnavailableError:
             logger.warning("本地 NER 不可用，实体检测跳过（上层将 fail-closed）")
             return None

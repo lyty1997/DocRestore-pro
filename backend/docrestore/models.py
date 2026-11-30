@@ -84,7 +84,7 @@ class PageOCR:
     #: 本页实际喂给 OCR 的输入图。任务级手动裁剪后 ``image_path`` 会恢复为
     #: 原图以保留来源标识，而 bbox / ``image_size`` 仍属于此输入图坐标空间。
     ocr_input_path: Path | None = None
-    cleaned_text: str = ""  # 清洗后的纯文本（cleaner 填充）
+    cleaned_text: str | None = None  # None 表示尚未清洗，空串是有效的处理结果。
     regions: list[Region] = field(default_factory=list)
     output_dir: Path | None = None  # {output_dir}/{image_stem}_OCR/
     has_eos: bool = True  # 是否正常结束
@@ -103,6 +103,13 @@ class PageOCR:
     geometry_image_path: Path | None = None
     #: ``geometry_image_path`` 文件字节的 SHA-256；与 path/space 同生同灭。
     geometry_sha256: str | None = None
+    #: 生产者已按相邻原页归并时，记录本页之前的实际分隔。
+    source_join: str | None = None
+
+    @property
+    def text(self) -> str:
+        """读取最近一次处理后的正文，尚未处理的 OCR 页使用原文。"""
+        return self.raw_text if self.cleaned_text is None else self.cleaned_text
 
 
 @dataclass

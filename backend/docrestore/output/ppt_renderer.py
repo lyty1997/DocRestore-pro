@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """PPT 模式输出渲染（S4 / AGE-88）
 
 多页 ``PageOCR`` → 单页按 VL 阅读序组装 → 多页按输入文件序合并为单个
@@ -24,7 +31,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from docrestore.models import MergedDocument, PageOCR, Region
-from docrestore.output.renderer import Renderer
+from docrestore.output.renderer import PageReferences, Renderer
 from docrestore.pipeline.config import OutputConfig
 from docrestore.processing.dedup import rewrite_image_refs_to_ocr_dir
 
@@ -38,6 +45,7 @@ async def render_ppt_document(
     *,
     output_config: OutputConfig | None = None,
     bodies: list[str] | None = None,
+    references: PageReferences | None = None,
 ) -> tuple[Path, str]:
     """单页保序组装 + 多页按文件序合并为单个 ``document.md``。
 
@@ -63,7 +71,8 @@ async def render_ppt_document(
     sections: list[str] = []
     all_regions: list[Region] = []
     for i, page in enumerate(pages):
-        marker = f"<!-- page: {page.image_path.name} -->"
+        name = references.register(page)[0] if references else page.image_path.name
+        marker = f"<!-- page: {name} -->"
         body = (
             bodies[i] if bodies is not None
             else rewrite_image_refs_to_ocr_dir(page)
@@ -77,5 +86,5 @@ async def render_ppt_document(
     )
     renderer = Renderer(output_config or OutputConfig())
     return await renderer.render(
-        document, output_dir, ocr_root_dir=output_dir,
+        document, output_dir, ocr_root_dir=output_dir, references=references,
     )

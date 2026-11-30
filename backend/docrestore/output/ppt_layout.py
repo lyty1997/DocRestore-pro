@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """PPT 版面定位 sidecar：位置真相源 ``.ppt_layout.json`` + 坐标变换（§5）。
 
 PPT 版面定位导出（Epic D Phase-2b）的位置真相源：``_ppt_pipeline`` 落盘、
@@ -126,7 +133,7 @@ def resolve_output_image_ref(stem: str, raw_ref: str) -> str:
 
 
 def layout_region_from_ocr(
-    region: LayoutRegion, *, stem: str, content: str,
+    region: LayoutRegion, *, content: str, stem: str = "", image_ref: str | None = None,
 ) -> PptLayoutRegion:
     """把 OCR 层 ``LayoutRegion`` 转成 sidecar 区域。
 
@@ -138,7 +145,8 @@ def layout_region_from_ocr(
             bbox=region.bbox,
             label=region.label,
             content="",
-            image_ref=resolve_output_image_ref(stem, region.image_ref),
+            image_ref=(image_ref if image_ref is not None
+                       else resolve_output_image_ref(stem, region.image_ref)),
         )
     return PptLayoutRegion(
         bbox=region.bbox,

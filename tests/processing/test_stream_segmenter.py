@@ -6,11 +6,42 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """StreamSegmentExtractor 单元测试。"""
 
 from __future__ import annotations
 
+from docrestore.pipeline.config import CustomWord, PIIConfig
+from docrestore.privacy.aliases import alias_scope, display_aliases
+from docrestore.privacy.guard import PIIGuard
 from docrestore.processing.segmenter import StreamSegmentExtractor
+
+
+def test_every_cut_through_two_adjacent_aliases_preserves_both() -> None:
+    """目标长度落在引用的任一字符及两端时，每段可独立还原，并且切点总是前进。"""
+    words = [
+        CustomWord(word="first term", code="A"),
+        CustomWord(word="second term", code="B"),
+    ]
+    pii = PIIConfig(enable=True, custom_sensitive_words=words)
+    lead, tail = "x" * 80, "y" * 160
+    with alias_scope(pii):
+        refs = PIIGuard(pii).redact_structured("".join(entry.word for entry in words))
+        text = lead + refs + tail
+        for target in range(len(lead), len(lead) + len(refs) + 1):
+            extractor = StreamSegmentExtractor(overlap_lines=0)
+            segment = extractor.try_extract(text, 0, target)
+            assert segment is not None
+            part, cut = segment
+            assert 0 < cut <= len(text)
+            restored = display_aliases(part) + display_aliases(text[cut:])
+            assert restored == lead + "AB" + tail
 
 
 class TestNotEnoughText:

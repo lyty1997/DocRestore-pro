@@ -28,7 +28,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 from docrestore.api.auth import TokenSource
-from docrestore.pipeline.config import validate_gpu_device_index
+from docrestore.pipeline.config import LocalEntityReviewId, validate_gpu_device_index
 
 
 class LLMConfigRequest(BaseModel):
@@ -99,6 +99,7 @@ class PIIConfigRequest(BaseModel):
     """
 
     enable: bool | None = None
+    reviewed_local_entities: frozenset[LocalEntityReviewId] | None = None
     custom_sensitive_words: (
         list[CustomSensitiveWord] | list[str] | None
     ) = None

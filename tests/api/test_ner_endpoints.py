@@ -124,6 +124,16 @@ class TestResolvePiiConfig:
         assert cfg.redact_person_name is False
         assert cfg.redact_org_name is False
 
+    def test_local_review_decisions_are_scoped_to_the_request(self) -> None:
+        """同一个服务端默认值可在独立任务中分别添加或清空复核决定。"""
+        review_id = "b" * 64
+        default = PIIConfig(reviewed_local_entities=frozenset({review_id}))
+        request = PIIConfigRequest.model_validate({"reviewed_local_entities": []})
+        cfg = routes._resolve_pii_config(request, default)
+        assert cfg is not None
+        assert cfg.reviewed_local_entities == frozenset()
+        assert default.reviewed_local_entities == {review_id}
+
     def test_unset_fields_keep_server_default(self) -> None:
         """未传的字段沿用服务端默认（不被请求覆盖）。"""
         default = PIIConfig()

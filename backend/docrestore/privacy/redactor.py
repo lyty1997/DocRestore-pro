@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """PIIRedactor 核心逻辑：结构化 regex + 自定义敏感词 + 实体词表替换 → 不可逆替换。
 
 实体词表由外部本地 NER（``PIIGuard.detect_entities``）提供，
@@ -22,12 +29,22 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from itertools import chain
 
 from docrestore.models import RedactionRecord
 from docrestore.pipeline.config import PIIConfig
-from docrestore.privacy.markup import split_protected
+from docrestore.privacy.aliases import active_aliases
+from docrestore.privacy.markup import (
+    MarkdownBlocks,
+    contains_source_range,
+    editable_source_ranges,
+    split_protected,
+)
 from docrestore.privacy.patterns import (
+    RedactionSpan,
+    apply_redaction_spans,
     redact_structured_pii,
     redact_tokens_only_pii,
 )
@@ -44,7 +61,7 @@ _MAX_ENTITY_LEN = 64  # 实体长度超此 → 疑似把整句当实体，**丢�
 #: 净化把结构碎片挡在替换之外（详见 pii-entity-overredaction-fix.md §3-B2）。
 #: 撇号 `'` 与双引号 `"` 是西文人名内合法标点（`O'Brien` / `d'Angelo`），故**不**列入——
 #: 否则含撇号真实人名被整条丢弃、确定性放走出云（#95）。它们落自由文本，已由
-#: :func:`split_protected` 结构保护 + :func:`_sub_in_free` ASCII 词边界安全替换。
+#: :func:`split_protected` 结构保护与 ASCII 词边界安全替换。
 _MARKUP_CHARS = frozenset("/\\<>${};()[]|=`")
 
 #: 以常见文件扩展名收尾的候选（如 `xxx.jpg`）一律丢弃——图片标识符不是人名/机构名。
@@ -100,77 +117,36 @@ def _is_ascii_token(name: str) -> bool:
     return name.isascii() and any(ch.isalnum() for ch in name)
 
 
-def _sub_in_free(segment: str, name: str, placeholder: str) -> tuple[str, int]:
-    """在单个自由文本段内替换实体，返回 (替换后, 次数)。
-
-    纯 ASCII 实体加词边界 ``(?<![0-9A-Za-z])…(?![0-9A-Za-z])``，避免命中更长单词的
-    子串（如 `FGR` 不再吃进 `FGRFP`）；含 CJK 的实体走精确串替换（CJK 无词边界）。
-    """
-    if _is_ascii_token(name):
-        pattern = re.compile(
-            r"(?<![0-9A-Za-z])" + re.escape(name) + r"(?![0-9A-Za-z])",
-        )
-        return pattern.subn(placeholder, segment)
-    occurrences = segment.count(name)
-    if occurrences == 0:
-        return segment, 0
-    return segment.replace(name, placeholder), occurrences
-
-
-def _replace_entities(
-    text: str,
-    names: list[str],
-    placeholder: str,
-) -> tuple[str, int]:
-    """结构感知 + 词边界的实体替换，返回 (替换后文本, 替换次数)。
-
-    三重防护（pii-entity-overredaction-fix.md §3-A）：
-    1. 词表净化 :func:`_looks_like_name` 丢弃结构碎片/文件名/整句等误检；
-    2. :func:`split_protected` 只在自由文本段替换，保护图片 src / HTML 标签 /
-       行内·围栏代码 / LaTeX / URL；
-    3. 自由段内 ASCII 实体走词边界，防词内子串误命中。
-
-    按长度降序处理，防"张三"先于"张三丰"匹配。异常高频实体告警（仍执行）。
-    """
-    stripped_names = sorted(
-        (n.strip() for n in names), key=len, reverse=True,
+def _entity_spans(
+    text: str, names: tuple[str, ...], kind: str, placeholder: str,
+) -> Iterator[RedactionSpan]:
+    """在自由正文中定位词表命中，保留词边界和相对整份输入的偏移。"""
+    candidates = {name.strip() for name in names if name.strip()}
+    clean = sorted(
+        (name for name in candidates if _looks_like_name(name)), key=len, reverse=True,
     )
-    candidates = [name for name in stripped_names if _looks_like_name(name)]
-    dropped = sum(1 for n in stripped_names if n) - len(candidates)
-    if dropped > 0:
-        # 只记数量不记内容（候选即真实人名，日志禁输出敏感信息）：让"召回换
-        # 精度"净化丢弃的规模对运维可见，便于评估漏替（false-negative）风险。
-        logger.debug("实体词表净化丢弃 %d 个候选（仅计数，不记内容）", dropped)
-    if not candidates:
-        return text, 0
-
-    # 偶数下标=自由文本（可替），奇数下标=结构保护段（原样保留）。
+    if len(clean) < len(candidates):
+        logger.debug("实体词表净化丢弃 %d 个候选", len(candidates) - len(clean))
+    if not clean:
+        return
     parts = split_protected(text)
-    total = 0
-    for name in candidates:
-        name_count = 0
-        for i in range(0, len(parts), 2):
-            parts[i], replaced = _sub_in_free(parts[i], name, placeholder)
-            name_count += replaced
-        if name_count > _HIGH_FREQ_WARN:
-            logger.warning(
-                "实体替换次数异常高（%d 次 > %d），疑似 NER 误检，仍执行：%r",
-                name_count, _HIGH_FREQ_WARN, name[:40],
-            )
-        total += name_count
-    return "".join(parts), total
-
-
-def _placeholder_split_re(placeholders: set[str]) -> re.Pattern[str] | None:
-    """构造按占位符切分文本的正则（捕获组保留占位符本身）。
-
-    长串优先（按长度降序拼 alternation），避免短占位符吞掉长占位符；无有效占位符
-    返回 None。供自定义词替换把已插入占位符当「保护区」、不二次命中（#61 幂等）。
-    """
-    valid = sorted({p for p in placeholders if p}, key=len, reverse=True)
-    if not valid:
-        return None
-    return re.compile("(" + "|".join(re.escape(p) for p in valid) + ")")
+    for name in clean:
+        literal = re.escape(name)
+        if _is_ascii_token(name):
+            literal = r"(?<![0-9A-Za-z])" + literal + r"(?![0-9A-Za-z])"
+        pattern = re.compile(literal)
+        offset = count = 0
+        for i, part in enumerate(parts):
+            if i % 2 == 0 and name in part:
+                for match in pattern.finditer(part):
+                    yield RedactionSpan(
+                        offset + match.start(), offset + match.end(),
+                        kind, placeholder, method="llm",
+                    )
+                    count += 1
+            offset += len(part)
+        if count > _HIGH_FREQ_WARN:
+            logger.warning("实体命中次数异常高（%d 次），疑似 NER 误检", count)
 
 
 class PIIRedactor:
@@ -183,54 +159,60 @@ class PIIRedactor:
     def redact_regex_only(
         self,
         text: str,
+        *,
+        extra_spans: Iterable[RedactionSpan] = (),
+        applied_spans: list[RedactionSpan] | None = None,
+        blocks: MarkdownBlocks | None = None,
+        protected_ranges: tuple[tuple[int, int], ...] = (),
     ) -> tuple[str, list[RedactionRecord]]:
         """仅做结构化 regex（手机/邮箱/身份证/银行卡）+ 自定义敏感词。
 
         不调用 LLM，不依赖 EntityLexicon。用于流式 Pipeline 的 OCR Producer
         逐页调用（此时实体检测尚未发生，lexicon 还没拿到）。
         """
-        return self.redact_snippet(text, lexicon=None)
+        return redact_structured_pii(
+            text, self._config,
+            extra_spans=chain(
+                self._custom_word_spans(text, protected_ranges), extra_spans,
+            ),
+            applied_spans=applied_spans,
+            blocks=blocks,
+            protected_ranges=protected_ranges,
+        )
 
     def redact_tokens_only(
         self,
         text: str,
+        *, applied_spans: list[RedactionSpan] | None = None,
     ) -> tuple[str, list[RedactionRecord]]:
         """代码正文档位：仅高置信密钥 token + 自定义敏感词，零误伤正常代码。
 
         不跑 KV / 手机 / 邮箱 / 卡 / host / url 全量正则（会把 ``password =
         get_secret()`` 改坏），不做实体替换（保护 import 路径 / 标识符）。幂等。
         """
-        text, records = redact_tokens_only_pii(text, self._config)
-        text, custom_records = self._replace_custom_words(text)
-        records.extend(custom_records)
-        return text, records
+        return redact_tokens_only_pii(
+            text, self._config, extra_spans=self._custom_word_spans(text),
+            applied_spans=applied_spans,
+        )
 
     def redact_snippet(
         self,
         text: str,
         lexicon: EntityLexicon | None,
+        *, applied_spans: list[RedactionSpan] | None = None,
+        blocks: MarkdownBlocks | None = None,
+        protected_ranges: tuple[tuple[int, int], ...] = (),
+        extra_spans: Iterable[RedactionSpan] = (),
     ) -> tuple[str, list[RedactionRecord]]:
         """轻量脱敏（regex + 复用 lexicon），用于 re-OCR 文本。
 
         不调用 LLM。
         """
-        # regex 替换
-        text, records = redact_structured_pii(
-            text, self._config,
+        return self.redact_regex_only(
+            text, extra_spans=chain(extra_spans, self._lexicon_spans(text, lexicon)),
+            applied_spans=applied_spans, blocks=blocks,
+            protected_ranges=protected_ranges,
         )
-
-        # 复用已有 lexicon
-        if lexicon is not None:
-            text, entity_records = self._apply_lexicon(
-                text, lexicon,
-            )
-            records.extend(entity_records)
-
-        # 自定义敏感词替换
-        text, custom_records = self._replace_custom_words(text)
-        records.extend(custom_records)
-
-        return text, records
 
     def apply_lexicon(
         self,
@@ -240,121 +222,55 @@ class PIIRedactor:
         """仅按实体词典替换人名/机构名，**不跑结构化 regex**，返回 (文本, 记录)。
 
         供出云闸口（#67）统一兜底用。实体替换经词表净化 + 结构保护区切分 + ASCII
-        词边界（:func:`_replace_entities`），对代码标识符 / import 路径 / 图片 src /
+        词边界（:func:`_entity_spans`），对代码标识符 / import 路径 / 图片 src /
         HTML 标签 / LaTeX 等结构化文本安全（不会改坏结构，只在自由正文段替 lexicon 里的
         人名/机构串）。遵循 ``redact_person_name`` / ``redact_org_name`` 开关，
         幂等（占位符不被二次匹配）。
         """
-        return self._apply_lexicon(text, lexicon)
+        return apply_redaction_spans(text, list(self._lexicon_spans(text, lexicon)))
 
-    def _replace_custom_words(
-        self,
-        text: str,
-    ) -> tuple[str, list[RedactionRecord]]:
-        """替换用户自定义的敏感词。
+    def redact_checked_segment(
+        self, text: str, lexicon: EntityLexicon,
+        protected_ranges: tuple[tuple[int, int], ...] = (),
+    ) -> str:
+        """页级生成的安全引用随分段传递，正文的整名与自定义词按原文合并。"""
+        editable = tuple(editable_source_ranges(len(text), protected_ranges))
+        spans = chain(self._custom_word_spans(text, protected_ranges), (
+            hit for hit in self._lexicon_spans(text, lexicon)
+            if contains_source_range(editable, hit.start, hit.end)
+        ))
+        return apply_redaction_spans(text, list(spans))[0]
 
-        每个 CustomWord 可指定独立 code 作为替换符；code 为空则回退到
-        custom_words_placeholder。按 placeholder 聚合为 RedactionRecord，
-        多代号场景下会产生多条记录。替换顺序按 word 长度全局降序，
-        避免短词先吞掉长词的前缀（如"张伟"先于"张伟强"）。
-
-        幂等（#61）：把已存在的占位符视为「保护区」，只在占位符之外的自由文本里
-        替换——否则当敏感词是其占位符子串时（如 word="PII"、placeholder=
-        "[PII_REDACTED]"），对重叠文本反复脱敏（分段精修 + 输出兜底会多次 redact
-        同一段）会在已插入占位符内部二次命中并破坏它。
-        """
-        records: list[RedactionRecord] = []
-        words = self._config.custom_sensitive_words
-        if not words:
-            return text, records
-
-        default_ph = self._config.custom_words_placeholder
-        # 全局按 word 长度降序，每个词替换时使用自己的 placeholder
-        sorted_entries = sorted(
-            (e for e in words if e.word),
-            key=lambda e: len(e.word),
-            reverse=True,
-        )
-        if not sorted_entries:
-            return text, records
-
-        counts: dict[str, int] = {}
-
-        def _redact_free(segment: str) -> str:
-            for entry in sorted_entries:
-                placeholder = entry.code or default_ph
-                occurrences = segment.count(entry.word)
-                if occurrences > 0:
-                    segment = segment.replace(entry.word, placeholder)
-                    counts[placeholder] = counts.get(placeholder, 0) + occurrences
-            return segment
-
-        split_re = _placeholder_split_re(
-            {e.code or default_ph for e in sorted_entries},
-        )
-        if split_re is None:
-            text = _redact_free(text)
-        else:
-            # split 后奇数段是占位符（原样保留），偶数段是自由文本（执行替换）
-            text = "".join(
-                part if i % 2 == 1 else _redact_free(part)
-                for i, part in enumerate(split_re.split(text))
-            )
-
-        for placeholder, count in counts.items():
-            records.append(
-                RedactionRecord(
-                    kind="custom_word",
-                    method="exact_match",
-                    placeholder=placeholder,
-                    count=count,
-                )
-            )
-
-        return text, records
-
-    def _apply_lexicon(
-        self,
-        text: str,
-        lexicon: EntityLexicon,
-    ) -> tuple[str, list[RedactionRecord]]:
-        """用实体词典替换文本中的人名和机构名。"""
-        records: list[RedactionRecord] = []
-
-        if self._config.redact_person_name:
-            text, count = _replace_entities(
-                text,
-                list(lexicon.person_names),
-                self._config.person_name_placeholder,
-            )
-            if count > 0:
-                records.append(
-                    RedactionRecord(
-                        kind="person_name",
-                        method="llm",
-                        placeholder=(
-                            self._config.person_name_placeholder
-                        ),
-                        count=count,
+    def _custom_word_spans(
+        self, text: str, protected_ranges: tuple[tuple[int, int], ...] = (),
+    ) -> Iterator[RedactionSpan]:
+        """按原文位置匹配显式敏感词，保护已插入的自定义代号（#61）。"""
+        aliases = active_aliases.get()
+        for entry in self._config.custom_sensitive_words:
+            if not entry.word:
+                continue
+            code = entry.code or self._config.custom_words_placeholder
+            placeholder = aliases.by_entry[entry.word, code] if aliases else code
+            pattern = re.compile(re.escape(entry.word))
+            for start, end in editable_source_ranges(len(text), protected_ranges):
+                for match in pattern.finditer(text, start, end):
+                    yield RedactionSpan(
+                        match.start(), match.end(), "custom_word", placeholder,
+                        method="exact_match",
                     )
-                )
 
-        if self._config.redact_org_name:
-            text, count = _replace_entities(
-                text,
-                list(lexicon.org_names),
-                self._config.org_name_placeholder,
+    def _lexicon_spans(
+        self, text: str, lexicon: EntityLexicon | None,
+    ) -> Iterator[RedactionSpan]:
+        """词表与规则读取同一份原文，一次写回所有确认的编辑。"""
+        if lexicon is None:
+            return
+        cfg = self._config
+        if cfg.redact_person_name:
+            yield from _entity_spans(
+                text, lexicon.person_names, "person_name", cfg.person_name_placeholder,
             )
-            if count > 0:
-                records.append(
-                    RedactionRecord(
-                        kind="org_name",
-                        method="llm",
-                        placeholder=(
-                            self._config.org_name_placeholder
-                        ),
-                        count=count,
-                    )
-                )
-
-        return text, records
+        if cfg.redact_org_name:
+            yield from _entity_spans(
+                text, lexicon.org_names, "org_name", cfg.org_name_placeholder,
+            )

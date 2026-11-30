@@ -33,7 +33,7 @@ import json
 import logging
 import re
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from docrestore.llm.base import BaseLLMRefiner
@@ -47,6 +47,7 @@ from docrestore.llm.prompts import (
     build_code_consistency_audit_prompt,
     build_code_repair_prompt,
 )
+from docrestore.privacy.aliases import CodeRequestAliases
 from docrestore.privacy.sanitization import stable_failure_summary
 from docrestore.processing.code_diagnostics import (
     CodeDiagnostic,
@@ -93,6 +94,27 @@ def is_oversized_for_repair(text: str) -> bool:
     与熔断承诺不一致（#94 review 缺口）。
     """
     return len(text) > _MAX_REPAIR_CHARS
+
+
+def _prompt_diagnostics(
+    diagnostics: list[CodeDiagnostic], aliases: CodeRequestAliases | None,
+    source: SourceFile,
+) -> list[CodeDiagnostic]:
+    """编译器可回显截断的原值。请求保留诊断分类、错误码和位置，源码另有已投影的窗口。"""
+    if aliases is None or not aliases.has_references:
+        return diagnostics
+    lines = source.merged_text.split("\n")
+    projected = []
+    for diagnostic in diagnostics:
+        same_file = aliases.restore(diagnostic.path) == aliases.restore(source.path)
+        items = [replace(
+            item, message="", column=(
+                aliases.request_column(lines[item.line - 1], item.column)
+                if same_file and 0 < item.line <= len(lines) else 0
+            ),
+        ) for item in diagnostic.items]
+        projected.append(replace(diagnostic, summary="", items=items))
+    return projected
 
 
 @dataclass(frozen=True)
@@ -206,6 +228,7 @@ class DiagnosticCodeRepairer:
         diagnostic_runner: CodeDiagnosticRunner | None = None,
         window_radius: int = 8,
         redact: RedactText | None = None,
+        request_aliases: CodeRequestAliases | None = None,
         production_runtime: bool = False,
     ) -> None:
         self._base = base
@@ -214,6 +237,7 @@ class DiagnosticCodeRepairer:
         # #36：file_path / related_snippets / path_candidates / diagnostics 拼进
         # 云端 prompt 前的脱敏函数；None = 未开 PII，不脱。
         self._redact = redact
+        self._request_aliases = request_aliases
         self._production_runtime = production_runtime
 
     async def repair(
@@ -236,10 +260,14 @@ class DiagnosticCodeRepairer:
         ``progress_cb(window_index, window_total)`` 每窗口上报，避免前端长时间静止。
         """
         # 超大病态文件熔断：连 N 窗口都不值得发，直接回退原文 + warning，失败行透出。
-        if is_oversized_for_repair(source.merged_text):
+        local_text = (
+            self._request_aliases.restore(source.merged_text)
+            if self._request_aliases else source.merged_text
+        )
+        if is_oversized_for_repair(local_text):
             logger.warning(
                 "CodeRepair 跳过超大文件 (path=%s, chars=%d > %d)，回退原文",
-                source.path, len(source.merged_text), _MAX_REPAIR_CHARS,
+                source.path, len(local_text), _MAX_REPAIR_CHARS,
             )
             return CodeRefineResult(
                 refined_text=source.merged_text,
@@ -247,7 +275,7 @@ class DiagnosticCodeRepairer:
                     diagnostics, "code.repair.skipped_oversized",
                 ),
                 flags=[
-                    f"code.repair.skipped_oversized={len(source.merged_text)}",
+                    f"code.repair.skipped_oversized={len(local_text)}",
                 ],
             )
 
@@ -256,7 +284,7 @@ class DiagnosticCodeRepairer:
         contexts = await asyncio.to_thread(
             build_repair_contexts,
             source,
-            diagnostics,
+            _prompt_diagnostics(diagnostics, self._request_aliases, source),
             related_sources=related_sources or [],
             context_provider=context_provider,
             window_radius=self._window_radius,
@@ -287,7 +315,6 @@ class DiagnosticCodeRepairer:
         original_score = _diagnostic_score(diagnostics)
         # 隔离诊断需共置兄弟文件让同目录 #include 可解析，否则缺失头会被判
         # dependency_dirty(score 0)、骗过下方"诊断未恶化"接受门（自审 followup）。
-        siblings = _sibling_files(source, related_sources)
         # 已应用 patch 造成的累计行偏移。窗口之间互不重叠（_merge_line_windows
         # 保证有间隔），故前一个 patch 只平移后续窗口的行号、不改其文本内容；
         # patch/edit_range 都是原文行号，按偏移平移到 current 坐标系再应用（B7 C2）。
@@ -301,7 +328,7 @@ class DiagnosticCodeRepairer:
             attempt = await self._repair_one_window(current, source, context)
             attempts.append(attempt)
             applied = await self._try_apply_window(
-                attempt, context, current, line_offset, source, siblings,
+                attempt, context, current, line_offset, source, related_sources,
                 original_score, attempts,
             )
             if applied is not None:
@@ -345,7 +372,7 @@ class DiagnosticCodeRepairer:
         current: str,
         line_offset: int,
         source: SourceFile,
-        siblings: list[tuple[str, str]],
+        related_sources: list[SourceFile] | None,
         original_score: int,
         attempts: list[CodeRepairAttempt],
     ) -> tuple[str, int] | None:
@@ -370,11 +397,8 @@ class DiagnosticCodeRepairer:
             attempts[-1] = _with_flag(attempt, "code.repair.reject_scope")
             return None
         post = await asyncio.to_thread(
-            diagnose_text,
-            path=source.path,
-            language=source.language,
-            text=patched,
-            sibling_files=siblings,
+            diagnose_repair_candidate, source, patched, related_sources,
+            request_aliases=self._request_aliases,
             runner=self._diagnostic_runner,
         )
         if _diagnostic_score([post]) > original_score:
@@ -427,6 +451,7 @@ class CodeConsistencyAuditor:
         diagnostic_runner: CodeDiagnosticRunner | None = None,
         excerpt_radius: int = 4,
         redact: RedactText | None = None,
+        request_aliases: CodeRequestAliases | None = None,
         production_runtime: bool = False,
     ) -> None:
         self._base = base
@@ -434,6 +459,7 @@ class CodeConsistencyAuditor:
         self._excerpt_radius = excerpt_radius
         # #36：审计 prompt 同样脱敏 file_path / related_snippets / diagnostics
         self._redact = redact
+        self._request_aliases = request_aliases
         self._production_runtime = production_runtime
 
     async def audit(
@@ -448,10 +474,14 @@ class CodeConsistencyAuditor:
         """审计全文件一致性，只应用授权范围内的 scoped patches。"""
         # 超大文件与 repair 用同一熔断闸口：repair 已回退原文，audit 若不一并跳过会在
         # 该巨型文件上仍发 1 次 LLM + 跑全量 g++、甚至改写它（#94 review 缺口）。
-        if is_oversized_for_repair(source.merged_text):
+        local_text = (
+            self._request_aliases.restore(source.merged_text)
+            if self._request_aliases else source.merged_text
+        )
+        if is_oversized_for_repair(local_text):
             logger.warning(
                 "CodeConsistencyAudit 跳过超大文件 (path=%s, chars=%d > %d)",
-                source.path, len(source.merged_text), _MAX_REPAIR_CHARS,
+                source.path, len(local_text), _MAX_REPAIR_CHARS,
             )
             return CodeRefineResult(
                 refined_text=source.merged_text,
@@ -462,7 +492,7 @@ class CodeConsistencyAuditor:
         context = await asyncio.to_thread(
             build_consistency_audit_context,
             source,
-            diagnostics,
+            _prompt_diagnostics(diagnostics, self._request_aliases, source),
             previous_result=previous_result,
             related_sources=related_sources or [],
             context_provider=context_provider,
@@ -489,7 +519,6 @@ class CodeConsistencyAuditor:
         current = original
         applied = 0
         baseline_score = _diagnostic_score(diagnostics)
-        siblings = _sibling_files(source, related_sources)
         # 多个 audit patch 顺序应用同样会移动后续 patch 的行号；按 start_line 升序
         # 处理并按累计偏移平移到 current 坐标系（B7 C2/C3）。
         line_offset = 0
@@ -507,7 +536,7 @@ class CodeConsistencyAuditor:
         for audit_patch in ordered_patches:
             outcome = await self._try_apply_audit_patch(
                 audit_patch, context.editable_ranges, current, line_offset,
-                baseline_score, source, siblings,
+                baseline_score, source, related_sources,
             )
             if isinstance(outcome, str):
                 attempt = _with_audit_flag(attempt, outcome)
@@ -540,7 +569,7 @@ class CodeConsistencyAuditor:
         line_offset: int,
         baseline_score: int,
         source: SourceFile,
-        siblings: list[tuple[str, str]],
+        related_sources: list[SourceFile] | None,
     ) -> tuple[str, int] | str:
         """尝试落一个 audit patch：成功返回新文本与偏移，否则返回拒绝 flag。
 
@@ -560,11 +589,8 @@ class CodeConsistencyAuditor:
         if patched is None:
             return "code.audit.reject_scope"
         post = await asyncio.to_thread(
-            diagnose_text,
-            path=source.path,
-            language=source.language,
-            text=patched,
-            sibling_files=siblings,
+            diagnose_repair_candidate, source, patched, related_sources,
+            request_aliases=self._request_aliases,
             runner=self._diagnostic_runner,
         )
         if _diagnostic_score([post]) > baseline_score:
@@ -640,6 +666,7 @@ def build_repair_contexts(
     ]
     if redact is not None:
         file_path = redact(file_path)
+        source_pages = [redact(page) for page in source_pages]
         path_candidates = [
             _redact_path_candidate(pc, redact) for pc in path_candidates
         ]
@@ -1196,20 +1223,19 @@ def _range_authorizing_patch(
     return None
 
 
-def _sibling_files(
-    source: SourceFile,
-    related_sources: list[SourceFile] | None,
-) -> list[tuple[str, str]]:
-    """供隔离诊断共置的同组兄弟文件 ``(path, text)``，排除目标自身。
-
-    让 post-patch ``diagnose_text`` 能解析目标的同目录 ``#include``，与基线
-    （``diagnose_source_files`` 共置全部源）可比，避免缺失头骗过接受门。
-    """
-    return [
-        (s.path, s.merged_text)
-        for s in (related_sources or [])
-        if s.path != source.path
-    ]
+def diagnose_repair_candidate(
+    source: SourceFile, text: str, related_sources: list[SourceFile] | None,
+    *, request_aliases: CodeRequestAliases | None,
+    runner: CodeDiagnosticRunner | None = None,
+) -> CodeDiagnostic:
+    """修复、审计及其基线均在同一份本地源码和同组头文件上运行。"""
+    restore = request_aliases.restore if request_aliases is not None else str
+    siblings = [(s.path, restore(s.merged_text)) for s in related_sources or []
+                if s.path != source.path]
+    return diagnose_text(
+        path=source.path, language=source.language,
+        text=restore(text), sibling_files=siblings, runner=runner,
+    )
 
 
 def _diagnostic_score(diagnostics: list[CodeDiagnostic]) -> int:
