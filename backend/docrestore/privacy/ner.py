@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """本地实体检测（人名/机构名），spaCy CNN 模型实现。
 
 把人名/机构名检测从云端 LLM 挪进本地——兑现「名字不出本机」。设计见
@@ -25,7 +32,8 @@ from __future__ import annotations
 import importlib.util
 import logging
 import threading
-from typing import TYPE_CHECKING, Protocol
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from docrestore.privacy.markup import mask_structure
 
@@ -37,6 +45,19 @@ logger = logging.getLogger(__name__)
 #: spaCy OntoNotes 实体标签 → 本项目两类。
 _PERSON_LABEL = "PERSON"
 _ORG_LABEL = "ORG"
+_WINDOW_CHARS = 32_000
+_WINDOW_OVERLAP = 256
+
+EntityKind = Literal["person_name", "org_name"]
+
+
+@dataclass(frozen=True)
+class EntityOccurrence:
+    """一次实体命中在原文中的半开字符范围。"""
+
+    start: int
+    end: int
+    kind: EntityKind
 
 
 class NERUnavailableError(RuntimeError):
@@ -51,7 +72,15 @@ class NERUnavailableError(RuntimeError):
 
 
 class _SpacySpan(Protocol):
-    """spaCy 实体 span 的最小接口（只读 text/label_）。"""
+    """spaCy 实体 span 的文本、标签和字符偏移。"""
+
+    @property
+    def start_char(self) -> int:
+        ...
+
+    @property
+    def end_char(self) -> int:
+        ...
 
     @property
     def text(self) -> str:
@@ -80,6 +109,10 @@ class _SpacyNLP(Protocol):
         """对文本跑 pipeline，返回 Doc。"""
         ...
 
+    @property
+    def max_length(self) -> int:
+        ...
+
 
 class LocalEntityDetector(Protocol):
     """本地实体检测器接缝。当前唯一实现 ``SpacyEntityDetector``（GLiNER 已弃用）。"""
@@ -91,6 +124,10 @@ class LocalEntityDetector(Protocol):
 
     def detect(self, text: str) -> tuple[list[str], list[str]]:
         """检测文本，返回 ``(person_names, org_names)``（按出现顺序去重）。"""
+        ...
+
+    def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+        """检测具体出现位置，返回原文偏移。"""
         ...
 
 
@@ -184,6 +221,51 @@ def _collect_entities(
     return list(persons), list(orgs)
 
 
+def _entity_windows(
+    text: str, size: int,
+) -> Iterable[tuple[int, str]]:
+    """给人工分界留上下文，保证同一窗口内能看见分界附近的短实体。"""
+    overlap = min(_WINDOW_OVERLAP, size // 2)
+    start = 0
+    while start < len(text):
+        end = min(len(text), start + size)
+        yield start, text[start:end]
+        if end == len(text):
+            break
+        start = end - overlap
+
+
+def _window_occurrences(
+    nlp: _SpacyNLP, text: str, masked: str,
+) -> Iterable[EntityOccurrence]:
+    kinds: dict[str, EntityKind] = {
+        _PERSON_LABEL: "person_name", _ORG_LABEL: "org_name",
+    }
+    size = min(_WINDOW_CHARS, nlp.max_length)
+    if size < 2:
+        raise NERUnavailableError("本地 NER 的文本长度上限不可用")
+    for offset, window in _entity_windows(masked, size):
+        if not window.strip():
+            continue
+        for ent in nlp(window).ents:
+            kind = kinds.get(ent.label_)
+            if kind is None:
+                continue
+            left, right = ent.start_char, ent.end_char
+            if not 0 <= left < right <= len(window):
+                raise ValueError("本地 NER 返回的字符偏移无效")
+            name = window[left:right]
+            start = offset + left + len(name) - len(name.lstrip())
+            end = offset + left + len(name.rstrip())
+            if start >= end or (start == offset and offset > 0):
+                continue
+            window_end = offset + len(window)
+            if end == window_end and window_end < len(text):
+                continue
+            if text[start:end] == masked[start:end]:
+                yield EntityOccurrence(start, end, kind)
+
+
 class SpacyEntityDetector:
     """spaCy CNN 模型实体检测。惰性加载、进程级单例复用（``get_detector``）。
 
@@ -228,6 +310,17 @@ class SpacyEntityDetector:
         if not text.strip():
             return [], []
         return _collect_entities(self._nlps, text)
+
+    def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+        """按有界窗口检测并映射到原文，异常由调用方标记检查未完成。"""
+        self._ensure_loaded()
+        if not self._nlps:
+            raise NERUnavailableError("本地 NER 不可用：未加载模型")
+        masked = mask_structure(text, preserve_lines=True)
+        found = {
+            hit for nlp in self._nlps for hit in _window_occurrences(nlp, text, masked)
+        }
+        return tuple(sorted(found, key=lambda hit: (hit.start, hit.end, hit.kind)))
 
 
 #: 进程级 detector 缓存（键=排序后的模型名元组），跨任务复用避免重复加载。

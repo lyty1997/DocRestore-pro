@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """Renderer 单元测试"""
 
 from __future__ import annotations
@@ -26,7 +33,9 @@ from docrestore.output.renderer import (
     Renderer,
     strip_page_markers,
 )
-from docrestore.pipeline.config import OutputConfig
+from docrestore.pipeline.config import CustomWord, OutputConfig, PIIConfig
+from docrestore.privacy.aliases import alias_scope
+from docrestore.privacy.guard import PIIGuard
 
 
 def test_strip_page_markers_removes_only_markers() -> None:
@@ -50,6 +59,46 @@ def renderer() -> Renderer:
 
 class TestRenderer:
     """Renderer 测试"""
+
+    @pytest.mark.parametrize("quote", ['"', "'"])
+    def test_html_source_ends_at_its_attribute(
+        self, tmp_path: Path, quote: str,
+    ) -> None:
+        directory = tmp_path / "page_OCR/images"
+        directory.mkdir(parents=True)
+        (directory / "0.png").write_bytes(b"sample")
+        body = f"<img src={quote}logo.png{quote}>\n\nRetain this paragraph.\n\n"
+        tag = f"<img src={quote}page_OCR/images/0.png{quote}>"
+        result, _ = Renderer.resolve_images(body + tag, tmp_path)
+        assert result == body + tag.replace("page_OCR/images/", "images/page_")
+        assert (tmp_path / "images/page_0.png").read_bytes() == b"sample"
+
+    async def test_aliased_image_dirs_keep_distinct_files(
+        self, renderer: Renderer, tmp_path: Path,
+    ) -> None:
+        """同一展示代号对应两张图，输出按原序引用两个正确的本地文件。"""
+        stems = ["Orchid", "Orchard"]
+        code = "[图组]"
+        cfg = PIIConfig(enable=True, custom_sensitive_words=[
+            CustomWord(word=s, code=code) for s in stems
+        ])
+        lines: list[str] = []
+        with alias_scope(cfg):
+            guard = PIIGuard(cfg)
+            for stem in stems:
+                directory = tmp_path / f"{stem}_OCR" / "images"
+                directory.mkdir(parents=True)
+                (directory / "0.png").write_bytes(stem.encode())
+                lines.append(guard.redact_structured(f"![{stem}]({stem}_OCR/images/0.png)"))
+            doc = MergedDocument(markdown="\n".join(lines))
+            download, _ = await renderer.render(doc, tmp_path)
+        rendered = download.read_text("utf-8").splitlines()
+        for stem, line in zip(stems, rendered, strict=True):
+            prefix = f"![{code}]("
+            assert line.startswith(prefix)
+            path = line.removeprefix(prefix).removesuffix(")")
+            assert stem not in path
+            assert (tmp_path / path).read_bytes() == stem.encode()
 
     @pytest.mark.asyncio
     async def test_removes_page_markers(

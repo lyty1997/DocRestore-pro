@@ -192,7 +192,10 @@ def test_code_mode_raises(tmp_path: Path) -> None:
         build_document_json(out / "document.md", out / "images")
 
 
-def test_missing_geometry_degrades_to_page_only(tmp_path: Path) -> None:
+@pytest.mark.parametrize("private", [False, True])
+def test_missing_geometry_degrades_to_page_only(
+    tmp_path: Path, *, private: bool,
+) -> None:
     """有页锚点但无 .layout.json：块 geometry 退化为 page_only（页精确、bbox 空）。"""
     out = tmp_path / "out"
     out.mkdir()
@@ -200,6 +203,8 @@ def test_missing_geometry_degrades_to_page_only(tmp_path: Path) -> None:
     (out / ".document.anchored.md").write_text(
         f"<!-- page: {_PAGE} -->\n# {_HEADING}\n\n{_PARA}\n", encoding="utf-8",
     )
+    if private:
+        (out / ".published_images").write_text("", encoding="utf-8")
     payload = build_document_json(out / "document.md", out / "images")
 
     assert payload["mode"] == "doc"
@@ -209,7 +214,11 @@ def test_missing_geometry_degrades_to_page_only(tmp_path: Path) -> None:
     blocks = document["blocks"]
     assert isinstance(blocks, list)
     geo = blocks[0]["geometry"]
-    assert geo["page"] == _PAGE
+    if private:
+        assert geo["page"] != _PAGE
+        assert geo["page"]
+    else:
+        assert geo["page"] == _PAGE
     assert geo["bbox"] is None
     assert geo["match"]["method"] == "page_only"
     assert "layout" not in payload

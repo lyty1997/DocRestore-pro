@@ -43,7 +43,7 @@ from docrestore.llm.egress_gate import (
 )
 from docrestore.llm.local import LocalLLMRefiner
 from docrestore.models import Gap, RefineContext
-from docrestore.pipeline.config import LLMConfig, PIIConfig
+from docrestore.pipeline.config import CustomWord, LLMConfig, PIIConfig
 from docrestore.privacy.guard import PIIGuard
 from docrestore.privacy.redactor import EntityLexicon
 
@@ -92,6 +92,23 @@ def _policy(*, block_cloud: bool, with_pii: bool = True) -> CloudEgressPolicy:
 
 class TestEnforceEgressUnit:
     """enforce_egress 纯函数行为（不经 litellm）。"""
+
+    def test_raw_author_equal_to_configured_alias(self) -> None:
+        name = "Morgan Reed"
+        cfg = PIIConfig(
+            enable=True, custom_sensitive_words=[CustomWord(word="Orchid", code=name)],
+        )
+        policy = CloudEgressPolicy(
+            guard=PIIGuard(cfg), lexicon=EntityLexicon((name,), ()),
+        )
+        raw = f"Author: {name}"
+        message = {"role": "user", "content": raw}
+        prediction = {"type": "content", "content": raw}
+        with egress_scope(policy):
+            enforce_egress({"messages": [message], "prediction": prediction}, "cloud")
+        assert message["content"] == prediction["content"] == raw.replace(
+            name, cfg.person_name_placeholder,
+        )
 
     def test_block_cloud_cloud_provider_raises(self) -> None:
         """cloud provider + block_cloud → 抛 CloudEgressBlockedError。"""

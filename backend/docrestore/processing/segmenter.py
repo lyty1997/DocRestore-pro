@@ -27,8 +27,10 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 
 from docrestore.models import Segment
+from docrestore.privacy.aliases import complete_alias_at_cut
 
 
 class DocumentSegmenter:
@@ -231,10 +233,15 @@ class StreamSegmentExtractor:
     def __init__(self, overlap_lines: int = 5) -> None:
         self._overlap_lines = overlap_lines
         self._prev_tail_lines: list[str] = []
+        self._protected: list[tuple[int, int]] = []
         # 最近一次 try_extract/extract_remaining 组合进段首的 backward overlap 行数。
         # 由 _compose_with_overlap 更新，供调用方在非 LLM 路径程序化剥除段首 overlap
         # （避免 _reassemble join 后每个段边界重复 overlap 行，#19）。
         self._last_overlap_lines = 0
+
+    def register_ranges(self, ranges: tuple[tuple[int, int], ...]) -> None:
+        """新页追加时登记属于它的引用，硬切也应保留完整目标。"""
+        self._protected.extend(ranges)
 
     def try_extract(
         self, full_text: str, offset: int, max_chars: int,
@@ -258,6 +265,10 @@ class StreamSegmentExtractor:
         )
         if cut_pos is None:
             return None
+        cut_pos = complete_alias_at_cut(full_text, cut_pos)
+        i = bisect_right(self._protected, cut_pos - 1, key=lambda span: span[0]) - 1
+        if i >= 0:
+            cut_pos = max(cut_pos, self._protected[i][1])
         actual = full_text[offset:cut_pos]
         seg_text = self._compose_with_overlap(actual)
         self._update_tail(actual)
@@ -278,6 +289,7 @@ class StreamSegmentExtractor:
     def reset(self) -> None:
         """清除 overlap 历史（新文档开始时使用）。"""
         self._prev_tail_lines = []
+        self._protected.clear()
         self._last_overlap_lines = 0
 
     @property
@@ -399,8 +411,6 @@ class StreamSegmentExtractor:
             return actual_segment
         self._last_overlap_lines = len(self._prev_tail_lines)
         overlap = "\n".join(self._prev_tail_lines)
-        if actual_segment.startswith("\n"):
-            return overlap + actual_segment
         return overlap + "\n" + actual_segment
 
     def _update_tail(self, actual_segment: str) -> None:

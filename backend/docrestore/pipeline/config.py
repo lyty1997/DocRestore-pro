@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -390,10 +390,16 @@ class CustomWord(BaseModel):
     code: str = ""
 
 
+LocalEntityReviewId = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
 class PIIConfig(BaseModel):
     """PII 脱敏配置"""
 
     enable: bool = False  # 默认关闭，按需启用 PII 脱敏
+
+    #: 本机已复核为非敏感的模型命中编号。每项只对应一份原文中的一个位置和类型。
+    reviewed_local_entities: frozenset[LocalEntityReviewId] = frozenset()
 
     # 结构化 PII（regex）
     redact_phone: bool = True

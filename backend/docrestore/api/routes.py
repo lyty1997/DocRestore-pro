@@ -123,6 +123,7 @@ from docrestore.output.exporters import (
     get_exporter,
 )
 from docrestore.output.exporters.json_exporter import Detail
+from docrestore.output.renderer import published_images
 from docrestore.output.geometry_reference import (
     GeometryReferenceLookup,
     any_processed_geometry_reference,
@@ -379,31 +380,20 @@ def _to_custom_words(
 
 
 
-def _validate_asset_path(asset_path: str) -> PurePosixPath | None:
-    """校验 assets 相对路径。
-
-    允许：document.md / images/** / {subdir}/document.md / {subdir}/images/**
-    """
-    if not asset_path:
+def _document_asset(
+    asset_path: str, doc_dirs: list[str],
+) -> tuple[str, PurePosixPath] | None:
+    """从已登记的文档定位资源，返回所属文档和文档内路径。"""
+    path = PurePosixPath(asset_path)
+    if path.is_absolute() or ".." in path.parts:
         return None
-
-    p = PurePosixPath(asset_path)
-
-    # 禁止绝对路径与路径穿越
-    if p.is_absolute() or ".." in p.parts or "." in p.parts:
-        return None
-
-    # 白名单：document.md（根目录或子目录下）
-    if p.name == "document.md" and len(p.parts) <= 2:
-        return p
-
-    # 白名单：images/**（根目录或子目录下）
-    if "images" in p.parts:
-        idx = list(p.parts).index("images")
-        # images 在根目录或第一层子目录下
-        if idx <= 1:
-            return p
-
+    for directory in sorted(doc_dirs, key=len, reverse=True):
+        if path.is_relative_to(directory):
+            rel = path.relative_to(directory)
+            if rel == PurePosixPath("document.md") or (
+                len(rel.parts) >= 2 and rel.parts[0] == "images"
+            ):
+                return directory, rel
     return None
 
 
@@ -426,21 +416,9 @@ def _build_result_zip_bytes(
     output_root = output_dir.resolve(strict=False)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        # 确定要打包的子目录列表
-        dirs_to_pack = [d for d in doc_dirs if d] if doc_dirs else []
-
-        if not dirs_to_pack:
-            # 单文档：根目录
-            _add_doc_to_zip(zf, output_dir, "", output_root)
-            _add_exports_to_zip(
-                zf, output_dir, "", formats, output_root,
-            )
-        else:
-            for d in dirs_to_pack:
-                _add_doc_to_zip(zf, output_dir / d, d, output_root)
-                _add_exports_to_zip(
-                    zf, output_dir / d, d, formats, output_root,
-                )
+        for d in doc_dirs or [""]:
+            _add_doc_to_zip(zf, output_dir / d, d, output_root)
+            _add_exports_to_zip(zf, output_dir / d, d, formats, output_root)
 
     return buf.getvalue()
 
@@ -528,6 +506,15 @@ def _add_exports_to_zip(
         return
     for fmt in formats:
         try:
+            if fmt == "json":
+                # 页锚点、版面与手动裁图均可独立于 document.md 更新。
+                payload = build_document_json(
+                    doc_dir / "document.md", doc_dir / "images",
+                )
+                name = (PurePosixPath(prefix) / "document.json").as_posix()
+                data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+                zf.writestr(name, data)
+                continue
             product = _ensure_export_product(doc_dir, fmt)
         except JsonExportNotAvailable:
             logger.info(
@@ -570,7 +557,14 @@ def _add_doc_to_zip(
         arcname = f"{prefix}/document.md" if prefix else "document.md"
         zf.write(doc_path, arcname=arcname)
 
-    _add_subtree_to_zip(zf, doc_dir, "images", prefix, output_root)
+    published = published_images(doc_dir, output_root)
+    if published is not None:
+        for image in sorted(published):
+            if _zip_safe_file(doc_dir / image, output_root):
+                arcname = f"{prefix}/{image}" if prefix else image
+                zf.write(doc_dir / image, arcname=arcname)
+    else:
+        _add_subtree_to_zip(zf, doc_dir, "images", prefix, output_root)
 
     # 代码模式产物（仅在存在时写入；非代码模式静默跳过）
     for extra_dir in _CODE_MODE_EXTRA_DIRS:
@@ -1017,6 +1011,9 @@ async def crop_figure(
                 _crop_figure_sync, src_root, filename, out_images,
                 req.box, req.quad,
             )
+            from docrestore.output.renderer import publish_manual_image
+
+            await asyncio.to_thread(publish_manual_image, out_images.parent, name)
             await manager.storage.absorb(workspace, prefix)
     except DegenerateQuadError as exc:
         raise ApiBusinessError(
@@ -1245,6 +1242,8 @@ def _resolve_pii_config(
     update: dict[str, object] = {}
     if pii_req.enable is not None:
         update["enable"] = pii_req.enable
+    if pii_req.reviewed_local_entities is not None:
+        update["reviewed_local_entities"] = pii_req.reviewed_local_entities
     if pii_req.custom_sensitive_words is not None:
         update["custom_sensitive_words"] = _to_custom_words(
             pii_req.custom_sensitive_words,
@@ -1710,25 +1709,33 @@ async def get_task_asset(task_id: str, asset_path: str) -> FileResponse:
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
         )
 
-    rel = _validate_asset_path(asset_path)
-    if rel is None:
-        raise ApiBusinessError(
-            APIErrorCode.ASSET_NOT_FOUND, 404, "资源不存在",
-        )
-
     prefix = _output_prefix(manager, task.output_dir)
     if prefix is None:
         raise ApiBusinessError(
             APIErrorCode.ASSET_NOT_FOUND, 404, "资源不存在",
         )
+
+    asset = _document_asset(asset_path, _result_doc_dirs(manager, prefix, task))
+    if asset is None:
+        raise ApiBusinessError(
+            APIErrorCode.ASSET_NOT_FOUND, 404, "资源不存在",
+        )
     try:
-        key = _storage_key(prefix, rel.as_posix())
+        directory, rel = asset
+        key = _storage_key(prefix, (PurePosixPath(directory) / rel).as_posix())
         _require_storage_child(manager, prefix, key)
         if not await manager.storage.exists(key):
             raise ApiBusinessError(
                 APIErrorCode.ASSET_NOT_FOUND, 404, "资源不存在",
             )
         target = manager.storage.path_for_key(key)
+        if rel.parts[0] == "images":
+            root = manager.storage.path_for_key(prefix)
+            published = await asyncio.to_thread(
+                published_images, root / directory, root,
+            )
+            if published is not None and rel.as_posix() not in published:
+                raise ApiBusinessError(APIErrorCode.ASSET_NOT_FOUND, 404, "资源不存在")
     except (StorageKeyInvalidError, StorageKeyNotFoundError) as exc:
         raise ApiBusinessError(
             APIErrorCode.ASSET_NOT_FOUND, 404, "资源不存在",
@@ -2123,15 +2130,18 @@ def _code_file_language_from_index(
     return None
 
 
-def _validated_download_doc_dirs(
+def _result_doc_dirs(
     manager: TaskManager,
     prefix: str,
-    raw_doc_dirs: list[str],
+    task: Task,
 ) -> list[str]:
     """过滤历史/篡改结果中的越界 doc_dir，并保序去重。"""
     result: list[str] = []
     seen: set[str] = set()
-    for raw in raw_doc_dirs:
+    raw_dirs = (
+        [r.doc_dir for r in task.results if not r.error] if task.results else [""]
+    )
+    for raw in raw_dirs:
         doc_dir = _validate_doc_dir(raw)
         if doc_dir is None or doc_dir in seen:
             continue
@@ -2172,21 +2182,11 @@ async def download_task_result(
         )
 
     # 收集子目录列表；跳过失败的子文档（markdown 未落盘，没什么可下载的）
-    raw_doc_dirs = (
-        [r.doc_dir for r in task.results if not r.error]
-        if task.results
-        else []
-    )
-    doc_dirs = _validated_download_doc_dirs(
-        manager,
-        prefix,
-        raw_doc_dirs,
-    )
-    candidates = doc_dirs if task.results else [""]
+    doc_dirs = _result_doc_dirs(manager, prefix, task)
 
     # 至少有一个 document.md 存在才能下载
     has_any = False
-    for doc_dir in candidates:
+    for doc_dir in doc_dirs:
         try:
             key = _storage_key(
                 prefix,

@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """质量检测器：收集每阶段的异常信号，产出 `.quality_report.json`。
 
 设计原则：
@@ -35,12 +42,15 @@ import json
 import logging
 import re
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import aiofiles
+
+from docrestore.privacy.aliases import active_aliases, display_aliases
 
 if TYPE_CHECKING:
     from docrestore.processing.code_diagnostics import CodeDiagnostic
@@ -81,15 +91,30 @@ class QualityIssue:
 class QualityReport:
     """任务级质量报告收集器（线程/协程安全）。"""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, *, include_document_excerpts: bool = True,
+        page_key: Callable[[str], str] | None = None,
+    ) -> None:
         self._issues: list[QualityIssue] = []
         self._lock = asyncio.Lock()
+        self.include_document_excerpts = include_document_excerpts
+        self._page_key = page_key
+
+    def removal_metadata(self, removed: list[dict[str, object]]) -> dict[str, object]:
+        """去重依据留在本机。隐私报告只导出记录数和可核对的位置。"""
+        details = removed if self.include_document_excerpts else [
+            {"kept_index": item["kept_index"], "removed_index": item["removed_index"]}
+            for item in removed
+        ]
+        return {"count": len(removed), "details": details}
 
     async def add(self, issue: QualityIssue) -> None:
         """追加一条 issue；自动填充 timestamp。
 
         并发调用安全（内部 asyncio.Lock）。
         """
+        if issue.page and self._page_key:
+            issue = replace(issue, page=self._page_key(issue.page))
         if not issue.timestamp:
             issue.timestamp = datetime.now(UTC).isoformat()
         async with self._lock:
@@ -119,9 +144,12 @@ class QualityReport:
 
     def to_dict(self) -> dict[str, Any]:
         """完整 JSON 可序列化字典。"""
+        issues = [asdict(i) for i in self._issues]
+        if active_aliases.get() is not None:
+            issues = [_display_issue_values(issue) for issue in issues]
         return {
             "summary": self.summary(),
-            "issues": [asdict(i) for i in self._issues],
+            "issues": issues,
         }
 
     async def dump_to_file(self, path: Path) -> None:
@@ -138,6 +166,20 @@ class QualityReport:
             "质量报告写入: %s (共 %d 条 issue)",
             path, len(self._issues),
         )
+
+
+def _display_issue_values(value: Any) -> Any:
+    """质量元数据支持任意 JSON 类型，在 JSON 序列化前展开其中的代号引用。"""
+    if isinstance(value, str):
+        return display_aliases(value)
+    if isinstance(value, (list, tuple)):
+        return [_display_issue_values(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            display_aliases(k) if isinstance(k, str) else k: _display_issue_values(v)
+            for k, v in value.items()
+        }
+    return value
 
 
 # --- 具体检测器：无状态函数，直接调用写入 report ---
@@ -316,16 +358,19 @@ async def detect_final_refine_quality(
     # H2 重复检测
     duplicates = find_duplicate_h2_titles(output_markdown)
     if duplicates:
+        message = f"整篇精修后存在重复 H2 标题 {len(duplicates)} 个"
+        if report.include_document_excerpts:
+            examples = ", ".join(duplicates[:3])
+            message += "：" + examples + ("..." if len(duplicates) > 3 else "")
+            metadata: dict[str, object] = {"duplicates": duplicates}
+        else:
+            metadata = {"count": len(duplicates)}
         await report.add(QualityIssue(
             stage="llm_final_refine",
             code="llm.final_duplicate_h2",
             severity="warn",
-            message=(
-                f"整篇精修后存在重复 H2 标题 {len(duplicates)} 个："
-                f"{', '.join(duplicates[:3])}"
-                + ("..." if len(duplicates) > 3 else "")
-            ),
-            metadata={"duplicates": duplicates},
+            message=message,
+            metadata=metadata,
         ))
 
 

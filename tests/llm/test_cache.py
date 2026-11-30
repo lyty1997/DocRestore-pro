@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """LLMCache 单元测试
 
 覆盖：
@@ -29,6 +36,35 @@ from pathlib import Path
 
 from docrestore.llm.cache import LLMCache
 from docrestore.models import Gap, RefinedResult
+from docrestore.pipeline.config import CustomWord, PIIConfig
+from docrestore.privacy.aliases import alias_scope, display_aliases
+from docrestore.privacy.guard import PIIGuard
+
+
+def test_alias_cache_roundtrip_rebinds_only_generated_positions(tmp_path: Path) -> None:
+    word, alias = "Project Orchid", 'Morgan "Reed"'
+    cfg = PIIConfig(
+        enable=True, custom_sensitive_words=[CustomWord(word=word, code=alias)],
+    )
+    cache = LLMCache(tmp_path)
+    guard = PIIGuard(cfg)
+    with alias_scope(cfg):
+        ref = guard.redact_structured(word)
+        assert ref != alias
+        text = f"{alias} / {ref}"
+        result = RefinedResult(markdown=text, gaps=[Gap("page.jpg", text, ref)])
+        cache.put_segment(model="model", api_base="", text=text, result=result)
+    with alias_scope(cfg):
+        new_ref = guard.redact_structured(word)
+        assert new_ref != ref
+        assert display_aliases(ref) == ref
+        raw = f"{alias} / {alias}"
+        assert cache.get_segment(model="model", api_base="", text=raw) is None
+        expected = f"{alias} / {new_ref}"
+        cached = cache.get_segment(model="model", api_base="", text=expected)
+        assert cached == RefinedResult(
+            markdown=expected, gaps=[Gap("page.jpg", expected, new_ref)],
+        )
 
 
 def _make_result(

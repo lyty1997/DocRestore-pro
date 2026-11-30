@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """QualityReport + 各阶段检测器单元测试。"""
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+from docrestore.pipeline.config import CustomWord, PIIConfig
 from docrestore.pipeline.quality_report import (
     QualityIssue,
     QualityReport,
@@ -34,6 +42,8 @@ from docrestore.processing.code_assembly import CodeColumn, CodeLine
 from docrestore.processing.code_diagnostics import CodeDiagnostic
 from docrestore.processing.code_file_grouping import PageColumn, SourceFile
 from docrestore.processing.ide_meta_extract import IDEMeta
+from docrestore.privacy.aliases import alias_scope
+from docrestore.privacy.guard import PIIGuard
 
 
 def _make_code_source(
@@ -111,6 +121,25 @@ async def test_dump_to_file(tmp_path: Path) -> None:
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["summary"]["total"] == 1
     assert data["issues"][0]["page"] == "a.jpg"
+
+
+async def test_report_expands_aliases_before_json_encoding(tmp_path: Path) -> None:
+    word, code = "Project Orchid", 'Morgan "Reed"'
+    cfg = PIIConfig(
+        enable=True, custom_sensitive_words=[CustomWord(word=word, code=code)],
+    )
+    report = QualityReport()
+    with alias_scope(cfg):
+        ref = PIIGuard(cfg).redact_structured(word)
+        await report.add(QualityIssue(
+            stage="merger", code="fixture", message=f"Preview {ref}",
+            metadata={"headers": [ref], "positions": [2, 3]},
+        ))
+        path = tmp_path / "quality.json"
+        await report.dump_to_file(path)
+    saved = json.loads(path.read_text("utf-8"))["issues"][0]
+    assert saved["message"] == f"Preview {code}"
+    assert saved["metadata"] == {"headers": [code], "positions": [2, 3]}
 
 
 class TestDetectCleanerQuality:
@@ -219,7 +248,7 @@ class TestDetectFinalRefineQuality:
             if i.code == "llm.final_duplicate_h2"
         ]
         assert len(dup_issues) == 1
-        assert "编译方式" in dup_issues[0].metadata["duplicates"]
+        assert dup_issues[0].metadata == {"duplicates": ["编译方式"]}
 
     @pytest.mark.asyncio
     async def test_clean_doc_no_issue(self) -> None:

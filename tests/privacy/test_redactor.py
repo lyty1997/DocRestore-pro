@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """PIIRedactor 测试"""
 
 from __future__ import annotations
@@ -24,8 +31,14 @@ from docrestore.privacy.redactor import (
     PIIRedactor,
     _is_safe_entity,
     _looks_like_name,
-    _replace_entities,
 )
+
+
+def _apply_people(text: str, names: list[str], placeholder: str) -> tuple[str, int]:
+    """通过实际的词表入口检查文本和替换计数。"""
+    guard = PIIRedactor(PIIConfig(enable=True, person_name_placeholder=placeholder))
+    result, records = guard.apply_lexicon(text, EntityLexicon(tuple(names), ()))
+    return result, sum(record.count for record in records)
 
 
 class TestEntityLengthOrderViaLexicon:
@@ -118,6 +131,45 @@ class TestRedactRegexOnly:
 
 class TestCustomSensitiveWords:
     """自定义敏感词 → 可选代号替换"""
+
+    def test_entity_pass_preserves_explicit_alias(self) -> None:
+        """自定义代号与一个实体同形时，仍保留代号及其它实体的脱敏。"""
+        word = "Orchard Labs"
+        alias = "Phoenix"
+        other_org = f"{alias} Research Lab"
+        person = "Morgan Reed"
+        cfg = PIIConfig(
+            enable=True,
+            custom_sensitive_words=[CustomWord(word=word, code=alias)],
+        )
+        redactor = PIIRedactor(cfg)
+        lexicon = EntityLexicon(
+            person_names=(person,), org_names=(word, alias, other_org),
+        )
+        source = f"{word} signed by {person}\nPartner: {other_org}"
+        result, records = redactor.redact_snippet(source, lexicon)
+        assert result == (
+            f"{alias} signed by {cfg.person_name_placeholder}\n"
+            f"Partner: {cfg.org_name_placeholder}"
+        )
+        assert {record.kind for record in records} == {
+            "custom_word", "person_name", "org_name",
+        }
+        assert redactor.redact_snippet(result, lexicon)[0] == result
+
+    def test_custom_word_can_extend_past_an_existing_alias(self) -> None:
+        """完整敏感词含代号时仍遮盖，重复运行保持结果。"""
+        alias = "Phoenix"
+        phrase = f"{alias} Research Lab"
+        cfg = PIIConfig(enable=True, custom_sensitive_words=[
+            CustomWord(word="Orchard Labs", code=alias),
+            CustomWord(word=phrase, code="Partner"),
+        ])
+        redactor = PIIRedactor(cfg)
+        source = f"{alias}\n{phrase}"
+        result, _ = redactor.redact_regex_only(source)
+        assert result == source.replace(phrase, cfg.custom_sensitive_words[1].code)
+        assert redactor.redact_regex_only(result)[0] == result
 
     def test_custom_word_without_code_uses_placeholder(self) -> None:
         """未指定 code 的敏感词回退到默认占位符"""
@@ -282,7 +334,7 @@ class TestEntityReplaceSafety:
         """
         text = "ab " * 60  # 60 个独立 token > 阈值 50
         with caplog.at_level("WARNING"):
-            out, count = _replace_entities(text, ["ab"], "X")
+            out, count = _apply_people(text, ["ab"], "X")
         assert count == 60
         assert "ab" not in out
         assert out == "X " * 60
@@ -359,7 +411,7 @@ class TestEntityReplacementStructureSafe:
 
     def test_word_boundary_no_substring_hit(self) -> None:
         """ASCII 实体加词边界：FGR 不再命中 FGRFP，只替独立 FGR。"""
-        out, count = _replace_entities("FGRFP vs FGR alone", ["FGR"], "[X]")
+        out, count = _apply_people("FGRFP vs FGR alone", ["FGR"], "[X]")
         assert count == 1
         assert "FGRFP" in out
         assert "[X] alone" in out
@@ -488,7 +540,7 @@ class TestApostropheNameRedaction95:
     def test_hyphenated_name_redacted_via_replace(self) -> None:
         """连字符西文人名走 _replace_entities 词边界精确替换（不吃词内子串）。"""
         name = "Jean-Paul"
-        out, count = _replace_entities(f"{name} arrived", [name], "[P]")
+        out, count = _apply_people(f"{name} arrived", [name], "[P]")
 
         assert count == 1
         assert name not in out
@@ -508,7 +560,7 @@ class TestApostropheNameRedaction95:
 
     def test_contraction_not_overredacted_when_not_in_lexicon(self) -> None:
         """回归：收窄撇号不影响未被 NER 命中的缩写词——词表不含即不动。"""
-        out, count = _replace_entities(
+        out, count = _apply_people(
             "I don't know O'Brien", ["O'Brien"], "[P]",
         )
 

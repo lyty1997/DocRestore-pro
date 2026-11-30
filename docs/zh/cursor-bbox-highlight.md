@@ -66,6 +66,8 @@ issue #83 把「dedup 删重叠块时，块→bbox 映射**同步裁剪**」列�
 按页文件名存成 sidecar，前端光标移动时：用现成的 `pageAtCursor` 拿到光标所在**页**
 （`data-page` 锚点已有），再把光标周围文字，在**该页的少量候选块**里模糊匹配 raw OCR 文字，
 命中谁就高亮谁的 bbox。
+脱敏成稿预览和版面 sidecar 使用原图文件名关联页面。裁图有独立的发布路径，文档与 PPT
+定位块都从本次复制记录取得 `image_ref`。下载 ZIP 和单图接口按同一清单提供插图。
 
 数据流（四段，各段都 fail-safe）：
 
@@ -73,8 +75,9 @@ issue #83 把「dedup 删重叠块时，块→bbox 映射**同步裁剪**」列�
    （原图像素 bbox + raw 文字），按页。
 2. **落盘期（E1 新增）**：pipeline 在**文档模式主路**也落一份按页 sidecar `.layout.json`：
    `{version, pages:[{filename, image_size:[w,h], blocks:[{bbox, label, text}]}]}`。
-   文字过**同一 PII 出云闸口** `redact_for_cloud`（与 `.ppt_layout.json` 同口径，本地产物）；
-   非 VL / 无区域 → 不落盘，fail-safe。
+   PII 开启且关闭精修时，文字块须唯一对齐到已检查的成稿同页，使用正文同一处替换区间。
+   对齐失败或实体检查未完成时省略文字块。开启精修时使用 `redact_for_cloud`。
+   图片引用可独立保留。非 VL / 无可发布区域时不落盘。
 3. **API 期（E2）**：独立端点 `GET /tasks/{id}/layout` 读 sidecar → `LayoutPayload`（zod 校验）。
 4. **展示期（E3）**：编辑器 `onSelectionUpdate` → `pageAtCursor` 取页 → 取光标所在块纯文本 →
    在 `pages[filename].blocks` 里模糊匹配 raw `text`（§8）→ 命中块 bbox →
@@ -468,10 +471,8 @@ image/chart 区域捕获时已按阅读序认领 `<img src="images/N.jpg">`
 （`paddle_ocr._build_layout_regions`，`_IMAGE_REGION_LABELS={image,chart}`）。让 sidecar 带上
 **最终输出引用** `image_ref`，与 markdown `<img src>` 对齐后按引用匹配：
 
-- **后端**：`LayoutBlock`/`LayoutBlockPayload` 加 `image_ref`；`_write_doc_layout_sidecar` 用
-  `resolve_output_image_ref(ocr_stem, region.image_ref)` 算输出引用（`ocr_stem` =
-  `page.output_dir.name` 去 `_OCR`，裁剪/矫正时是处理图 stem，如 `page01_crop`）→
-  `images/{stem}_N.ext`，**与 markdown `<img src="images/page01_crop_0.jpg">` 一致**（已验证）。
+- `LayoutBlock` 和 `LayoutBlockPayload` 的 `image_ref` 取渲染器登记的发布路径，
+  与 Markdown 图片的引用相同。普通转换使用裁剪或矫正后的 OCR 目录 stem，脱敏转换用编号命名。
   to_dict/from_dict 带 image_ref，旧 sidecar 无此字段 → 默认空（向后兼容）。PPT 回退用
   `region.image_ref`（ppt sidecar 本就有）。
 - **前端**：`CursorBlock` 加 `imageRef`；`extractImageRef(src)` 取 `<img src>` 的 `images/xxx` 尾段

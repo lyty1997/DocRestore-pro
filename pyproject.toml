@@ -29,6 +29,7 @@ dependencies = [
     "aiosqlite>=0.20",
     "fastapi>=0.115",
     "litellm>=1.50",
+    "markdown-it-py>=4.2,<5",
     "numpy>=1.26",
     "opencv-python-headless>=4.10",
     "openpyxl>=3.1",

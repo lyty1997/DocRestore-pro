@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """多页 OCR 数据端到端链路测试
 
 使用真实 OCR 数据，测试：
@@ -62,7 +69,7 @@ class TestMultiPagePipeline:
             pages.append(page)
 
         for page in pages:
-            assert page.cleaned_text != "", (
+            assert page.cleaned_text, (
                 f"{page.image_path.name} cleaned_text 为空"
             )
 
@@ -71,7 +78,7 @@ class TestMultiPagePipeline:
             TEST_IMAGE_DIR / f"{stems[0]}_OCR" / OCR_RESULT_FILENAME
         ).read_text()
         raw_count = raw_text.count("- 0 -")
-        cleaned_count = pages[0].cleaned_text.count("- 0 -")
+        cleaned_count = pages[0].text.count("- 0 -")
         print(
             f"\n{stems[0]} '- 0 -' 出现次数: "
             f"原始={raw_count}, 清洗后={cleaned_count}"

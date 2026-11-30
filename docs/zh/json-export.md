@@ -60,7 +60,9 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 2. **几何层** ← 按模式选 `.layout.json`（doc）或 `.ppt_layout.json`（ppt）：逐页 bbox + label + raw文字/content + image_ref + image_size。
 3. **语义层** ← `.doc_meta.json`（§7）：gaps + redaction_summary + warnings。
 
-重组：对每个内容块，用 §6 匹配求其几何（bbox/page/label/置信度）；无置信匹配 → `geometry: null`（不塞假 bbox）。`pages` 从几何层逐页汇总；`assets` 从 markdown 图片引用派生（沿用现有 exporter 逻辑）。
+每个内容块按 §6 匹配几何。`pages` 从几何层逐页汇总，`assets` 取正文引用。
+脱敏任务的发布清单约束图片枚举和大小查询。所有块、页及版面使用同一套公开页编号，
+只有页锚点时也按编号导出。原图名由本地预览保留。
 
 **模式判别**（构建时从磁盘探测，写入顶层 `mode`）：
 - doc_dir 根有 `files-index.json` → **code** → JSON 不适用（端点报错 / zip 跳过）；
@@ -204,14 +206,16 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 
 ## 9. 导出器注册（`?formats=json` → zip）
 
-- `JsonExporter` 注册进 `EXPORTERS`（`exporters/__init__.py:40`），`suffix="json"`。`?formats=json` 走现有 `_ensure_export_product` 缓存 + 原子落位（`export_to_cache`）链路，把 `document.json` 打进下载 zip。
-- **缓存键**：现有按 `document.md` 内容哈希。JSON 还依赖几何 sidecar + `.doc_meta.json`，**但这些在同一次任务收尾一并生成、之后不变**，且"重跑清缓存"（`clear_export_caches`）已覆盖 resume 场景，故复用现有键安全。
+- `JsonExporter` 注册进 `EXPORTERS`，后缀为 `json`。JSON API、独立导出和 ZIP
+  共享 `build_document_json`。每次打包都读取当时的页锚点、版面、语义和发布清单。
+  手动补图只更新图片和清单时也会反映在下一份 JSON 中。
 - **code doc_dir 跳过**：`_add_exports_to_zip` 捕获 `JsonExportNotAvailable` → `continue`（跳过该 doc_dir 的 json，`logger.info` 留痕），不使整包失败；其余格式/产物照常。
 
 ## 10. 向后兼容与旧任务降级
 
 - **旧任务无 `.doc_meta.json`**：`warnings/gaps/redaction_summary` 退化为空数组；不报错。端点与导出器统一只读磁盘 sidecar（不掺 `task.result` 内存态），保证同一 doc_dir 的 JSON 两条路径一致。
-- **无几何 sidecar 的 doc**（非 VL 引擎/捕获失败）：`pages=[]`、所有块 `geometry=null`、`layout` 省略；`document.markdown` + `blocks.text` 仍完整 → JSON 仍可用（内容级消费端无损）。
+- 缺少几何 sidecar 时，`pages=[]`，省略 `layout`。带已知页锚点的块使用 `page_only`，
+  其余块的 `geometry` 为 `null`。两种情况下都保留正文。
 - **降级留痕**：`.doc_meta.json` 写失败 `logger.warning`；构建时任一子源缺失按上面退化并保持顶层稳定字段，不静默改变结构。
 
 ## 11. 安全

@@ -34,6 +34,7 @@ import json
 import logging
 import re
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -78,7 +79,6 @@ from docrestore.llm.prompts import (
 from docrestore.processing.segmenter import StreamSegmentExtractor
 from docrestore.models import (
     Gap,
-    LayoutRegion,
     MergedDocument,
     PageOCR,
     PipelineResult,
@@ -97,7 +97,8 @@ from docrestore.output.geometry_reference import (
     publish_unavailable_geometry_reference,
     remove_legacy_geometry_image,
 )
-from docrestore.output.renderer import Renderer
+from docrestore.output.renderer import PAGE_MARKER_RE as _PAGE_MARKER_RE
+from docrestore.output.renderer import PageReferences, Renderer
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
     ContentCropConfig,
@@ -117,11 +118,15 @@ from docrestore.pipeline.profiler import (
     set_current_profiler,
 )
 from docrestore.pipeline.rate_controller import RateController
+from docrestore.privacy.aliases import CodeRequestAliases, alias_scope, display_aliases
+from docrestore.privacy.document import DocumentRedaction
 from docrestore.privacy.guard import PIIGuard
+from docrestore.privacy.markup import MarkdownPageContext
 from docrestore.privacy.redactor import EntityLexicon
 from docrestore.processing.cleaner import OCRCleaner
 from docrestore.processing.dedup import (
     IncrementalMerger,
+    PageDeduplicator,
     rewrite_image_refs_to_ocr_dir,
 )
 
@@ -151,12 +156,162 @@ class ReportFn(Protocol):
         ...
 
 # page marker 正则
-_PAGE_MARKER_RE = re.compile(r"<!--\s*page:\s*(.+?)\s*-->")
+
+
+_JOIN_SPACE = " \t\r\n"
+
+
+class _DocumentPageBuffer:
+    """保留一张清洗页到下一页到达，先确定真实重拍范围，再发布不可回退的文本。"""
+
+    def __init__(self, guard: PIIGuard, dedup: PageDeduplicator) -> None:
+        self.guard = guard
+        self.dedup = dedup
+        self.context = MarkdownPageContext()
+        self.pending: PageOCR | None = None
+
+    def advance(self, page: PageOCR | None) -> PageOCR | None:
+        ready = self.pending
+        self.pending = page
+        if ready is None:
+            return None
+        overlap = 0
+        if page is not None:
+            overlap = self.dedup.source_overlap(ready, page)
+            page.source_join = "\n" if overlap else "\n\n"
+        window = self.context.window(ready.text, page.text if page else None, overlap)
+        ready.cleaned_text = self.guard.redact_page_range(*window)
+        return ready
+
+
+def _source_join(text: str, cut: int) -> str:
+    """记录切点两侧的分隔。最后一行的正文缩进随精修结果保留。"""
+    left = right = cut
+    while left > 0 and text[left - 1] in _JOIN_SPACE:
+        left -= 1
+    while right < len(text) and text[right] in _JOIN_SPACE:
+        right += 1
+    join = text[left:right]
+    return join.rstrip(" \t") if "\n" in join or "\r" in join else join
+
+
+def _missing_join(before: str, after: str, separator: str) -> str:
+    """两段可以各自保留一部分分隔，补齐缺少的换行或词间空白。"""
+    if not separator:
+        return ""
+    left = before[len(before.rstrip(_JOIN_SPACE)):]
+    right = after[:len(after) - len(after.lstrip(_JOIN_SPACE))]
+    if separator in left + right:
+        return ""
+    breaks = re.findall(r"[^\r\n]*(?:\r\n|[\r\n])", separator)
+    if breaks:
+        left_count = len(re.findall(r"\r\n|[\r\n]", left))
+        right_count = len(re.findall(r"\r\n|[\r\n]", right))
+        return "".join(breaks[left_count:max(0, len(breaks) - right_count)])
+    return separator[len(left):max(0, len(separator) - len(right))]
+
+
 _PAGE_DROP_COMMENT_RE = re.compile(
     r"<!--\s*本页内容与上一页[^>]*(?:重复|已去除)[^>]*-->",
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _document_page_ranges(markdown: str) -> dict[str, tuple[int, int] | None]:
+    """返回成稿中各唯一页锚点的正文范围；重名锚点没有可用的定位范围。"""
+    ranges: dict[str, tuple[int, int] | None] = {}
+    end = len(markdown)
+    for marker in reversed(list(_PAGE_MARKER_RE.finditer(markdown))):
+        name = marker.group(1)
+        ranges[name] = None if name in ranges else (marker.end(), end)
+        end = marker.start()
+    return ranges
+
+
+def _clear_unchecked_document_dumps(output_dir: Path) -> None:
+    """本地脱敏续跑时清除流水线曾经生成的中间正文，保留其他调试资料。"""
+    debug = output_dir / "debug"
+    if debug.is_symlink():
+        raise ValueError("脱敏任务的 debug 目录不能是符号链接")
+    try:
+        paths = list(debug.iterdir())
+    except FileNotFoundError:
+        return
+    for path in paths:
+        if path.name.endswith("_cleaned.md") or path.name in {
+            "merged_raw.md", "reassembled.md", "after_gap_fill.md",
+            "final_refined.md", "final_refined.retry.md",
+        }:
+            path.unlink(missing_ok=True)
+
+
+def _unique_text_offset(
+    text: str, fragment: str, start: int = 0, end: int | None = None,
+) -> int | None:
+    """仅在有唯一原文匹配时返回偏移。"""
+    found = text.find(fragment, start, end)
+    return found if found != -1 and text.find(fragment, found + 1, end) == -1 else None
+
+
+def _project_doc_layout_text(
+    content: str, cleaned_page: str, page_range: tuple[int, int] | None,
+    checked_document: tuple[str, DocumentRedaction],
+) -> str | None:
+    """只发布能对齐并完整应用成稿编辑的本地定位文字。"""
+    if not content:
+        return ""
+    source, redaction = checked_document
+    if page_range is None or redaction.status == "incomplete":
+        return None
+    if _unique_text_offset(cleaned_page, content) is None:
+        return None
+    start = _unique_text_offset(source, content, *page_range)
+    if start is None:
+        return None
+    return redaction.project(source, start, start + len(content))
+
+
+def _check_slide_source(page: PageOCR, guard: PIIGuard) -> PageOCR:
+    """在同一清洗页上检查确定字段，把实际编辑交给正文和定位区域。"""
+    source = page.text
+    checked = guard.check_source_fields(source)
+    if not page.layout_regions:
+        return replace(page, cleaned_text=checked.text)
+    # OCR 可把页眉、页脚只写入版面。它们也有独立的完整来源与位置。
+    def names(text: str, check: DocumentRedaction, kind: str) -> set[str]:
+        return {text[e.start:e.end] for e in check.applied_spans if e.kind == kind}
+
+    layout_source = "\n".join(r.content for r in page.layout_regions)
+    persons = names(source, checked, "person_name")
+    orgs = names(source, checked, "org_name")
+    layout_check = guard.check_source_fields(
+        layout_source,
+        lexicon=EntityLexicon(tuple(sorted(persons)), tuple(sorted(orgs))),
+    )
+    extra_persons = names(layout_source, layout_check, "person_name") - persons
+    extra_orgs = names(layout_source, layout_check, "org_name") - orgs
+    if extra_persons or extra_orgs:
+        # 有些 OCR 结果只在定位块内保留署名标签，页正文也要覆盖同页已确认的身份。
+        checked = guard.check_source_fields(source, lexicon=EntityLexicon(
+            tuple(sorted(extra_persons)), tuple(sorted(extra_orgs)),
+        ))
+    regions = []
+    offset = 0
+    for region in page.layout_regions:
+        left = offset
+        offset += len(region.content) + 1
+        if not region.content:
+            regions.append(region)
+            continue
+        start = _unique_text_offset(source, region.content)
+        if start is not None:
+            content = checked.project(source, start, start + len(region.content))
+        else:
+            content = layout_check.project(layout_source, left, offset - 1)
+        if content is not None:
+            regions.append(replace(region, content=content))
+    return replace(page, cleaned_text=checked.text, layout_regions=regions)
 
 
 #: C/C++ 预处理指令，``#`` 开头但不是注释，遇到要停止 header 收集
@@ -252,6 +407,26 @@ def _split_overlap_head(
             return text, ""
         idx = nl + 1
     return text[:idx].rstrip("\n"), text[idx:]
+
+
+def _without_echoed_context(
+    result: RefinedResult, sent: str, body: str,
+) -> RefinedResult:
+    """整段逐字回显时，段首的参考行已有确定来源。"""
+    if body != sent and result.markdown == sent:
+        return RefinedResult(markdown=body, gaps=result.gaps,
+                             truncated=result.truncated)
+    return result
+
+
+def _checked_slide_reply(
+    reply: RefinedResult, guard: PIIGuard | None, lexicon: EntityLexicon | None,
+) -> RefinedResult:
+    """幻灯片只消费页正文，精修缓存和旧结果复用时均执行同一字段检查。"""
+    if guard is None:
+        return reply
+    return replace(reply, markdown=guard.redact_for_cloud(reply.markdown, lexicon),
+                   gaps=[])
 
 
 def _pick_cut_points(
@@ -508,6 +683,7 @@ def _stitch_final_chunks(chunks: list[str]) -> str:
 def _make_regex_redactor(
     pii_cfg: PIIConfig,
     lexicon: EntityLexicon | None = None,
+    request_aliases: CodeRequestAliases | None = None,
 ) -> Callable[[str], str] | None:
     """构造代码模式 prompt 字段（file_path / 源码片段 / 诊断）送云脱敏投影函数
     （#36 + #67 字段级加固），未开 PII 返回 None。
@@ -526,9 +702,23 @@ def _make_regex_redactor(
     guard = PIIGuard(pii_cfg)
 
     def _redact(text: str) -> str:
-        return guard.redact_for_cloud(text, lexicon)
+        return guard.redact_for_cloud(text, lexicon, request_aliases=request_aliases)
 
     return _redact
+
+
+def _project_code(
+    text: str, guard: PIIGuard, lexicon: EntityLexicon | None,
+    request_aliases: CodeRequestAliases | None = None,
+) -> str:
+    """投影源码时沿用注释头与正文各自的档位，模型和发布复用同一组规则。"""
+    header, body = _split_leading_comment(text)
+    return (
+        guard.redact_for_cloud(header, lexicon, request_aliases=request_aliases)
+        + guard.redact_for_cloud(
+            body, profile="tokens_only", request_aliases=request_aliases,
+        )
+    )
 
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
@@ -871,7 +1061,7 @@ class Pipeline:
         target = debug_dir / name
         target.parent.mkdir(parents=True, exist_ok=True)
         async with aiofiles.open(target, "w", encoding="utf-8") as f:
-            await f.write(content)
+            await f.write(display_aliases(content))
 
     def _create_refiner(self, llm_cfg: LLMConfig) -> BaseLLMRefiner:
         """根据 provider 创建对应的 LLM 精修器，并注入全局限流 semaphore。"""
@@ -1372,11 +1562,22 @@ class Pipeline:
                 egress_guard = (
                     PIIGuard(pii_cfg) if pii_cfg.enable else None
                 )
-                with egress_scope(CloudEgressPolicy(guard=egress_guard)):
+                policy = CloudEgressPolicy(guard=egress_guard)
+                document_mode = not ((ppt or self._config.ppt).enable
+                                     or (code or self._config.code).enable)
+                document_refiner = self._get_refiner(llm) if document_mode else None
+                local_document = (
+                    document_mode and pii_cfg.enable and document_refiner is None
+                )
+                if local_document:
+                    await asyncio.to_thread(_clear_unchecked_document_dumps, output_dir)
+                refs_config = None if local_document else pii_cfg
+                with alias_scope(refs_config), egress_scope(policy):
                     return await self._stream_pipeline(
                         image_dir, output_dir, on_progress,
                         llm, gpu_lock, pii, ocr, code, ppt, controller,
-                        overrides,
+                        overrides, local_document=local_document,
+                        document_refiner=document_refiner,
                     )
 
     async def _scan_task_images(
@@ -1406,6 +1607,9 @@ class Pipeline:
         ppt: PowerPointRestoreConfig | None,
         controller: RateController | None,
         overrides: ImageOverrides | None = None,
+        *,
+        local_document: bool,
+        document_refiner: LLMRefiner | None,
     ) -> PipelineResult:
         """process_many 的实际实现：启动 OCR Producer + Stream Processor。"""
         await asyncio.to_thread(
@@ -1454,7 +1658,12 @@ class Pipeline:
         pii_cfg = pii or self._config.pii
 
         # 质量报告收集：每阶段的异常信号汇总到 .quality_report.json
-        quality = QualityReport()
+        references = PageReferences(private=pii_cfg.enable,
+                                    page_names=(image.name for image in images))
+        quality = QualityReport(
+            include_document_excerpts=not pii_cfg.enable,
+            page_key=references.page_key if pii_cfg.enable else None,
+        )
 
         # 熔断器告警订阅：OPEN 时推 `llm_unavailable` 进度帧给前端，
         # finally 里无条件 unsubscribe 防止 listener 泄漏到后续任务。
@@ -1513,6 +1722,9 @@ class Pipeline:
                 pages_ref, controller, _report, ocr_effective, pii_cfg,
                 degraded_sink=degraded_sink,
                 quality=quality, ppt=ppt_cfg,
+                local_document=local_document,
+                references=(references if references.private and not code_cfg.enable
+                            else None),
                 # 非文档模式只禁自动检测，仍下传目录/debug 配置供手动框落图。
                 content_crop=mode_content_crop_cfg,
                 overrides=overrides,
@@ -1536,13 +1748,13 @@ class Pipeline:
                 result = await self._ppt_pipeline(
                     page_queue, output_dir, _report,
                     llm=llm, total=len(images), pii_cfg=pii_cfg,
-                    quality=quality,
+                    quality=quality, references=references,
                 )
             else:
                 result = await self._stream_process(
                     page_queue, pages_ref, output_dir,
                     llm, gpu_lock, pii_cfg, controller, _report,
-                    quality=quality,
+                    quality=quality, references=references, refiner=document_refiner,
                 )
         except BaseException:
             # 消费者异常/取消 → 立即取消仍在跑的 OCR 生产者，避免它把剩余图全部
@@ -1651,6 +1863,7 @@ class Pipeline:
         total: int,
         pii_cfg: PIIConfig | None = None,
         quality: QualityReport | None = None,
+        references: PageReferences | None = None,
     ) -> PipelineResult:
         """PPT 模式分支：逐页 OCR 出队 → 重写图片引用 →（开关开时）按页 LLM
         精修 → 单页保序组装合并为单个 document.md（不跨页去重）。
@@ -1669,7 +1882,9 @@ class Pipeline:
         # 实体脱敏：开 PII 时按已收页文本建一次 lexicon，每页送云端精修前替换
         # 人名/机构名；结构化 PII 已由 producer 入队前正则脱敏。
         pii = pii_cfg if pii_cfg is not None else PIIConfig()
-        guard = PIIGuard(pii) if pii.enable else None
+        references = references or PageReferences(private=pii.enable)
+        guard = (PIIGuard(pii, reference_ranges=references.request_ranges)
+                 if pii.enable else None)
         entity_lexicon: EntityLexicon | None = None
         pii_done = False
         raw_accum: list[str] = []
@@ -1688,6 +1903,11 @@ class Pipeline:
         async def _finish_page(bi: int) -> None:
             """精修 bodies[bi]（refining 时，送云端前用就绪词表脱敏人名/机构名）
             并报进度。闭包读 refiner/refining/entity_lexicon 调用时的当前值。"""
+            if guard is not None:
+                await self._save_debug(
+                    output_dir, f"{ordered_pages[bi].image_path.stem}_cleaned.md",
+                    guard.redact_for_cloud(bodies[bi], entity_lexicon),
+                )
             if refining:
                 # slide_mode：用 SLIDE_REFINE_SYSTEM_PROMPT，只修格式不跨页去重
                 result, _used = await self._refine_segment_with_cache(
@@ -1715,8 +1935,15 @@ class Pipeline:
             if page is None:
                 break
             # 图片引用先加 OCR 目录前缀（与文档模式同一真相源），精修在其上做
-            body = rewrite_image_refs_to_ocr_dir(page).strip()
-            raw_accum.append(body)
+            _, directory = references.register(page)
+            if guard is not None:
+                if not pii_done:
+                    # 实体模型仍看得到署名的完整原始上下文，只有本机使用这份输入。
+                    raw_accum.append(guard.redact_structured(
+                        rewrite_image_refs_to_ocr_dir(page, directory).strip(),
+                    ))
+                page = await asyncio.to_thread(_check_slide_source, page, guard)
+            body = rewrite_image_refs_to_ocr_dir(page, directory).strip()
             # 积累阈值页后建一次实体词表（仅开 name 开关时实际检测，否则 None）
             if (
                 guard is not None
@@ -1799,14 +2026,16 @@ class Pipeline:
             ordered_pages, output_dir,
             output_config=self._config.output,
             bodies=bodies,
+            references=references,
         )
+        await asyncio.to_thread(references.finish, ordered_pages, output_dir)
         # PPT 版面定位 sidecar（Phase-2b）：落 .ppt_layout.json 位置真相源，供
         # pptx 导出器按 bbox 定位。文字区域 content 过同一 PII 闸口（与
         # document.md 同口径脱敏），图片区域映射到最终输出引用；本子任务用捕获的
         # raw 区域内容（开精修按 idx 锚点重挂留待 subtask4）。非 VL/捕获失败 →
         # build 返回 None 不落盘，导出端 fail-safe 退竖排。
         await self._write_ppt_layout_sidecar(
-            ordered_pages, output_dir, guard, entity_lexicon,
+            ordered_pages, output_dir, guard, entity_lexicon, references,
         )
         return PipelineResult(
             output_path=doc_path,
@@ -1821,6 +2050,7 @@ class Pipeline:
         output_dir: Path,
         guard: PIIGuard | None,
         entity_lexicon: EntityLexicon | None,
+        references: PageReferences,
     ) -> None:
         """落 PPT 版面定位 sidecar ``.ppt_layout.json``（Phase-2b 位置真相源）。
 
@@ -1842,17 +2072,6 @@ class Pipeline:
                 return text
             return guard.redact_for_cloud(text, entity_lexicon)
 
-        def _render_stem(page: PageOCR) -> str:
-            """渲染期裁图命名用的 stem：与 ``Renderer`` 一致，取 ``page.output_dir``
-            （``{stem}_OCR`` / 矫正后 ``{stem}_after_OCR`` / ``{stem}_cropped_OCR``）
-            去掉 ``_OCR``。**不能用 ``page.image_path.stem``**：PPT 矫正后 OCR 跑在
-            ``{stem}_after.jpg`` 上、裁图落 ``images/{stem}_after_N.jpg``，而
-            producer 已把 ``image_path`` 改回原图（stem 无 ``_after``）。"""
-            ocr_dir = page.output_dir
-            if ocr_dir is not None and ocr_dir.name.endswith("_OCR"):
-                return ocr_dir.name[: -len("_OCR")]
-            return page.image_path.stem
-
         layout_pages = [
             (
                 page.image_path.name,
@@ -1860,8 +2079,8 @@ class Pipeline:
                 [
                     layout_region_from_ocr(
                         region,
-                        stem=_render_stem(page),
-                        content=_redact(region.content),
+                        image_ref=references.layout_image(page, region.image_ref),
+                        content=display_aliases(_redact(region.content)),
                     )
                     for region in page.layout_regions
                 ],
@@ -1947,60 +2166,68 @@ class Pipeline:
         output_dir: Path,
         pii_cfg: PIIConfig,
         entity_lexicon: EntityLexicon | None,
+        *,
+        checked_document: tuple[str, DocumentRedaction] | None = None,
+        references: PageReferences | None = None,
     ) -> None:
         """落通用版面 sidecar ``.layout.json``（Epic E 光标↔原图高亮真相源）。
 
-        每页把捕获的 ``layout_regions`` 转成 sidecar 块（``bbox + label + text``）：
-        文字过同一 PII 出云闸口（``redact_for_cloud``，与 ``document.md`` 同口径——
-        PII 开时脱敏后再落，保证前端拿光标块文字与 sidecar 文字归一化一致可匹配）。
+        本地成稿的定位块复用成稿编辑；无法确定对应位置时省略该块。
+        精修路径的文字沿用 ``redact_for_cloud``。
         非 VL / 无版面区域 → ``build_doc_layout`` 返回 None 不落盘，前端无数据不高亮。
         落盘失败仅告警，不阻断主流程（高亮是增强）。
         """
         from docrestore.output.layout_sidecar import (
+            DOC_LAYOUT_FILENAME,
+            LayoutBlock,
             build_doc_layout,
             layout_block_from_region,
             write_doc_layout,
         )
-        from docrestore.output.ppt_layout import resolve_output_image_ref
-
         guard = PIIGuard(pii_cfg) if pii_cfg.enable else None
+        if references is None:
+            references = PageReferences(private=pii_cfg.enable)
+            await asyncio.to_thread(references.finish, pages_ref, output_dir)
 
-        def _redact(text: str) -> str:
-            """文字脱敏：PII 开时走出云闸口（结构化 + 实体），否则原文。"""
+        def _redact(
+            page: PageOCR, content: str, page_range: tuple[int, int] | None,
+        ) -> str | None:
+            """只发布能对齐并应用正文编辑的本地定位文字。"""
             if guard is None:
-                return text
-            return guard.redact_for_cloud(text, entity_lexicon)
+                return content
+            if checked_document is None:
+                return guard.redact_for_cloud(content, entity_lexicon)
+            return _project_doc_layout_text(
+                content, page.text, page_range, checked_document,
+            )
 
-        def _image_ref(page: PageOCR, region: LayoutRegion) -> str:
-            """图片 / 图表区域：OCR 相对引用 → 最终输出引用，对齐 markdown <img src>。
-
-            命名 stem 用 OCR 目录名去 ``_OCR``（与 renderer 同源；裁剪/矫正时是处理图
-            stem，如 ``page01_crop``）。非图片区域 / 无引用 / 无 OCR 目录 → 空。
-            """
-            if not region.image_ref or page.output_dir is None:
-                return ""
-            stem = page.output_dir.name.removesuffix("_OCR")
-            return resolve_output_image_ref(stem, region.image_ref)
+        def _blocks(
+            page: PageOCR, page_range: tuple[int, int] | None,
+        ) -> list[LayoutBlock]:
+            return [
+                layout_block_from_region(
+                    region, text=display_aliases(text),
+                    image_ref=references.layout_image(page, region.image_ref),
+                )
+                for region in page.layout_regions
+                if (text := _redact(page, region.content, page_range)) is not None
+            ]
 
         def _build_and_write() -> None:
-            """构建 sidecar（含 PII 脱敏电池，CPU/NER 密集）+ 落盘。
-
-            整体在线程里跑：``_redact`` 逐区域走 redact_for_cloud（regex + 本地 NER），
-            大文档多页多区域时同步跑会阻塞事件循环（原实现只 offload 落盘）。
-            ``asyncio.to_thread`` 传播 contextvars，出云脱敏策略不受影响。
-            """
+            """在线程内应用对应位置的编辑并落盘。"""
+            ranges = (
+                _document_page_ranges(checked_document[0]) if checked_document else {}
+            )
+            filenames = Counter(page.image_path.name for page in pages_ref)
             layout_pages = [
                 (
                     page.image_path.name,
                     page.image_size,
-                    [
-                        layout_block_from_region(
-                            region,
-                            text=_redact(region.content),
-                            image_ref=_image_ref(page, region),
-                        )
-                        for region in page.layout_regions
-                    ],
+                    _blocks(
+                        page,
+                        ranges.get(page.image_path.name)
+                        if filenames[page.image_path.name] == 1 else None,
+                    ),
                 )
                 for page in pages_ref
             ]
@@ -2008,7 +2235,7 @@ class Pipeline:
             if layout is not None:
                 write_doc_layout(output_dir, layout)
             else:
-                (output_dir / ".layout.json").unlink(missing_ok=True)
+                (output_dir / DOC_LAYOUT_FILENAME).unlink(missing_ok=True)
 
         try:
             await asyncio.to_thread(_build_and_write)
@@ -2257,9 +2484,15 @@ class Pipeline:
         # import 路径 / namespace / 标识符）。送云端 refine/repair/audit 前完成。
         pii_block_cloud = False
         code_lexicon: EntityLexicon | None = None
+        # 请求投影与源码逐行对应，只有诊断入口可以取回原值。
+        request_aliases = (
+            CodeRequestAliases()
+            if pii_cfg.enable and refine_on and base_refiner_obj else None
+        )
+        code_guard = PIIGuard(pii_cfg) if request_aliases else None
         if pii_cfg.enable and sources:
             pii_block_cloud, code_lexicon = await self._redact_code_pii(
-                sources, pii_cfg,
+                sources, pii_cfg, request_aliases=request_aliases,
             )
         # 出云闸口同步（#67）：code refine/repair/audit 即将发云端，写入 block_cloud
         # 与 code lexicon——闸口据此对诊断自由文本（g++/clang 回显源码行）与
@@ -2275,27 +2508,27 @@ class Pipeline:
             from docrestore.llm.code_repair import (
                 CodeConsistencyAuditor,
                 DiagnosticCodeRepairer,
-            )
-            from docrestore.processing.code_diagnostics import (
-                diagnose_source_files,
+                diagnose_repair_candidate,
             )
 
             refine_mode = getattr(llm_cfg, "code_refine_mode", "refine")
             # #36：file_path / 源码片段 / 诊断拼进云端 prompt 前的脱敏函数（请求级
             # pii_cfg；未开 PII 则 None，不脱）。三类 refiner（refine/repair/audit）
             # 共用，确保任何送云端的 prompt 字段都先 redact_regex_only。
-            prompt_redact = _make_regex_redactor(pii_cfg, code_lexicon)
+            prompt_redact = _make_regex_redactor(pii_cfg, code_lexicon, request_aliases)
             code_refiner = CodeLLMRefiner(
                 base_refiner_obj, mode=refine_mode, redact=prompt_redact,
             )
             code_repairer = DiagnosticCodeRepairer(
                 base_refiner_obj,
                 redact=prompt_redact,
+                request_aliases=request_aliases,
                 production_runtime=self._config.ocr.production_runtime,
             )
             code_auditor = CodeConsistencyAuditor(
                 base_refiner_obj,
                 redact=prompt_redact,
+                request_aliases=request_aliases,
                 production_runtime=self._config.ocr.production_runtime,
             )
             # #5：精修可能改行数（rewrite/repair），放大镜需「精修后行→原 OCR line_no」
@@ -2316,6 +2549,14 @@ class Pipeline:
                                 report_fn, i, len(sources),
                             ),
                         )
+                        if (
+                            code_guard is not None
+                            and result.refined_text != src.merged_text
+                        ):
+                            result.refined_text = _project_code(
+                                result.refined_text, code_guard,
+                                code_lexicon, request_aliases,
+                            )
                         audit_source = replace(
                             src,
                             merged_text=result.refined_text,
@@ -2328,9 +2569,11 @@ class Pipeline:
                         # 诊断（授权窗口行号对齐 + 正确的接受/拒绝基线），不能沿用
                         # 原文行号的 pre-refine 诊断把窗口打到错误行（B7 C3）。
                         if result.refined_text != src.merged_text:
-                            audit_diagnostics = await asyncio.to_thread(
-                                diagnose_source_files, [audit_source],
-                            )
+                            audit_diagnostics = [await asyncio.to_thread(
+                                diagnose_repair_candidate, audit_source,
+                                audit_source.merged_text, sources,
+                                request_aliases=request_aliases,
+                            )]
                         else:
                             audit_diagnostics = diagnostics
                         audit_result = await code_auditor.audit(
@@ -2380,6 +2623,20 @@ class Pipeline:
                     },
                 )
 
+        for src in sources:
+            if code_guard is not None and request_aliases is not None:
+                published = _project_code(
+                    src.merged_text, code_guard, code_lexicon, request_aliases,
+                )
+                src.merged_text = request_aliases.display(published)
+                checked_flags = (
+                    code_guard.redact_for_cloud(
+                        flag, code_lexicon, request_aliases=request_aliases,
+                    ) for flag in src.flags
+                )
+                src.flags = [display_aliases(request_aliases.display(flag))
+                             for flag in checked_flags]
+            src.merged_text = display_aliases(src.merged_text)
         render_result = await render_code_files(
             sources, output_dir, enable_diagnostics=True,
         )
@@ -2448,6 +2705,7 @@ class Pipeline:
         self,
         sources: list[SourceFile],
         pii_cfg: PIIConfig,
+        *, request_aliases: CodeRequestAliases | None = None,
     ) -> tuple[bool, EntityLexicon | None]:
         """对每个 SourceFile 脱敏（in-place），送云端 refine/repair/audit 前执行。
 
@@ -2493,12 +2751,10 @@ class Pipeline:
             # （ner_backend=none 属知情放弃，_should_block_cloud 已排除，不阻断）。
             detect_failed = self._should_block_cloud(lexicon, pii_cfg)
 
-        for i, (header, body) in enumerate(split):
-            new_header = (
-                guard.redact_for_cloud(header, lexicon) if header else ""
+        for src in sources:
+            src.merged_text = _project_code(
+                src.merged_text, guard, lexicon, request_aliases,
             )
-            new_body = guard.redact_structured(body, profile="tokens_only")
-            sources[i].merged_text = new_header + new_body
 
         # 检测已尝试且失败 + fail-closed → 通知调用方跳过后续云端精修
         # （_should_block_cloud 已含 block_cloud_on_detect_failure 与 none 排除）；
@@ -2626,6 +2882,9 @@ class Pipeline:
         started_at: float,
         current: int,
         total: int,
+        defer_page_check: bool = False,
+        page_buffer: _DocumentPageBuffer | None = None,
+        references: PageReferences | None = None,
     ) -> None:
         """清洗单页 OCR 结果，入队并上报进度。"""
         # bbox / image_size 属于实际 OCR 输入图；先保留它，再把 image_path 恢复
@@ -2760,24 +3019,22 @@ class Pipeline:
                 quality,
                 page_name=page.image_path.name,
                 raw_text=raw_before_clean,
-                cleaned_text=page.cleaned_text,
+                cleaned_text=page.text,
             )
 
-        if guard is not None:
-            page.cleaned_text = guard.redact_structured(page.cleaned_text)
-
-        await self._save_debug(
-            output_dir,
-            f"{page.image_path.stem}_cleaned.md",
-            page.cleaned_text,
-        )
-
-        controller.record_ocr(
-            time.perf_counter() - started_at,
-            chars=len(page.cleaned_text),
-        )
-        pages_ref.append(page)
-        await queue.put(page)
+        controller.record_ocr(time.perf_counter() - started_at, chars=len(page.text))
+        if references is not None:
+            references.register(page)
+        if page_buffer is not None:
+            ready = await asyncio.to_thread(page_buffer.advance, page)
+        else:
+            if guard is not None and not defer_page_check:
+                page.cleaned_text = guard.redact_structured(page.text)
+            ready = page
+        if ready is not None:
+            await self._enqueue_clean_page(
+                ready, output_dir, pages_ref, queue, defer_page_check,
+            )
         controller.set_queue_depth(queue.qsize())
         report_fn(
             "ocr", current, total,
@@ -2788,6 +3045,17 @@ class Pipeline:
                 "total": str(total),
             },
         )
+
+    async def _enqueue_clean_page(
+        self, page: PageOCR, output_dir: Path, pages_ref: list[PageOCR],
+        queue: asyncio.Queue[PageOCR | None], defer_page_check: bool,
+    ) -> None:
+        if not defer_page_check:
+            await self._save_debug(
+                output_dir, f"{page.image_path.stem}_cleaned.md", page.text,
+            )
+        pages_ref.append(page)
+        await queue.put(page)
 
     async def _ocr_producer(
         self,
@@ -2806,6 +3074,8 @@ class Pipeline:
         content_crop: ContentCropConfig | None = None,
         overrides: ImageOverrides | None = None,
         input_geometry_references: bool = False,
+        local_document: bool = False,
+        references: PageReferences | None = None,
     ) -> None:
         """OCR 生产者：OCR → 清洗 → 可选 regex-only PII → 入队。
 
@@ -2819,7 +3089,15 @@ class Pipeline:
         total = len(images)
         try:
             cleaner = OCRCleaner()
-            guard = PIIGuard(pii_cfg) if pii_cfg.enable else None
+            ranges = references.request_ranges if references is not None else None
+            guard = (PIIGuard(pii_cfg, reference_ranges=ranges)
+                     if pii_cfg.enable else None)
+            page_buffer = None
+            if (guard and not local_document and not input_geometry_references
+                    and not (ppt and ppt.enable)):
+                page_buffer = _DocumentPageBuffer(
+                    guard, PageDeduplicator(self._config.dedup),
+                )
             ocr_cfg = ocr or self._config.ocr
             engine_geometry_references = (
                 ocr_cfg.model.split("/", 1)[0] == "paddle-ocr"
@@ -2884,8 +3162,19 @@ class Pipeline:
                         started_at=started_at,
                         current=idx + 1,
                         total=total,
+                        defer_page_check=local_document or bool(
+                            guard and ppt and ppt.enable
+                        ),
+                        page_buffer=page_buffer,
+                        references=references,
                     )
                 batch = []
+            if page_buffer is not None:
+                last = await asyncio.to_thread(page_buffer.advance, None)
+                if last is not None:
+                    await self._enqueue_clean_page(
+                        last, output_dir, pages_ref, queue, False,
+                    )
         finally:
             await queue.put(None)
 
@@ -2900,30 +3189,49 @@ class Pipeline:
         controller: RateController,
         report_fn: ReportFn,
         quality: QualityReport | None = None,
+        *, refiner: LLMRefiner | None, references: PageReferences | None = None,
     ) -> PipelineResult:
         """消费 OCR 队列：增量合并 → 按 L* 切段 → LLM 精修 → 收齐终结化。"""
         profiler = current_profiler()
         merger = IncrementalMerger(self._config.dedup)
+        references = references or PageReferences(private=pii_cfg.enable)
+        llm_cfg = llm if llm is not None else self._config.llm
+        cache = LLMCache(
+            output_dir / ".llm_cache",
+            enabled=refiner is not None and llm_cfg.enable_cache,
+        )
+        if pii_cfg.enable and refiner is None:
+            with profiler.stage("stream.consume"):
+                while (page := await page_queue.get()) is not None:
+                    _, directory = references.register(page)
+                    merger.add_page(page, ocr_dirname=directory)
+            await self._save_debug(
+                output_dir, "rate_controller.json",
+                json.dumps(controller.snapshot(), indent=2),
+            )
+            return await self._finalize_single_doc(
+                merger, pages_ref, [], [], output_dir, llm, gpu_lock, report_fn,
+                None, cache, llm_cfg, quality, pii_cfg=pii_cfg, references=references,
+                local_document=True,
+            )
+
         extractor = StreamSegmentExtractor(
             overlap_lines=self._config.llm.segment_overlap_lines,
         )
-        refiner = self._get_refiner(llm)
-        llm_cfg = llm if llm is not None else self._config.llm
-        # 实体脱敏器：开 PII 时复用 lexicon 把人名/机构名替换在送云端精修前
+        delay_first_segments = self._entity_redaction_pending(pii_cfg)
+        # 实体脱敏器：精修路径在送云端前复用词表
         # （结构化 PII 已由 producer 入队前正则脱敏）。
-        guard = PIIGuard(pii_cfg) if pii_cfg.enable else None
-        # LLM 精修缓存：resume 任务复用 output_dir → 直接命中已精修段，省时间
-        cache = LLMCache(
-            output_dir / ".llm_cache",
-            enabled=llm_cfg.enable_cache,
-        )
+        guard = (PIIGuard(pii_cfg, reference_ranges=references.request_ranges)
+                 if pii_cfg.enable else None)
 
         segmented_offset = 0
         segment_index = 0
         refined_results: list[RefinedResult] = []
+        source_joins: list[str] = []
         all_gaps: list[Gap] = []
         entity_lexicon: EntityLexicon | None = None
         pii_entity_done = False
+        detection_pages: list[str] = []
         # fail-closed：实体检测失败且 block_cloud_on_detect_failure 为真时，停用
         # 云端精修（refiner→None：后续段/尾段/终结化一律退原文，不外发人名/机构名）。
         pii_block_cloud = False
@@ -2933,45 +3241,48 @@ class Pipeline:
                 page = await page_queue.get()
                 if page is None:
                     break
-                merger.add_page(page)
+                name, directory = references.register(page)
+                if guard is not None and delay_first_segments and not pii_entity_done:
+                    # 入队正文已执行字段保护；首窗 NER 仍在本地读取替换前的署名上下文。
+                    detection_pages.append(guard.redact_structured(page.raw_text))
+                start = len(merger.get_markdown())
+                merger.add_page(page, page_name=name, ocr_dirname=directory,
+                                source_join=page.source_join)
+                if references.private:
+                    added = references.request_ranges(merger.get_markdown(), start)
+                    extractor.register_ranges(added)
 
                 if (
-                    pii_cfg.enable
-                    and not pii_entity_done
+                    pii_cfg.enable and not pii_entity_done
                     and merger.page_count >= _PII_DETECT_THRESHOLD
                 ):
-                    entity_lexicon = await self._delayed_pii_detect(
-                        merger, pii_cfg,
-                    )
                     pii_entity_done = True
+                    entity_lexicon = await self._detect_entities(
+                        "\n\n".join(detection_pages), pii_cfg,
+                    )
                     if self._should_block_cloud(entity_lexicon, pii_cfg):
                         refiner = None
                         pii_block_cloud = True
-                        logger.warning(
-                            "PII 实体检测失败且 block_cloud_on_detect_failure="
-                            "True：停用云端精修，后续段退原文（不外发人名/机构名）",
-                        )
+                        logger.warning("PII 实体检测失败，后续段退回本地组装")
 
                 # 早窗口防泄漏：要求实体脱敏时，词表就绪前只攒页不送云端精修，
                 # 避免人名/机构名在检测完成前外发；词表就绪后下一次调用一次性追平。
-                if pii_entity_done or not self._entity_redaction_pending(
-                    pii_cfg
-                ):
+                if pii_entity_done or not delay_first_segments:
                     segmented_offset, segment_index = (
                         await self._try_extract_and_refine(
                             merger, extractor, refiner, controller,
                             segmented_offset, segment_index,
                             refined_results, all_gaps, report_fn,
                             cache, llm_cfg, quality,
+                            source_joins=source_joins,
                             guard=guard, entity_lexicon=entity_lexicon,
                         )
                     )
 
-        # 短文档兜底：页数不足阈值时上面循环未建过 lexicon；这里补建一次，
-        # 让尾段脱敏与最终输出兜底拿到词表（仅开 name 开关时实际检测，否则 None）。
+        # 旧词表仅供精修。纯本地正文和版面在终结化阶段按同一位置脱敏。
         if pii_cfg.enable and entity_lexicon is None:
             entity_lexicon = await self._detect_entities(
-                merger.get_markdown(), pii_cfg,
+                "\n\n".join(detection_pages), pii_cfg,
             )
             if self._should_block_cloud(entity_lexicon, pii_cfg):
                 refiner = None
@@ -2983,13 +3294,14 @@ class Pipeline:
 
         # 早窗口推迟的分段：词表就绪后在此一次性追平（短文档 / 检测后才首次精修）。
         # ≥阈值文档循环内已追平，此处 try_extract 直接返回 None，幂等无副作用。
-        if self._entity_redaction_pending(pii_cfg):
+        if delay_first_segments:
             segmented_offset, segment_index = (
                 await self._try_extract_and_refine(
                     merger, extractor, refiner, controller,
                     segmented_offset, segment_index,
                     refined_results, all_gaps, report_fn,
                     cache, llm_cfg, quality,
+                    source_joins=source_joins,
                     guard=guard, entity_lexicon=entity_lexicon,
                 )
             )
@@ -3020,6 +3332,7 @@ class Pipeline:
                     controller.record_llm(
                         len(remaining), time.perf_counter() - t0,
                     )
+                source_joins.append(_source_join(md, segmented_offset))
                 refined_results.append(result)
                 all_gaps.extend(result.gaps)
                 segment_index += 1
@@ -3050,7 +3363,10 @@ class Pipeline:
             output_dir, llm, gpu_lock, report_fn, entity_lexicon,
             cache, llm_cfg, quality,
             pii_cfg=pii_cfg,
+            source_joins=source_joins,
             block_cloud=pii_block_cloud,
+            references=references,
+            local_document=False,
         )
 
     async def _try_extract_and_refine(
@@ -3068,6 +3384,7 @@ class Pipeline:
         llm_cfg: LLMConfig,
         quality: QualityReport | None = None,
         *,
+        source_joins: list[str],
         guard: PIIGuard | None = None,
         entity_lexicon: EntityLexicon | None = None,
     ) -> tuple[int, int]:
@@ -3125,6 +3442,7 @@ class Pipeline:
                 controller.record_llm(
                     len(seg_text), elapsed, target=target,
                 )
+            source_joins.append(_source_join(md, segmented_offset))
             refined_results.append(result)
             all_gaps.extend(result.gaps)
             segmented_offset = new_offset
@@ -3153,7 +3471,10 @@ class Pipeline:
         quality: QualityReport | None = None,
         *,
         pii_cfg: PIIConfig,
+        local_document: bool,
+        source_joins: Sequence[str] = (),
         block_cloud: bool = False,
+        references: PageReferences | None = None,
     ) -> PipelineResult:
         """单文档终结化：reassemble → gap fill → final refine → render。
 
@@ -3168,20 +3489,19 @@ class Pipeline:
         profiler = current_profiler()
 
         base = MergedDocument(
-            markdown="",
+            markdown=merger.get_markdown() if local_document else "",
             images=merger.get_all_images(),
             gaps=[],
         )
         with profiler.stage("reassemble"):
-            doc = self._reassemble(refined_results, base)
-        await self._save_debug(
-            output_dir, "reassembled.md", doc.markdown,
-        )
+            doc = self._reassemble(refined_results, base, source_joins=source_joins)
+        if not local_document:
+            await self._save_debug(output_dir, "reassembled.md", doc.markdown)
 
         truncated = False
         # fail-closed：实体检测失败时跳过 gap fill 与 final refine 两处云端调用，
         # 仅保留本地组装/去重/polish/render，避免人名/机构名外发到云端。
-        if not block_cloud:
+        if not block_cloud and not local_document:
             with profiler.stage(
                 "llm.gap_fill_phase", num_gaps=len(all_gaps),
             ):
@@ -3189,6 +3509,7 @@ class Pipeline:
                     doc, all_gaps, pages_ref, output_dir,
                     llm, gpu_lock, report_fn, entity_lexicon,
                     pii_cfg=pii_cfg,
+                    references=references,
                 )
             with profiler.stage("llm.final_refine"):
                 doc, truncated = await self._do_final_refine(
@@ -3199,10 +3520,11 @@ class Pipeline:
         # 出云闸口 N1 源头双保险（#67）：fail-closed（block_cloud）时不发起 dup-H2
         # 重试——此处从源头消除「重试在 block_cloud 守卫外」的物理缺陷；闸口层
         # 另在 _call_llm 兜底拒发，两层缺一仍安全。
-        if not truncated and not block_cloud:
+        if not truncated and not block_cloud and not local_document:
             doc, truncated = await self._maybe_retry_final_refine_on_dup_h2(
                 doc, output_dir, llm, report_fn, cache, llm_cfg,
                 quality, initial_truncated=truncated,
+                include_titles=not pii_cfg.enable,
             )
 
         # 程序化 HTML 表格去重：LLM 对长表（200+ 字符 HTML）跨段去重不稳定，
@@ -3223,10 +3545,7 @@ class Pipeline:
                     message=(
                         f"程序化去重删除 {len(removed)} 张重复 HTML 表"
                     ),
-                    metadata={
-                        "count": len(removed),
-                        "details": removed,
-                    },
+                    metadata=quality.removal_metadata(removed),
                 ))
 
         # 程序化 H2 章节去重：signal 4 LLM retry 还是有 1-3 个残留（实测
@@ -3247,10 +3566,7 @@ class Pipeline:
                     message=(
                         f"程序化去重删除 {len(removed_h2)} 个重复 H2 章节"
                     ),
-                    metadata={
-                        "count": len(removed_h2),
-                        "details": removed_h2,
-                    },
+                    metadata=quality.removal_metadata(removed_h2),
                 ))
 
         # 轻量 polish：剥代码块视觉行号（U-Boot 51 行 / EMMC 27 行实测残留）
@@ -3289,29 +3605,58 @@ class Pipeline:
                 quality, output_markdown=doc.markdown,
             )
 
-        _, extra_gaps = parse_gaps(doc.markdown)
-        final_gaps = list(all_gaps)
-        final_gaps.extend(extra_gaps)
-
-        # 实体脱敏输出兜底：词表就绪前已精修的"早窗口"段可能漏掉实体，这里对
-        # 组装结果再脱敏一遍（lexicon=None 时跳过；结构化 PII 已在 producer 完成）。
-        # 用请求级 pii_cfg（#36）：回落 self._config.pii 时标准部署恒 False → 兜底失效。
-        if entity_lexicon is not None and pii_cfg.enable:
-            redacted_md = PIIGuard(pii_cfg).redact_for_cloud(
-                doc.markdown, entity_lexicon,
+        # 本地成稿按原文位置脱敏。开启精修的旧链路仍使用请求级词表兜底。
+        renderer = Renderer(self._config.output)
+        pii_incomplete = False
+        checked_document: tuple[str, DocumentRedaction] | None = None
+        redacted_md = doc.markdown
+        if pii_cfg.enable:
+            guard = PIIGuard(
+                pii_cfg,
+                reference_ranges=references.request_ranges if references else None,
             )
-            if redacted_md != doc.markdown:
-                doc = MergedDocument(
-                    markdown=redacted_md, images=doc.images, gaps=doc.gaps,
+            page_names = {page.image_path.name for page in pages_ref}
+            if references:
+                page_names.update(references.source_names)
+            if local_document:
+                known_dirs = {
+                    page.output_dir.name if page.output_dir is not None
+                    else f"{page.image_path.stem}_OCR" for page in pages_ref
+                }
+                source, image_ranges = await asyncio.to_thread(
+                    renderer.resolve_images, doc.markdown, output_dir,
+                    known_dirs=known_dirs, references=references,
                 )
+                redaction = await asyncio.to_thread(
+                    guard.redact_document, source,
+                    protected_ranges=image_ranges,
+                    page_names=page_names,
+                )
+                checked_document = (source, redaction)
+                redacted_md = redaction.text
+                pii_incomplete = redaction.status == "incomplete"
+            elif entity_lexicon is not None:
+                redacted_md = guard.redact_for_cloud(
+                    doc.markdown, entity_lexicon, page_names=page_names,
+                )
+        # 先从已检查的正文解析 GAP 语法，再展开字段里的展示代号。
+        _, extra_gaps = parse_gaps(redacted_md)
+        if redacted_md != doc.markdown:
+            doc = MergedDocument(markdown=redacted_md, images=doc.images, gaps=doc.gaps)
 
         report_fn(
             "render", 1, 1, "渲染输出...",
             message_key="progress.render",
         )
         with profiler.stage("render.write"):
-            renderer = Renderer(self._config.output)
-            doc_path, final_md = await renderer.render(doc, output_dir)
+            if local_document:
+                doc_path, final_md = await renderer.write_markdown(
+                    doc.markdown, output_dir,
+                )
+            else:
+                doc_path, final_md = await renderer.render(
+                    doc, output_dir, references=references,
+                )
         # final_md 来自 renderer 返回值（带 <!-- page: xxx --> marker 的
         # 预览版），供前端左右同步滚动锚点定位。磁盘上的 document.md 是
         # 剥除 marker 的下载版，两者互不干扰。
@@ -3319,14 +3664,31 @@ class Pipeline:
         # Epic E：落通用版面 sidecar .layout.json（光标↔原图 bbox 高亮真相源）。
         # 用捕获期 layout_regions（OCR 期、按页原图，早于 dedup/精修），与
         # document.md 同口径脱敏；非 VL/无区域不落盘，fail-safe 不阻断主流程。
+        if references:
+            await asyncio.to_thread(references.finish, pages_ref, output_dir)
         await self._write_doc_layout_sidecar(
             pages_ref, output_dir, pii_cfg, entity_lexicon,
+            checked_document=checked_document, references=references,
         )
 
-        warnings = self._collect_warnings(
-            refined_results, final_gaps, truncated,
-        )
-        title = extract_first_heading(doc.markdown)
+        def display_page(name: str) -> str:
+            if references and pii_cfg.enable:
+                original = references.source_names.get(references.request_name(name))
+                if original is not None:
+                    protected = guard.redact_for_cloud(original, entity_lexicon)
+                    return display_aliases(protected)
+            return display_aliases(name)
+
+        final_gaps = [replace(
+            gap, after_image=display_page(gap.after_image),
+            context_before=display_aliases(gap.context_before),
+            context_after=display_aliases(gap.context_after),
+            filled_content=display_aliases(gap.filled_content),
+        ) for gap in (*all_gaps, *extra_gaps)]
+        warnings = self._collect_warnings(refined_results, final_gaps, truncated)
+        if pii_incomplete:
+            warnings.append(PipelineWarning("pii_entity_check_incomplete"))
+        title = extract_first_heading(final_md)
 
         return PipelineResult(
             output_path=doc_path,
@@ -3356,18 +3718,6 @@ class Pipeline:
         return await asyncio.to_thread(
             PIIGuard(pii_cfg).detect_entities, text,
         )
-
-    async def _delayed_pii_detect(
-        self,
-        merger: IncrementalMerger,
-        pii_cfg: PIIConfig,
-    ) -> EntityLexicon | None:
-        """积累到阈值后做一次本地 NER 实体检测获取 lexicon（委托 _detect_entities）。
-
-        成功：返回 EntityLexicon（gap fill re-OCR + 主分段/输出兜底复用）；
-        失败/未请求：返回 None（仅靠 regex PII 保护，按 _should_block_cloud 处理）。
-        """
-        return await self._detect_entities(merger.get_markdown(), pii_cfg)
 
     @staticmethod
     def _should_block_cloud(
@@ -3449,11 +3799,16 @@ class Pipeline:
         按页等非流式调用无 overlap）。
         """
         if guard is not None and entity_lexicon is not None:
-            text = guard.redact_for_cloud(text, entity_lexicon)
+            if slide_mode:
+                text = guard.redact_for_cloud(text, entity_lexicon)
+            else:
+                text = guard.redact_checked_segment(text, entity_lexicon)
         # 段首 backward overlap（#19）：在 redact 之后按行数切开（redact 不增删换行，
         # 行数稳定）。body=剥除段首 overlap 的正文，overlap_head=供 LLM 去重的定位串。
         # 缓存键仍用完整 text（含 overlap），resume 命中行为不变。
         overlap_head, body = _split_overlap_head(text, overlap_lines)
+
+        slide_guard = guard if slide_mode else None
         if cache.enabled:
             cached = cache.get_segment(
                 model=llm_cfg.model,
@@ -3466,7 +3821,8 @@ class Pipeline:
                     "LLM 段级缓存命中 index=%d len=%d",
                     index + 1, len(text),
                 )
-                return cached, False
+                cached = _checked_slide_reply(cached, slide_guard, entity_lexicon)
+                return _without_echoed_context(cached, text, body), False
 
         if refiner is None:
             # 非 LLM 路径不去重 → 返回剥除段首 overlap 的正文，避免段边界重复。
@@ -3533,6 +3889,7 @@ class Pipeline:
             )
 
         # refine 返回，尚未判 truncated — put 内部会按 truncated 过滤
+        result = _checked_slide_reply(result, slide_guard, entity_lexicon)
         cache.put_segment(
             model=llm_cfg.model,
             api_base=llm_cfg.api_base,
@@ -3540,7 +3897,7 @@ class Pipeline:
             result=result,
             slide=slide_mode,
         )
-        return result, True
+        return _without_echoed_context(result, text, body), True
 
     @staticmethod
     def _heuristic_truncated(
@@ -4017,15 +4374,22 @@ class Pipeline:
     def _reassemble(
         refined_results: list[RefinedResult],
         merged_doc: MergedDocument,
+        *, source_joins: Sequence[str] = (),
     ) -> MergedDocument:
         """拼接精修后的各段。"""
         if not refined_results:
             return merged_doc
 
-        parts = [r.markdown for r in refined_results]
-        reassembled_md = "\n".join(parts)
+        if source_joins:
+            parts = [refined_results[0].markdown]
+            for join, result in zip(source_joins[1:], refined_results[1:], strict=True):
+                parts.append(_missing_join(parts[-1], result.markdown, join))
+                parts.append(result.markdown)
+            markdown = "".join(parts)
+        else:
+            markdown = "\n".join(r.markdown for r in refined_results)
         return MergedDocument(
-            markdown=reassembled_md,
+            markdown=markdown,
             images=merged_doc.images,
             gaps=merged_doc.gaps,
         )
@@ -4042,6 +4406,7 @@ class Pipeline:
         entity_lexicon: EntityLexicon | None = None,
         *,
         pii_cfg: PIIConfig,
+        references: PageReferences | None = None,
     ) -> MergedDocument:
         """条件检查后调用 _fill_gaps，不满足条件直接返回原文档。
 
@@ -4071,14 +4436,15 @@ class Pipeline:
             return doc
 
         page_map = {
-            p.image_path.name: p.image_path for p in pages
+            references.register(p)[0] if references else p.image_path.name: p.image_path
+            for p in pages
         }
-        page_order = [p.image_path.name for p in pages]
+        page_order = list(page_map)
 
         doc, filled_count = await self._fill_gaps(
             doc, gaps, page_map, page_order,
             gpu_lock, refiner, report_fn, entity_lexicon,
-            pii_cfg=pii_cfg,
+            pii_cfg=pii_cfg, references=references,
         )
         if filled_count > 0:
             await self._save_debug(
@@ -4098,6 +4464,7 @@ class Pipeline:
         entity_lexicon: EntityLexicon | None = None,
         *,
         pii_cfg: PIIConfig,
+        references: PageReferences | None = None,
     ) -> tuple[MergedDocument, int]:
         """遍历 gap 列表，re-OCR + LLM 提取缺失内容并插入文档。
 
@@ -4123,7 +4490,9 @@ class Pipeline:
             )
 
             # 安全检查：after_image 必须在已知页面中
-            if gap.after_image not in page_map:
+            name = (references.request_name(gap.after_image)
+                    if references else gap.after_image)
+            if name not in page_map:
                 logger.warning(
                     "gap.after_image=%s 不在已知页面中，跳过",
                     gap.after_image,
@@ -4137,8 +4506,11 @@ class Pipeline:
                     index=gi + 1,
                     total=len(gaps),
                 ):
+                    request_gap = gap if gap.after_image == name else replace(
+                        gap, after_image=name,
+                    )
                     filled_text = await self._fill_one_gap(
-                        gap, page_map, page_order,
+                        request_gap, page_map, page_order,
                         reocr_cache, gpu_lock, refiner,
                         entity_lexicon,
                         pii_guard=pii_guard,
@@ -4156,7 +4528,7 @@ class Pipeline:
 
             # 在 markdown 中找到插入点并插入
             markdown = self._insert_gap_content(
-                markdown, gap.after_image, page_order, filled_text,
+                markdown, name, page_order, filled_text,
             )
             gap.filled = True
             gap.filled_content = filled_text
@@ -4357,6 +4729,7 @@ class Pipeline:
         quality: QualityReport | None,
         *,
         initial_truncated: bool,
+        include_titles: bool = True,
     ) -> tuple[MergedDocument, bool]:
         """A-2 信号 4：final_refine 输出仍有重复 H2 → 带提示重做一次。
 
@@ -4376,9 +4749,10 @@ class Pipeline:
         if not first_dups:
             return doc, initial_truncated
 
+        titles = "：" + ", ".join(first_dups) if include_titles else ""
         hint = (
-            f"输出仍有 {len(first_dups)} 个重复的 `##` 二级标题："
-            f"{', '.join(first_dups)}. 请按 system 规则 2 清理——"
+            f"输出仍有 {len(first_dups)} 个重复的 `##` 二级标题{titles}。"
+            "请按 system 规则 2 清理——"
             "若两次出现的内容几乎一样（跨页拍照重叠导致），保留靠前的；"
             "若前一份明显被 OCR 截断（乱码/半句），改保留靠后的完整版。"
             "重复的标题必须合并为一次，正文也按完整版保留。"

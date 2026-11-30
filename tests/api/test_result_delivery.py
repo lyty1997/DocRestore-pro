@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """assets/download 接口测试（AGE-13）。"""
 
 from __future__ import annotations
@@ -20,11 +27,46 @@ import io
 import re
 import zipfile
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import AsyncClient
 
+from docrestore.api import routes
+from docrestore.models import PipelineResult
+from docrestore.pipeline.task_manager import Task, TaskStatus
+from docrestore.storage.base import StorageArea
+from docrestore.storage.local import LocalFileSystemStorage
+
 from ..conftest import wait_task_done
+
+
+async def test_asset_ownership_follows_registered_documents(
+    api_client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = "volume/chapter"
+    out = tmp_path / "out"
+    doc = out / directory / "document.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text("sample", encoding="utf-8")
+    image = "images/0.png"
+    (doc.parent / "images").mkdir()
+    (doc.parent / image).write_bytes(b"published")
+    result = PipelineResult(output_path=doc, markdown="", doc_dir=directory)
+    task = Task("registered", TaskStatus.COMPLETED, str(tmp_path), str(out),
+                results=[result])
+    manager = routes._get_manager()
+    storage = LocalFileSystemStorage({
+        StorageArea.OUTPUTS: tmp_path, StorageArea.UPLOADS: tmp_path / "uploads",
+    })
+    monkeypatch.setattr(manager, "_storage", storage)
+    monkeypatch.setitem(manager._tasks, task.task_id, task)
+    lookup = AsyncMock(wraps=storage.exists)
+    monkeypatch.setattr(storage, "exists", lookup)
+    base = f"/api/v1/tasks/{task.task_id}/assets"
+    assert (await api_client.get(f"{base}/unregistered/{image}")).status_code == 404
+    lookup.assert_not_awaited()
+    assert (await api_client.get(f"{base}/{directory}/{image}")).content == b"published"
 
 
 @pytest.mark.usefixtures("require_ocr_data")

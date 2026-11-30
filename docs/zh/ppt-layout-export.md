@@ -1,3 +1,12 @@
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modifications made after 2026-07-03 are proprietary.
+-->
+
 # PPT 版面位置导出设计（Epic D · Phase-2b / 关联 #74）
 
 > 目标：导出 pptx 时，把每个区域（标题/正文/表格/图片）**按原屏摄图的版面位置**摆放，
@@ -95,7 +104,10 @@ sidecar 的文字区域 `content` = VL `block_content` raw（表格为 raw HTML�
   `layout_regions`（→ sidecar）。故开精修时 sidecar 天然仍 raw，无需任何匹配/重挂逻辑。
 - 文字区域内容**仍过 PII 出云闸口**（`guard.redact_for_cloud`，与 `document.md` 同口径脱敏）——
   脱敏是安全要求，与「是否精修」正交。
-- `image/chart` 区域 content 空、走 `image_ref`；`table` 区域 raw HTML 走 §9.1 原生渲染。
+- 正文和版面各自先检查完整的署名上下文。正文中能对齐的区域复用对应编辑，只在版面中出现的页眉、
+  页脚按版面来源的范围投影，同页确认的身份同时参与保护。跨越敏感编辑而不能独立投影的区域会省略。
+- `image/chart` 区域以渲染器记录的 `image_ref` 查图。启用 PII 时使用编号命名的实际发布文件，
+  只有版面索引引用的裁图也在发布清单内。`table` 区域 raw HTML 走 §9.1 原生渲染。
 
 > **原方案（idx 锚点精修）为何否决**：它要把每页文字区域拼成带 `<!-- r:N -->` 头的 payload
 > 额外跑一次 LLM、按 idx 重挂 bbox。但这是**与页级 body 精修并列的第二次调用**（两份不同文本），

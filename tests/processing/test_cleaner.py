@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+
 """OCRCleaner 单元测试"""
 
 from __future__ import annotations
@@ -251,6 +258,7 @@ class TestCollapseDegenerateRuns:
         )
         result = await cleaner.clean(page)
         cleaned = result.cleaned_text
+        assert cleaned is not None
         # 退化游程消失
         assert "wm" * 5000 not in cleaned
         # 整页清洗后长度被极大压缩（原始 1 万+ → 数百）
@@ -282,7 +290,7 @@ class TestClean:
         )
         result = await cleaner.clean(page)
         assert result is page
-        assert result.cleaned_text != ""
+        assert result.cleaned_text
         assert "\n\n\n" not in result.cleaned_text
         assert (
             result.cleaned_text.count("段落A内容比较长的一段话")
@@ -305,4 +313,4 @@ class TestClean:
             output_dir=sample_ocr_dir,
         )
         result = await cleaner.clean(page)
-        assert result.cleaned_text != ""
+        assert result.cleaned_text
