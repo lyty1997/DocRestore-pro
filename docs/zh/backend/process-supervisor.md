@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 -->
 
 # ProcessSupervisor 抽象与 POSIX 实现（#11 / Pro P0.3）
@@ -121,6 +121,7 @@ class StdioSpec:
     stdout: bool = False
     stderr: bool = False
     buffer_limit: int | None = None      # None = asyncio 默认 64KB
+    merged_log_fd: int | None = None     # 可选的已打开日志，独占 stdout 与 stderr
 
 
 @dataclass(frozen=True, slots=True)

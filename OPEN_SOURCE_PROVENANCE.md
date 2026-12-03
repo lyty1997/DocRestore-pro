@@ -1,8 +1,8 @@
 # DocRestore Pro open-source provenance
 
-> Status: source-boundary record. This is not a complete third-party
-> distribution notice and does not approve an installation package for
-> external release.
+> Status: source-boundary record. First-party code and documentation use
+> Apache-2.0 as of 2026-12-02. This is not a complete third-party notice
+> or an audit of an installation package.
 
 ## Public DocRestore baseline
 
@@ -16,7 +16,7 @@
 | Original license | Apache License 2.0 |
 | Preserved license text | [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt) |
 | Repository license migration commit | `LICENSE_MIGRATION_SHA = 20edfc7af9e205a06fa5c2db92f831aa0562fec1` |
-| External release approval | `C0_SHA = pending` |
+| Historical commercial release approval | `C0_SHA = pending` |
 
 The public `main` and `dev` references above have the same file tree. The
 public baseline contained no `NOTICE` file. Rights previously granted for
@@ -35,28 +35,13 @@ The pre-migration audit snapshot was private commit
 100%-similarity path renames; 316 public-baseline paths were otherwise
 unchanged.
 
-The current source tree uses these rules:
-
-1. A public-baseline file that has not been changed retains Apache-2.0.
-2. A changed public-baseline file, or a new path conservatively identified
-   as copied or derived from one, retains its original Apache notice and
-   carries a prominent DocRestore Pro modification notice. Its SPDX
-   expression is
-   `Apache-2.0 AND LicenseRef-DocRestore-Commercial`: Apache-2.0 continues
-   to cover the original portions, while the Pro modifications are
-   proprietary.
-3. A first-party file created only during the private period, with no
-   identified public or third-party source, uses
-   `LicenseRef-DocRestore-Commercial`.
-4. A file-specific or third-party notice overrides the repository default
-   for the material to which that notice applies.
-5. JSON, images, and other formats that cannot safely carry comments are
-   recorded below or in the release SBOM and artifact-specific notice
-   manifest.
-
-The exact original content of a mixed file is reproducible from the public
-baseline commit. Commercial terms do not restrict the right to obtain and
-use that public content independently under Apache-2.0.
+The holder chose Apache-2.0 for first-party code and documentation on
+2026-12-02. Public-baseline files retain their original copyright and
+license notices, and modified files retain a prominent modification notice.
+The exact original content is reproducible from the public baseline commit.
+Third-party files and materials with unresolved rights retain their own
+terms and records. JSON, images, and other formats that cannot safely carry
+comments are recorded below or in an artifact-specific notice.
 
 ## Explicit data and asset records
 
@@ -79,10 +64,9 @@ test_images/screen_photos/10.jpg
 test_images/screen_photos/11.jpg
 ```
 
-### Internal-only material with unresolved distribution rights
+### Material with unresolved distribution rights
 
-The following files are not classified as redistributable proprietary
-assets and must not enter a commercial release:
+The following files have not been confirmed as redistributable:
 
 ```text
 test_images/book_photos/IMG_20260713_173237.jpg
@@ -101,19 +85,18 @@ tests/ocr/fixtures/issue_41_geometry_acceptance.json
 
 The photographs may contain copyrighted pages, metadata, or private
 information. The JSON files are derived test evidence. Their presence in
-this private development tree is not a representation that redistribution
-rights have been cleared.
+the source tree does not establish redistribution rights.
 
 `backend/docrestore/resources/ppocr_vl_backend_lowmem.yaml` is
 conservatively treated as a mixed file derived from a public OCR
-configuration rather than as wholly proprietary material.
+configuration derived from the public baseline.
 
-### Holder-designated commercial binary brand assets
+### Brand assets with recorded provenance
 
-On 2026-07-31, the holder replaced both product Logo payloads and directed
-that the current private-tree versions be treated as commercial binary
-assets. PNG files cannot safely carry an SPDX comment, so the repository
-gate binds the exact paths to their raw SHA-256 values instead:
+On 2026-07-31, the holder replaced both product Logo payloads and designated
+them as commercial assets under the then-current policy. PNG files cannot
+safely carry an SPDX comment, so the repository gate binds the exact paths
+to their raw SHA-256 values:
 
 | Path | Raw SHA-256 |
 |---|---|
@@ -126,29 +109,19 @@ payload and the Apache-2.0 rights already granted for it remain
 reproducible from the public baseline; replacing the private-tree bytes
 does not withdraw those rights.
 
-This record is a source-boundary classification at the holder's direction,
-not independent proof of authorship or exclusive trademark rights. Before
-external branding or `C0`, retain the editable design source, creation or
+This record is not independent proof of authorship or exclusive trademark
+rights. Before external branding, retain the editable design source, creation or
 commission record, tool/service terms, third-party material inventory, and
 any required assignment. A path or hash change requires an explicit review
 and manifest update; no extension-wide binary exception is allowed.
 
-## Private Git history
+## Repository history
 
 The holder confirmed that the private successor had not been provided to a
-third party before this migration. Nevertheless, its pre-migration Git
-history contains private-period blobs that carried Apache headers. A future
-full-history clone would expose those historical blobs.
-
-Therefore:
-
-- never include `.git` in a customer or partner delivery;
-- do not grant repository access before confidentiality and IP terms are
-  signed;
-- use an audited source snapshot or a clean commercial collaboration
-  repository when another person needs source access;
-- do not rewrite or delete the existing audit history merely to obscure
-  provenance.
+third party before the 2026-07-30 migration. Its history contains earlier
+license notices and private-period material. Review history as well as the
+current tree before publishing a full-history clone. The historical notices
+document the terms used at the time.
 
 ## Release requirement
 

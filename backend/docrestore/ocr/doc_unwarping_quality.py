@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """UVDoc 基线/候选的保守质量选择器。
 

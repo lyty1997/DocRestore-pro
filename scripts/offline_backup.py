@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """创建并复验 DocRestore Pro 私有仓离线备份（issue #50）。
 

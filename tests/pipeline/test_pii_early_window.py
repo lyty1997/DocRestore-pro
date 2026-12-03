@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """早窗口防泄漏：开 PII 实体脱敏时，词表就绪前不送任何分段/页去云端精修。
 
@@ -71,6 +71,8 @@ from docrestore.privacy.ner import EntityOccurrence, NERUnavailableError
 from docrestore.processing.dedup import IncrementalMerger
 from docrestore.storage.base import StorageArea
 from docrestore.storage.local import LocalFileSystemStorage
+
+pytestmark = pytest.mark.usefixtures("stub_canvas_stages")
 
 _NAME = "张三"  # 仅出现在 producer 之后、需 LLM 检测的人名（正则兜不住）
 
@@ -139,11 +141,16 @@ def _make_page(output_dir: Path, stem: str, raw_text: str) -> PageOCR:
     """构造一张尚未清洗的 OCR 页。"""
     ocr_dir = output_dir / f"{stem}_OCR"
     (ocr_dir / "images").mkdir(parents=True, exist_ok=True)
+    source = output_dir / f"{stem}.jpg"
+    with Image.new("RGB", (800, 600), "white") as image:
+        image.save(source)
     return PageOCR(
-        image_path=output_dir / f"{stem}.jpg",
+        image_path=source,
         image_size=(800, 600),
         raw_text=raw_text,
         output_dir=ocr_dir,
+        coordinate_space="input", geometry_image_path=source,
+        geometry_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
     )
 
 
@@ -311,7 +318,7 @@ async def test_no_refine_document_occurrence_redaction(
     legacy = MagicMock(return_value=([name] if legacy_hit else [], []))
     monkeypatch.setattr(guard_mod, "get_detector", lambda _: MagicMock(detect=legacy))
     cfg = PipelineConfig(
-        ocr=OCRConfig(model="stub", enable_content_crop=False),
+        ocr=OCRConfig(enable_content_crop=False),
         llm=LLMConfig(enable_refine=False, enable_cache=True),
     )
     pipeline = Pipeline(cfg)
@@ -395,7 +402,7 @@ async def test_no_refine_protects_local_references_and_redacts_body(
         figure.save(source_image)
     page.layout_regions = [LayoutRegion((0, 0, 100, 50), "text", content)]
     cfg = PipelineConfig(
-        ocr=OCRConfig(model="stub", enable_content_crop=False),
+        ocr=OCRConfig(enable_content_crop=False),
         llm=LLMConfig(enable_refine=False),
     )
     pipeline = Pipeline(cfg)
@@ -449,7 +456,7 @@ async def test_structured_credential_in_actual_refine_payload(
     out = tmp_path / "out"
     page = _make_page(out, "source", prefix + value + suffix)
     cfg = PipelineConfig(
-        ocr=OCRConfig(model="stub", enable_content_crop=False),
+        ocr=OCRConfig(enable_content_crop=False),
         llm=LLMConfig(
             provider="cloud", model="stub", api_key="fixture", enable_refine=refine,
             enable_prediction=True, enable_final_refine=False, enable_cache=False,
@@ -518,7 +525,7 @@ async def test_refine_keeps_block_context_across_ocr_pages(
         enable_cache=False, segment_overlap_lines=0,
     )
     pipeline = Pipeline(PipelineConfig(
-        ocr=OCRConfig(model="stub", enable_content_crop=False), llm=llm,
+        ocr=OCRConfig(enable_content_crop=False), llm=llm,
     ))
     engine = MagicMock()
     engine.ocr = AsyncMock(side_effect=pages)
@@ -568,7 +575,7 @@ async def test_generated_alias_and_real_author_across_pipeline(
         enable=True, custom_sensitive_words=[CustomWord(word=word, code=person)],
     )
     cfg = PipelineConfig(
-        ocr=OCRConfig(model="stub", enable_content_crop=False),
+        ocr=OCRConfig(enable_content_crop=False),
         llm=LLMConfig(
             provider="cloud", model="stub", api_key="fixture", enable_refine=refine,
             enable_prediction=True, enable_final_refine=False, enable_cache=True,
@@ -673,7 +680,7 @@ async def test_streaming_refine_preserves_alias_and_image(
         segment_overlap_lines=overlap_lines,
     )
     cfg = PipelineConfig(
-        ocr=OCRConfig(model="stub", enable_content_crop=False), llm=llm,
+        ocr=OCRConfig(enable_content_crop=False), llm=llm,
     )
     pipeline = Pipeline(cfg)
     engine = MagicMock()
@@ -735,7 +742,7 @@ async def test_local_document_uses_one_original_for_all_outputs(
 
     monkeypatch.setattr(document_mod, "get_detector", lambda _: Detector())
     cfg = PipelineConfig(
-        ocr=OCRConfig(model="stub", enable_content_crop=False),
+        ocr=OCRConfig(enable_content_crop=False),
         llm=LLMConfig(enable_refine=False),
     )
     pii = PIIConfig(enable=True, custom_sensitive_words=[
@@ -788,7 +795,7 @@ async def test_local_document_duplicate_report_publishes_counts_and_positions(
     out = tmp_path / "outputs" / "out"
     page = _make_page(out, "source", source)
     cfg = PipelineConfig(
-        ocr=OCRConfig(model="stub", enable_content_crop=False),
+        ocr=OCRConfig(enable_content_crop=False),
         llm=LLMConfig(enable_refine=False),
     )
     pipeline = Pipeline(cfg)
@@ -840,7 +847,7 @@ async def test_local_page_overlap_is_decided_on_source_records(
         out, "second", source_records[0 if same_record else 1] + "\n\n结束",
     )
     cfg = PipelineConfig(
-        ocr=OCRConfig(model="stub", enable_content_crop=False),
+        ocr=OCRConfig(enable_content_crop=False),
         llm=LLMConfig(enable_refine=False),
     )
     pii = PIIConfig(enable=True, ner_backend="none", custom_sensitive_words=[
@@ -872,7 +879,7 @@ async def test_gap_warning_uses_published_filename(
         CustomWord(word=word, code=code),
     ])
     cfg = PipelineConfig(
-        ocr=OCRConfig(model="stub", enable_content_crop=False),
+        ocr=OCRConfig(enable_content_crop=False),
         llm=LLMConfig(
             provider="cloud", model="stub", api_key="fixture", enable_prediction=True,
             enable_final_refine=False, enable_cache=False, enable_gap_fill=False,
@@ -923,7 +930,7 @@ def _review_pipeline(
         segment_overlap_lines=overlap_lines,
     )
     pipeline = Pipeline(PipelineConfig(
-        llm=llm, ocr=OCRConfig(model="stub", enable_content_crop=False),
+        llm=llm, ocr=OCRConfig(enable_content_crop=False),
     ))
     engine = MagicMock()
     engine.ocr = AsyncMock(side_effect=pages)

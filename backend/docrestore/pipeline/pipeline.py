@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """Pipeline 核心编排器
 
@@ -35,12 +35,13 @@ import logging
 import re
 import time
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
+    from docrestore.pipeline.canvas_ocr import CanvasRun
     from docrestore.processing.code_context import CodeContextProvider
     from docrestore.processing.code_diagnostics import CodeDiagnostic
     from docrestore.processing.code_file_grouping import SourceFile
@@ -65,6 +66,7 @@ from docrestore.pipeline.quality_report import (
     detect_final_refine_quality,
     detect_llm_segment_quality,
     find_duplicate_h2_titles,
+    validate_private_output_tree,
 )
 from docrestore.processing.heading_dedup import dedup_h2_sections
 from docrestore.processing.markdown_polish import (
@@ -77,6 +79,7 @@ from docrestore.llm.prompts import (
     parse_gaps,
 )
 from docrestore.processing.segmenter import StreamSegmentExtractor
+from docrestore.processing.sidebar import SidebarFilter
 from docrestore.models import (
     Gap,
     MergedDocument,
@@ -97,7 +100,7 @@ from docrestore.output.geometry_reference import (
     publish_unavailable_geometry_reference,
     remove_legacy_geometry_image,
 )
-from docrestore.output.renderer import PAGE_MARKER_RE as _PAGE_MARKER_RE
+from docrestore.output.markdown_refs import iter_page_markers
 from docrestore.output.renderer import PageReferences, Renderer
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
@@ -118,12 +121,25 @@ from docrestore.pipeline.profiler import (
     set_current_profiler,
 )
 from docrestore.pipeline.rate_controller import RateController
+from docrestore.pipeline.page_cache import (
+    ocr_batches,
+    page_asset_keys,
+    page_cache_roots,
+)
+from docrestore.pipeline.private_canvas import (
+    document_work_directory,
+    project_private_layout,
+    publish_private_document,
+    validate_private_photo_leaf,
+)
 from docrestore.privacy.aliases import CodeRequestAliases, alias_scope, display_aliases
 from docrestore.privacy.document import DocumentRedaction
 from docrestore.privacy.guard import PIIGuard
 from docrestore.privacy.markup import MarkdownPageContext
 from docrestore.privacy.redactor import EntityLexicon
 from docrestore.processing.cleaner import OCRCleaner
+from docrestore.source_formats import PHOTO_SUFFIXES as _IMAGE_EXTS
+from docrestore.source_formats import scan_images as scan_images
 from docrestore.processing.dedup import (
     IncrementalMerger,
     PageDeduplicator,
@@ -218,11 +234,13 @@ _PAGE_DROP_COMMENT_RE = re.compile(
 logger = logging.getLogger(__name__)
 
 
-def _document_page_ranges(markdown: str) -> dict[str, tuple[int, int] | None]:
+def _document_page_ranges(
+    markdown: str, page_names: Collection[str] = (),
+) -> dict[str, tuple[int, int] | None]:
     """返回成稿中各唯一页锚点的正文范围；重名锚点没有可用的定位范围。"""
     ranges: dict[str, tuple[int, int] | None] = {}
     end = len(markdown)
-    for marker in reversed(list(_PAGE_MARKER_RE.finditer(markdown))):
+    for marker in reversed(list(iter_page_markers(markdown, page_names))):
         name = marker.group(1)
         ranges[name] = None if name in ranges else (marker.end(), end)
         end = marker.start()
@@ -474,7 +492,7 @@ def _split_by_page_markers(markdown: str, n_chunks: int) -> list[str]:
     """
     if n_chunks <= 1:
         return [markdown]
-    markers = list(_PAGE_MARKER_RE.finditer(markdown))
+    markers = list(iter_page_markers(markdown))
     if len(markers) < n_chunks:
         return [markdown]
 
@@ -721,18 +739,6 @@ def _project_code(
     )
 
 
-_IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
-
-
-def scan_images(image_dir: Path) -> list[Path]:
-    """扫描目录下所有支持的图片文件，排序返回。"""
-    return sorted(
-        p
-        for p in image_dir.iterdir()
-        if p.suffix.lower() in _IMAGE_EXTS
-    )
-
-
 def resolve_excluded_paths(
     image_dir: Path,
     rels: Sequence[str],
@@ -918,6 +924,33 @@ def _reset_geometry_run_state(
         initialize_geometry_reference_directory(root)
 
 
+def _engine_provides_geometry(ocr: OCRConfig) -> bool:
+    return (
+        ocr.model.split("/", 1)[0] == "paddle-ocr"
+        and ocr.paddle_pipeline in {"vl", "structure"}
+    )
+
+
+async def _publish_private_failure(output_dir: Path, exc: Exception) -> None:
+    """在销毁私有工作区前，只发布白名单诊断。"""
+    from docrestore.pipeline.canvas_ocr import CanvasCommandError
+
+    diagnostic = QualityReport(include_document_excerpts=False)
+    metadata: dict[str, str | int] = {"reason": "pipeline_failed"}
+    message = "脱敏照片处理失败；原始工作区已清理"
+    if isinstance(exc, CanvasCommandError):
+        metadata = {"reason": exc.reason, "stage": exc.stage, "exit_code": exc.status}
+        message = str(exc)
+    elif isinstance(exc, TimeoutError):
+        metadata = {"reason": "timeout"}
+        message = "脱敏照片处理超时；原始工作区已清理"
+    await diagnostic.add(QualityIssue(
+        stage="ocr", code="ppvl.audit_pending", severity="error",
+        message=message, metadata=metadata,
+    ))
+    await diagnostic.dump_to_file(output_dir / ".quality_report.json")
+
+
 def _scan_pdfs(image_dir: Path) -> list[Path]:
     """扫描目录根层的 PDF 文件，排序返回（不递归，与 scan_images 同层语义）。"""
     return sorted(
@@ -968,6 +1001,8 @@ class Pipeline:
         self._engine_manager: EngineManager | None = None
         self._refiner: LLMRefiner | None = None
         self._llm_semaphore: asyncio.Semaphore | None = None
+        # 多文档共享 Pipeline 时，限制前置模型 worker 的同时驻留数量。
+        self._canvas_lock = asyncio.Lock()
 
     @property
     def config(self) -> PipelineConfig:
@@ -1093,7 +1128,7 @@ class Pipeline:
             self._refiner = self._create_refiner(self._config.llm)
 
     async def _ingest_pptx(
-        self, image_dir: Path, output_dir: Path,
+        self, image_dir: Path, output_dir: Path, pptxs: list[Path],
     ) -> list[PipelineResult]:
         """摄取入口 PPTX 直解析（#6）：根层 *.pptx → document.md + images/。
 
@@ -1105,7 +1140,6 @@ class Pipeline:
         """
         from docrestore.pipeline.render import pptx_to_markdown, safe_pptx_stem
 
-        pptxs = await asyncio.to_thread(_scan_pptx, image_dir)
         if not pptxs:
             return []
 
@@ -1282,6 +1316,12 @@ class Pipeline:
           `RateController` 完成冷启动采样），再并发剩余子目录
         - 返回 `list[PipelineResult]`，每个子目录一份（单目录 list 长度 1）
         """
+        private = (pii or self._config.pii).enable
+        if private:
+            await asyncio.to_thread(validate_private_output_tree, output_dir)
+        pptxs = await asyncio.to_thread(_scan_pptx, image_dir)
+        if private and pptxs:
+            raise ValueError("PPTX 直解析尚不支持对正文、插图和预览执行隐私脱敏")
         async with self._task_profiler(output_dir) as (profiler, _is_root):
             with profiler.stage(
                 "pipeline.total",
@@ -1291,7 +1331,7 @@ class Pipeline:
                 # #6：PPTX 输入是结构化源，直接解析为 Markdown + images/，不进入 OCR。
                 # 单 PPTX 落 output_dir 根，多 PPTX 分子目录；部分失败按
                 # PipelineResult.error 交 TaskManager 聚合。
-                pptx_results = await self._ingest_pptx(image_dir, output_dir)
+                pptx_results = await self._ingest_pptx(image_dir, output_dir, pptxs)
                 if pptx_results:
                     return pptx_results
 
@@ -1548,6 +1588,17 @@ class Pipeline:
         `exclude_abs` 为任务级排除图的绝对路径集合（process_tree 在根目录
         解析后下传）；为 None 时按 ocr 配置对本目录自行解析（直调场景）。
         """
+        from docrestore.pipeline.render import is_pdf_rendered_dir
+
+        pii_cfg = pii or self._config.pii
+        code_enabled = (code or self._config.code).enable
+        ppt_enabled = (ppt or self._config.ppt).enable
+        document_mode = not (code_enabled or ppt_enabled)
+        screen_document = document_mode and not is_pdf_rendered_dir(image_dir)
+        if pii_cfg.enable:
+            await asyncio.to_thread(validate_private_output_tree, output_dir)
+            if screen_document:
+                await asyncio.to_thread(validate_private_photo_leaf, output_dir)
         async with self._task_profiler(output_dir) as (profiler, is_root):
             root_stage = profiler.stage(
                 "pipeline.total",
@@ -1558,13 +1609,33 @@ class Pipeline:
                 # 出云闸口（#67）：每个 leaf 在此安装任务级出云策略（ContextVar
                 # task-local，process_tree 并发子目录互不串味）；guard 据请求级
                 # pii_cfg 建一次，block_cloud/lexicon 由三模式就绪后 update。
-                pii_cfg = pii or self._config.pii
                 egress_guard = (
                     PIIGuard(pii_cfg) if pii_cfg.enable else None
                 )
                 policy = CloudEgressPolicy(guard=egress_guard)
-                document_mode = not ((ppt or self._config.ppt).enable
-                                     or (code or self._config.code).enable)
+                ocr_effective = _ocr_config_for_mode(
+                    code_enabled=code_enabled, ppt_enabled=ppt_enabled,
+                    ocr=ocr, default_ocr=self._config.ocr,
+                )
+                if screen_document:
+                    pending = QualityReport(include_document_excerpts=False)
+                    await pending.add(QualityIssue(
+                        stage="ocr", code="ppvl.audit_pending", severity="error",
+                        message="本轮 PP/VL 核验尚未完成",
+                    ))
+                    await pending.dump_to_file(output_dir / ".quality_report.json")
+                # 当前版面和坐标引用的生命周期属于整次文档运行，早于任何前置识别。
+                await asyncio.to_thread(
+                    _reset_geometry_run_state, output_dir,
+                    authoritative=(
+                        screen_document or code_enabled
+                        or _engine_provides_geometry(ocr_effective or self._config.ocr)
+                    ),
+                )
+                if screen_document:
+                    from docrestore.pipeline.canvas_ocr import validate_canvas_request
+
+                    validate_canvas_request(ocr_effective or self._config.ocr)
                 document_refiner = self._get_refiner(llm) if document_mode else None
                 local_document = (
                     document_mode and pii_cfg.enable and document_refiner is None
@@ -1572,13 +1643,30 @@ class Pipeline:
                 if local_document:
                     await asyncio.to_thread(_clear_unchecked_document_dumps, output_dir)
                 refs_config = None if local_document else pii_cfg
-                with alias_scope(refs_config), egress_scope(policy):
-                    return await self._stream_pipeline(
-                        image_dir, output_dir, on_progress,
-                        llm, gpu_lock, pii, ocr, code, ppt, controller,
-                        overrides, local_document=local_document,
-                        document_refiner=document_refiner,
-                    )
+                private_canvas = screen_document and pii_cfg.enable
+                with (
+                    alias_scope(refs_config), egress_scope(policy),
+                    document_work_directory(
+                        output_dir, private_canvas=private_canvas,
+                    ) as work,
+                ):
+                    try:
+                        result = await self._stream_pipeline(
+                            image_dir, work, on_progress,
+                            llm, gpu_lock, pii, ocr_effective, code, ppt, controller,
+                            overrides, local_document=local_document,
+                            document_refiner=document_refiner,
+                            screen_document=screen_document,
+                            llm_cache_root=output_dir,
+                        )
+                    except Exception as exc:
+                        if private_canvas:
+                            await _publish_private_failure(output_dir, exc)
+                        raise
+                    if private_canvas:
+                        await publish_private_document(work, output_dir)
+                        result.output_path = output_dir / "document.md"
+                    return result
 
     async def _scan_task_images(
         self,
@@ -1592,9 +1680,12 @@ class Pipeline:
         if not images:
             msg = f"未找到图片文件: {image_dir}"
             raise FileNotFoundError(msg)
+        from docrestore.source_formats import validate_single_page_images
+
+        await asyncio.to_thread(validate_single_page_images, images)
         return images
 
-    async def _stream_pipeline(
+    async def _stream_pipeline(  # noqa: C901 — 按模式协调预处理、OCR 和最终核验。
         self,
         image_dir: Path,
         output_dir: Path,
@@ -1602,7 +1693,7 @@ class Pipeline:
         llm: LLMConfig | None,
         gpu_lock: asyncio.Lock | None,
         pii: PIIConfig | None,
-        ocr: OCRConfig | None,
+        ocr_effective: OCRConfig | None,
         code: CodeRestoreConfig | None,
         ppt: PowerPointRestoreConfig | None,
         controller: RateController | None,
@@ -1610,6 +1701,8 @@ class Pipeline:
         *,
         local_document: bool,
         document_refiner: LLMRefiner | None,
+        screen_document: bool,
+        llm_cache_root: Path,
     ) -> PipelineResult:
         """process_many 的实际实现：启动 OCR Producer + Stream Processor。"""
         await asyncio.to_thread(
@@ -1640,7 +1733,7 @@ class Pipeline:
         # process_many 直调（本目录即根）按本目录解析
         if overrides is None:
             overrides = ImageOverrides.resolve(
-                image_dir, ocr or self._config.ocr,
+                image_dir, ocr_effective or self._config.ocr,
             )
         images = await self._scan_task_images(image_dir, overrides.exclude)
         if self._engine_manager is None and self._ocr_engine is None:
@@ -1665,55 +1758,48 @@ class Pipeline:
             page_key=references.page_key if pii_cfg.enable else None,
         )
 
-        # 熔断器告警订阅：OPEN 时推 `llm_unavailable` 进度帧给前端，
-        # finally 里无条件 unsubscribe 防止 listener 泄漏到后续任务。
-        # 传 (model, api_base) 与 BaseLLMRefiner._call_llm 用同一 key
+        # 请求级 code 覆盖优先；为 None 时回退到 pipeline 启动配置。
+        code_cfg = code if code is not None else self._config.code
+        # PPT 模式同理（与 code 互斥，由 API 层校验）。
+        ppt_cfg = ppt if ppt is not None else self._config.ppt
+
+        canvas_run = None
+        canvas_audit_supported = False
+        if screen_document:
+            from docrestore.pipeline.canvas_ocr import (
+                prepare_canvas,
+                supports_ppvl_audit,
+            )
+
+            canvas_ocr_cfg = ocr_effective or self._config.ocr
+            canvas_audit_supported = supports_ppvl_audit(canvas_ocr_cfg)
+
+            def report_canvas_progress(current: int, total: int) -> None:
+                _report(
+                    "preprocess", current, total,
+                    f"画布和 PP 版面识别 {current}/{total}",
+                    message_key="progress.canvasPreprocess",
+                    message_params={"current": str(current), "total": str(total)},
+                )
+
+            report_canvas_progress(0, len(images))
+            async with self._canvas_lock:
+                canvas_run = await prepare_canvas(
+                    images, output_dir, self._config.canvas_ocr, canvas_ocr_cfg,
+                    gpu_lock, self._engine_manager,
+                    auto_crop=(self._config.content_crop.enable
+                               and canvas_ocr_cfg.enable_content_crop),
+                    manual_boxes={image.name: overrides.crop_boxes[image]
+                                  for image in images if image in overrides.crop_boxes},
+                    on_progress=report_canvas_progress,
+                )
+
+        # 预处理可能失败；只在启动生产者前订阅并在消费者退出时撤销。
         llm_cfg_for_breaker = llm if llm is not None else self._config.llm
         unsub_breaker = await self._subscribe_breaker(
             llm_cfg_for_breaker.model,
             llm_cfg_for_breaker.api_base,
             _report,
-        )
-
-        # 请求级 code 覆盖优先；为 None 时回退到 pipeline 启动配置。
-        code_cfg = code if code is not None else self._config.code
-        # PPT 模式同理（与 code 互斥，由 API 层校验）。
-        ppt_cfg = ppt if ppt is not None else self._config.ppt
-        # 按模式选有效 OCR 配置：代码模式强制 basic（行级 bbox），PPT 模式强制 vl
-        # （只有 PaddleOCR-VL 产 markdown+公式+裁图，见官方文档），文档模式原样。
-        ocr_effective = _ocr_config_for_mode(
-            code_enabled=code_cfg.enable,
-            ppt_enabled=ppt_cfg.enable,
-            ocr=ocr,
-            default_ocr=self._config.ocr,
-        )
-
-        # 自动 content_crop：仅文档模式生效。其余模式一律跳过自动裁剪（仍可手动框）：
-        # 代码模式坐标依赖强 + 已有列裁剪 + 文档正文列检测不适配 IDE；PPT 屏摄幻灯无
-        # 固定正文列、透视矫正后再裁易误伤图文版式（2026-06-29 回退 §14.2 自动串联，
-        # 改回仅手动框）；PDF 渲染页无屏摄侧栏 UI（Epic A D8）。
-        from docrestore.pipeline.render import is_pdf_rendered_dir
-
-        skip_content_crop = (
-            code_cfg.enable
-            or ppt_cfg.enable
-            or is_pdf_rendered_dir(image_dir)
-        )
-        effective_content_crop_enabled = (
-            (ocr_effective or self._config.ocr).enable_content_crop
-        )
-        content_crop_cfg = self._config.content_crop.model_copy(
-            update={
-                "enable": (
-                    self._config.content_crop.enable
-                    and effective_content_crop_enabled
-                ),
-            },
-        )
-        mode_content_crop_cfg = (
-            content_crop_cfg.model_copy(update={"enable": False})
-            if skip_content_crop
-            else content_crop_cfg
         )
 
         ocr_task = asyncio.create_task(
@@ -1725,10 +1811,15 @@ class Pipeline:
                 local_document=local_document,
                 references=(references if references.private and not code_cfg.enable
                             else None),
-                # 非文档模式只禁自动检测，仍下传目录/debug 配置供手动框落图。
-                content_crop=mode_content_crop_cfg,
+                content_crop=self._config.content_crop,
+                clean_screen_navigation=screen_document,
                 overrides=overrides,
                 input_geometry_references=code_cfg.enable,
+                prepared_inputs=canvas_run.inputs if canvas_run else None,
+                canvas_run=(
+                    canvas_run if self._config.canvas_ocr.auto_correct
+                    and canvas_audit_supported else None
+                ),
             ),
             name=f"ocr-producer-{image_dir.name}",
         )
@@ -1755,6 +1846,7 @@ class Pipeline:
                     page_queue, pages_ref, output_dir,
                     llm, gpu_lock, pii_cfg, controller, _report,
                     quality=quality, references=references, refiner=document_refiner,
+                    llm_cache_root=llm_cache_root,
                 )
         except BaseException:
             # 消费者异常/取消 → 立即取消仍在跑的 OCR 生产者，避免它把剩余图全部
@@ -1768,12 +1860,68 @@ class Pipeline:
         # 让其真实异常（如某页 OCR 失败）浮现为任务失败，而非静默产出截断文档。
         await ocr_task
 
+        if canvas_run is not None:
+            from docrestore.pipeline.canvas_ocr import (
+                audit_canvas,
+                verify_canvas_inputs,
+            )
+
+            if canvas_audit_supported:
+                _report("render", 0, 1, "核验 PP、VL 与成稿...")
+                review = await audit_canvas(
+                    canvas_run, output_dir, self._config.canvas_ocr,
+                )
+            else:
+                await asyncio.to_thread(verify_canvas_inputs, canvas_run)
+                review = None
+            if pii_cfg.enable:
+                await asyncio.to_thread(project_private_layout, canvas_run, output_dir)
+                # 直接调用者也只能拿到渲染器实际交付的图片，路径相对于成稿。
+                result.images = [
+                    replace(region, cropped_path=Path(public))
+                    for page in pages_ref for region in page.regions
+                    if region.cropped_path and (
+                        public := references.layout_image(
+                            page, region.cropped_path.as_posix(),
+                        )
+                    )
+                ]
+            if review is None:
+                await quality.add(QualityIssue(
+                    stage="ocr", code="ppvl.audit_unavailable", severity="warn",
+                    message="所选 OCR 不支持 PP/VL 纠错与成稿核验，结果尚未经该核验",
+                ))
+                result.warnings.append(PipelineWarning("ppvl_audit_unavailable"))
+            else:
+                details = {} if pii_cfg.enable else {
+                    "report_path": str(review.report.relative_to(output_dir.resolve())),
+                }
+                await quality.add(QualityIssue(
+                    stage="ocr", code="ppvl.audit",
+                    severity="warn" if review.remaining else "info",
+                    message=(
+                        f"PP/VL 纠错 {review.corrected} 处；"
+                        f"待复核 {review.remaining} 条，分为 {review.groups} 组"
+                    ),
+                    metadata={"initial": review.initial, "resolved": review.resolved,
+                              "remaining": review.remaining, "groups": review.groups,
+                              "corrected": review.corrected,
+                              "unretained": review.unretained, **details},
+                ))
+                if review.remaining:
+                    result.warnings.append(PipelineWarning(
+                        "ppvl_review_required",
+                        {"count": review.remaining, "groups": review.groups},
+                    ))
+
         # 写质量报告（只读操作，放在 finally 外，shutdown 异常时不写）
         try:
             await quality.dump_to_file(
                 output_dir / ".quality_report.json",
             )
         except OSError:
+            if canvas_run is not None:
+                raise
             logger.warning(
                 "质量报告写入失败 (path=%s)",
                 output_dir / ".quality_report.json",
@@ -1905,7 +2053,7 @@ class Pipeline:
             并报进度。闭包读 refiner/refining/entity_lexicon 调用时的当前值。"""
             if guard is not None:
                 await self._save_debug(
-                    output_dir, f"{ordered_pages[bi].image_path.stem}_cleaned.md",
+                    output_dir, f"{ordered_pages[bi].artifact_stem}_cleaned.md",
                     guard.redact_for_cloud(bodies[bi], entity_lexicon),
                 )
             if refining:
@@ -2216,7 +2364,10 @@ class Pipeline:
         def _build_and_write() -> None:
             """在线程内应用对应位置的编辑并落盘。"""
             ranges = (
-                _document_page_ranges(checked_document[0]) if checked_document else {}
+                _document_page_ranges(
+                    checked_document[0], {p.image_path.name for p in pages_ref},
+                )
+                if checked_document else {}
             )
             filenames = Counter(page.image_path.name for page in pages_ref)
             layout_pages = [
@@ -2787,8 +2938,7 @@ class Pipeline:
         content_crop: ContentCropConfig | None,
         overrides: ImageOverrides | None,
     ) -> Path:
-        """OCR 前逐页预处理，返回实际喂给 OCR 的图片路径。"""
-        ocr_input = img
+        """处理代码、PPT、PDF 的手动框或幻灯片透视矫正。"""
         user_box = (
             None if overrides is None
             else overrides.crop_boxes.get(img)
@@ -2804,26 +2954,16 @@ class Pipeline:
                 debug_dir=cc.debug_dir,
             )
 
-        # 自动预处理串联（§14.2）：PPT 透视矫正（先）→ content_crop 正文
-        # 裁剪（后，可裁矫正图）。各步 fail-safe 失败/无效回退上一步图。
         if ppt is not None and ppt.enable and ppt.rectify:
             from docrestore.processing.slide_rectify import rectify_page
 
-            ocr_input = await rectify_page(
-                ocr_input, output_dir,
+            return await rectify_page(
+                img, output_dir,
                 save_debug=ppt.rectify_save_debug,
                 debug_dir=ppt.rectify_debug_dir,
                 top_extend_ratio=ppt.rectify_top_extend_ratio,
             )
-        if content_crop is not None and content_crop.enable:
-            from docrestore.processing.content_crop import crop_page
-
-            ocr_input = await crop_page(
-                ocr_input, output_dir,
-                save_debug=content_crop.save_debug,
-                debug_dir=content_crop.debug_dir,
-            )
-        return ocr_input
+        return img
 
     @staticmethod
     def _engine_supports_ocr_batch(engine: OCREngine) -> bool:
@@ -2873,6 +3013,7 @@ class Pipeline:
         engine_geometry_references: bool,
         input_geometry_references: bool,
         cleaner: OCRCleaner,
+        sidebar: SidebarFilter | None,
         guard: PIIGuard | None,
         quality: QualityReport | None,
         controller: RateController,
@@ -2885,6 +3026,7 @@ class Pipeline:
         defer_page_check: bool = False,
         page_buffer: _DocumentPageBuffer | None = None,
         references: PageReferences | None = None,
+        canvas_run: CanvasRun | None = None,
     ) -> None:
         """清洗单页 OCR 结果，入队并上报进度。"""
         # bbox / image_size 属于实际 OCR 输入图；先保留它，再把 image_path 恢复
@@ -3014,6 +3156,29 @@ class Pipeline:
         with profiler.stage("cleaner.page", stem=page.image_path.stem):
             await cleaner.clean(page)
 
+        if canvas_run is not None:
+            from docrestore.pipeline.canvas_ocr import correct_canvas_page
+
+            correction = await asyncio.to_thread(
+                correct_canvas_page, canvas_run, original_image, page,
+            )
+            if correction is not None:
+                page.cleaned_text = correction.text
+                page.layout_regions = correction.regions
+                applied = sum(
+                    item.status == "corrected" for item in correction.attempts
+                )
+                if quality is not None:
+                    await quality.add(QualityIssue(
+                        stage="ocr", code="ppvl.correction", severity="info",
+                        page=original_image.name,
+                        message=f"PP/VL 局部纠错已应用 {applied} 处候选，成稿后复核",
+                        metadata={
+                            "applied_candidates": applied,
+                            "review_candidates": len(correction.attempts) - applied,
+                        },
+                    ))
+
         if quality is not None:
             await detect_cleaner_quality(
                 quality,
@@ -3021,6 +3186,22 @@ class Pipeline:
                 raw_text=raw_before_clean,
                 cleaned_text=page.text,
             )
+            if cleaner.has_suspected_degenerate_run(page.text):
+                await quality.add(QualityIssue(
+                    stage="cleaner", code="cleaner.repeat_review", severity="warn",
+                    page=page.image_path.name,
+                    message="OCR 结果仍含超长重复，已保留原文，请核对原图",
+                ))
+
+        if sidebar is not None:
+            regions, removed = sidebar.clean(page)
+            if quality is not None and regions:
+                await quality.add(QualityIssue(
+                    stage="cleaner", code="cleaner.sidebar_navigation", severity="info",
+                    page=page.image_path.name,
+                    message=f"侧栏导航已对齐移除 {removed} 行",
+                    metadata={"region_indices": regions, "removed_lines": removed},
+                ))
 
         controller.record_ocr(time.perf_counter() - started_at, chars=len(page.text))
         if references is not None:
@@ -3052,7 +3233,7 @@ class Pipeline:
     ) -> None:
         if not defer_page_check:
             await self._save_debug(
-                output_dir, f"{page.image_path.stem}_cleaned.md", page.text,
+                output_dir, f"{page.artifact_stem}_cleaned.md", page.text,
             )
         pages_ref.append(page)
         await queue.put(page)
@@ -3076,6 +3257,9 @@ class Pipeline:
         input_geometry_references: bool = False,
         local_document: bool = False,
         references: PageReferences | None = None,
+        prepared_inputs: Mapping[Path, Path] | None = None,
+        canvas_run: CanvasRun | None = None,
+        clean_screen_navigation: bool = True,
     ) -> None:
         """OCR 生产者：OCR → 清洗 → 可选 regex-only PII → 入队。
 
@@ -3089,6 +3273,7 @@ class Pipeline:
         total = len(images)
         try:
             cleaner = OCRCleaner()
+            sidebar = SidebarFilter() if clean_screen_navigation else None
             ranges = references.request_ranges if references is not None else None
             guard = (PIIGuard(pii_cfg, reference_ranges=ranges)
                      if pii_cfg.enable else None)
@@ -3099,21 +3284,11 @@ class Pipeline:
                     guard, PageDeduplicator(self._config.dedup),
                 )
             ocr_cfg = ocr or self._config.ocr
-            engine_geometry_references = (
-                ocr_cfg.model.split("/", 1)[0] == "paddle-ocr"
-                and ocr_cfg.paddle_pipeline in {"vl", "structure"}
-            )
-            authoritative_geometry = (
-                engine_geometry_references or input_geometry_references
-            )
-            # 必须先于 engine 初始化和首图 OCR 失效上一轮 sidecar/ref。这样首图
-            # 失败、双重 tombstone 写失败或本轮页数减少都不会暴露旧 bbox。
-            await asyncio.to_thread(
-                _reset_geometry_run_state,
-                output_dir,
-                authoritative=authoritative_geometry,
-            )
+            engine_geometry_references = _engine_provides_geometry(ocr_cfg)
             engine = await self._resolve_ocr_engine(ocr, report_fn)
+            if (prepared_inputs is not None and self._engine_manager is not None
+                    and self._engine_manager.degraded_reason):
+                raise RuntimeError("画布 OCR 请求的引擎发生降级")
             # 紧跟 ensure() 同步捕获本任务降级原因（下一行不得插入 await）。
             if degraded_sink is not None and self._engine_manager is not None:
                 degraded_sink.append(self._engine_manager.degraded_reason)
@@ -3121,30 +3296,38 @@ class Pipeline:
             if not self._engine_supports_ocr_batch(engine):
                 batch_size = 1
 
-            batch: list[tuple[int, Path, Path, float]] = []
-            for i, img in enumerate(images):
-                t0 = time.perf_counter()
-                ocr_input = await self._prepare_ocr_input(
-                    img, output_dir,
-                    ppt=ppt,
-                    content_crop=content_crop,
-                    overrides=overrides,
-                )
-                batch.append((i, img, ocr_input, t0))
-                is_last = i == total - 1
-                if len(batch) < batch_size and not is_last:
-                    continue
+            # 纳入本轮排除的同目录文件，确保过滤选页后仍使用同一份来源缓存。
+            scoped_roots = (
+                page_cache_roots(await asyncio.to_thread(scan_images, images[0].parent),
+                                 output_dir)
+                if images and prepared_inputs is None else {}
+            )
+            asset_keys = page_asset_keys(scoped_roots, prepared_inputs)
+            batches = ocr_batches(images, scoped_roots, output_dir, batch_size)
+            for page_root, group in batches:
+                batch: list[tuple[int, Path, Path, float]] = []
+                for i, img in group:
+                    t0 = time.perf_counter()
+                    ocr_input = (
+                        prepared_inputs[img] if prepared_inputs is not None
+                        else await self._prepare_ocr_input(
+                            img, page_root, ppt=ppt, content_crop=content_crop,
+                            overrides=overrides,
+                        )
+                    )
+                    batch.append((i, img, ocr_input, t0))
 
                 pages = await self._run_ocr_pages(
                     engine,
                     [item[2] for item in batch],
-                    output_dir,
+                    page_root,
                     gpu_lock,
                     use_batch=batch_size > 1,
                 )
                 for (idx, original, input_path, started_at), page in zip(
                     batch, pages, strict=True,
                 ):
+                    page.asset_directory_key = asset_keys.get(original)
                     await self._publish_ocr_page(
                         page=page,
                         original_image=original,
@@ -3153,6 +3336,7 @@ class Pipeline:
                         engine_geometry_references=engine_geometry_references,
                         input_geometry_references=input_geometry_references,
                         cleaner=cleaner,
+                        sidebar=sidebar,
                         guard=guard,
                         quality=quality,
                         controller=controller,
@@ -3167,8 +3351,8 @@ class Pipeline:
                         ),
                         page_buffer=page_buffer,
                         references=references,
+                        canvas_run=canvas_run,
                     )
-                batch = []
             if page_buffer is not None:
                 last = await asyncio.to_thread(page_buffer.advance, None)
                 if last is not None:
@@ -3190,6 +3374,7 @@ class Pipeline:
         report_fn: ReportFn,
         quality: QualityReport | None = None,
         *, refiner: LLMRefiner | None, references: PageReferences | None = None,
+        llm_cache_root: Path | None = None,
     ) -> PipelineResult:
         """消费 OCR 队列：增量合并 → 按 L* 切段 → LLM 精修 → 收齐终结化。"""
         profiler = current_profiler()
@@ -3197,7 +3382,7 @@ class Pipeline:
         references = references or PageReferences(private=pii_cfg.enable)
         llm_cfg = llm if llm is not None else self._config.llm
         cache = LLMCache(
-            output_dir / ".llm_cache",
+            (llm_cache_root or output_dir) / ".llm_cache",
             enabled=refiner is not None and llm_cfg.enable_cache,
         )
         if pii_cfg.enable and refiner is None:
@@ -3651,7 +3836,7 @@ class Pipeline:
         with profiler.stage("render.write"):
             if local_document:
                 doc_path, final_md = await renderer.write_markdown(
-                    doc.markdown, output_dir,
+                    doc.markdown, output_dir, page_names=page_names,
                 )
             else:
                 doc_path, final_md = await renderer.render(
@@ -3948,7 +4133,7 @@ class Pipeline:
         # page marker 周围禁止切的"禁区"，按字符数定（折算约等于 ~5 行）
         avoid_chars = 240
         marker_zones: list[tuple[int, int]] = []
-        for m in _PAGE_MARKER_RE.finditer(text):
+        for m in iter_page_markers(text):
             zone_start = max(0, m.start() - avoid_chars)
             zone_end = min(n, m.end() + avoid_chars)
             marker_zones.append((zone_start, zone_end))
@@ -4435,8 +4620,10 @@ class Pipeline:
             logger.info("LLM 精修器不支持 fill_gap，跳过缺口补充")
             return doc
 
+        # 来源标识始终指向原页；重识别读取首次 OCR 实际选定的像素。
         page_map = {
-            references.register(p)[0] if references else p.image_path.name: p.image_path
+            (references.register(p)[0] if references else p.image_path.name):
+            p.ocr_input_path or p.image_path
             for p in pages
         }
         page_order = list(page_map)
@@ -4616,6 +4803,8 @@ class Pipeline:
         else:
             text = await active_engine.reocr_page(image_path)  # type: ignore[union-attr]
 
+        # reocr_page 直接返回识别文字，跳过了生产者的逐页 cleaner。
+        text = OCRCleaner().collapse_degenerate_runs(text)
         cache[page_name] = text
         return text
 
@@ -4632,7 +4821,7 @@ class Pipeline:
         然后找到下一个 page marker，在其之前插入内容。
         """
         # 找到所有 page marker 的位置
-        markers = list(_PAGE_MARKER_RE.finditer(markdown))
+        markers = list(iter_page_markers(markdown, page_order))
 
         # 找到 after_image 对应的 marker 索引
         after_marker_idx: int | None = None

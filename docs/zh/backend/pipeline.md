@@ -16,11 +16,11 @@ limitations under the License.
 
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 
 This file contains material from the public DocRestore baseline at
 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-DocRestore Pro modifications made after 2026-07-03 are proprietary.
+DocRestore Pro modified this file after 2026-07-03.
 -->
 
 # Pipeline 编排层（pipeline/）
@@ -35,6 +35,16 @@ Pipeline 是端到端编排层，负责把各处理模块按确定顺序串起�
   OCR → 清洗 → 去重合并 → PII 脱敏（可选）→ 分段精修 → 重组 → 缺口补充（可选）→ 整篇精修（可选）→ 输出
 - **任务生命周期**：由 `TaskManager` 驱动 `Pipeline.process()`，维护任务状态（PENDING/PROCESSING/COMPLETED/FAILED）。
 - **输入摄取**：根层 PDF 会先渲染为页图再进入 OCR；根层 PPTX 会直接解析为 Markdown + images/，不进入 OCR。
+  脱敏任务在分流前核对整个输出树。PPTX 直解析尚不支持隐私脱敏，启用时在写入正文和预览前拒绝。
+- **脱敏照片**：PP 画布、VL 读数与逐页纠错证据在输出树外的私有工作区核验。成功后交付渲染器登记
+  的插图、脱敏正文、原图坐标的脱敏定位块及质量计数。下一次脱敏照片任务回收异常退出的私有工作区，
+  并保留仍由其他进程使用的目录。已有公开证据、旧代码或原始 OCR 产物须另选目录。
+  原图、预览和图片像素的边界见[脱敏层](privacy.md)。
+- **成稿交付**：照片页所在文档有本轮 PP/VL 完成摘要并已登记成功结果后，API 才提供正文、插图和导出。
+  显式选择非 VL 引擎时，以本轮“PP/VL 不适用、未核验”的质量标记和已登记结果区分可交付文件；
+  不能将它报告成核验通过。画布前置失败的脱敏诊断只发布固定原因码和阶段。
+  混合任务的 ZIP 只打包可交付文档，结果列表标出待核验文档并保留分册索引。质量接口可随时查询。
+  无画布运行记录与核验标记的历史任务沿用原有读取方式。
 - **进度上报**：通过 `on_progress` 回调（API/WS 层转发）持续推送 `TaskProgress`。
 - **并发与资源**：
   - GPU 串行：OCR 及 re-OCR 使用 `asyncio.Lock` 串行化（跨任务共享锁由 Scheduler 提供）。
@@ -108,7 +118,9 @@ class Pipeline:
   - 若由 `PipelineScheduler` 传入，则可实现**跨任务** OCR/re-OCR 串行；
   - 不传时 Pipeline 将创建默认锁，只能保证**单次调用内**串行。
 - `llm` / `ocr` / `pii`：**完整 Config 快照**，代表本次请求的最终配置；为 `None` 时 pipeline 使用 `self.config` 中的默认值。Pipeline 内部不再做"默认 dict + override dict"式合并——这一合成动作由 API 路由层在收到请求时一次性完成。
-- `ocr.enable_content_crop` 是任务级自动正文裁剪闸门，与服务端 `content_crop.enable` 总开关同时为真才对文档照片的无手动框页面执行检测；`crop_boxes` 手动框先于该闸门处理。代码、PPT、PDF 与 PPTX 继续按模式门禁跳过自动裁剪。
+- 文档照片必须通过画布、PP 版面、PaddleOCR-VL、局部纠错和成稿核验。手动框、关闭自动裁剪
+  只改变送识区域，两种情况仍生成可核对的 PP 与 VL 几何。任务、服务端均允许自动裁剪且本页
+  没有手动框时采用画布内的自动正文候选。详见[文档照片流程](../doc-content-crop.md#正式文档照片流程)。
 - **EngineManager 集成**：调用 `set_engine_manager()` 后，OCR 引擎延迟初始化——首次 OCR 时由 EngineManager.ensure() 按需创建。`set_ocr_engine()` 仍可用于测试注入。
 
 ### 3.2 TaskManager（pipeline/task_manager.py）

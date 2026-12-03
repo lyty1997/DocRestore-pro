@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 # Copyright 2026 @lyty1997
 #
@@ -117,6 +117,28 @@ class TestXlsxFailClosed:
 @openpyxl_required
 class TestXlsxExport:
     """真导出（需 openpyxl）：派生单元格 / 合并区 / 数值 + 无表退化。"""
+
+    def test_exports_wrapped_tables_without_source_examples(
+        self, tmp_path: Path,
+    ) -> None:
+        import openpyxl
+
+        def table(value: str) -> str:
+            return f"<table><tr><td>{value}</td></tr></table>"
+
+        visible = ["左", "右"]
+        sample = table("例")
+        source = (f"~~~html\n{sample}\n~~~\n\n行内 `{sample}`。\n\n"
+                  f"<div data-example='{sample}'><!-- {sample} -->"
+                  f"{table(visible[0])}{table(visible[1])}</div>")
+        doc = _build_doc(tmp_path, source)
+        out = tmp_path / ".exports" / "tables.xlsx"
+        XlsxExporter().export(doc, tmp_path / "images", out)
+        workbook = openpyxl.load_workbook(out)
+        try:
+            assert [sheet["A1"].value for sheet in workbook] == visible
+        finally:
+            workbook.close()
 
     def test_roundtrip_table(self, tmp_path: Path) -> None:
         import openpyxl

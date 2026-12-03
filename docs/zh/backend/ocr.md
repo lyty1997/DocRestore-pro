@@ -16,11 +16,11 @@ limitations under the License.
 
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 
 This file contains material from the public DocRestore baseline at
 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-DocRestore Pro modifications made after 2026-07-03 are proprietary.
+DocRestore Pro modified this file after 2026-07-03.
 -->
 
 # OCR 层（ocr/）
@@ -292,6 +292,8 @@ Pipeline 的 OCR producer 会按 `OCRConfig.ocr_batch_size` 分块调用 `engine
 ### 5.2 DeepSeekOCR2Engine（ocr/deepseek_ocr2.py）
 
 **子进程客户端**，通过 JSON Lines 协议与 `scripts/deepseek_ocr_worker.py` 通信。后端不直接依赖 vLLM/torch。
+缺口重识别使用任务的侧栏过滤配置；启用时复用首次识别的区域过滤和必要的裁剪重识别，
+结果直接返回调用方，不覆盖逐页 OCR 缓存。
 
 ```python
 class DeepSeekOCR2Engine:
@@ -322,7 +324,7 @@ class DeepSeekOCR2Engine:
 
 **worker 内部**（`scripts/deepseek_ocr_worker.py`，运行在 deepseek_ocr conda 环境）：
 - 加载 vLLM AsyncLLMEngine + ImagePreprocessor
-- OCR 流程：预处理 → 推理 → grounding 解析 → 图片裁剪 → 侧栏过滤
+- OCR 流程：预处理 → 推理 → 侧栏过滤与必要的裁剪重识别 → grounding 解析和图片裁剪
 - 使用 `asyncio.new_event_loop()` 驱动 vLLM async API
 
 ## 6. 输出目录结构
@@ -403,6 +405,13 @@ class ColumnFilter:
 - `result_ori_reocr.mmd` — 裁剪重跑的原始输出（当走重跑路径时）
 
 ### 5.5 PaddleOCREngine（ocr/paddle_ocr.py）
+
+PaddleOCR-VL 的 [官方预测接口](https://www.paddleocr.ai/main/en/version3.x/pipeline_usage/PaddleOCR-VL.html)
+支持 `repetition_penalty`、`temperature` 和生成长度上限。本仓当前 VL worker 未主动设置重复惩罚；
+已安装 PaddleX 的 vLLM server 客户端可向请求传递该值，而其本地模型路径会忽略该参数。重复惩罚会
+改变正常代码和表格的输出，不能仅依据参数存在就默认启用；必须区分独立参数消融与后处理折叠。
+[HPD-Parsing 文档](https://github.com/PaddlePaddle/PaddleOCR/blob/main/docs/version3.x/pipeline_usage/HPD-Parsing.en.md)
+对该另一模型的重复输出举例使用 `1.05`；本仓将它作为 VL 消融值，不把该建议当作 VL 的通用默认值。
 
 通过 subprocess 调用独立 conda 环境中的 PaddleOCR，实现环境隔离。
 

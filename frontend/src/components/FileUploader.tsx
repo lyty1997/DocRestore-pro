@@ -1,13 +1,23 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modified this file after 2026-07-03.
+ */
+
 /**
  * 文件上传组件：支持选择文件或上传整个目录（保留子目录结构）
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import {
   ACCEPT_ATTR,
   classifySelection,
   isAcceptedFilename,
+  type SelectionKind,
 } from "../features/task/fileKind";
 import { useFileUpload } from "../features/task/useFileUpload";
 import { renderLocalized, useTranslation } from "../i18n";
@@ -15,7 +25,7 @@ import { UploadPreviewPanel } from "./UploadPreviewPanel";
 
 interface FileUploaderProps {
   /** 上传完成后回调，传入服务端 image_dir */
-  readonly onComplete: (imageDir: string) => void;
+  readonly onComplete: (imageDir: string, kind: SelectionKind) => void;
   /** 是否禁用 */
   readonly disabled: boolean;
 }
@@ -113,11 +123,14 @@ export function FileUploader({
     void finalizeUpload();
   };
 
+  const notifyUploadComplete = useEffectEvent((dir: string): void => {
+    onComplete(dir, classifySelection(uploadedFiles.map((file) => file.filename)));
+  });
   useEffect(() => {
     if (imageDir !== undefined) {
-      onComplete(imageDir);
+      notifyUploadComplete(imageDir);
     }
-  }, [imageDir, onComplete]);
+  }, [imageDir]);
 
   return (
     <div className="file-uploader">

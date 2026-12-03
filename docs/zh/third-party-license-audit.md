@@ -1,9 +1,12 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 -->
 
 # DocRestore Pro 第三方许可审计（开发期）
+
+> 2026-12-02 起项目首方代码和文档采用 Apache-2.0。本报告记录此前商业交付视角下的审计，
+> 上游组件各自的许可、来源缺口与实际发行物验证仍需分别核对。
 
 > 审计日期：2026-07-30
 >

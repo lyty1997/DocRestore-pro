@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """WebSocket 进度推送测试（AGE-12）。
 
 目标：
@@ -66,7 +73,7 @@ def _wait_for_subscriber_count(
     assert env.manager.subscriber_count(task_id) == expected
 
 
-@pytest.mark.usefixtures("require_ocr_data")
+@pytest.mark.usefixtures("require_ocr_data", "stub_canvas_stages")
 class TestTaskProgressWebSocket:
     """WebSocket 进度推送测试"""
 

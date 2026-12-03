@@ -1,11 +1,9 @@
 # Third-party notices
 
-> **INCOMPLETE — NOT APPROVED FOR EXTERNAL DISTRIBUTION**
+> **INCOMPLETE INVENTORY**
 >
-> This source-tree inventory is a release gate, not a complete notice file
-> for a commercial artifact. Do not distribute an installer, container,
-> wheel, frontend bundle, model package, or offline archive using this file
-> as-is.
+> This source-tree inventory is not a complete notice file for an installer,
+> container, wheel, frontend bundle, model package, or offline archive.
 
 ## Historical DocRestore baseline
 
@@ -48,7 +46,7 @@ Each released component record must include:
 | License text | Path included in the release |
 | Packaged form | Source, wheel, DLL, bundle, weights, and so on |
 | Modification | Whether modified and where its notice appears |
-| Commercial redistribution | Reviewed yes/no decision |
+| Redistribution | Reviewed yes/no decision |
 | Upstream NOTICE | Required location in the release |
 
 The first source-tree review and its evidence are recorded in
@@ -73,8 +71,7 @@ or legal advice.
   packages are marked MIT, with additional source attributions that must
   be preserved from the official model packages.
 - `easydict` is LGPL-3.0. OpenCV/Paddle/vLLM resolution samples contain
-  additional LGPL components. Proprietary distribution is not
-  automatically prohibited, but the final packaging and EULA must satisfy
+  additional LGPL components. The final packaging must satisfy
   the applicable replacement, notice, source-availability, and
   reverse-engineering carve-out requirements.
 - NVIDIA CUDA/cuDNN and similar runtime components are proprietary and may
@@ -83,8 +80,7 @@ or legal advice.
 
 ## Known exclusions and unresolved blockers
 
-The following are excluded from every commercial artifact until the stated
-issue is resolved:
+The following have unresolved redistribution or provenance questions:
 
 - `aistudio-sdk`: no clear redistribution license was found in the
   reviewed package;

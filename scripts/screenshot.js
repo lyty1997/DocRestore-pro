@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /*
  * SPDX-FileCopyrightText: 2026 lyty1997
- * SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 "use strict";

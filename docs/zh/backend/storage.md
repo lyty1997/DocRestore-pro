@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 -->
 
 # Storage 抽象与本地文件系统实现

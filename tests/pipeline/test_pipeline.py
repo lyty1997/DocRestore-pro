@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """Pipeline + TaskManager 端到端测试
 
@@ -27,6 +27,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -36,8 +38,10 @@ from litellm.exceptions import AuthenticationError
 
 from docrestore.models import PageOCR
 from docrestore.ocr.base import OCR_RESULT_FILENAME
-from docrestore.pipeline.config import LLMConfig, PipelineConfig
+from docrestore.pipeline.config import LLMConfig, PIIConfig, PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
+from docrestore.pipeline.rate_controller import RateController
+
 from docrestore.pipeline.task_manager import (
     TaskManager,
     TaskStatus,
@@ -46,6 +50,8 @@ from docrestore.pipeline.task_manager import (
 from ..support.ocr_engine import FixtureOCREngine
 
 from ..conftest import TEST_STEMS
+
+pytestmark = pytest.mark.usefixtures("stub_canvas_stages")
 
 _GLM_API_KEY = os.environ.get("GLM_API_KEY", "")
 _GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
@@ -390,3 +396,75 @@ class TestPipelineOCRBatch:
             ["page3.jpg", "page4.jpg"],
             ["page5.jpg"],
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fenced", [False, True])
+async def test_identifier_loop_respects_code_context_in_final_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fenced: bool,
+) -> None:
+    """正文循环可折叠；代码围栏原样保留且报告线索，逐页原始 OCR 不改变。"""
+    unit = "_node_link"
+    repeated = unit * 200
+    fragment = (f"~~~c\nint record{repeated}(void);\n~~~"
+                if fenced else f"识别结果：{repeated}")
+    raw = f"# 内容\n\n{fragment}\n\n保留的正文。\n"
+
+    class LoopEngine(BatchRecordingOCREngine):
+        @staticmethod
+        async def _make_page(image_path: Path, output_dir: Path) -> PageOCR:
+            ocr_dir = output_dir / f"{image_path.stem}_OCR"
+            ocr_dir.mkdir(parents=True)
+            (ocr_dir / OCR_RESULT_FILENAME).write_text(raw, encoding="utf-8")
+            return PageOCR(image_path=image_path, image_size=(100, 100),
+                           raw_text=raw, output_dir=ocr_dir)
+
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    (input_dir / "page.jpg").write_bytes(b"fixture")
+    output_dir = tmp_path / "output"
+    monkeypatch.setattr(RateController, "COLD_START_TIMEOUT_S", 0.5)
+
+    async def run_in_place(func: object, *args: object, **kwargs: object) -> object:
+        assert callable(func)
+        return func(*args, **kwargs)
+
+    def run_executor_in_place(
+        loop: asyncio.BaseEventLoop, executor: object, func: object, *args: object,
+    ) -> asyncio.Future[object]:
+        del executor
+        future = loop.create_future()
+        assert callable(func)
+        try:
+            future.set_result(func(*args))
+        except BaseException as exc:
+            future.set_exception(exc)
+        return future
+
+    monkeypatch.setattr(asyncio, "to_thread", run_in_place)
+    monkeypatch.setattr(asyncio.BaseEventLoop, "run_in_executor", run_executor_in_place)
+    config = PipelineConfig(
+        llm=LLMConfig(model="", enable_refine=False, enable_final_refine=False,
+                      enable_gap_fill=False),
+        pii=PIIConfig(enable=False),
+    )
+    config.content_crop = config.content_crop.model_copy(update={"enable": False})
+    pipeline = Pipeline(config)
+    pipeline.set_ocr_engine(LoopEngine())
+    await pipeline.initialize()
+    try:
+        result = await pipeline.process_many(input_dir, output_dir)
+    finally:
+        await pipeline.shutdown()
+    assert not result.error
+    if fenced:
+        assert repeated in result.markdown
+        report = json.loads((output_dir / ".quality_report.json").read_text())
+        assert any(
+            issue["code"] == "cleaner.repeat_review" for issue in report["issues"]
+        )
+    else:
+        assert repeated not in result.markdown
+        assert f"退化重复折叠 {len(repeated)}字符" in result.markdown
+    assert "保留的正文。" in result.markdown
+    assert (output_dir / "page_OCR" / OCR_RESULT_FILENAME).read_text() == raw

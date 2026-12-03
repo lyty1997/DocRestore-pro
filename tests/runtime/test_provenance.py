@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """base fragment 与 Paddle runtime prefix provenance 合并回归。"""
 
@@ -298,7 +298,7 @@ def test_combines_exact_base_and_prefix_provenance(
 
     assert result_a.sha256 == result_b.sha256
     assert result_a.distribution_count == 3
-    assert result_a.model_count == 6
+    assert result_a.model_count == len(PADDLE_ARTIFACT_KEYS)
     assert result_a.target.read_bytes() == result_b.target.read_bytes()
     payload = json.loads(result_a.target.read_text())
     RootfsProvenance.model_validate(payload)
@@ -319,6 +319,10 @@ def test_combines_exact_base_and_prefix_provenance(
         if item["scope"] == "runtime-prefix"
     }
     assert set(prefix_files) == actual
+    project_profile = prefix_files["share/docrestore/paddle-runtime.json"]
+    assert project_profile["license"] == "Apache-2.0"
+    project_manifest = prefix_files["share/docrestore/runtime-manifest.json"]
+    assert project_manifest["license"] == "Apache-2.0"
     distribution_file = prefix_files[
         "runtime/control/lib/python3.12/site-packages/example.py"
     ]

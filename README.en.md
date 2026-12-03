@@ -1,10 +1,10 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 
 This file contains material from the public DocRestore baseline at
 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-DocRestore Pro modifications made after 2026-07-03 are proprietary.
+DocRestore Pro modified this file after 2026-07-03.
 -->
 
 # DocRestore
@@ -20,6 +20,10 @@ Restore a set of document screen-capture photos (or PDFs) into Markdown document
 | Document (default) | Screen-capture photos or PDFs of books / papers / web docs | `document.md` (with cropped illustrations, formulas, tables) |
 | Code | IDE code screenshots | Restored source files + `files-index.json` + syntax diagnostics |
 | PPT | Slide screen-capture photos | Order-preserving merged `document.md` (perspective rectification + chemical-structure cropping) |
+
+Document photos go through canvas detection, PP-StructureV3 layout analysis and PaddleOCR-VL.
+Each page's PP evidence and VL output are checked against the final Markdown. The quality report lists
+remaining review items. Packaged installations need the `paddleocr-3.7.0-v2` model profile and a CUDA-capable VL service.
 
 ## Requirements
 
@@ -190,7 +194,8 @@ Controlled via `PipelineConfig` (`backend/docrestore/pipeline/config.py`, pydant
 - `CodeRestoreConfig` -- Code mode toggle, secondary-column OCR, context root
 - `PowerPointRestoreConfig` -- PPT mode toggle, perspective rectification
 - `PdfRenderConfig` -- PDF per-page render DPI, page cap (default 500), downscale long side
-- `ContentCropConfig` -- Document-mode content-area auto crop (strips left/right sidebars / top UI; document mode only)
+- `ContentCropConfig` -- Automatic body cropping for document photos
+- `CanvasOCRConfig` -- Canvas and PP preprocessing device, timeout and local correction settings
 
 See [docs/en/backend/data-models.md](docs/en/backend/data-models.md) for field descriptions.
 
@@ -324,19 +329,11 @@ docrestore/
 
 ## License
 
-DocRestore Pro is closed-source commercial software with mixed licensing.
-Except for the Apache-2.0 baseline and third-party components expressly
-identified by file-level notices, the
-[open-source provenance](OPEN_SOURCE_PROVENANCE.md), or the
-[third-party notices](THIRD_PARTY_NOTICES.md), private-period first-party
-code and modifications are proprietary and governed by
-[`LicenseRef-DocRestore-Commercial`](LICENSES/LicenseRef-DocRestore-Commercial.txt).
-Merely obtaining this repository or a source copy grants no right to use,
-copy, modify, or distribute the proprietary materials.
+DocRestore Pro first-party code and documentation use the
+[Apache License 2.0](LICENSE), the same license as the original DocRestore.
+See [open-source provenance](OPEN_SOURCE_PROVENANCE.md) for upstream
+copyright and modification records.
 
-The historical public version through
-[`19ca6b1`](https://github.com/lyty1997/DocRestore/tree/19ca6b1444758d076d5c3e66b78f68d0066a4694)
-remains available under Apache License 2.0; rights already granted for that
-version are unaffected. See the root [`LICENSE`](LICENSE) for the governing
-scope. External distribution remains blocked until the release has complete
-third-party notices, an artifact SBOM, and a lawyer-approved EULA.
+Third-party dependencies, model weights, fonts, brand assets and samples
+retain their own ownership and license terms. See
+[third-party notices](THIRD_PARTY_NOTICES.md) for the current inventory.

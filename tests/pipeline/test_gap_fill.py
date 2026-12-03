@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """Pipeline gap fill 阶段测试"""
 
 from __future__ import annotations
@@ -21,7 +28,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from docrestore.models import Gap, MergedDocument
+from docrestore.models import Gap, MergedDocument, PageOCR
+from docrestore.output.renderer import PageReferences
 from docrestore.pipeline.config import LLMConfig, PIIConfig, PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
 
@@ -92,6 +100,52 @@ def _make_mock_refiner(
 
 class TestFillGaps:
     """Pipeline._fill_gaps() + _maybe_fill_gaps() 测试"""
+
+    async def test_reocr_uses_selected_pixels_and_cleans_context(
+        self, tmp_path: Path,
+    ) -> None:
+        """缺口的两页来源名保留，重识别只读选中像素，缓存文本仍走脱敏。"""
+        pipeline = _make_pipeline()
+        unit, email = "/demo_path", "sensor@example.org"
+        crop = tmp_path / "crop.png"
+        pages = [
+            PageOCR(tmp_path / "first.jpg", (800, 600), "", ocr_input_path=crop),
+            PageOCR(tmp_path / "legacy.jpg", (800, 600), ""),
+        ]
+        texts = {
+            pages[0].image_path: "原图菜单",
+            crop: f"正文 {unit * 320}。联系 {email}",
+            pages[1].image_path: "下一页的说明",
+        }
+        engine = _make_mock_ocr_engine()
+        engine.reocr_page = AsyncMock(side_effect=texts.__getitem__)
+        refiner = _make_mock_refiner()
+        pipeline.set_ocr_engine(engine)
+        pipeline.set_refiner(refiner)
+        refs = PageReferences(private=True)
+        names = [refs.register(page)[0] for page in pages]
+        gap = _make_gap(after_image=names[0])
+        doc = MergedDocument(markdown=_make_doc_with_markers(names))
+        pii = PIIConfig(enable=True)
+        filled = await pipeline._maybe_fill_gaps(
+            doc, [gap], pages, tmp_path, None, None, lambda *_a, **_kw: None,
+            pii_cfg=pii, references=refs,
+        )
+        assert [c.args[0] for c in engine.reocr_page.await_args_list] == [
+            crop, pages[1].image_path,
+        ]
+        _, current, following, name = refiner.fill_gap.await_args.args
+        assert "正文" in current
+        assert unit * 320 not in current
+        assert str(len(unit) * 320) in current
+        assert email not in current
+        assert pii.email_placeholder in current
+        assert name == names[1]
+        assert following == texts[pages[1].image_path]
+        assert gap.filled
+        assert filled.markdown.index(gap.filled_content) < (
+            filled.markdown.index(f"<!-- page: {names[1]} -->")
+        )
 
     @pytest.mark.asyncio
     async def test_content_inserted_at_correct_position(

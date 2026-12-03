@@ -1,10 +1,10 @@
 /*
  * SPDX-FileCopyrightText: 2026 lyty1997
- * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ * SPDX-License-Identifier: Apache-2.0
  *
  * This file contains material from the public DocRestore baseline at
  * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
- * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ * DocRestore Pro modified this file after 2026-07-03.
  */
 
 /**
@@ -33,6 +33,7 @@ import { fromUnknown, renderLocalized, useTranslation } from "../i18n";
 import { CropPanel } from "./CropPanel";
 import { DirectoryPicker } from "./DirectoryPicker";
 import { SourcePicker } from "./SourcePicker";
+import type { SelectionKind } from "../features/task/fileKind";
 
 /** OCR 引擎状态 */
 type EngineStatus = "idle" | "warming" | "ready" | "error";
@@ -287,7 +288,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   const selectedWarmupTargetRef = useRef<OcrWarmupTarget>({
     model: "",
     gpuId: GPU_AUTO_VALUE,
-    paddlePipeline: "",
+    paddlePipeline: "vl",
     paddleUseDocUnwarping: false,
   });
 
@@ -325,6 +326,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
   /* 处理模式三选一：doc（默认）/ code（IDE 代码）/ ppt（屏摄幻灯片） */
   const [mode, setMode] = useState<ProcessingMode>("doc");
+  const [sourceKind, setSourceKind] = useState<SelectionKind>("empty");
   /** 文档 OCR 前正文自动裁剪默认开启；已裁剪好的输入可显式关闭。 */
   const [docContentCropEnabled, setDocContentCropEnabled] = useState(true);
   /** PPT 输入图自动透视矫正默认开启，与文档正文裁剪互不影响。 */
@@ -345,7 +347,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
     lockedPaddlePipeline === undefined
       ? undefined
       : { model: paddleOcrModel, pipeline: lockedPaddlePipeline };
-  /* 文档保留用户选择；代码/PPT 显示、预热、状态匹配、提交统一使用强制链路。 */
+  /* 显示、预热与提交共用所选引擎；代码和 PPT 使用各自锁定的档位。 */
   const effectiveOcrModel = lockedModeOcr?.model ?? ocrModel;
   const effectivePaddlePipeline =
     lockedModeOcr?.pipeline ?? paddlePipeline;
@@ -353,6 +355,8 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   const docUnwarpingUnsupported = paddlePipeline === "basic";
   const effectivePaddleUseDocUnwarping =
     mode === "doc" &&
+    (sourceKind === "pdf" || sourceKind === "pptx") &&
+    lockedModeOcr === undefined &&
     paddleSelected &&
     !docUnwarpingUnsupported &&
     paddleUseDocUnwarping;
@@ -554,17 +558,16 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
         setOcrCapabilitiesReady(true);
         setDegradedReason(s.degraded_reason);  // #96：透出 VL 退本地等降级
         setPaddlePipeline(s.default_paddle_pipeline);
-        selectedWarmupTargetRef.current = {
-          model: s.default_model,
-          gpuId: GPU_AUTO_VALUE,
-          paddlePipeline: s.default_paddle_pipeline,
-          paddleUseDocUnwarping: false,
-        };
+        const selected = selectedWarmupTargetRef.current;
+        const targetPipeline = selected.paddlePipeline || s.default_paddle_pipeline;
+        const targetModel = selected.model || (selected.paddlePipeline === ""
+          ? s.default_model
+          : options.find((option) => option.provider === "paddle-ocr")?.model);
         if (
-          s.current_model === s.default_model &&
-          (s.default_paddle_pipeline === "" ||
-            s.paddle_pipeline === s.default_paddle_pipeline) &&
-          !s.paddle_use_doc_unwarping
+          s.current_model === targetModel &&
+          (targetPipeline === "" || s.paddle_pipeline === targetPipeline) &&
+          (selected.gpuId === GPU_AUTO_VALUE || selected.gpuId === s.current_gpu) &&
+          s.paddle_use_doc_unwarping === selected.paddleUseDocUnwarping
         ) {
           setEngineStatus(
             s.is_ready ? "ready" : (s.is_switching ? "warming" : "idle"),
@@ -730,6 +733,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
     stopWarmupPolling();
     const nextUseDocUnwarping =
       isPaddleOcrModel(value) &&
+      (sourceKind === "pdf" || sourceKind === "pptx") &&
       !docUnwarpingUnsupported &&
       paddleUseDocUnwarping;
     selectedWarmupTargetRef.current = {
@@ -775,7 +779,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
     setEngineStatus("idle");
   };
 
-  const handleSourceComplete = useCallback((dir: string): void => {
+  const handleSourceComplete = useCallback((dir: string, kind: SelectionKind): void => {
     /* 新来源代表新批次：清旧框，并恢复各模式输入预处理/增强项的安全默认。 */
     setManualCropEnabled(false);
     setCropBoxes({});
@@ -785,7 +789,20 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
     setSecondaryColumnOcrEnabled(false);
     setShowCodeAdvanced(false);
     setImageDir(dir);
-  }, []);
+    setSourceKind(kind);
+    const lock = getLockedPaddlePipeline(mode);
+    selectedWarmupTargetRef.current = {
+      model: lock === undefined ? ocrModel : paddleOcrModel,
+      gpuId,
+      paddlePipeline: lock ?? paddlePipeline,
+      paddleUseDocUnwarping: lock === undefined && (kind === "pdf" || kind === "pptx")
+        && paddleUseDocUnwarping
+        && isPaddleOcrModel(ocrModel) && !docUnwarpingUnsupported,
+    };
+    stopWarmupPolling();
+    setEngineStatus("idle");
+  }, [mode, ocrModel, paddleOcrModel, gpuId, paddlePipeline, paddleUseDocUnwarping,
+    docUnwarpingUnsupported, stopWarmupPolling]);
 
   const handleSubmit = (): void => {
     const trimmed = imageDir.trim();
@@ -908,6 +925,9 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   } else if (mode === "ppt") {
     lockedOcrName = t("taskForm.pptOcrLockedName");
     ocrEngineHint = t("taskForm.pptOcrLockedHint");
+  } else if (imageDir.trim() !== "" && sourceKind !== "pdf" && sourceKind !== "pptx" &&
+      (!paddleSelected || effectivePaddlePipeline !== "vl")) {
+    ocrEngineHint = t("taskForm.docUnverifiedHint");
   }
 
   return (
@@ -1050,7 +1070,8 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
           <span className="source-heading-label">
             {t("taskForm.sourceLabel")}
           </span>
-          {mode === "doc" && paddleSelected && (
+          {mode === "doc" && (sourceKind === "pdf" || sourceKind === "pptx") &&
+            lockedModeOcr === undefined && paddleSelected && (
             <div className="source-unwarping-option">
               <div className="source-unwarping-title-row">
                 <span
@@ -1215,7 +1236,6 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
           <CropPanel
             imageDir={imageDir}
             enabled={manualCropEnabled}
-            seedSuggestedBoxes={mode === "doc"}
             onBoxesChange={setCropBoxes}
             onExcludeChange={setCropExcluded}
           />

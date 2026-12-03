@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """多任务并发 Pipeline 集成测试
 
 覆盖两类关键场景：
@@ -83,6 +90,7 @@ def _build_image_dir(root: Path, file_names: list[str]) -> Path:
     return root
 
 
+@pytest.mark.usefixtures("stub_canvas_stages")
 class TestMultiTaskLLMSemaphore:
     """多任务并发下 llm_semaphore 的约束。"""
 
@@ -187,6 +195,7 @@ class TestMultiTaskLLMSemaphore:
         assert active == 0
 
 
+@pytest.mark.usefixtures("stub_canvas_stages")
 class TestGapFillLockSequence:
     """验证 gap fill 三段锁序：llm_sem → gpu_lock（re-OCR）→ llm_sem。
 

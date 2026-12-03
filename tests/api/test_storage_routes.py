@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """API 任务产物路由的 Storage 调用点回归（#10）。"""
 
@@ -407,12 +407,15 @@ async def test_crop_and_source_readers_stay_outside_storage(
     )
     storage.calls.clear()
 
-    detected = await api_client.post(
-        "/api/v1/crop/detect",
-        json={"image_dir": str(image_dir), "suggest": False},
-    )
-    assert detected.status_code == 200
-    assert detected.json()["images"][0]["name"] == "page.png"
+    for suggest in (True, False):
+        detected = await api_client.post(
+            "/api/v1/crop/detect",
+            json={"image_dir": str(image_dir), "suggest": suggest},
+        )
+        assert detected.status_code == 200
+        assert detected.json()["images"] == [{
+            "name": "page.png", "width": 16, "height": 12, "box": None,
+        }]
 
     crop_image = await api_client.get(
         "/api/v1/crop/image",

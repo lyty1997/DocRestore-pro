@@ -15,11 +15,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 # DocRestore PaddleOCR 环境配置脚本
 #
@@ -254,6 +254,10 @@ install_client() {
 
     log "安装 paddleocr[doc-parser]..."
     pip_in_env "$CLIENT_ENV" -U "paddleocr[doc-parser]"
+
+    log "准备文档照片的四个画布模型（固定上游 revision）..."
+    PYTHONPATH="$PROJECT_ROOT/backend" conda run -n "$CLIENT_ENV" \
+        python "$SCRIPT_DIR/prepare_canvas_models.py"
 
     log "Client 环境安装完成 ✓"
     log "（注意：ppocr_client 仅供 paddle_ocr_worker 使用，后端请安装独立的 docrestore 环境）"

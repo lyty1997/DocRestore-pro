@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """#8：消费者异常/取消时 OCR 生产者任务必须被立即取消。
 
 旧行为：``finally: await ocr_task`` 不取消生产者，消费者提前退出后生产者仍持
@@ -44,7 +51,7 @@ def _make_images(image_dir: Path, n: int) -> None:
 
 @pytest.mark.asyncio
 async def test_consumer_failure_cancels_producer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stub_canvas_stages: None,
 ) -> None:
     """消费者中途抛错 → 生产者被取消、未 OCR 完所有图，且原异常向上抛。"""
     image_dir = tmp_path / "imgs"

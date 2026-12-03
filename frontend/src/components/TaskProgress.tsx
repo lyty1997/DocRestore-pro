@@ -1,3 +1,12 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modified this file after 2026-07-03.
+ */
+
 /**
  * 任务进度展示组件：每个子目录同时展示 OCR + LLM 精修双轨进度。
  *
@@ -54,6 +63,7 @@ export function TaskProgress({
   const stageLabels = useMemo<Record<string, string>>(
     () => ({
       init: t("taskProgress.stageInit"),
+      preprocess: t("taskProgress.stagePreprocess"),
       ocr: t("taskProgress.stageOcr"),
       clean: t("taskProgress.stageClean"),
       merge: t("taskProgress.stageMerge"),

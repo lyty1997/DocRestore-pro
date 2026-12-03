@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """Paddle-only production runtime 的环境与聚合模型 profile 契约。"""
 
@@ -30,7 +30,7 @@ import yaml  # type: ignore[import-untyped]
 
 PADDLE_PROFILE_SCHEMA_VERSION = 1
 PADDLE_PROFILE_ID = "docrestore-paddle-suite"
-PADDLE_PROFILE_REVISION = "paddleocr-3.7.0-v1"
+PADDLE_PROFILE_REVISION = "paddleocr-3.7.0-v2"
 PADDLE_PROFILE_RELATIVE_PATH = PurePosixPath(
     "share/docrestore/paddle-runtime.json",
 )
@@ -51,6 +51,8 @@ PADDLE_VL_ARTIFACT_ID = "PaddleOCR-VL-1.6"
 PADDLE_VL_SERVER_MODEL_NAME = "PaddleOCR-VL-1.6-0.9B"
 PADDLE_VL_PIPELINE_VERSION: Literal["v1.6"] = "v1.6"
 PADDLE_ARTIFACT_KEYS = (
+    "canvas-text-detection",
+    "canvas-text-recognition",
     "doc-unwarping",
     "structure-layout",
     "text-detection",
@@ -59,6 +61,8 @@ PADDLE_ARTIFACT_KEYS = (
     "vl-recognition",
 )
 PADDLE_ARTIFACT_IDS = {
+    "canvas-text-detection": "PP-OCRv5_mobile_det",
+    "canvas-text-recognition": "PP-OCRv5_server_rec",
     "doc-unwarping": "UVDoc",
     "structure-layout": "PP-DocLayout_plus-L",
     "text-detection": "PP-OCRv6_medium_det",
@@ -67,6 +71,8 @@ PADDLE_ARTIFACT_IDS = {
     "vl-recognition": PADDLE_VL_ARTIFACT_ID,
 }
 PADDLE_ARTIFACT_REVISIONS = {
+    "canvas-text-detection": "0d63e78e2b680928f6b1747d76a08db6e645efb7",
+    "canvas-text-recognition": "b26c3587fda8da3c8ec0ce357214b4d661ff1558",
     "doc-unwarping": "16c3f0ea9c2f0c6a57e24160f7eeaa7574613fa3",
     "structure-layout": "aa52b8528c84f9b1a34ac3a88fe0e576edb9d11d",
     "text-detection": "8e0f56fb2ef86b461d99cfc7ac5c137738985f61",
@@ -75,6 +81,8 @@ PADDLE_ARTIFACT_REVISIONS = {
     "vl-recognition": "676e2aad67375fec9c7dcc9740babec7a0d0d110",
 }
 PADDLE_SLOT_TO_ARTIFACT = {
+    "canvas_text_detection": "canvas-text-detection",
+    "canvas_text_recognition": "canvas-text-recognition",
     "basic_text_detection": "text-detection",
     "basic_text_recognition": "text-recognition",
     "doc_unwarping": "doc-unwarping",
@@ -115,6 +123,8 @@ _PADDLE_INFERENCE_ARCH = {
     "vl-layout": "DETR",
 }
 _PADDLE_INFERENCE_POSTPROCESS = {
+    "canvas-text-detection": "DBPostProcess",
+    "canvas-text-recognition": "CTCLabelDecode",
     "text-detection": "DBPostProcess",
     "text-recognition": "CTCLabelDecode",
 }
@@ -410,6 +420,8 @@ class PaddleSlots(BaseModel):
 
     basic_text_detection: str
     basic_text_recognition: str
+    canvas_text_detection: str
+    canvas_text_recognition: str
     doc_unwarping: str
     structure_layout: str
     structure_text_detection: str
@@ -458,11 +470,11 @@ class PaddleServerManifest(BaseModel):
 
 
 class PaddleRuntimeProfile(BaseModel):
-    """``paddle-runtime.json`` schema v1。"""
+    """``paddle-runtime.json`` schema v2，含画布前置独立行模型。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    schema_version: Literal[1]
+    schema_version: Literal[2]
     profile: PaddleProfileIdentity
     environments: PaddleEnvironmentsManifest
     runtime_versions: PaddleRuntimeVersions
@@ -870,7 +882,7 @@ def _verify_pir_inference_artifact(artifact_key: str, root: Path) -> None:
         )
         if postprocess.get("name") != expected_postprocess:
             raise _model_content_error("Paddle PostProcess 身份不匹配")
-        if artifact_key == "text-recognition":
+        if expected_postprocess == "CTCLabelDecode":
             character_dict = postprocess.get("character_dict")
             if (
                 not isinstance(character_dict, list)
@@ -1253,7 +1265,7 @@ def load_and_verify_paddle_profile(
     expected_revision: str,
     expected_digest: str,
 ) -> VerifiedPaddleProfile:
-    """加载并验证 profile、两套环境及六个模型目录。"""
+    """加载并验证 profile、两套环境及八个模型目录。"""
     expected_path = prefix / PADDLE_PROFILE_RELATIVE_PATH.as_posix()
     if profile_path != expected_path:
         raise PaddleProfileError(
@@ -1358,7 +1370,7 @@ def build_paddle_profile_payload(
             "Paddle client wheel 集缺少唯一 PaddlePaddle distribution",
         )
     profile = PaddleRuntimeProfile(
-        schema_version=1,
+        schema_version=2,
         profile=PaddleProfileIdentity(
             id=profile_id,
             revision=profile_revision,

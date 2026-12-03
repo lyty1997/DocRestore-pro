@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """构建不依赖源码 checkout 的 Linux runtime staging prefix。
 
@@ -3210,7 +3210,7 @@ def _copy_paddle_models(
     prefix: Path,
     models: Sequence[PaddleModelSource],
 ) -> tuple[PaddleModelArtifact, ...]:
-    """复制六个模型并闭合 source 稳定性与 release tree 摘要。"""
+    """复制八个模型并闭合 source 稳定性与 release tree 摘要。"""
     artifacts: list[PaddleModelArtifact] = []
     for model in models:
         try:
@@ -3468,6 +3468,12 @@ def _validated_wheels(
         raise StagingError("docrestore wheel 版本与 core_version 不一致")
     if "docrestore/runtime/host.py" not in project_wheels[0].members:
         raise StagingError("docrestore wheel 缺少 production runtime host")
+    for module in (
+        "canvas/preprocess", "canvas/paddle_worker", "canvas/private_cli",
+        "canvas/audit", "source_formats",
+    ):
+        if f"docrestore/{module}.py" not in project_wheels[0].members:
+            raise StagingError(f"docrestore wheel 缺少文档画布组件 {module}")
     return wheel_metadata
 
 
@@ -3538,7 +3544,7 @@ def _validated_paddle_models(
     source_root: Path,
     spec: StagingSpec,
 ) -> tuple[PaddleModelSource, ...]:
-    """校验完整、稳定且全部位于 source root 的六个模型输入。"""
+    """校验完整、稳定且全部位于 source root 的八个模型输入。"""
     models = tuple(sorted(spec.paddle_models, key=lambda item: item.key))
     keys = tuple(model.key for model in models)
     if keys != PADDLE_ARTIFACT_KEYS:

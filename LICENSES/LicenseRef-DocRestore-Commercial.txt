@@ -1,3 +1,6 @@
+HISTORICAL NOTICE — SUPERSEDED FOR FIRST-PARTY MATERIALS ON 2026-12-02
+The current repository license is Apache-2.0; see ../LICENSE.
+
 DocRestore Commercial Proprietary License Notice
 Version 1.0 — 2026-07-30
 

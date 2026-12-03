@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """代码模式手动裁剪的 OCR 输入坐标与权威 geometry 回归测试。"""
 
@@ -28,8 +28,7 @@ from docrestore.pipeline.config import (  # noqa: E402
     PIIConfig,
     PipelineConfig,
 )
-from docrestore.pipeline.pipeline import ImageOverrides, Pipeline  # noqa: E402
-from docrestore.pipeline.rate_controller import RateController  # noqa: E402
+from docrestore.pipeline.pipeline import Pipeline  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -48,10 +47,11 @@ def _inline_asyncio_to_thread(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _BasicLineEngine:
-    """按实际输入尺寸返回一条 basic 行级结果。"""
+    """按实际输入尺寸返回带行号的 basic 代码栏。"""
 
     def __init__(self) -> None:
         self.inputs: list[Path] = []
+        self.pages: list[PageOCR] = []
 
     async def initialize(
         self,
@@ -68,12 +68,21 @@ class _BasicLineEngine:
         self.inputs.append(image_path)
         with Image.open(image_path) as image:
             image_size = image.size
-        return PageOCR(
+        lines: list[TextLine] = []
+        for number in range(1, 7):
+            y = number * 5
+            lines.extend((
+                TextLine((1, y, 4, y + 3), str(number), 0.99),
+                TextLine((10, y, 38, y + 3), "code();", 0.99),
+            ))
+        page = PageOCR(
             image_path=image_path,
             image_size=image_size,
-            raw_text="1 code();",
-            text_lines=[TextLine((2, 2, 20, 12), "1 code();", 0.99)],
+            raw_text="\n".join(line.text for line in lines),
+            text_lines=lines,
         )
+        self.pages.append(page)
+        return page
 
     async def ocr_batch(
         self,
@@ -130,27 +139,12 @@ async def test_code_mixed_manual_and_original_pages_publish_exact_geometry(
     ))
     engine = _BasicLineEngine()
     pipeline.set_ocr_engine(engine)
-    pages: list[PageOCR] = []
-    queue: asyncio.Queue[PageOCR | None] = asyncio.Queue()
-
-    await pipeline._ocr_producer(
-        [page_a, page_b],
-        output_dir,
-        None,
-        queue,
-        pages,
-        RateController(),
-        _report,
-        ocr,
-        PIIConfig(enable=False),
-        content_crop=pipeline.config.content_crop.model_copy(
-            update={"enable": False},
-        ),
-        overrides=ImageOverrides.resolve(image_dir, ocr),
-        input_geometry_references=True,
+    await pipeline.process_many(
+        image_dir, output_dir, ocr=ocr, code=CodeRestoreConfig(enable=True),
     )
 
     crop_path = output_dir / ".manual_code_crop" / "page_a_crop.png"
+    pages = engine.pages
     assert engine.inputs == [crop_path, page_b]
     assert pages[0].image_path == page_a
     assert pages[0].ocr_input_path == crop_path
@@ -187,12 +181,13 @@ async def test_code_mixed_manual_and_original_pages_publish_exact_geometry(
     assert _find_processed_image(
         str(output_dir), "", page_b.name, variants,
     ) is None
-    assert not (output_dir / ".code_layout.json").exists()
+    layout = output_dir / ".code_layout.json"
+    assert not layout.exists() or layout.read_text() != "stale"
 
 
 @pytest.mark.asyncio
 async def test_code_geometry_reset_hides_old_layout_before_first_ocr_failure(
-    tmp_path: Path,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
     """首图 OCR 失败也必须已清掉旧 code layout/ref，不能暴露上一轮 bbox。"""
     image_dir = tmp_path / "in"
@@ -213,20 +208,13 @@ async def test_code_geometry_reset_hides_old_layout_before_first_ocr_failure(
 
     pipeline = Pipeline(PipelineConfig(debug=False, llm=LLMConfig(model="")))
     pipeline.set_ocr_engine(_FailingEngine())
-    with pytest.raises(RuntimeError, match="first OCR failed"):
-        await pipeline._ocr_producer(
-            [image],
-            output_dir,
-            None,
-            asyncio.Queue(),
-            [],
-            RateController(),
-            _report,
-            OCRConfig(paddle_pipeline="basic"),
-            PIIConfig(enable=False),
-            input_geometry_references=True,
+    with pytest.raises(RuntimeError, match="OCR producer 未产出任何页"):
+        await pipeline.process_many(
+            image_dir, output_dir, ocr=OCRConfig(paddle_pipeline="basic"),
+            code=CodeRestoreConfig(enable=True),
         )
 
+    assert "first OCR failed" in caplog.text
     assert not (output_dir / ".code_layout.json").exists()
     assert geometry_dir.is_dir()
     assert list(geometry_dir.iterdir()) == []

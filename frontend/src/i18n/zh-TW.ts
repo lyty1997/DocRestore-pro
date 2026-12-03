@@ -1,10 +1,10 @@
 /*
  * SPDX-FileCopyrightText: 2026 lyty1997
- * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ * SPDX-License-Identifier: Apache-2.0
  *
  * This file contains material from the public DocRestore baseline at
  * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
- * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ * DocRestore Pro modified this file after 2026-07-03.
  */
 
 /**
@@ -53,7 +53,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "sidebar.apiToken": "API Token",
   "sidebar.resizeSidebar": "調整側邊欄寬度",
   "sidebar.copyright": "© 2026 DocRestore Pro",
-  "sidebar.licenseSummary": "商業授權 · 含開源元件",
+  "sidebar.licenseSummary": "Apache License 2.0",
 
   // ── 任務列表 ──
   "taskList.title": "任務列表",
@@ -108,6 +108,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskForm.codeOcrLockedHint":
     "程式碼模式固定使用 PaddleOCR basic，以取得行級文字與座標；預載入和正式任務使用同一檔位。",
   "taskForm.pptOcrLockedName": "PaddleOCR VL（PPT 模式固定）",
+  "taskForm.docUnverifiedHint": "仍使用 PP 畫布前置；目前引擎不支援 PP/VL 糾錯與成稿核驗。",
   "taskForm.pptOcrLockedHint":
     "PPT 模式固定使用 PaddleOCR VL，以保留公式、結構與閱讀順序；預載入和正式任務使用同一檔位。",
   "taskForm.engineWarmup": "預載入引擎",
@@ -182,6 +183,7 @@ export const zhTW: Record<TranslationKey, string> = {
 
   // ── 任務進度 ──
   "taskProgress.stageInit": "引擎初始化",
+  "taskProgress.stagePreprocess": "畫布與版面辨識",
   "taskProgress.stageOcr": "OCR 辨識",
   "taskProgress.stageClean": "文字清洗",
   "taskProgress.stageMerge": "去重合併",
@@ -198,6 +200,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskProgress.streamingCount": "第 {current} 小段（流式切分）",
   // 服務端結構化進度訊息（pipeline report_fn 下發的 message_key 對應）
   "progress.waiting": "等待開始",
+  "progress.canvasPreprocess": "畫布與 PP 版面辨識 {current}/{total}",
   "progress.ocrPage": "OCR {current}/{total}...",
   "progress.refineStream": "流式精修 第 {index} 小段",
   "progress.refineSegment": "精修第 {current}/{total} 段...",
@@ -249,6 +252,8 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskDetail.warnings.segment_truncated": "段 {index} 精修輸出疑似被截斷",
   "taskDetail.warnings.document_truncated": "整篇文件級精修輸出疑似被截斷",
   "taskDetail.warnings.pii_entity_check_incomplete": "人名和機構名稱去識別檢查未完成，文件可能仍含敏感內容",
+  "taskDetail.warnings.ppvl_review_required": "PP 與 VL 發現 {count} 條待查線索，已歸為 {groups} 組；請查看品質報告",
+  "taskDetail.warnings.ppvl_audit_unavailable": "所選 OCR 不支援 PP/VL 糾錯與成稿核驗，結果尚未經此核驗",
   "taskDetail.warnings.gap_unfilled": "缺口（{after_image} 之後）未能自動補充",
   "taskDetail.warnings.code_files_summary": "程式碼模式：{files} 個檔案，{skipped} 個略過",
   "taskDetail.warnings.code_pages_missing_lines": "程式碼模式：{count} 頁缺行級 OCR 輸出被略過（{pages}），成品缺這些頁的程式碼，請檢查這些頁的 OCR",

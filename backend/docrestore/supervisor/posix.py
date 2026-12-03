@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """ProcessSupervisor 的 POSIX 实现：进程组隔离 + 多层兜底清理。
 
@@ -73,6 +73,16 @@ _sighup_handler_installed = False
 
 _WATCHDOG_MODULE = "docrestore.supervisor.watchdog"
 _WATCHDOG_LIVENESS_TOKEN = b"D"
+
+
+def _output_streams(stdio: StdioSpec) -> tuple[int | None, int | None]:
+    """普通和受管启动都将 stdout/stderr 绑定到同一份已打开的日志。"""
+    if stdio.merged_log_fd is not None:
+        return stdio.merged_log_fd, asyncio.subprocess.STDOUT
+    return (
+        asyncio.subprocess.PIPE if stdio.stdout else None,
+        asyncio.subprocess.PIPE if stdio.stderr else None,
+    )
 
 
 class _LivenessPipeWriter(ProcessCleanupHandle):
@@ -321,11 +331,12 @@ class PosixProcessSupervisor:
                 "die_with_parent 只能与 isolate_group 同时使用",
             )
         if not die_with_parent:
+            stdout, stderr = _output_streams(stdio)
             raw = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=pipe if stdio.stdin else None,
-                stdout=pipe if stdio.stdout else None,
-                stderr=pipe if stdio.stderr else None,
+                stdout=stdout,
+                stderr=stderr,
                 env=None if env is None else dict(env),
                 limit=limit,
                 # 独立 session（pid == pgid == sid），便于整树清理。
@@ -371,11 +382,12 @@ class PosixProcessSupervisor:
                 "--",
                 *argv,
             )
+            stdout, stderr = _output_streams(stdio)
             raw = await asyncio.create_subprocess_exec(
                 *watchdog_argv,
                 stdin=pipe if stdio.stdin else None,
-                stdout=pipe if stdio.stdout else None,
-                stderr=pipe if stdio.stderr else None,
+                stdout=stdout,
+                stderr=stderr,
                 env=None if env is None else dict(env),
                 limit=limit,
                 start_new_session=True,

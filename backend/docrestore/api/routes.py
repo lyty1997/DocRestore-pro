@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """REST/WS 路由定义"""
 
@@ -103,6 +103,8 @@ from docrestore.api.schemas import (
 from docrestore.ocr.gpu_detect import list_gpus, pick_best_gpu
 from docrestore.ocr.router import _parse_model
 from docrestore.models import TaskProgress
+from docrestore.source_formats import PHOTO_SUFFIXES as _IMAGE_EXTS
+from docrestore.source_formats import is_page_filename
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
     CustomWord,
@@ -131,13 +133,19 @@ from docrestore.output.geometry_reference import (
     load_geometry_reference,
 )
 from docrestore.pipeline.task_manager import OutputDirectoryBusyError
+from docrestore.pipeline.quality_report import (
+    PRIVATE_OUTPUT_CONFLICT,
+    document_delivery_ready,
+    quality_report_allows_private_reuse,
+    validate_private_output_tree,
+)
 from docrestore.privacy.ner import probe_availability
 from docrestore.privacy.sanitization import stable_failure_summary
 from docrestore.processing.content_crop import (
     DegenerateQuadError,
     crop_quad_to_images,
     crop_region_to_images,
-    detect_boxes_for_dir,
+    list_crop_images,
 )
 from docrestore.storage.base import (
     StorageArea,
@@ -800,34 +808,16 @@ async def list_tasks(
 
 @router.post("/crop/detect", response_model=CropDetectResponse)
 async def detect_crop_boxes(req: CropDetectRequest) -> CropDetectResponse:
-    """列出 image_dir 下图片与尺寸，并可选检测文档正文建议框。
-
-    ``suggest=False`` 用于代码/PPT 的纯手动裁剪，不运行文档正文检测；box=None
-    表示该图没有建议框，前端从空框开始。
-    """
+    """列出手动裁剪需要的原图和尺寸；保留旧客户端的响应字段。"""
     image_dir = Path(req.image_dir)
     if not await asyncio.to_thread(image_dir.is_dir):
         raise ApiBusinessError(
             APIErrorCode.IMAGE_NOT_FOUND, 404, "图片目录不存在",
         )
-    raw = await asyncio.to_thread(
-        detect_boxes_for_dir,
-        image_dir,
-        suggest=req.suggest,
-    )
+    raw = await asyncio.to_thread(list_crop_images, image_dir)
     return CropDetectResponse(
         images=[
-            CropDetectItem(
-                name=name,
-                width=w,
-                height=h,
-                box=(
-                    None
-                    if box is None
-                    else CropBox(x0=box[0], y0=box[1], x1=box[2], y1=box[3])
-                ),
-            )
-            for name, w, h, box in raw
+            CropDetectItem(name=name, width=w, height=h) for name, w, h in raw
         ],
     )
 
@@ -937,13 +927,8 @@ def _crop_figure_sync(
     ``FileNotFoundError``；裁剪层的异常（``ValueError`` / ``DegenerateQuadError``
     / ``OSError``）原样上抛由路由分类。两者皆 None 不可达（路由已校验）。
     """
-    img_dir = src_root.resolve()
-    source = img_dir / filename
-    if (
-        not source.is_relative_to(img_dir)
-        or not source.is_file()
-        or source.suffix.lower() not in _IMAGE_EXTS
-    ):
+    source = _resolve_lexical_file(src_root, filename, _IMAGE_EXTS)
+    if source is None:
         raise FileNotFoundError(filename)
     if quad is not None:
         pts = (
@@ -982,7 +967,7 @@ async def crop_figure(
         )
 
     filename = req.source_filename
-    if not filename or ".." in filename or filename.startswith("/"):
+    if _safe_relative_file_path(filename) is None:
         raise ApiBusinessError(
             APIErrorCode.INVALID_FILENAME, 400, "非法文件名",
         )
@@ -1217,6 +1202,89 @@ def _resolve_output_dir(
     return output_dir
 
 
+def _private_output_conflict() -> ApiBusinessError:
+    return ApiBusinessError(
+        APIErrorCode.OUTPUT_DIR_REJECTED, 409, PRIVATE_OUTPUT_CONFLICT,
+        params={"reason": PRIVATE_OUTPUT_CONFLICT},
+    )
+
+
+async def _check_private_output(output_dir: str | None, private: bool) -> None:
+    """在分配任务 ID 前拒绝复用原始证据，避免通过新 ID 读取旧任务产物。"""
+    if output_dir is None or not private:
+        return
+    try:
+        await asyncio.to_thread(validate_private_output_tree, Path(output_dir))
+    except (OSError, ValueError) as exc:
+        raise _private_output_conflict() from exc
+
+
+_AUDIT_PENDING_MESSAGE = "本轮文档尚未完成核验或发布"
+
+
+async def _leaf_delivery_ready(manager: TaskManager, task: Task, raw_dir: str) -> bool:
+    """按请求的叶目录核对交付状态，失败或待核验的兄弟文档各自隔离。"""
+    private = (task.pii or manager.pipeline.config.pii).enable
+    directory = _validate_doc_dir(raw_dir)
+    prefix = _output_prefix(manager, task.output_dir)
+    if directory is None or prefix is None:
+        return False
+    registered = any(r.doc_dir == directory and not r.error for r in task.results)
+    if private and not registered:
+        raise ApiBusinessError(
+            APIErrorCode.TASK_RESULT_NOT_READY, 404, "尚无此文档结果",
+        )
+    if not registered and task.status.value in {"pending", "processing"}:
+        # 任务已创建但第一份 pending 摘要尚未来得及写时，也不能读上轮磁盘文件。
+        return False
+    try:
+        document = _storage_key(
+            prefix, (PurePosixPath(directory) / "document.md").as_posix(),
+        )
+        _require_storage_child(manager, prefix, document)
+        return await asyncio.to_thread(
+            document_delivery_ready, manager.storage.path_for_key(prefix) / directory,
+            private=private, registered=registered,
+        )
+    except StorageKeyInvalidError:
+        return False
+    except (OSError, ValueError) as exc:
+        if private:
+            raise _private_output_conflict() from exc
+        raise ApiBusinessError(
+            APIErrorCode.TASK_RESULT_NOT_READY, 409, "核验状态不可读",
+        ) from exc
+
+
+def _pending_delivery() -> ApiBusinessError:
+    return ApiBusinessError(
+        APIErrorCode.TASK_RESULT_NOT_READY, 409, _AUDIT_PENDING_MESSAGE,
+    )
+
+
+async def _check_document_delivery(task_id: str, request: Request) -> None:
+    """单份预览、导出与几何接口只根据其实际读取的文档决定是否放行。"""
+    manager = _get_manager()
+    task = manager.get_task(task_id)
+    if task is None:
+        return
+    geometry = request.url.path.endswith(("/layout", "/processed-image"))
+    if geometry:
+        directory = request.query_params.get("doc_dir", "")
+    else:
+        try:
+            index = int(request.path_params.get("result_index", 0))
+            if not 0 <= index < len(task.results) or task.results[index].error:
+                return  # 由原端点返回未完成、越界或失败子文档的状态。
+            directory = task.results[index].doc_dir
+        except ValueError:
+            return
+    if not await _leaf_delivery_ready(manager, task, directory):
+        if geometry:
+            raise ApiBusinessError(APIErrorCode.LAYOUT_NOT_FOUND, 404, "暂无可用版面")
+        raise _pending_delivery()
+
+
 async def _revalidate_reused_api_base(llm: LLMConfig | None) -> None:
     """resume/retry 复用持久化 ``llm.api_base`` 时重过 SSRF 守卫（#62，关联 #33）。
 
@@ -1319,6 +1387,50 @@ def _has_mixed_input(image_dir_str: str) -> bool:
     return len(kinds) > 1
 
 
+def _has_selected_photo(source: Path, ocr: OCRConfig) -> bool:
+    """按流水线的叶目录、排除清单和 PDF 标记辨别实际待处理的照片。"""
+    from docrestore.pipeline.pipeline import (
+        find_image_dirs,
+        resolve_excluded_paths,
+        scan_images,
+    )
+    from docrestore.pipeline.render import is_pdf_rendered_dir
+
+    if not source.is_dir() or _top_level_input_kinds(source):
+        return False
+    excluded = resolve_excluded_paths(source, ocr.exclude_images)
+    return any(
+        image not in excluded
+        for leaf in find_image_dirs(source) if not is_pdf_rendered_dir(leaf)
+        for image in scan_images(leaf)
+    )
+
+
+async def _guard_task_ocr(
+    source: str, ocr: OCRConfig, code: CodeRestoreConfig, ppt: PowerPointRestoreConfig,
+    *, recovery: tuple[TaskManager, Task] | None = None,
+) -> None:
+    """创建、重试和续跑使用同一组 OCR 配置约束。"""
+    from docrestore.pipeline.canvas_ocr import validate_canvas_request
+
+    _guard_ocr_provider_available(ocr)
+    try:
+        validate_canvas_request(ocr)
+    except ValueError as exc:
+        # 旧任务可能缺少模式快照，只在需要区分模式时读取已托管的历史产物。
+        if recovery is not None:
+            manager, task = recovery
+            restored_code, restored_ppt = await manager.recovery_modes(task)
+            code, ppt = restored_code or code, restored_ppt or ppt
+        _guard_paddle_doc_unwarping(ocr, code=code, ppt=ppt)
+        if (not code.enable and not ppt.enable
+                and await asyncio.to_thread(_has_selected_photo, Path(source), ocr)):
+            raise ApiBusinessError(
+                APIErrorCode.OCR_OPTION_UNSUPPORTED, 400, str(exc),
+                params={"option": "ocr", "context": "document_photo"},
+            ) from exc
+
+
 @router.post("/tasks", response_model=TaskResponse)
 async def create_task(
     req: CreateTaskRequest,
@@ -1397,18 +1509,15 @@ async def _create_task_with_reserved_source(
             "代码模式与 PPT 模式不能同时启用",
         )
 
-    _guard_paddle_doc_unwarping(
-        ocr_cfg if ocr_cfg is not None else defaults.ocr,
-        code=code_cfg if code_cfg is not None else defaults.code,
-        ppt=ppt_cfg if ppt_cfg is not None else defaults.ppt,
-    )
-    _guard_ocr_provider_available(
-        ocr_cfg if ocr_cfg is not None else defaults.ocr,
+    await _guard_task_ocr(
+        req.image_dir, ocr_cfg or defaults.ocr, code_cfg or defaults.code,
+        ppt_cfg or defaults.ppt,
     )
 
     # output_dir 边界守卫（#34）：越界 400 不建任务，否则该目录会在任务删除时
     # 被 rmtree（任意目录递归删除）。详见 _resolve_output_dir。
     output_dir = _resolve_output_dir(req, manager)
+    await _check_private_output(output_dir, (pii_cfg or defaults.pii).enable)
 
     try:
         task = manager.create_task(
@@ -1450,7 +1559,7 @@ async def get_task(task_id: str) -> TaskResponse:
     return _build_task_response(task_id)
 
 
-@router.get("/tasks/{task_id}/result")
+@router.get("/tasks/{task_id}/result", dependencies=[Depends(_check_document_delivery)])
 async def get_result(
     task_id: str,
 ) -> TaskResultResponse:
@@ -1508,21 +1617,21 @@ async def get_results(
             "任务尚无结果（未完成或根级错误）",
         )
 
-    items = [
-        TaskResultResponse(
+    items = []
+    for r in task.results:
+        ready = bool(r.error) or await _leaf_delivery_ready(manager, task, r.doc_dir)
+        items.append(TaskResultResponse(
             task_id=task.task_id,
             output_path=str(r.output_path),
-            markdown=r.markdown,
-            doc_title=r.doc_title,
+            markdown=r.markdown if ready else "",
+            doc_title=r.doc_title if ready else "",
             doc_dir=r.doc_dir,
-            error=r.error,
+            error=r.error if ready else _AUDIT_PENDING_MESSAGE,
             warnings=[
                 WarningPayload(code=w.code, params=w.params)
-                for w in r.warnings
+                for w in r.warnings if ready
             ],
-        )
-        for r in task.results
-    ]
+        ))
     return TaskResultsResponse(
         task_id=task.task_id,
         results=items,
@@ -1591,7 +1700,8 @@ async def _build_stored_result_json(
         return await _build_result_json(workspace / relative, detail)
 
 
-@router.get("/tasks/{task_id}/result.json")
+@router.get("/tasks/{task_id}/result.json",
+            dependencies=[Depends(_check_document_delivery)])
 async def get_result_json(
     task_id: str, detail: Detail = "full",
 ) -> JSONResponse:
@@ -1616,7 +1726,8 @@ async def get_result_json(
     )
 
 
-@router.get("/tasks/{task_id}/results/{result_index}/result.json")
+@router.get("/tasks/{task_id}/results/{result_index}/result.json",
+            dependencies=[Depends(_check_document_delivery)])
 async def get_result_index_json(
     task_id: str, result_index: int, detail: Detail = "full",
 ) -> JSONResponse:
@@ -1722,6 +1833,8 @@ async def get_task_asset(task_id: str, asset_path: str) -> FileResponse:
         )
     try:
         directory, rel = asset
+        if not await _leaf_delivery_ready(manager, task, directory):
+            raise _pending_delivery()
         key = _storage_key(prefix, (PurePosixPath(directory) / rel).as_posix())
         _require_storage_child(manager, prefix, key)
         if not await manager.storage.exists(key):
@@ -2182,7 +2295,11 @@ async def download_task_result(
         )
 
     # 收集子目录列表；跳过失败的子文档（markdown 未落盘，没什么可下载的）
-    doc_dirs = _result_doc_dirs(manager, prefix, task)
+    candidates = _result_doc_dirs(manager, prefix, task)
+    doc_dirs = [directory for directory in candidates
+                if await _leaf_delivery_ready(manager, task, directory)]
+    if candidates and not doc_dirs:
+        raise _pending_delivery()
 
     # 至少有一个 document.md 存在才能下载
     has_any = False
@@ -2228,7 +2345,6 @@ async def download_task_result(
 
 # ── 源图片访问 ──────────────────────────────────────────
 
-_IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif"})
 _SOURCE_DOC_EXTS = frozenset({".pdf", ".pptx"})
 _SOURCE_FILE_EXTS = _IMAGE_EXTS | _SOURCE_DOC_EXTS
 
@@ -2317,6 +2433,25 @@ def _quality_report_key_is_safe(
     return True
 
 
+async def _task_quality_reports(
+    manager: TaskManager, prefix: str, *, private: bool,
+) -> list[dict[str, object]]:
+    """同一输出树的报告必须全部可用于本次任务后才能向调用者发布。"""
+    reports: list[dict[str, object]] = []
+    keys = await manager.storage.list_keys(prefix)
+    if private and any(".ppvl_runs" in PurePosixPath(key).parts for key in keys):
+        raise _private_output_conflict()
+    for key in keys:
+        if not _quality_report_key_is_safe(manager, prefix, key):
+            continue
+        report = await _read_quality_report(manager, key)
+        if private and not quality_report_allows_private_reuse(report):
+            raise _private_output_conflict()
+        if report is not None:
+            reports.append(report)
+    return reports
+
+
 @router.get("/tasks/{task_id}/quality")
 async def get_task_quality_report(task_id: str) -> dict[str, object]:
     """返回任务级质量报告（.quality_report.json）。
@@ -2334,15 +2469,9 @@ async def get_task_quality_report(task_id: str) -> dict[str, object]:
     prefix = _output_prefix(manager, task.output_dir)
     if prefix is None:
         return {"summary": {"total": 0}, "issues": []}
-
-    reports: list[dict[str, object]] = []
-    for key in await manager.storage.list_keys(prefix):
-        if not _quality_report_key_is_safe(manager, prefix, key):
-            continue
-        report = await _read_quality_report(manager, key)
-        if report is not None:
-            reports.append(report)
-
+    reports = await _task_quality_reports(
+        manager, prefix, private=(task.pii or manager.pipeline.config.pii).enable,
+    )
     if not reports:
         return {"summary": {"total": 0}, "issues": []}
     if len(reports) == 1:
@@ -2678,6 +2807,7 @@ def _resolve_doc_dir_target(output_dir: Path, doc_dir: str) -> Path | None:
 @router.get(
     "/tasks/{task_id}/layout",
     response_model=LayoutPayload,
+    dependencies=[Depends(_check_document_delivery)],
 )
 async def get_task_layout(
     task_id: str,
@@ -2918,21 +3048,18 @@ async def get_task_code_layout(
 @router.head(
     "/tasks/{task_id}/processed-image",
     include_in_schema=False,
+    dependencies=[Depends(_check_document_delivery)],
 )
-@router.get("/tasks/{task_id}/processed-image")
+@router.get("/tasks/{task_id}/processed-image",
+            dependencies=[Depends(_check_document_delivery)])
 async def get_processed_image(
     task_id: str,
     name: str,
     doc_dir: str = "",
 ) -> FileResponse:
-    """提供 bbox 真相图（UVDoc ``_ocr.png`` / 矫正 ``_after`` / 裁剪 ``_crop``）。
+    """按来源页读取几何引用绑定的 OCR 底图，供前端在相同像素坐标叠加版面框。
 
-    预处理把图喂 OCR、bbox 随处理图坐标系，前端按原图名（pageKey）取对应处理图
-    叠框对齐（§13/§15）。原图名 → 逐 variant 探
-    ``{output_dir}/{doc_dir}/{debug_dir}/{stem}{tag}{suffix}``（UVDoc 固定 PNG，
-    其余处理图沿用原图后缀），命中即返回；均无 → 404（前端 onError 回退原图，
-    未处理页 bbox 本在原图系）。
-    边界守卫镜像 ``get_source_image``：词法 ``is_relative_to`` 不跟随 symlink。
+    画布任务使用本轮权威引用核对来源与处理图，旧任务按其既有的目录约定读取。
     """
     manager = _get_manager()
     task = manager.get_task(task_id)
@@ -2944,7 +3071,7 @@ async def get_processed_image(
     # name 必须是单层原图基名（无目录分隔/穿越）→ 400。doc_dir 的穿越/绝对守卫下沉到
     # _find_processed_image → _resolve_doc_dir_target（非法 doc_dir → 无匹配 → 404，
     # 与 /layout、/code-layout 同口径），不在此重复一份词法校验。
-    if not name or ".." in name or "/" in name or "\\" in name:
+    if not is_page_filename(name):
         raise ApiBusinessError(
             APIErrorCode.INVALID_FILENAME, 400, "非法文件名",
         )
@@ -3082,8 +3209,10 @@ async def retry_task(task_id: str) -> ActionResponse:
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
         )
     reused_ocr = manager.rebind_ocr_for_runtime(task.ocr)
-    _guard_ocr_provider_available(
-        reused_ocr if reused_ocr is not None else manager.pipeline.config.ocr,
+    defaults = manager.pipeline.config
+    await _guard_task_ocr(
+        task.image_dir, reused_ocr or defaults.ocr, task.code or defaults.code,
+        task.ppt or defaults.ppt, recovery=(manager, task),
     )
     # 复用持久化 llm.api_base 前重过 SSRF 守卫（#62，关联 #33）
     await _revalidate_reused_api_base(task.llm)
@@ -3130,8 +3259,10 @@ async def resume_task(task_id: str) -> ActionResponse:
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
         )
     reused_ocr = manager.rebind_ocr_for_runtime(task.ocr)
-    _guard_ocr_provider_available(
-        reused_ocr if reused_ocr is not None else manager.pipeline.config.ocr,
+    defaults = manager.pipeline.config
+    await _guard_task_ocr(
+        task.image_dir, reused_ocr or defaults.ocr, task.code or defaults.code,
+        task.ppt or defaults.ppt, recovery=(manager, task),
     )
     # 复用持久化 llm.api_base 前重过 SSRF 守卫（#62，关联 #33）
     await _revalidate_reused_api_base(task.llm)

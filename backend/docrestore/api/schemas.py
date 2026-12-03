@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """API 请求/响应 pydantic 模型"""
 
@@ -74,11 +74,10 @@ class OCRConfigRequest(BaseModel):
         return validate_gpu_device_index(value)
     #: 任务级排除的输入图（相对 image_dir，与 crop_boxes key 同空间）
     exclude_images: list[str] | None = None
-    #: 文档模式 OCR 前自动正文裁剪；None=沿用服务端默认。
-    #: 手动 crop_boxes 不受 False 影响，仍按框裁剪。
+    #: 文档照片是否自动裁图。关闭时保留全幅，手动框仍优先，PP/VL 均运行。
     enable_content_crop: bool | None = None
     paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
-    #: 明显卷曲纸页可显式开启；DeepSeek/basic/代码/PPT 模式不支持。
+    #: 文档照片的 PP/VL 核验要求输入坐标一致，禁止额外的 UVDoc 变换。
     paddle_use_doc_unwarping: bool | None = None
     paddle_ocr_timeout: int | None = None
 
@@ -162,15 +161,15 @@ class CropQuad(BaseModel):
 
 
 class CropDetectRequest(BaseModel):
-    """手动裁剪图片清单请求；可选计算文档正文建议框。"""
+    """手动裁剪图片清单请求。"""
 
     image_dir: str
-    #: False 时只返回图片名和尺寸，供代码/PPT 手动裁剪使用；不运行正文检测。
-    suggest: bool = True
+    #: 兼容旧请求；自动识别在任务的画布流水线中运行。
+    suggest: bool = Field(default=False, deprecated=True)
 
 
 class CropDetectItem(BaseModel):
-    """单张图检测结果。box=None 表示无需裁剪（已裁剪 / 无侧栏 / 检测失败）。"""
+    """手动框使用原图坐标；兼容字段 box 初始为空。"""
 
     name: str
     width: int
@@ -470,9 +469,8 @@ class LayoutPayload(BaseModel):
     """任务版面高亮载荷（Epic E）：各页块 bbox，供编辑器光标↔原图高亮。
 
     ``processed``：bbox/image_size 是否处于**处理图**坐标系——OCR 前做过预处理
-    （PPT 透视矫正 `_after` / 文档 content_crop 正文裁剪 `_crop` / 手动裁剪），坐标空间
-    与原图不符（§13/§15）。为真时前端源图栏须改显对应处理图才对齐（逐页尝试，
-    无处理图的页 onError 回退原图）；无预处理时为假（bbox=原图坐标，显原图）。
+    （文档照片的 PP 画布或正文裁图、PPT 透视矫正、手动裁剪）。有处理图时前端按页取
+    对应底图。投回原图的脱敏版面以及整图识别的页使用已核对的来源坐标。
     """
 
     pages: list[LayoutPagePayload]

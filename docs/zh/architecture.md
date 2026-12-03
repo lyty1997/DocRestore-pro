@@ -16,11 +16,11 @@ limitations under the License.
 
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 
 This file contains material from the public DocRestore baseline at
 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-DocRestore Pro modifications made after 2026-07-03 are proprietary.
+DocRestore Pro modified this file after 2026-07-03.
 -->
 
 # DocRestore 系统架构
@@ -108,8 +108,21 @@ PPT 模式分支（_ppt_pipeline，见 ppt-mode.md）：
 ```
 
 详细说明（文档模式）：
-- ① OCR：逐张照片 OCR，生成每页 `{stem}_OCR/` 目录；OCR 串行受 `gpu_lock` 保护
-- ② 清洗：页内去重、乱码/空行修复
+- ① 文档照片先识别画布，在画布上运行 PP 版面和文字行识别，再把正文候选送入所选 OCR 引擎。
+  显式选择 DeepSeek 或 Paddle basic/structure 时仍使用画布前置；现有 PP/VL 纠错和成稿核验不适用，
+  质量报告与任务结果须标示未核验，不能伪装为通过。默认 PaddleOCR-VL 保持完整核验。
+  裁框危及正文或图表时保留整幅画布。关闭自动裁剪时识别整张原图，手动框以原图坐标确定识别范围。
+  三种输入都保留本轮 PP、VL 与最终 Markdown 的核验。PDF 渲染页按原页识别，代码与 PPT 使用各自的模式。
+  PP 前置逐页发布进度，连续无新页完成时才触发前置超时；VL 的页数单独上报。
+- ② 清洗：折叠 OCR 的超长精确循环并保留样本和字符计数，链接目的地属于文档结构。仅屏摄文档在
+  逐页识别后对照主栏、同一横向栏位内的菜单、同页文字与跨页顺序清除导航。详见[正文裁剪](doc-content-crop.md)
+  和[页内清洗](backend/processing.md#51-ocrcleaner-清洗流程)。
+  清单记录来源哈希、画布回原图的变换、PP 框与置信分，以及实际 VL 输入。画布、模型或核验证据
+  失败时任务报错，有待复核线索时向任务结果和质量报告写提示。支持范围、
+  坐标与隐私约束见[正文裁剪](doc-content-crop.md#正式文档照片流程)。
+  清洗后、归并前执行可验证的局部纠错并记录原文、候选及证据；初始 OCR
+  与几何缓存不改。完成后重新核验成稿中是否保留修正，未解决线索仍提示复核，具体规则见
+  [证据约束的局部纠错](doc-content-crop.md#证据约束的局部纠错)。
 - ③ 普通脱敏文档在任务启动时确定实际可用的精修器。关闭精修或缺少精修器时，
   在本机归并清洗页并绑定插图。从连续阅读正文取得脱敏编辑，映射回带页锚点的预览和定位。
   本机复核决定绑定整份输入、具体位置和实体类别。正式稿只采纳已核实的模型误检。
@@ -124,7 +137,9 @@ PPT 模式分支（_ppt_pipeline，见 ppt-mode.md）：
 - ⑥ LLM 精修：逐段修复 markdown 结构，解析 Gap 标记，检测模型截断（`finish_reason == "length"` 或启发式行数比），命中 `LLMCache` 跳过；失败回退原文
 - ⑦ PII 实体检测（可选）：满 5 页后异步本地 NER 检测（`PIIGuard.detect_entities`，spaCy）取 `EntityLexicon`，供缺口补充 re-OCR 片段复用
 - ⑧ 重组从切点两侧取得原文段落和词间分隔，补齐模型回复中缺失的部分。正文行首的精修缩进随结果保存。
-- ⑨ 缺口补充（可选）：`OCREngine.reocr_page()` re-OCR + `LLMRefiner.fill_gap()`，带 GPU 锁与单 gap 异常降级
+- ⑨ 缺口补充（可选）：以原页为来源，读取生产者实际选定的 OCR 输入图进行重识别；
+  `OCREngine.reocr_page()` 仍经过 GPU 锁。新文本先折叠退化循环，再按请求级隐私配置
+  送入 `LLMRefiner.fill_gap()`，异常按单个缺口处理。
 - ⑩ 整篇精修（可选）：全文最终精修，再次 `parse_gaps()`
 - ⑪ 程序化去重兜底：0 LLM 成本删除重复 HTML 表 / H2 章节 / 代码块视觉行号 / 残留 UI 噪音
 - ⑫ 输出：关闭精修时按原文位置执行成稿脱敏，保留已知页锚点和本地插图引用；`Renderer`
@@ -165,9 +180,8 @@ docrestore/
 - **basic 模型兼容**：开发环境显式选择 PP-OCRv6 时，worker 在构造模型前检查 PaddleOCR 与
   PaddleX 均不低于 3.7；不兼容时报告升级方式，不静默切换模型。开发者可显式配置受旧环境支持的
   v5 模型；模型名和真实运行时版本均进入缓存指纹。生产环境继续以固定 profile 校验运行时与模型。
-- **文档去畸变策略**：PaddleOCR 的 UVDoc 是面向卷曲纸页的神经网络非线性重映射，不是屏幕照片的
-  通用透视校正。任务字段 `paddle_use_doc_unwarping` 默认 `false`；屏幕拍摄、平整纸页、扫描件和
-  PDF 渲染页保持关闭；明显卷曲书页先裁到单页正文，再由用户按首尾行/相邻页结果考虑显式开启。
+- **文档去畸变策略**：文档照片依赖 PP 和 VL 的同一几何底图，须关闭 UVDoc。
+  单独处理 PDF 时，Paddle 的 structure/VL 仍支持显式选择 UVDoc 非线性重映射，默认关闭。
   构造 worker 与每次 `predict()` 都必须传同一布尔值，不依赖 Paddle/PaddleX 默认参数；文档方向分类
   固定关闭。该值是 EngineManager worker 复用和 geometry cache 指纹的一部分，变化时必须重建
   worker 并使旧几何缓存失效；仅切换该值时，VL 使用的模型、GPU 与 server 配置没有变化，必须保留

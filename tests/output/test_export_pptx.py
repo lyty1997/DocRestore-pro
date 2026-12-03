@@ -6,6 +6,13 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """Epic D · D5 pptx 导出（python-pptx 逐页自拼）测试。
 
 - 切页 / 页内容抽取 / 图片解析：纯函数，不依赖 python-pptx。
@@ -172,6 +179,27 @@ class TestPptxFailClosed:
 @pptx_required
 class TestPptxExport:
     """真导出（需 python-pptx）：slide 数=页数 + 派生标题 + 图片 + 公式文本。"""
+
+    def test_source_example_remains_text_before_real_table_and_picture(
+        self, tmp_path: Path,
+    ) -> None:
+        from pptx import Presentation
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+        doc = _build_doc(tmp_path)
+        table = "<table><tr><td>值</td></tr></table>"
+        image = "![图](images/pic_0.png)"
+        sample = f"# 示例\n---\n{table}\n{image}"
+        doc.write_text(f"# 标题\n\n~~~html\n{sample}\n~~~\n\n{table}\n\n{image}")
+        out = tmp_path / ".exports" / "tutorial.pptx"
+        PptxExporter().export(doc, tmp_path / "images", out)
+        slides = list(Presentation(str(out)).slides)
+        slide, = slides
+        title, source, data, picture = slide.shapes
+        assert title.text_frame.text == "标题"
+        assert source.text_frame.text == sample
+        assert data.table.cell(0, 0).text == "值"
+        assert picture.shape_type == MSO_SHAPE_TYPE.PICTURE
 
     def test_roundtrip_two_slides(self, tmp_path: Path) -> None:
         from pptx import Presentation

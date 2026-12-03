@@ -1,10 +1,10 @@
 /*
  * SPDX-FileCopyrightText: 2026 lyty1997
- * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ * SPDX-License-Identifier: Apache-2.0
  *
  * This file contains material from the public DocRestore baseline at
  * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
- * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ * DocRestore Pro modified this file after 2026-07-03.
  */
 
 /**
@@ -54,8 +54,7 @@ export const en: Record<TranslationKey, string> = {
   "sidebar.apiToken": "API Token",
   "sidebar.resizeSidebar": "Resize sidebar",
   "sidebar.copyright": "© 2026 DocRestore Pro",
-  "sidebar.licenseSummary":
-    "Commercial license · Includes open-source components",
+  "sidebar.licenseSummary": "Apache License 2.0",
 
   // ── Task list ──
   "taskList.title": "Tasks",
@@ -113,6 +112,7 @@ export const en: Record<TranslationKey, string> = {
   "taskForm.codeOcrLockedHint":
     "Code mode is locked to PaddleOCR basic for line-level text and coordinates. Preload and task execution use the same profile.",
   "taskForm.pptOcrLockedName": "PaddleOCR VL (locked for PPT)",
+  "taskForm.docUnverifiedHint": "PP canvas preprocessing still runs. This engine does not support PP/VL correction or final verification.",
   "taskForm.pptOcrLockedHint":
     "PPT mode is locked to PaddleOCR VL to preserve formulas, structure, and reading order. Preload and task execution use the same profile.",
   "taskForm.engineWarmup": "Preload Engine",
@@ -191,6 +191,7 @@ export const en: Record<TranslationKey, string> = {
 
   // ── Task progress ──
   "taskProgress.stageInit": "Engine Init",
+  "taskProgress.stagePreprocess": "Canvas and layout",
   "taskProgress.stageOcr": "OCR Recognition",
   "taskProgress.stageClean": "Text Cleaning",
   "taskProgress.stageMerge": "Dedup & Merge",
@@ -207,6 +208,7 @@ export const en: Record<TranslationKey, string> = {
   "taskProgress.streamingCount": "Sub-segment {current} (streaming)",
   // Structured progress messages emitted by backend pipeline.
   "progress.waiting": "Waiting to start",
+  "progress.canvasPreprocess": "Canvas and PP layout {current}/{total}",
   "progress.ocrPage": "OCR {current}/{total}...",
   "progress.refineStream": "Streaming refine, segment {index}",
   "progress.refineSegment": "Refining segment {current}/{total}...",
@@ -259,6 +261,8 @@ export const en: Record<TranslationKey, string> = {
   "taskDetail.warnings.segment_truncated": "Segment {index} refined output appears truncated",
   "taskDetail.warnings.document_truncated": "Document-level refined output appears truncated",
   "taskDetail.warnings.pii_entity_check_incomplete": "The name and organization privacy check did not finish. The document may still contain sensitive content.",
+  "taskDetail.warnings.ppvl_review_required": "PP and VL found {count} review signals in {groups} groups; see the quality report.",
+  "taskDetail.warnings.ppvl_audit_unavailable": "The selected OCR does not support PP/VL correction and final verification; this result has not received that verification.",
   "taskDetail.warnings.gap_unfilled": "Gap (after {after_image}) could not be auto-filled",
   "taskDetail.warnings.code_files_summary": "Code mode: {files} file(s), {skipped} skipped",
   "taskDetail.warnings.code_pages_missing_lines": "Code mode: {count} page(s) skipped for missing line-level OCR ({pages}); their code is absent from the output — check the OCR of these pages",

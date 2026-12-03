@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """OCRCleaner 单元测试"""
 
@@ -66,6 +66,14 @@ class TestRemoveRepetitions:
         text = "只有一个段落"
         result = cleaner.remove_repetitions(text)
         assert result == text
+
+    def test_preserves_distinct_measurements(self, cleaner: OCRCleaner) -> None:
+        """高相似度段落里的数值、单位、否定词与技术标识均保留。"""
+        first = "本次实验测得输出为 3.125 mV，控制组的通道标识为 sensor_a。"
+        rows = [first, first.replace("125", "175"), first.replace("mV", "V"),
+                first.replace("为", "不为"), first.replace("sensor_a", "sensor_b")]
+        raw = "\n\n".join(rows)
+        assert cleaner.remove_repetitions(raw) == raw
 
 
 class TestRemoveGarbage:
@@ -215,6 +223,127 @@ class TestCollapseDegenerateRuns:
         """纯分隔符单元的超长重复（markdown 下划线 / 代码 banner）不折叠。"""
         for divider in ("=" * 80, "#" * 80, "-" * 80, "*" * 80):
             assert cleaner.collapse_degenerate_runs(divider) == divider
+
+    @pytest.mark.parametrize("unit", [
+        " %04x", "/demo_bus", " *device_handle_t", ", std::vector<FrameDecoderContext",
+    ])
+    async def test_collapses_long_token_loops(
+        self, unit: str, cleaner: OCRCleaner,
+    ) -> None:
+        """页内清洗保留前后技术信息、邻行和可追溯的折叠字数。"""
+        prefix, suffix = "代码上下文：", "。附加说明"
+        raw = f"{prefix}{unit * 300}{suffix}\n下一段"
+        page = PageOCR(Path("input.jpg"), (1400, 800), raw)
+        cleaned = (await cleaner.clean(page)).text
+        expected = f"{prefix}{unit * 3}…[退化重复折叠 {len(unit) * 300}字符]{suffix}"
+        assert cleaned == raw.replace(prefix + unit * 300 + suffix, expected)
+
+    @pytest.mark.asyncio
+    async def test_collapses_extreme_identifier_loop_without_losing_context(
+        self, cleaner: OCRCleaner,
+    ) -> None:
+        """未加引号的超长标识符循环折叠，原始 OCR 和相邻内容保留。"""
+        unit = "_node_link"
+        repeated = unit * 200
+        raw = f"int record{repeated}(void);\n下一行\n![图](images/a.jpg)"
+        page = PageOCR(Path("input.jpg"), (1400, 800), raw)
+        cleaned = (await cleaner.clean(page)).text
+        marker = f"…[退化重复折叠 {len(repeated)}字符]"
+        assert cleaned == raw.replace(repeated, unit * 3 + marker)
+        assert page.raw_text == raw
+
+    @pytest.mark.parametrize("unit", ["%08x, ", "wm"])
+    async def test_keeps_technical_and_short_runs_in_literal_contexts(
+        self, cleaner: OCRCleaner, unit: str,
+    ) -> None:
+        repeated = unit * 100
+        samples = [
+            f'printf("{repeated}");',
+            f"value = '{repeated}'",
+            f"`{repeated}`",
+            f"``example `{repeated}` sample``",
+            f"```c\n{repeated}\n\n{repeated}\n```\n",
+            f"~~~c\n{repeated}\n~~~\n",
+            f"    {repeated}\n",
+            f"> ```c\n> {repeated}\n> ```\n",
+            f"<pre><code>{repeated}\n\n{repeated}</code></pre>",
+        ]
+        for raw in samples:
+            assert cleaner.collapse_degenerate_runs(raw) == raw
+            page = PageOCR(Path("input.jpg"), (100, 100), raw)
+            assert (await cleaner.clean(page)).text == raw
+
+    async def test_clean_preserves_markup_boundaries_and_full_line_context(
+        self, cleaner: OCRCleaner,
+    ) -> None:
+        raw = (
+            '正文\n\n<img src="images/x.png">\n\n'
+            '复制代码<img src="images/y.png">\n\n尾段'
+        )
+        page = PageOCR(Path("input.jpg"), (100, 100), raw)
+        assert (await cleaner.clean(page)).text == raw
+
+    def test_preserves_identifier_literals_urls_and_short_runs(
+        self, cleaner: OCRCleaner,
+    ) -> None:
+        """没有充分上下文证据时不改字符串、链接、短循环或不同的长标识符。"""
+        unit = "_node_link"
+        long_run = unit * 200
+        samples = [
+            f'int value{unit * 20}(void);',
+            f'const char *x = "{long_run}";',
+            f"value = '{long_run}'",
+            f"[source](https://example.invalid/{long_run})",
+            f'<img src="{long_run}" />',
+            "int " + "".join(f"part_{i}_" for i in range(300)) + ";",
+        ]
+        for raw in samples:
+            assert cleaner.collapse_degenerate_runs(raw) == raw
+
+    def test_preserves_table_structure_and_ordinary_runs(
+        self, cleaner: OCRCleaner,
+    ) -> None:
+        """表格标签、数字、分隔符、代码中的常见格式说明符不作为新增长游程。"""
+        samples = [
+            "<tr>" + "<td>正常状态</td>" * 100 + "</tr>",
+            "<kbd>Tab</kbd>" * 100,
+            "| 值 " * 100 + "|",
+            "| measured " * 100 + "|",
+            "introductory " * 200,
+            "重复的普通正文。" * 200,
+            "词组&nbsp;" * 200,
+            "&#160;" * 200,
+            "&amp;nbsp;prefix" * 200,
+            "1234567890" * 128,
+            "printf('" + " %04x" * 12 + "')",
+            '<img alt="得分 > 0" src="' + "/demo_ref" * 120 + '"/>',
+            '<img src="https://example.invalid/img" alt="' + "ab" * 180 + '">',
+        ]
+        for raw in samples:
+            assert cleaner.collapse_degenerate_runs(raw) == raw
+
+    @pytest.mark.parametrize("destination", [
+        "/folder" * 50, "a/" + "xy" * 140, "a(b)/" + "/folder" * 50,
+    ])
+    def test_link_targets_survive_both_loop_detectors(
+        self, cleaner: OCRCleaner, destination: str,
+    ) -> None:
+        links = (f'![图]({destination}) [读数](<{destination}> "图例")\n'
+                 f'[来源]:\n  {destination}\n')
+        tail = "/folder" * 50
+        result = cleaner.collapse_degenerate_runs(links + "\n正文 " + tail)
+        assert result.startswith(links)
+        assert "折叠" in result[len(links):]
+
+    def test_loop_inside_html_cell(self, cleaner: OCRCleaner) -> None:
+        """只折叠单元格内的解码循环，前后相邻重复空单元格和属性完整。"""
+        unit = "&amp;lt;demo&amp;gt;"
+        start = "<table><tr>" + "<td></td>" * 120 + "<td>"
+        end = "</td></tr></table>"
+        raw = start + unit * 300 + end
+        cleaned = cleaner.collapse_degenerate_runs(raw)
+        marker = f"…[退化重复折叠 {len(unit) * 300}字符]"
+        assert cleaned == start + unit * 3 + marker + end
 
     def test_normal_prose_and_code_unchanged(
         self, cleaner: OCRCleaner

@@ -1,10 +1,10 @@
 /*
  * SPDX-FileCopyrightText: 2026 lyty1997
- * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ * SPDX-License-Identifier: Apache-2.0
  *
  * This file contains material from the public DocRestore baseline at
  * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
- * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ * DocRestore Pro modified this file after 2026-07-03.
  */
 
 /**
@@ -492,26 +492,7 @@ export function DocCodePreview({
       );
     }
     return (
-      <div className="preview-split">
-        <SourceImagePanel
-          ref={(el) => { setLeftScrollEl(el ?? undefined); }}
-          taskId={taskId}
-          images={filteredImages}
-          highlight={highlight}
-          processed={layout?.processed ?? false}
-          docDir={editDocDir}
-          layoutPages={layout?.pages}
-          showOverlay={showLayoutOverlay}
-        />
-        {selectedDocFailed && failedDocStyle === "panel" && (
-          <div className="doc-failed-panel">
-            <h4>{t("taskDetail.docFailedTitle")}</h4>
-            <pre className="doc-failed-message">{selectedDoc.error}</pre>
-            <p className="doc-failed-hint">
-              {t("taskDetail.docFailedHint")}
-            </p>
-          </div>
-        )}
+      <>
         {/* #96：非致命软降级（VL 退本地 / PDF 缺页 / 段截断），文档可用但有降级 */}
         {!selectedDocFailed && selectedDoc.warnings.length > 0 && (
           <div className="doc-warning-banner" role="alert">
@@ -528,42 +509,63 @@ export function DocCodePreview({
             </ul>
           </div>
         )}
-        {!selectedDocFailed && editMode && (
-          <div className="markdown-editor">
-            <MarkdownWysiwygEditor
-              ref={editorRef}
-              value={editText}
-              onChange={setEditText}
-              taskId={taskId}
-              docDir={selectedDoc.doc_dir}
-              initialPagePosition={editStartPosition}
-              onScrollContainerChange={setEditorScrollEl}
-              onCursorBlockChange={handleCursorBlock}
-            />
-          </div>
-        )}
-        {!selectedDocFailed && !editMode && (
-          <div
-            ref={(el) => { setRightScrollEl(el ?? undefined); }}
-            className="markdown-preview"
-            onMouseMove={canHighlight ? handlePreviewMouseMove : undefined}
-            onMouseLeave={canHighlight ? handlePreviewMouseLeave : undefined}
-          >
-            <Markdown
-              remarkPlugins={PREVIEW_REMARK_PLUGINS}
-              // 顺序：rehypeRaw 解析 HTML → rehypeSanitize 白名单过滤 →
-              // rehypeKatex 渲染数学公式（详见 markdownSanitize.ts）
-              rehypePlugins={PREVIEW_REHYPE_PLUGINS}
+        <div className="preview-split">
+          <SourceImagePanel
+            ref={(el) => { setLeftScrollEl(el ?? undefined); }}
+            taskId={taskId}
+            images={filteredImages}
+            highlight={highlight}
+            processed={layout?.processed ?? false}
+            docDir={editDocDir}
+            layoutPages={layout?.pages}
+            showOverlay={showLayoutOverlay}
+          />
+          {selectedDocFailed && failedDocStyle === "panel" && (
+            <div className="doc-failed-panel">
+              <h4>{t("taskDetail.docFailedTitle")}</h4>
+              <pre className="doc-failed-message">{selectedDoc.error}</pre>
+              <p className="doc-failed-hint">
+                {t("taskDetail.docFailedHint")}
+              </p>
+            </div>
+          )}
+          {!selectedDocFailed && editMode && (
+            <div className="markdown-editor">
+              <MarkdownWysiwygEditor
+                ref={editorRef}
+                value={editText}
+                onChange={setEditText}
+                taskId={taskId}
+                docDir={selectedDoc.doc_dir}
+                initialPagePosition={editStartPosition}
+                onScrollContainerChange={setEditorScrollEl}
+                onCursorBlockChange={handleCursorBlock}
+              />
+            </div>
+          )}
+          {!selectedDocFailed && !editMode && (
+            <div
+              ref={(el) => { setRightScrollEl(el ?? undefined); }}
+              className="markdown-preview"
+              onMouseMove={canHighlight ? handlePreviewMouseMove : undefined}
+              onMouseLeave={canHighlight ? handlePreviewMouseLeave : undefined}
             >
-              {preprocessMarkdown(
-                selectedDoc.markdown,
-                taskId,
-                selectedDoc.doc_dir,
-              )}
-            </Markdown>
-          </div>
-        )}
-      </div>
+              <Markdown
+                remarkPlugins={PREVIEW_REMARK_PLUGINS}
+                // 顺序：rehypeRaw 解析 HTML → rehypeSanitize 白名单过滤 →
+                // rehypeKatex 渲染数学公式（详见 markdownSanitize.ts）
+                rehypePlugins={PREVIEW_REHYPE_PLUGINS}
+              >
+                {preprocessMarkdown(
+                  selectedDoc.markdown,
+                  taskId,
+                  selectedDoc.doc_dir,
+                )}
+              </Markdown>
+            </div>
+          )}
+        </div>
+      </>
     );
   };
 

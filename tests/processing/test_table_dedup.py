@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """HTML 表格去重测试。"""
 
 from __future__ import annotations
@@ -43,6 +50,14 @@ class TestSignature:
 
 
 class TestDedupBasic:
+    def test_wrapped_and_adjacent_display_tables_ignore_source_code(self) -> None:
+        table = _table(["A", "B", "C"])
+        example = f"~~~html\n{table}\n~~~"
+        display = f"<div>{table}{table}</div>"
+        out, removed = dedup_html_tables(f"{display}\n\n{example}")
+        assert out == f"<div>{table}\n\n</div>\n\n{example}"
+        assert len(removed) == 1
+
     def test_no_tables_returns_unchanged(self) -> None:
         md = "## A\n正文\n## B"
         out, removed = dedup_html_tables(md)

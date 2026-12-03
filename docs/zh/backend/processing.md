@@ -14,6 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modified this file after 2026-07-03.
+-->
+
 # 处理层（processing/）
 
 ## 1. 职责
@@ -35,6 +44,11 @@ limitations under the License.
 | `processing/code_diagnostics.py` | 多语言轻量诊断，输出 syntax / semantic / dependency 标注 |
 | `processing/ide_meta_extract.py` | 从 IDE 顶栏、tab、breadcrumb 提取路径、文件名和语言候选 |
 | `processing/ocr_postfix.py` | OCR 字符级后处理与常见混淆修正 |
+| `canvas/preprocess.py`、`processing/structure_crop_experiment.py` | 文档照片在实际画布上运行 PP 版面与文字行识别，结合图表保护框确定送入 VL 的区域 |
+| `processing/ppvl_evidence.py` / `ppvl_audit.py` | 保存 PP 框分数，比较同画布上的裁框、VL 区域和按页锚划分的成稿，输出复核信号 |
+| `processing/ppvl_review.py` | 对原始线索做精确跨页材料见证和保守区域归组，不修改成稿 |
+| `processing/ppvl_table_audit.py` | 以未合并表头、PP 几何和重复标识符对照 VL 表格列位；只产生待复核线索 |
+| `processing/ppvl_correction.py` | 为满足唯一行列和字符守恒约束的错列生成局部候选，未匹配文件名保留复核 |
 
 > `preprocessor.py` / `ngram_filter.py` 位于 `ocr/` 下（worker 内部使用），见 [ocr.md](ocr.md)。
 
@@ -49,7 +63,7 @@ class OCRCleaner:
     async def clean(self, page: PageOCR) -> PageOCR:
         """
         读取 page.output_dir/result.mmd，清洗后填充 cleaned_text。
-        步骤：remove_repetitions → remove_garbage → normalize_whitespace
+        步骤：折叠长循环 → 清除代码框按钮 → 相邻段去重 → 乱码与空行清洗
         返回同一个 PageOCR 对象（cleaned_text 已填充）
         """
 ```
@@ -307,7 +321,7 @@ stop
 
 ```python
 def remove_repetitions(self, text: str) -> str:
-    """按空行分段，SequenceMatcher 比较相邻段落，相似度 > 0.9 的只保留第一个"""
+    """只在相邻段的词项和标点相同、排版足够接近时合并。"""
 
 def remove_garbage(self, text: str, threshold: int = 20) -> str:
     """移除连续非 CJK/ASCII 字符超过 threshold 的片段"""
@@ -315,6 +329,33 @@ def remove_garbage(self, text: str, threshold: int = 20) -> str:
 def normalize_whitespace(self, text: str) -> str:
     """压缩连续 3+ 空行为 2 个"""
 ```
+
+1–4 字符的短单元沿用 60 字符游程门槛。5–64 字符的长单元需包含路径段、指针类型、格式符
+或模板参数等语法证据，连续出现至少 16 次且游程总长至少 256 字符。折叠保留少量样本、
+游程字符数及前后文，按真实 HTML 标签分开处理；正常长度的格式串、表格单元格之间的重复
+和技术数值差异得以保留。
+
+另外识别未处于字符串字面量或链接中的超长标识符精确循环：只处理带下划线、长度至少 1024 字符
+且至少重复 64 次的游程。成稿以样本和字符数标注，页级原始 OCR 不覆盖；重复标识符仍可能是真实
+内容，标注属于待核对信号，不能当作原图的真实代码。普通标识符、短重复和字符串数据应保留。
+
+退化游程清洗在链接目的地以外运行，图片地址、普通链接和引用定义中的目标保持原样。
+文档照片在归并、脱敏和可选精修之前按独立横向栏位，再按纵向间距核对菜单控件或既有菜单序列。
+PDF 渲染页保留源页自带的菜单和目录。
+识别带图标的菜单控件，并对右侧带界面标识的大纲使用其标题位置限定横向范围；
+无界面标识的目录仍不能仅凭条目多就删除。对搜索、首页、目录及其图标组合明确的双列菜单表，
+允许第二列仅含空值和界面符号，并原子处理跨行整表；包含数据值、合并单元格或其他结构的表保留。
+同页左侧有独立界面证据时，右侧满足位置、宽度、纵向跨度和条目条件的大纲表或行可作为配对候选；
+标题嵌在插图内、证据不足或过滤后不再满足条件时不采纳。清除时核对成稿和版面，表格身份包括全部
+单元格；正文中也出现的同名条目、无法定位的内容以及结构有歧义的表格保留。
+质量报告的 `cleaner.sidebar_navigation` 记录本页原始 OCR 区域序号和删除行数，可与本地缓存复核。
+成稿清洗不推断实验数值或词义。下游索引读取导出 JSON 的 `document.blocks` 或 Markdown 正文；
+`layout` 保留版面定位证据，可能含有已从成稿删除的文字。
+
+终结化归并同名 H2 时，识别 Markdown 实际标题，跳过代码和 HTML 内的标题样例。
+每个删除记录都须直接对应最终保留的章节。正文逐字一致、空章节或完整正文以较短正文
+逐字开头时才合并，保留代码缩进、正文注释、数值与插图引用的差异。
+每个被删章节中的页锚点按原序传递，确保后续正文仍指向正确来源。
 
 ### 5.2 PageDeduplicator 去重算法
 

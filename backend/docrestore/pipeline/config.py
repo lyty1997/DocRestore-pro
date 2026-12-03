@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """Pipeline 配置（pydantic BaseModel，嵌套结构）
 
@@ -548,13 +548,24 @@ class PdfRenderConfig(BaseModel):
     zero_pad: int = 4
 
 
-class ContentCropConfig(BaseModel):
-    """文档模式正文区裁剪配置（仅文档模式生效）。
+class CanvasOCRConfig(BaseModel):
+    """文档照片的 PP 画布识别、局部纠错与 VL 成稿核验参数。"""
 
-    屏摄文档照片含左导航 / 右大纲 / 顶部 UI；文档模式无行号锚定，这些会污染正文 OCR。
-    enable=True 时在 OCR 前自动检测正文主列、裁掉左右侧栏；已裁剪 / 无侧栏图自动跳过
-    （恒等放行），对历史已人工裁剪的图无害。详见 ``docs/zh/doc-content-crop.md``。
-    """
+    model_config = ConfigDict(validate_assignment=True)
+
+    #: 兼容旧配置的显式启用值；不再提供切回旧文档链路的开关。
+    enable: Literal[True] = True
+    auto_correct: bool = True
+    model_root: str = Field(
+        default_factory=lambda: str(Path.home() / ".paddlex/official_models"),
+    )
+    device: str = Field(default="cpu", pattern=r"^(cpu|gpu:(0|[1-9][0-9]{0,2}))$")
+    #: 前置逐页进展的空闲超时；成稿核验使用独立的总时限。
+    timeout_seconds: int = Field(default=7200, ge=1)
+
+
+class ContentCropConfig(BaseModel):
+    """文档照片是否允许自动裁图，以及其他模式下手动裁图的存放设置。"""
 
     enable: bool = True
     #: 落盘裁剪图与检测框对照到 output_dir/<debug_dir>（验收证据 + 前端预览源）。
@@ -573,6 +584,7 @@ class PipelineConfig(BaseModel):
     code: CodeRestoreConfig = Field(default_factory=CodeRestoreConfig)
     ppt: PowerPointRestoreConfig = Field(default_factory=PowerPointRestoreConfig)
     content_crop: ContentCropConfig = Field(default_factory=ContentCropConfig)
+    canvas_ocr: CanvasOCRConfig = Field(default_factory=CanvasOCRConfig)
     pdf: PdfRenderConfig = Field(default_factory=PdfRenderConfig)
     db_path: str = "data/docrestore.db"  # SQLite 持久化路径
     debug: bool = True  # 落盘各阶段中间结果到 output_dir/debug/

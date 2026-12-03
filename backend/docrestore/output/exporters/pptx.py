@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """pptx 导出器（D5）：``document.md`` → PowerPoint，走 python-pptx 逐页自拼。
 
 **为何不用 ``pandoc -t pptx``**（4 轮 spike 实证，2026-06-23）：pandoc 的
@@ -36,8 +43,12 @@ import html
 import logging
 import re
 from dataclasses import dataclass
+from heapq import merge
 from pathlib import Path
 from typing import Any, TypeAlias  # python-pptx 运行期对象无类型存根，边界处标 Any
+
+from markdown_it import MarkdownIt
+from markdown_it.token import Token
 
 from docrestore.output.exporters.base import (
     ExportFailed,
@@ -51,6 +62,7 @@ from docrestore.output.exporters.html_table import (
     grid_dimensions,
     parse_one_table,
 )
+from docrestore.output.markdown_refs import rendered_image_matches, rendered_tables
 from docrestore.output.ppt_layout import (
     PptLayout,
     PptLayoutPage,
@@ -60,17 +72,11 @@ from docrestore.output.ppt_layout import (
 
 logger = logging.getLogger(__name__)
 
-#: 水平线行（页分隔）：``---`` / ``***`` / ``___`` 三连及以上
-_HR_SPLIT = re.compile(r"(?m)^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$")
-#: 顶层 H1（doc 模式无 ``---`` 时的回退切页锚）
-_H1 = re.compile(r"^#\s+")
-#: ATX 标题（任意级）
+_MARKDOWN = MarkdownIt("commonmark")
 _ATX = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-#: 页内块级 token：HTML 表格 / markdown 图片 / HTML 图片（保序扫描）
-_BLOCK_RE = re.compile(
-    r"(?P<table><table\b[^>]*>.*?</table>)"
-    r"|!\[[^\]]*\]\((?P<img_md>[^)]+)\)"
-    r"""|<img\b[^>]*\bsrc\s*=\s*["'](?P<img_html>[^"']+)["'][^>]*>""",
+_MD_IMAGE = re.compile(r"!\[[^\]]*\]\((?P<target>[^)]+)\)")
+_HTML_IMAGE = re.compile(
+    r"""<img\b[^>]*\bsrc\s*=\s*["'](?P<target>[^"']+)["'][^>]*>""",
     re.DOTALL | re.IGNORECASE,
 )
 #: ``<br>`` → 换行
@@ -132,29 +138,21 @@ _Block: TypeAlias = _TextBlock | _TableBlock | _ImageBlock
 
 
 def _split_pages(markdown: str) -> list[str]:
-    """切页：优先按水平线分隔；无分隔则回退按顶层 H1；都没有则整篇一页。"""
-    pages = [p.strip() for p in _HR_SPLIT.split(markdown) if p.strip()]
+    """按真正的顶层水平线、其次 H1 切页；代码中的同形行属于其源码。"""
+    lines = markdown.splitlines(keepends=True)
+    blocks = _MARKDOWN.parse(markdown)
+    cuts = [t.map for t in blocks if t.type == "hr" and t.level == 0 and t.map]
+    pages = ["".join(lines[start:end]).strip("\r\n")
+             for start, end in zip([0, *(c[1] for c in cuts)],
+                                   [*(c[0] for c in cuts), len(lines)], strict=True)]
+    pages = [p for p in pages if p.strip()]
     if len(pages) > 1:
         return pages
-    return _split_by_headings(markdown)
-
-
-def _split_by_headings(markdown: str) -> list[str]:
-    """回退切页：每个顶层 ``#`` 起一页；首个标题前的引言并入第一页。"""
-    lines = markdown.splitlines()
-    idxs = [i for i, line in enumerate(lines) if _H1.match(line)]
-    if len(idxs) <= 1:
-        whole = markdown.strip()
-        return [whole] if whole else []
-    pages: list[str] = []
-    for k, start in enumerate(idxs):
-        end = idxs[k + 1] if k + 1 < len(idxs) else len(lines)
-        pages.append("\n".join(lines[start:end]).strip())
-    if idxs[0] > 0:
-        preamble = "\n".join(lines[: idxs[0]]).strip()
-        if preamble:
-            pages[0] = f"{preamble}\n\n{pages[0]}"
-    return [p for p in pages if p]
+    headings = [t.map[0] for t in blocks if t.type == "heading_open" and t.tag == "h1"
+                and t.level == 0 and t.map]
+    bounds = [0, *headings[1:], len(lines)]
+    return [page for a, b in zip(bounds, bounds[1:], strict=False)
+            if (page := "".join(lines[a:b]).strip("\r\n")).strip()]
 
 
 def _strip_html(text: str) -> str:
@@ -170,37 +168,68 @@ def _prose_lines(prose: str) -> list[str]:
     return [ln.strip() for ln in _strip_html(prose).splitlines() if ln.strip()]
 
 
-def _heading_or_text(line: str, title: str | None) -> tuple[str | None, str | None]:
-    """一行散文 → ``(更新后的标题, 要追加的正文行或 None)``。
+def _inline_text(token: Token) -> str:
+    """拼接展示文字；行内代码原样保留，HTML 控件只取正文。"""
+    parts = []
+    for child in token.children or []:
+        if child.type in {"text", "code_inline"}:
+            parts.append(child.content)
+        elif child.type in {"softbreak", "hardbreak"}:
+            parts.append("\n")
+        elif child.type == "html_inline":
+            parts.append(_strip_html(child.content))
+    return "".join(parts)
 
-    首个 ATX 标题升为 slide 标题（不进正文），其余标题降为正文行。
-    """
-    heading = _ATX.match(line)
-    if heading is None:
-        return title, line
-    text = heading.group(2).strip()
-    if title is None:
-        return text, None
-    return title, text
 
-
-def _collect_prose(chunk: str, title: str | None, lines: list[str]) -> str | None:
-    """把一段散文的文本行追加进 ``lines``（原地），返回更新后的标题。"""
+def _collect_plain_prose(chunk: str, title: str | None, lines: list[str]) -> str | None:
+    """沿用散文、TeX 和列表的原文排版，仅去 HTML 标签并提升首标题。"""
     for line in _prose_lines(chunk):
-        title, text = _heading_or_text(line, title)
-        if text is not None:
-            lines.append(text)
+        if heading := _ATX.match(line):
+            line = heading.group(2).strip()
+            if title is None:
+                title = line
+                continue
+        lines.append(line)
     return title
 
 
-def _match_to_block(match: re.Match[str]) -> _Block | None:
-    """块 token 匹配 → 表格 / 图片块；空表 / 空 src → ``None``。"""
-    table_html = match.group("table")
-    if table_html is not None:
-        rows = parse_one_table(table_html)
-        return _TableBlock(rows) if rows else None
-    src = match.group("img_md") or match.group("img_html")
-    return _ImageBlock(src.strip()) if src else None
+def _collect_prose(chunk: str, title: str | None, lines: list[str]) -> str | None:
+    """在源码段绕开散文的去标签和标题处理，按原序插入文本框。"""
+    raw_lines = chunk.splitlines(keepends=True)
+    cursor = 0
+    tokens = _MARKDOWN.parse(chunk)
+    for index, token in enumerate(tokens):
+        if token.map is None:
+            continue
+        literal = token.type in {"fence", "code_block"}
+        if not literal and not any(
+            child.type == "code_inline" for child in token.children or []
+        ):
+            continue
+        start, end = token.map
+        title = _collect_plain_prose("".join(raw_lines[cursor:start]), title, lines)
+        if literal:
+            lines.extend(token.content.splitlines())
+        elif index and tokens[index - 1].type == "heading_open" and title is None:
+            title = _inline_text(token)
+        else:
+            lines.extend(_inline_text(token).splitlines())
+        cursor = end
+    return _collect_plain_prose("".join(raw_lines[cursor:]), title, lines)
+
+
+def _page_media(page: str) -> list[tuple[int, int, _Block]]:
+    """按源码位置归并可见表格与插图；表格拥有它里面的内容。"""
+    media: list[tuple[int, int, _Block]] = []
+    for table in rendered_tables(page):
+        rows = parse_one_table(table[0])
+        if rows:
+            media.append((table.start(), table.end(), _TableBlock(rows)))
+    candidates = merge(_MD_IMAGE.finditer(page), _HTML_IMAGE.finditer(page),
+                       key=lambda match: match.start())
+    for image in rendered_image_matches(page, candidates):
+        media.append((image.start(), image.end(), _ImageBlock(image["target"].strip())))
+    return sorted(media, key=lambda item: item[0])
 
 
 def _parse_page(page: str) -> tuple[str | None, list[_Block]]:
@@ -213,15 +242,15 @@ def _parse_page(page: str) -> tuple[str | None, list[_Block]]:
     blocks: list[_Block] = []
     text_lines: list[str] = []
     pos = 0
-    for match in _BLOCK_RE.finditer(page):
-        title = _collect_prose(page[pos : match.start()], title, text_lines)
-        block = _match_to_block(match)
-        if block is not None:
-            if text_lines:
-                blocks.append(_TextBlock(text_lines))
-                text_lines = []
-            blocks.append(block)
-        pos = match.end()
+    for start, end, block in _page_media(page):
+        if start < pos:
+            continue
+        title = _collect_prose(page[pos:start], title, text_lines)
+        if text_lines:
+            blocks.append(_TextBlock(text_lines))
+            text_lines = []
+        blocks.append(block)
+        pos = end
     title = _collect_prose(page[pos:], title, text_lines)
     if text_lines:
         blocks.append(_TextBlock(text_lines))

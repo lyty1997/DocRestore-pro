@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """逐页 bbox 底图权威引用。
 
@@ -19,6 +19,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal, Self
+
+from docrestore.source_formats import is_page_filename
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -104,13 +106,7 @@ class GeometryReferenceLookup:
 
 def _page_stem(page_filename: str) -> str:
     """校验 API page key，并返回与历史产物一致的 stem。"""
-    if (
-        not page_filename
-        or ".." in page_filename
-        or "/" in page_filename
-        or "\\" in page_filename
-        or Path(page_filename).name != page_filename
-    ):
+    if not is_page_filename(page_filename):
         raise ValueError(f"非法 geometry page filename: {page_filename}")
     stem = Path(page_filename).stem
     if not stem or stem in {".", ".."}:
@@ -147,10 +143,20 @@ def initialize_geometry_reference_directory(output_dir: Path) -> Path:
     return resolved
 
 
+def _filename_reference(directory: Path, page_filename: str) -> Path:
+    key = hashlib.sha256(page_filename.encode()).hexdigest()
+    return directory / f".source-{key}.json"
+
+
 def geometry_reference_path(output_dir: Path, page_filename: str) -> Path:
     """返回页引用路径；本函数不创建目录。"""
     stem = _page_stem(page_filename)
-    return _reference_directory(output_dir) / f"{stem}.json"
+    directory = _reference_directory(output_dir)
+    alternate = _filename_reference(directory, page_filename)
+    if (stem.casefold().startswith(".source-") or alternate.exists()
+            or alternate.is_symlink()):
+        return alternate
+    return directory / f"{stem}.json"
 
 
 def _verify_image(
@@ -327,7 +333,10 @@ def write_geometry_reference(
 ) -> Path:
     """原子写入已验证的引用。"""
     directory = initialize_geometry_reference_directory(output_dir)
-    path = directory / f"{_page_stem(reference.page_filename)}.json"
+    path = geometry_reference_path(output_dir, reference.page_filename)
+    previous = _load_reference_file(path)
+    if previous is not None and previous.page_filename != reference.page_filename:
+        path = _filename_reference(directory, reference.page_filename)
     _atomic_write_reference(path, reference)
     return path
 

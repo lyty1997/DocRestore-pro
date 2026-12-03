@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """OCR 引擎按需预热接口测试
 
@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -43,13 +44,13 @@ from docrestore.api.errors import (
     ApiBusinessError,
     api_business_error_handler,
 )
-from docrestore.api.routes import router, set_task_manager
+from docrestore.api.routes import _get_manager, router, set_task_manager
 from docrestore.api.schemas import OCRConfigRequest, OCRWarmupRequest
 from docrestore.api.upload import UploadRuntime
 from docrestore.ocr.gpu_detect import GPUInfo
 from docrestore.pipeline.config import OCRConfig, PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
-from docrestore.pipeline.task_manager import TaskManager
+from docrestore.pipeline.task_manager import Task, TaskManager, TaskStatus
 
 from ..support.ocr_engine import FixtureOCREngine
 
@@ -737,6 +738,146 @@ class TestCreateTaskDocUnwarping:
             "option": "paddle_use_doc_unwarping",
             "context": context,
         }
+
+
+async def test_photo_configuration_guard_on_create_retry_resume(
+    tmp_path: Path, ocr_client_with_em: tuple[AsyncClient, MagicMock],
+) -> None:
+    """实际照片的请求和既有任务均在登记后台任务前识别不兼容的 OCR。"""
+    client, _ = ocr_client_with_em
+    source = tmp_path / "photos"
+    leaf = source / "volume"
+    leaf.mkdir(parents=True)
+    (leaf / "page.JPG").touch()
+    manager = _get_manager()
+    previous = Task(
+        "previous", TaskStatus.FAILED, str(source), str(tmp_path / "out"),
+        ocr=OCRConfig(paddle_pipeline="vl", paddle_use_doc_unwarping=True),
+    )
+    manager._tasks[previous.task_id] = previous
+    responses = [await client.post(f"{API_PREFIX}/tasks", json={
+        "image_dir": str(source), "ocr": {"paddle_use_doc_unwarping": True},
+    })]
+    for action in ("retry", "resume"):
+        responses.append(await client.post(f"{API_PREFIX}/tasks/previous/{action}"))
+    assert set(manager._tasks) == {previous.task_id}
+    for response in responses:
+        assert response.status_code == 400
+        assert response.json()["params"]["context"] == "document_photo"
+
+
+@pytest.mark.parametrize(("model", "paddle_pipeline"), [
+    ("paddle-ocr/ppocr-v4", "basic"),
+    ("deepseek/ocr-2", "vl"),
+])
+async def test_photo_alternative_is_accepted_on_create_retry_and_resume(
+    tmp_path: Path, ocr_client_with_em: tuple[AsyncClient, MagicMock],
+    monkeypatch: pytest.MonkeyPatch, inline_asyncio_to_thread: None,
+    model: str, paddle_pipeline: str,
+) -> None:
+    from docrestore.storage.base import StorageArea
+    from docrestore.storage.local import LocalFileSystemStorage
+
+    source, outputs = tmp_path / "photos", tmp_path / "outputs"
+    source.mkdir()
+    outputs.mkdir()
+    (source / "page.png").touch()
+    manager = _get_manager()
+    monkeypatch.setattr(manager, "_storage", LocalFileSystemStorage({
+        StorageArea.UPLOADS: tmp_path / "uploads", StorageArea.OUTPUTS: outputs,
+    }))
+    monkeypatch.setattr(manager, "run_task", AsyncMock())
+    client, _ = ocr_client_with_em
+    created = await client.post(f"{API_PREFIX}/tasks", json={
+        "image_dir": str(source),
+        "ocr": {"model": model, "paddle_pipeline": paddle_pipeline},
+    })
+    assert created.status_code == 200
+    new_task = manager._tasks[created.json()["task_id"]]
+    assert new_task.ocr is not None
+    assert new_task.ocr.model == model
+    assert new_task.ocr.paddle_pipeline == paddle_pipeline
+    for action in ("retry", "resume"):
+        previous = Task(
+            action, TaskStatus.FAILED, str(source), str(outputs / action),
+            ocr=new_task.ocr,
+        )
+        manager._tasks[previous.task_id] = previous
+        response = await client.post(f"{API_PREFIX}/tasks/{action}/{action}")
+        assert response.status_code == 200
+        restored = manager._tasks[response.json()["task_id"]].ocr
+        assert restored is not None
+        assert restored.model == model
+        assert restored.paddle_pipeline == paddle_pipeline
+
+
+async def test_photo_cpu_default_basic_is_accepted_without_ocr_override(
+    tmp_path: Path, ocr_client_with_em: tuple[AsyncClient, MagicMock],
+    monkeypatch: pytest.MonkeyPatch, inline_asyncio_to_thread: None,
+) -> None:
+    from docrestore.storage.base import StorageArea
+    from docrestore.storage.local import LocalFileSystemStorage
+
+    source, outputs = tmp_path / "photos", tmp_path / "outputs"
+    source.mkdir()
+    outputs.mkdir()
+    (source / "page.png").touch()
+    manager = _get_manager()
+    manager.pipeline.config.ocr.paddle_pipeline = "basic"
+    monkeypatch.setattr(manager, "_storage", LocalFileSystemStorage({
+        StorageArea.UPLOADS: tmp_path / "uploads", StorageArea.OUTPUTS: outputs,
+    }))
+    monkeypatch.setattr(manager, "run_task", AsyncMock())
+    client, _ = ocr_client_with_em
+    response = await client.post(f"{API_PREFIX}/tasks", json={"image_dir": str(source)})
+    assert response.status_code == 200
+    assert manager._tasks[response.json()["task_id"]].ocr is None
+    assert manager.pipeline.config.ocr.paddle_pipeline == "basic"
+
+
+def test_photo_guard_respects_pdf_markers_and_task_exclusions(tmp_path: Path) -> None:
+    from docrestore.api.routes import _has_selected_photo
+
+    for name in ("pdf", "photo"):
+        leaf = tmp_path / name
+        leaf.mkdir()
+        (leaf / "page.png").touch()
+    (tmp_path / "pdf/.render_done.json").write_text("{}")
+    assert _has_selected_photo(tmp_path, OCRConfig())
+    excluded = OCRConfig(exclude_images=["photo/page.png"])
+    assert not _has_selected_photo(tmp_path, excluded)
+
+
+@pytest.mark.parametrize("action", ["retry", "resume"])
+async def test_legacy_code_task_recovers_mode_before_photo_guard(
+    tmp_path: Path, ocr_client_with_em: tuple[AsyncClient, MagicMock],
+    action: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from docrestore.storage.base import StorageArea
+    from docrestore.storage.local import LocalFileSystemStorage
+
+    source = tmp_path / "photos"
+    source.mkdir()
+    (source / "page.JPG").touch()
+    output = tmp_path / "outputs" / "previous"
+    output.mkdir(parents=True)
+    (output / "files-index.json").write_text("{}")
+    manager = _get_manager()
+    monkeypatch.setattr(manager, "_storage", LocalFileSystemStorage({
+        StorageArea.UPLOADS: tmp_path / "uploads", StorageArea.OUTPUTS: output.parent,
+    }))
+    monkeypatch.setattr(manager, "run_task", AsyncMock())
+    previous = Task(
+        "legacy", TaskStatus.FAILED, str(source), str(output),
+        ocr=OCRConfig(paddle_pipeline="basic"),
+    )
+    manager._tasks[previous.task_id] = previous
+    client, _ = ocr_client_with_em
+    response = await client.post(f"{API_PREFIX}/tasks/legacy/{action}")
+    assert response.status_code == 200
+    restored = manager._tasks[response.json()["task_id"]].code
+    assert restored is not None
+    assert restored.enable
 
 
 class TestProductionNerSetup:

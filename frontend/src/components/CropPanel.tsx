@@ -1,17 +1,17 @@
 /*
  * SPDX-FileCopyrightText: 2026 lyty1997
- * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ * SPDX-License-Identifier: Apache-2.0
  *
  * This file contains material from the public DocRestore baseline at
  * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
- * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ * DocRestore Pro modified this file after 2026-07-03.
  */
 
 /**
  * 输入图手动裁剪面板：拉取 image_dir 的图片清单与尺寸 → 缩略图条 / 左右
  * 切换键选图 → 单张 CropEditor 拖拽微调 → 把最终框（图名 → 框）与删除
  * （任务级排除）清单上报给 TaskForm，提交时分别作为 crop_boxes 与
- * ocr.exclude_images。文档模式可播种检测建议框，代码 / PPT 模式从空框开始。
+ * ocr.exclude_images。只有用户在编辑器确认的框才作为手动输入。
  *
  * - 列出**全部**图（含没有建议框的）：无框图只预览不裁剪，但同样可删除；
  * - 同屏只挂一个编辑器：多图全量渲染会把表单撑出上万像素；
@@ -32,8 +32,6 @@ import {
 interface CropPanelProps {
   readonly imageDir: string;
   readonly enabled: boolean;
-  /** 是否用检测结果播种建议框；false 时只使用返回的图片清单与尺寸。 */
-  readonly seedSuggestedBoxes?: boolean;
   /** 框变化时上报（图名 → 框）；提交时 TaskForm 作为 crop_boxes 传给后端。 */
   readonly onBoxesChange: (boxes: Record<string, CropBox>) => void;
   /** 删除（任务级排除）清单变化时上报；提交时作为 ocr.exclude_images。 */
@@ -43,7 +41,6 @@ interface CropPanelProps {
 export function CropPanel({
   imageDir,
   enabled,
-  seedSuggestedBoxes = true,
   onBoxesChange,
   onExcludeChange,
 }: CropPanelProps): React.JSX.Element | undefined {
@@ -77,17 +74,10 @@ export function CropPanel({
     setFailed(false);
     const run = async (): Promise<void> => {
       try {
-        /* 代码/PPT 仅取图片清单与尺寸，避免先运行文档正文检测再丢弃结果。 */
-        const resp = await detectCropBoxes(imageDir, seedSuggestedBoxes);
+        const resp = await detectCropBoxes(imageDir, false);
         if (cancelled) return;
-        const init: Record<string, CropBox> = {};
-        if (seedSuggestedBoxes) {
-          for (const it of resp.images) {
-            if (it.box !== null) init[it.name] = it.box;
-          }
-        }
         setItems(resp.images);
-        setBoxes(init);
+        setBoxes({});
         setExcluded([]);
         setSelected(resp.images[0]?.name ?? "");
       } catch {
@@ -100,7 +90,7 @@ export function CropPanel({
     return (): void => {
       cancelled = true;
     };
-  }, [enabled, imageDir, seedSuggestedBoxes]);
+  }, [enabled, imageDir]);
 
   // 框 / 排除清单变化统一上报；被删除图的框不上报（不该预裁剪它）
   useEffect(() => {

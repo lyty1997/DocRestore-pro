@@ -1,10 +1,10 @@
 /*
  * SPDX-FileCopyrightText: 2026 lyty1997
- * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ * SPDX-License-Identifier: Apache-2.0
  *
  * This file contains material from the public DocRestore baseline at
  * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
- * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ * DocRestore Pro modified this file after 2026-07-03.
  */
 
 /**
@@ -352,10 +352,10 @@ export async function cropFigure(
   return handleResponse(response, CropFigureResponseSchema);
 }
 
-/** 列出 image_dir 下图片；suggest=true 时同时检测建议裁剪框。 */
+/** 列出手动裁剪编辑器所需的图片和尺寸。 */
 export async function detectCropBoxes(
   imageDir: string,
-  suggest = true,
+  suggest = false,
 ): Promise<CropDetectResponse> {
   const response = await fetch(`${API_BASE}/crop/detect`, {
     method: "POST",

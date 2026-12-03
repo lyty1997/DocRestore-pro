@@ -1,3 +1,12 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modified this file after 2026-07-03.
+ */
+
 /**
  * 进度阶段分轨单元测试
  */
@@ -27,7 +36,8 @@ function frame(
 }
 
 describe("phaseOfStage", () => {
-  it("ocr 与 init 归入 ocr 轨", () => {
+  it("画布前置、ocr 与 init 归入 ocr 轨", () => {
+    expect(phaseOfStage("preprocess")).toBe("ocr");
     expect(phaseOfStage("ocr")).toBe("ocr");
     expect(phaseOfStage("init")).toBe("ocr");
   });
@@ -42,6 +52,22 @@ describe("phaseOfStage", () => {
 });
 
 describe("mergeProgressFrame", () => {
+  it("画布前置更新 OCR 轨，VL 开始后显示独立的 OCR 页数", () => {
+    let buckets: ProgressBuckets = {};
+    buckets = mergeProgressFrame(
+      buckets,
+      frame({ stage: "preprocess", current: 2, total: 7 }),
+    );
+    expect(buckets[""]?.ocr?.stage).toBe("preprocess");
+    expect(buckets[""]?.ocr?.current).toBe(2);
+    buckets = mergeProgressFrame(
+      buckets,
+      frame({ stage: "ocr", current: 1, total: 7 }),
+    );
+    expect(buckets[""]?.ocr?.stage).toBe("ocr");
+    expect(buckets[""]?.ocr?.current).toBe(1);
+  });
+
   it("在同一 subtask 下同时保留 OCR 与 LLM 帧", () => {
     let buckets: ProgressBuckets = {};
     buckets = mergeProgressFrame(

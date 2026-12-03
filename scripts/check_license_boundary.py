@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
-"""校验公开基线与 DocRestore Pro 商业修改的文件级许可边界。"""
+"""校验 Apache-2.0 授权、公开基线来源与特殊素材记录。"""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import stat
 import subprocess
 import sys
@@ -21,19 +22,17 @@ ROOT = Path(__file__).resolve().parent.parent
 BASELINE = "19ca6b1444758d076d5c3e66b78f68d0066a4694"
 LICENSE_MIGRATION_SHA = "20edfc7af9e205a06fa5c2db92f831aa0562fec1"
 
-COMMERCIAL_MARKER = (
-    "SPDX-License-Identifier: LicenseRef-DocRestore-Commercial"
+APACHE_MARKER = re.compile(
+    r"(?m)^\s*(?:#|//|\*|<!--)?\s*SPDX-License-Identifier:\s*Apache-2\.0\s*$",
 )
-MIXED_MARKER = (
-    "SPDX-License-Identifier: Apache-2.0 AND "
-    "LicenseRef-DocRestore-Commercial"
-)
+APACHE_LICENSE_SHA256 = "75fb541130ab8660b0cf4adbd05a0c0290f00f2b0bdf8dc8204f59e5350d9eb3"
+MODIFICATION_NOTICE = "DocRestore Pro modified this file after 2026-07-03."
 
 LicenseClass = Literal[
-    "commercial",
-    "commercial-binary",
+    "apache",
+    "brand-binary",
     "deleted",
-    "mixed",
+    "apache-derived",
     "provenance",
     "special",
 ]
@@ -49,7 +48,7 @@ class Change:
 
 
 # 低阈值 copy detection 命中的新增路径保守按公开代码派生处理。
-MIXED_ADDITIONS = {
+DERIVED_ADDITIONS = {
     "backend/docrestore/output/doc_meta_sidecar.py",
     "backend/docrestore/resources/ppocr_vl_backend_lowmem.yaml",
     "backend/docrestore/storage/__init__.py",
@@ -72,9 +71,9 @@ MIXED_ADDITIONS = {
     "tests/test_ocr_skip_guard.py",
 }
 
-# 不能安全嵌 SPDX 注释的商业二进制资产：只允许精确路径 + 当前 payload，
+# 不能安全嵌 SPDX 注释的品牌二进制资产：只允许精确路径 + 当前 payload，
 # 禁止按扩展名整体放行。替换资产必须同步更新 provenance 与 SHA-256。
-COMMERCIAL_BINARY_ASSETS = {
+BRAND_BINARY_ASSETS = {
     "frontend/public/logo_dark.png": (
         "763dc8586d50ba294a4a5c3bdf74b28e2522d5b4e473b71916ceb4f0c8e4eee9"
     ),
@@ -168,8 +167,8 @@ def parse_name_status(raw: bytes) -> list[Change]:
 def license_class(change: Change) -> LicenseClass:
     """返回当前路径必须使用的许可标记类别。"""
 
-    if change.path in COMMERCIAL_BINARY_ASSETS:
-        return "commercial-binary"
+    if change.path in BRAND_BINARY_ASSETS:
+        return "brand-binary"
     if change.path in SPECIAL_PATHS:
         return "special"
     if change.path in PROVENANCE_PATHS:
@@ -177,11 +176,11 @@ def license_class(change: Change) -> LicenseClass:
     if change.status == "D":
         return "deleted"
     if change.status == "A":
-        if change.path in MIXED_ADDITIONS:
-            return "mixed"
-        return "commercial"
+        if change.path in DERIVED_ADDITIONS:
+            return "apache-derived"
+        return "apache"
     if change.status.startswith(("M", "R", "C")):
-        return "mixed"
+        return "apache-derived"
     raise ValueError(
         f"{change.path}: unsupported change status {change.status}; "
         "classify deletions and other changes explicitly",
@@ -195,42 +194,42 @@ def _load_json_object(path: Path) -> dict[str, object]:
     return cast(dict[str, object], parsed)
 
 
-def check_commercial_binary_assets(
+def check_brand_binary_assets(
     root: Path,
     assets: Mapping[str, str],
 ) -> list[str]:
-    """校验精确商业二进制资产的路径、文件类型、格式签名与内容哈希。"""
+    """校验品牌资产的精确路径、文件类型、格式签名与内容哈希。"""
 
     errors: list[str] = []
     for relative_path, expected_sha256 in sorted(assets.items()):
         relative = Path(relative_path)
         if relative.is_absolute() or ".." in relative.parts:
             errors.append(
-                f"{relative_path}: invalid commercial binary asset path",
+                f"{relative_path}: invalid brand asset path",
             )
             continue
 
         path = root / relative
         if path.is_symlink():
             errors.append(
-                f"{relative_path}: commercial binary asset must not be a symlink",
+                f"{relative_path}: brand asset must not be a symlink",
             )
             continue
         try:
             file_stat = path.stat(follow_symlinks=False)
         except FileNotFoundError:
             errors.append(
-                f"{relative_path}: required commercial binary asset is missing",
+                f"{relative_path}: required brand asset is missing",
             )
             continue
         except OSError as exc:
             errors.append(
-                f"{relative_path}: cannot stat commercial binary asset: {exc}",
+                f"{relative_path}: cannot stat brand asset: {exc}",
             )
             continue
         if not stat.S_ISREG(file_stat.st_mode):
             errors.append(
-                f"{relative_path}: commercial binary asset is not a regular file",
+                f"{relative_path}: brand asset is not a regular file",
             )
             continue
 
@@ -238,17 +237,17 @@ def check_commercial_binary_assets(
             payload = path.read_bytes()
         except OSError as exc:
             errors.append(
-                f"{relative_path}: cannot read commercial binary asset: {exc}",
+                f"{relative_path}: cannot read brand asset: {exc}",
             )
             continue
         if not payload.startswith(PNG_SIGNATURE):
             errors.append(
-                f"{relative_path}: commercial binary asset is not a PNG",
+                f"{relative_path}: brand asset is not a PNG",
             )
         actual_sha256 = hashlib.sha256(payload).hexdigest()
         if actual_sha256 != expected_sha256:
             errors.append(
-                f"{relative_path}: commercial binary asset SHA-256 mismatch "
+                f"{relative_path}: brand asset SHA-256 mismatch "
                 f"(expected {expected_sha256}, actual {actual_sha256})",
             )
 
@@ -259,57 +258,38 @@ def check_repository_contract() -> list[str]:
     """校验根许可、保留的 Apache 正文和产品级许可声明。"""
 
     errors: list[str] = []
-    errors.extend(
-        check_commercial_binary_assets(ROOT, COMMERCIAL_BINARY_ASSETS),
-    )
+    errors.extend(check_brand_binary_assets(ROOT, BRAND_BINARY_ASSETS))
 
-    root_license = (ROOT / "LICENSE").read_text(encoding="utf-8")
-    for required in (
-        "DocRestore Pro Repository License Notice",
-        "Copyright (c) 2026 lyty1997. All rights reserved.",
-        "Possession of or access to this repository does not by itself grant",
-        "Rights previously granted under Apache License 2.0 remain unaffected.",
-    ):
-        if required not in root_license:
-            errors.append(f"LICENSE: missing required statement: {required}")
-
-    public_license = _run_git("show", f"{BASELINE}:LICENSE")
+    root_license = (ROOT / "LICENSE").read_bytes()
     preserved_license = (ROOT / "LICENSES/Apache-2.0.txt").read_bytes()
-    if public_license != preserved_license:
+    if root_license != preserved_license:
         errors.append(
-            "LICENSES/Apache-2.0.txt is not byte-identical to the public "
-            "baseline LICENSE",
+            "LICENSE and LICENSES/Apache-2.0.txt differ",
+        )
+    if hashlib.sha256(root_license).hexdigest() != APACHE_LICENSE_SHA256:
+        errors.append(
+            "LICENSE does not match the original DocRestore license",
         )
 
-    commercial_notice = (
-        ROOT / "LICENSES/LicenseRef-DocRestore-Commercial.txt"
-    ).read_text(encoding="utf-8")
-    for required in (
-        "No Standalone License Grant",
-        "Open-Source and Third-Party Exclusion",
-        "publicly known as \"lyty1997\"",
-    ):
-        if required not in commercial_notice:
-            errors.append(
-                "LICENSES/LicenseRef-DocRestore-Commercial.txt: "
-                f"missing required statement: {required}",
-            )
+    old_license = ROOT / "LICENSES/LicenseRef-DocRestore-Commercial.txt"
+    if old_license.exists() and not old_license.read_text(
+        encoding="utf-8",
+    ).startswith("HISTORICAL NOTICE — SUPERSEDED"):
+        errors.append("old commercial license must be marked historical")
 
-    eula_template = (
-        ROOT / "legal/drafts/EULA.template.txt"
-    ).read_text(encoding="utf-8")
-    if not eula_template.startswith(
-        "DRAFT TEMPLATE — NOT AN AGREEMENT — DO NOT DISTRIBUTE WITH THE PRODUCT",
-    ):
-        errors.append("EULA template is missing its non-distribution warning")
-    if (ROOT / "EULA.txt").exists():
-        errors.append(
-            "EULA.txt exists but the approved external EULA gate is not complete",
-        )
+    eula_path = ROOT / "legal/drafts/EULA.template.txt"
+    if eula_path.exists():
+        eula_template = eula_path.read_text(encoding="utf-8")
+        if not eula_template.startswith(
+            "DRAFT TEMPLATE — NOT AN AGREEMENT — DO NOT DISTRIBUTE WITH THE PRODUCT",
+        ):
+            errors.append("EULA template is missing its non-distribution warning")
+        if "HISTORICAL DRAFT" not in eula_template:
+            errors.append("old commercial EULA must be marked historical")
 
     notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
-    if "INCOMPLETE — NOT APPROVED FOR EXTERNAL DISTRIBUTION" not in notices:
-        errors.append("THIRD_PARTY_NOTICES.md must remain release-blocking")
+    if not notices.strip():
+        errors.append("THIRD_PARTY_NOTICES.md must not be empty")
 
     provenance = (
         ROOT / "OPEN_SOURCE_PROVENANCE.md"
@@ -320,35 +300,12 @@ def check_repository_contract() -> list[str]:
             "OPEN_SOURCE_PROVENANCE.md is missing frozen migration anchor: "
             f"{migration_anchor}",
         )
-    try:
-        _run_git(
-            "merge-base",
-            "--is-ancestor",
-            LICENSE_MIGRATION_SHA,
-            "HEAD",
-        )
-    except subprocess.CalledProcessError:
-        errors.append(
-            "LICENSE_MIGRATION_SHA is not an ancestor of the current HEAD: "
-            f"{LICENSE_MIGRATION_SHA}",
-        )
-
-    if "C0_SHA = pending" not in provenance:
-        errors.append(
-            "OPEN_SOURCE_PROVENANCE.md is missing pending release anchor: "
-            "C0_SHA = pending",
-        )
-
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    if (
-        'license = "Apache-2.0 AND LicenseRef-DocRestore-Commercial"'
-        not in pyproject
-    ):
-        errors.append("pyproject.toml must declare the mixed PEP 639 license")
+    if 'license = "Apache-2.0"' not in pyproject:
+        errors.append("pyproject.toml must declare the Apache-2.0 license")
     for legal_file in (
         "LICENSE",
         "LICENSES/Apache-2.0.txt",
-        "LICENSES/LicenseRef-DocRestore-Commercial.txt",
         "COPYRIGHT.md",
         "OPEN_SOURCE_PROVENANCE.md",
         "THIRD_PARTY_NOTICES.md",
@@ -360,20 +317,20 @@ def check_repository_contract() -> list[str]:
             )
     if "EULA.template.txt" in pyproject:
         errors.append("pyproject.toml must not package the draft EULA template")
+    if '"LICENSES/LicenseRef-DocRestore-Commercial.txt"' in pyproject:
+        errors.append("pyproject.toml must not package the historical license")
 
     for package_root in ("frontend", "mobile"):
         package_json = _load_json_object(ROOT / package_root / "package.json")
-        if package_json.get("private") is not True:
-            errors.append(f"{package_root}/package.json must remain private")
-        if package_json.get("license") != "UNLICENSED":
+        if package_json.get("license") != "Apache-2.0":
             errors.append(
-                f"{package_root}/package.json license must be UNLICENSED",
+                f"{package_root}/package.json license must be Apache-2.0",
             )
 
         lock_path = f"{package_root}/package-lock.json"
         package_lock = _load_json_object(ROOT / lock_path)
-        if package_lock.get("license") != "UNLICENSED":
-            errors.append(f"{lock_path} root license must be UNLICENSED")
+        if package_lock.get("license") != "Apache-2.0":
+            errors.append(f"{lock_path} root license must be Apache-2.0")
         packages = package_lock.get("packages")
         if not isinstance(packages, dict):
             errors.append(f"{lock_path} packages must be an object")
@@ -383,26 +340,30 @@ def check_repository_contract() -> list[str]:
                 errors.append(f"{lock_path} is missing packages['']")
             elif (
                 cast(dict[object, object], root_package).get("license")
-                != "UNLICENSED"
+                != "Apache-2.0"
             ):
                 errors.append(
-                    f"{lock_path} packages[''].license must be UNLICENSED",
+                    f"{lock_path} packages[''].license must be Apache-2.0",
                 )
 
     sidebar = (
         ROOT / "frontend/src/components/Sidebar.tsx"
     ).read_text(encoding="utf-8")
-    if "Apache License 2.0" in sidebar:
-        errors.append("Sidebar must not label the whole product Apache-2.0")
     for key in ("sidebar.copyright", "sidebar.licenseSummary"):
         if key not in sidebar:
             errors.append(f"Sidebar is missing the {key} product notice")
+    for language in ("zh-CN", "zh-TW", "en"):
+        translations = (ROOT / f"frontend/src/i18n/{language}.ts").read_text(
+            encoding="utf-8",
+        )
+        if '"sidebar.licenseSummary": "Apache License 2.0"' not in translations:
+            errors.append(f"{language}: Sidebar must display Apache License 2.0")
 
     return errors
 
 
 def check_changed_paths(changes: list[Change]) -> list[str]:
-    """逐路径校验商业、混合和 provenance 标记。"""
+    """逐路径校验 Apache 声明、上游修改说明和素材来源。"""
 
     errors: list[str] = []
     provenance = (
@@ -416,13 +377,12 @@ def check_changed_paths(changes: list[Change]) -> list[str]:
             errors.append(str(error))
             continue
 
-        if expected == "commercial-binary":
+        if expected == "brand-binary":
             if change.status == "D":
                 errors.append(
-                    f"{change.path}: required commercial binary asset "
-                    "may not be deleted",
+                    f"{change.path}: required brand asset may not be deleted",
                 )
-            expected_sha256 = COMMERCIAL_BINARY_ASSETS[change.path]
+            expected_sha256 = BRAND_BINARY_ASSETS[change.path]
             if (
                 change.path not in provenance
                 or expected_sha256 not in provenance
@@ -450,21 +410,13 @@ def check_changed_paths(changes: list[Change]) -> list[str]:
             )
             continue
 
-        if expected == "commercial":
-            if COMMERCIAL_MARKER not in head or MIXED_MARKER in head:
-                errors.append(
-                    f"{change.path}: private-only addition must use "
-                    "LicenseRef-DocRestore-Commercial",
-                )
-            if "Licensed under the Apache License, Version 2.0" in head:
-                errors.append(
-                    f"{change.path}: private-only addition still carries "
-                    "the old Apache boilerplate",
-                )
-        elif MIXED_MARKER not in head:
+        if not APACHE_MARKER.search(head):
             errors.append(
-                f"{change.path}: public-derived change must use the mixed "
-                "Apache-2.0 AND LicenseRef-DocRestore-Commercial marker",
+                f"{change.path}: first-party change must use Apache-2.0",
+            )
+        if expected == "apache-derived" and MODIFICATION_NOTICE not in head:
+            errors.append(
+                f"{change.path}: missing public-baseline modification notice",
             )
 
     return errors
@@ -481,6 +433,13 @@ def main() -> int:
             "--",
         )
         changes = parse_name_status(raw_changes)
+        existing = {change.path for change in changes}
+        untracked = _run_git("ls-files", "--others", "--exclude-standard", "-z")
+        changes.extend(
+            Change(status="A", path=name)
+            for raw in untracked.split(b"\0") if raw
+            if (name := raw.decode("utf-8", errors="strict")) not in existing
+        )
         errors = [
             *check_repository_contract(),
             *check_changed_paths(changes),

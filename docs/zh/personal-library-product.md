@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 -->
 
 # DocRestore 个人移动图书馆产品设计
@@ -496,7 +496,7 @@ Source。
 
 ## 13. 商业假设
 
-本节是待验证的产品假设，不改变 [商业边界](commercial-boundary.md) 与外部发行 `C0` 门：
+本节是待验证的产品假设。源码许可与第三方素材的权属见 [许可边界](commercial-boundary.md)：
 
 - **个人基础层**：移动拍摄双路保存、连接自有本地服务、受限规模的本地资料库和基础搜索应低门槛；
   优先考虑免费试用或一次性许可，避免按每次快门收费。

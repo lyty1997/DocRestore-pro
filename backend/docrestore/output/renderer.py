@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """输出渲染器
 
@@ -31,7 +31,7 @@ import logging
 import os
 import re
 import shutil
-from collections.abc import Iterable, Set
+from collections.abc import Collection, Iterable, Set
 from heapq import merge
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -39,6 +39,7 @@ from tempfile import NamedTemporaryFile
 import aiofiles
 
 from docrestore.models import MergedDocument, PageOCR
+from docrestore.output.markdown_refs import iter_page_markers, rendered_image_matches
 from docrestore.pipeline.config import OutputConfig
 from docrestore.privacy.aliases import display_aliases, source_aliases
 
@@ -56,12 +57,13 @@ PAGE_MARKER_RE = re.compile(r"<!--\s*page:\s*(.+?)\s*-->")
 # 和实际复制使用同一组源引用，保护路径和定界符，保留可编辑的替代文字。
 _CROP_PATH = r"(?P<raw>images/\d+\.(?P<ext>\w+))"
 _MD_IMAGE_RE = re.compile(
-    r"!\[(?P<alt>[^\]]*)\]\((?:(?P<stem>[^/)\r\n]+)_OCR/)?" + _CROP_PATH + r"\)",
+    r"!\[(?P<alt>[^\]]*)\]\((?P<target>(?:(?P<stem>[^/)\r\n]+)_OCR/)?"
+    + _CROP_PATH + r")\)",
 )
 _HTML_IMAGE_RE = re.compile(
     r"""(?<![\w:-])src\s*=\s*(?P<quote>["'])"""
-    r"(?:(?P<stem>(?:(?!(?P=quote))[^/<>\r\n])+)_OCR/)?"
-    + _CROP_PATH + r"(?P=quote)", re.IGNORECASE,
+    r"(?P<target>(?:(?P<stem>(?:(?!(?P=quote))[^/<>\r\n])+)_OCR/)?"
+    + _CROP_PATH + r")(?P=quote)", re.IGNORECASE,
 )
 _OCR_LINK_TARGET = re.compile(
     r"\]\((?P<stem>[^/)\r\n]+)_OCR/" + _CROP_PATH + r"\)",
@@ -101,7 +103,8 @@ class PageReferences:
             directory = (page.output_dir.absolute() if page.output_dir is not None
                          else Path(f"{page.image_path.stem}_OCR"))
             index = len(self._directory_keys) + 1
-            key = f"figure_{index:06}_OCR" if self.private else directory.name
+            key = (f"figure_{index:06}_OCR" if self.private
+                   else page.asset_directory_key or directory.name)
             self._directory_keys[name] = key
             self._directories[key] = directory, key.removesuffix("_OCR")
             if self.private and "images/" in page.text.lower():
@@ -126,8 +129,9 @@ class PageReferences:
         """在正文检查前把相对裁图目标绑定到本页，保留图注和周围的正文。"""
         parts: list[str] = []
         cursor = 0
-        for match in merge(_MD_IMAGE_RE.finditer(body), _HTML_IMAGE_RE.finditer(body),
-                           key=lambda m: m.start()):
+        matches = merge(_MD_IMAGE_RE.finditer(body), _HTML_IMAGE_RE.finditer(body),
+                        key=lambda m: m.start())
+        for match in rendered_image_matches(body, matches):
             if match["stem"] is not None or match.start() < cursor:
                 continue
             left, right = match.span("raw")
@@ -160,8 +164,8 @@ class PageReferences:
         """在请求材料中定位已登记页锚点和裁图目标。图注与同形正文照常检查。"""
         if not self.private:
             return ()
-        ranges = [m.span() for m in PAGE_MARKER_RE.finditer(text, start)
-                  if m[1] in self.source_names]
+        ranges = [m.span() for m in iter_page_markers(text, self.source_names)
+                  if m.start() >= start and m[1] in self.source_names]
         for pattern in (_OCR_LINK_TARGET, _HTML_IMAGE_RE):
             ranges.extend(m.span() for m in pattern.finditer(text, start)
                           if m["stem"] and m["raw"] in self._crop_sources.get(
@@ -171,10 +175,16 @@ class PageReferences:
 
     def original_markers(self, text: str) -> str:
         """预览锚点使用原图键，下载时会整体移除。"""
-        return PAGE_MARKER_RE.sub(
-            lambda m: f"<!-- page: {self.source_names[m[1]]} -->"
-            if m[1] in self.source_names else m.group(), text,
-        )
+        parts: list[str] = []
+        cursor = 0
+        for marker in iter_page_markers(text, self.source_names):
+            if marker[1] in self.source_names:
+                parts.extend((
+                    text[cursor:marker.start(1)], self.source_names[marker[1]],
+                ))
+                cursor = marker.end(1)
+        parts.append(text[cursor:])
+        return "".join(parts)
 
     def copy_image(self, key: str, raw: str, output: Path) -> str:
         existing = self._images.get((key, raw))
@@ -256,13 +266,23 @@ def publish_manual_image(directory: Path, name: str) -> None:
         manifest.write(f"images/{name}\n".encode())
 
 
-def strip_page_markers(markdown: str) -> str:
+def strip_page_markers(markdown: str, page_names: Collection[str] = ()) -> str:
     """剥除 ``<!-- page: xxx -->`` 页边界标记并归并多余空行。
 
     生成"下载版"document.md：用户下载不需要看到内部 HTML 注释锚点。
     只在被删 marker 周围（3+ 连续换行处）归并空行，不影响正文其它留白。
     """
-    stripped = re.sub(r"<!--\s*page:\s*[^>]*-->\n?", "", markdown)
+    parts = []
+    cursor = 0
+    for marker in iter_page_markers(markdown, page_names):
+        parts.append(markdown[cursor:marker.start()])
+        cursor = marker.end()
+        if markdown.startswith("\r\n", cursor):
+            cursor += 2
+        elif markdown.startswith("\n", cursor):
+            cursor += 1
+    parts.append(markdown[cursor:])
+    stripped = "".join(parts)
     return re.sub(r"\n{3,}", "\n\n", stripped).strip() + "\n"
 
 
@@ -299,10 +319,15 @@ class Renderer:
         markdown = display_aliases(markdown)
         if references is not None:
             markdown = references.original_markers(markdown)
-        return await self.write_markdown(markdown, output_dir)
+        return await self.write_markdown(
+            markdown, output_dir,
+            page_names=set(references.source_names.values()) if references else (),
+        )
 
     @staticmethod
-    async def write_markdown(markdown: str, output_dir: Path) -> tuple[Path, str]:
+    async def write_markdown(
+        markdown: str, output_dir: Path, *, page_names: Collection[str] = (),
+    ) -> tuple[Path, str]:
         """将已绑定插图的正文写成下载版和带页锚点的预览版。"""
         # 清理多余空行（保留 markers）
         markdown_with_markers = re.sub(
@@ -310,7 +335,7 @@ class Renderer:
         ).strip() + "\n"
 
         # 磁盘版：去掉 page markers（下载用户不需要看到 HTML 注释）
-        markdown_for_disk = strip_page_markers(markdown_with_markers)
+        markdown_for_disk = strip_page_markers(markdown_with_markers, page_names)
 
         # 写入 document.md（剥除版，下载/交付用）
         doc_path = output_dir / "document.md"
@@ -348,7 +373,7 @@ class Renderer:
             _MD_IMAGE_RE.finditer(markdown), _HTML_IMAGE_RE.finditer(markdown),
             key=lambda match: match.start(),
         )
-        for match in matches:
+        for match in rendered_image_matches(markdown, matches):
             stem = match["stem"]
             if stem is None or match.start() < cursor:
                 continue
