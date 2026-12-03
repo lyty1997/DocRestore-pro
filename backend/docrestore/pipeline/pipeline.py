@@ -71,7 +71,10 @@ from docrestore.pipeline.quality_report import (
     find_duplicate_h2_titles,
     validate_private_output_tree,
 )
-from docrestore.processing.heading_dedup import dedup_h2_sections, h2_title_counts
+from docrestore.processing.heading_dedup import (
+    dedup_h2_sections,
+    rendered_heading_counts,
+)
 from docrestore.processing.markdown_polish import (
     strip_code_block_line_numbers,
     strip_residual_ui_noise,
@@ -757,7 +760,7 @@ def _preserves_protected_records(source: str, output: str) -> bool:
     """不能从脱敏后相同占位符推断两张表或两个章节有相同来源。"""
     return not (
         table_signature_counts(source) - table_signature_counts(output)
-        or h2_title_counts(source) - h2_title_counts(output)
+        or rendered_heading_counts(source) - rendered_heading_counts(output)
     )
 
 
@@ -2056,6 +2059,19 @@ class Pipeline:
                                 work, output_dir, screen_document=screen_document,
                             )
                             result.output_path = output_dir / "document.md"
+                            published_images = []
+                            for region in result.images:
+                                if region.cropped_path is None:
+                                    continue
+                                image = output_dir / region.cropped_path
+                                if not image.is_file():
+                                    raise PrivateProcessingFailure(
+                                        "image_delivery_failed",
+                                    )
+                                published_images.append(
+                                    replace(region, cropped_path=image),
+                                )
+                            result.images = published_images
                     except Exception as exc:
                         if private_content:
                             from docrestore.pipeline.canvas_ocr import (
@@ -2302,16 +2318,6 @@ class Pipeline:
                 review = None
             if pii_cfg.enable:
                 await asyncio.to_thread(project_private_layout, canvas_run, output_dir)
-                # 直接调用者也只能拿到渲染器实际交付的图片，路径相对于成稿。
-                result.images = [
-                    replace(region, cropped_path=Path(public))
-                    for page in pages_ref for region in page.regions
-                    if region.cropped_path and (
-                        public := references.layout_image(
-                            page, region.cropped_path.as_posix(),
-                        )
-                    )
-                ]
             if review is None:
                 await quality.add(QualityIssue(
                     stage="ocr", code="ppvl.audit_unavailable", severity="warn",
@@ -2339,6 +2345,9 @@ class Pipeline:
                         "ppvl_review_required",
                         {"count": review.remaining, "groups": review.groups},
                     ))
+
+        if pii_cfg.enable and not code_cfg.enable:
+            result.images = references.published_regions(pages_ref)
 
         # 写质量报告（只读操作，放在 finally 外，shutdown 异常时不写）
         try:
@@ -3375,7 +3384,8 @@ class Pipeline:
         # 的邮箱/手机会随 combined 外发。人名/机构名不被 regex 触及，实体检测仍基于
         # （已结构化脱敏的）注释正常工作。检测改本地 NER（guard.detect_entities，名字
         # 不出本机），CPU 阻塞用 to_thread 卸载。
-        lexicon: EntityLexicon | None = None
+        # 没有代码头时无需调用 NER，空词表代表该项检查已就绪。
+        lexicon: EntityLexicon | None = EntityLexicon((), ())
         detect_failed = False
         combined = "\n\n".join(
             guard.redact_structured(h) for h, _ in split if h
@@ -4214,13 +4224,20 @@ class Pipeline:
         """
         profiler = current_profiler()
 
+        source_markdown = merger.get_markdown()
         base = MergedDocument(
-            markdown=merger.get_markdown() if local_document else "",
+            markdown=source_markdown if local_document else "",
             images=merger.get_all_images(),
             gaps=[],
         )
         with profiler.stage("reassemble"):
             doc = self._reassemble(refined_results, base, source_joins=source_joins)
+        if (pii_cfg.enable and not local_document
+                and not _preserves_protected_records(source_markdown, doc.markdown)):
+            _mark_record_preservation_failure()
+            cache.discard_used_segments()
+            doc = replace(doc, markdown=source_markdown, gaps=[])
+            all_gaps = []
         if not local_document:
             await self._save_debug(output_dir, "reassembled.md", doc.markdown)
 
@@ -4327,6 +4344,15 @@ class Pipeline:
                     message=f"兜底删除残留 UI 噪音 {n_ui} 行",
                     metadata={"count": n_ui},
                 ))
+
+        # 补缺口和程序化清洗也可能改变跨页块，发布前仍以完整来源为准。
+        if pii_cfg.enable and not _preserves_protected_records(
+            source_markdown, doc.markdown,
+        ):
+            _mark_record_preservation_failure()
+            cache.discard_used_segments()
+            doc = replace(doc, markdown=source_markdown, gaps=[])
+            all_gaps = []
 
         if quality is not None:
             await detect_final_refine_quality(
@@ -4563,7 +4589,8 @@ class Pipeline:
         # 缓存键仍用完整 text（含 overlap），resume 命中行为不变。
         overlap_head, body = _split_overlap_head(text, overlap_lines)
 
-        if refiner is None:
+        policy = current_egress_policy()
+        if refiner is None or (policy is not None and policy.block_cloud):
             # 精修器可能因检测失败被停用，旧缓存不能绕过这一回退决定。
             return RefinedResult(markdown=body), False
 
@@ -4579,7 +4606,8 @@ class Pipeline:
                     _check_untrusted_reply, cached, guard, slide=slide_mode,
                     trusted_text=text,
                 )
-                if checked_cached is None:
+                if (checked_cached is None
+                        or (policy is not None and policy.block_cloud)):
                     return RefinedResult(markdown=body), False
                 logger.info(
                     "LLM 段级缓存命中 index=%d len=%d",
@@ -4629,7 +4657,7 @@ class Pipeline:
         checked_result, reply_incomplete = await asyncio.to_thread(
             _check_untrusted_reply, result, guard, slide=slide_mode, trusted_text=text,
         )
-        if checked_result is None:
+        if checked_result is None or (policy is not None and policy.block_cloud):
             return RefinedResult(markdown=body), False
         result = checked_result
 
@@ -4685,6 +4713,8 @@ class Pipeline:
                 return RefinedResult(markdown=body), False
             result = checked_result
 
+        if policy is not None and policy.block_cloud:
+            return RefinedResult(markdown=body), False
         if guard is not None and not _preserves_protected_records(
             body, result.markdown,
         ):
@@ -5713,7 +5743,7 @@ class Pipeline:
             _check_untrusted_reply, RefinedResult(markdown=doc.markdown), guard,
             trusted_text=doc.markdown,
         )
-        if checked_input is None:
+        if checked_input is None or (policy is not None and policy.block_cloud):
             return doc, False
         if guard is not None:
             doc = replace(doc, markdown=checked_input.markdown)
@@ -5731,7 +5761,8 @@ class Pipeline:
                 checked_cached, cache_incomplete = await asyncio.to_thread(
                     _check_untrusted_reply, cached, guard, trusted_text=doc.markdown,
                 )
-                if checked_cached is None:
+                if (checked_cached is None
+                        or (policy is not None and policy.block_cloud)):
                     return doc, False
                 if cache_incomplete:
                     cached = None
@@ -5814,6 +5845,9 @@ class Pipeline:
             )
             return doc, False
 
+        if policy is not None and policy.block_cloud:
+            return doc, False
+
         # 汇总：任一块异常/截断 → 保守回退原文
         merged_parts: list[str] = []
         merged_gaps: list[Gap] = []
@@ -5857,6 +5891,13 @@ class Pipeline:
             merged_gaps.extend(r.gaps)
 
         merged_markdown = _stitch_final_chunks(merged_parts)
+        if policy is not None and policy.block_cloud:
+            return doc, False
+        if guard is not None and not _preserves_protected_records(
+            doc.markdown, merged_markdown,
+        ):
+            _mark_record_preservation_failure()
+            return doc, False
         final_result = RefinedResult(
             markdown=merged_markdown,
             gaps=merged_gaps,

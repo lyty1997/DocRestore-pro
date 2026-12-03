@@ -32,13 +32,16 @@ import os
 import pytest
 
 from docrestore.llm.cloud import CloudLLMRefiner
+from docrestore.llm.egress_gate import CloudEgressPolicy, egress_scope
 from docrestore.ocr.base import OCR_RESULT_FILENAME
 from docrestore.processing.segmenter import DocumentSegmenter
 from docrestore.models import PageOCR, RefineContext
 from docrestore.pipeline.config import (
     DedupConfig,
     LLMConfig,
+    PIIConfig,
 )
+from docrestore.privacy.guard import PIIGuard
 from docrestore.processing.cleaner import OCRCleaner
 from docrestore.processing.dedup import PageDeduplicator
 
@@ -197,6 +200,12 @@ class TestMultiPagePipeline:
         )
         refiner = CloudLLMRefiner(config)
 
+        # 本机 OCR 数据可能含隐私；实体检查未就绪时按默认配置阻断。
+        policy = CloudEgressPolicy(
+            guard=PIIGuard(PIIConfig(enable=True)),
+            pii_enabled=True, document_mode=True,
+        )
+
         print("\n=== LLM 精修开始 ===")
         all_gaps = []
         for i, seg in enumerate(segments):
@@ -206,21 +215,13 @@ class TestMultiPagePipeline:
                 overlap_before="",
                 overlap_after="",
             )
-            result = await refiner.refine(seg.text, ctx)
+            with egress_scope(policy):
+                result = await refiner.refine(seg.text, ctx)
             print(
                 f"\n--- 段 {i + 1}/{len(segments)} "
                 f"({len(result.markdown)} 字符, "
                 f"{len(result.gaps)} 个 GAP) ---"
             )
-            print(result.markdown[:300])
-            if len(result.markdown) > 300:
-                print("...")
             all_gaps.extend(result.gaps)
 
         print(f"\n=== 精修完成，共 {len(all_gaps)} 个 GAP ===")
-        for gap in all_gaps:
-            print(
-                f"  GAP: after={gap.after_image}, "
-                f"before={gap.context_before!r}, "
-                f"after={gap.context_after!r}"
-            )

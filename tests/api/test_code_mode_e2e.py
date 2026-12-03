@@ -184,6 +184,55 @@ async def test_private_code_repair_compiles_local_source(
     assert published.count(f"return {display};") == (1 if worse else 2)
 
 
+@pytest.mark.parametrize("has_header", [False, True])
+async def test_code_refine_without_header_and_ner_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, has_header: bool,
+) -> None:
+    """无代码头时允许精修；有头且 NER 失败仍不能外发。"""
+    from docrestore.privacy import guard as guard_mod
+    from docrestore.privacy.ner import NERUnavailableError
+
+    body = [
+        "#include <stdint.h>", "namespace media {", "int answer() {",
+        "  return 42;", "}", "}",
+    ]
+    lines = (["// Author: Morgan Reed"] if has_header else []) + body
+    images, line_dir = _write_code_fixture(tmp_path, lines)
+    llm = LLMConfig(provider="cloud", model="stub", api_key="fixture")
+    pipe = Pipeline(PipelineConfig(
+        llm=llm, ocr=OCRConfig(model="stub", enable_content_crop=False),
+    ))
+    pipe.set_ocr_engine(CodeFixtureOCREngine(line_dir))
+
+    def unavailable(_: object) -> object:
+        raise NERUnavailableError("synthetic")
+
+    monkeypatch.setattr(guard_mod, "get_detector", unavailable)
+    corrected = "\n".join(body).replace("return 42", "return 43")
+    response = SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content=json.dumps({
+            "corrected_code": corrected, "corrections": [], "unresolved": [],
+        })), finish_reason="stop",
+    )])
+    from unittest.mock import AsyncMock
+
+    send = AsyncMock(return_value=response)
+    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    out = tmp_path / "out"
+    await pipe.process_many(
+        images, out, llm=llm, pii=PIIConfig(enable=True),
+        code=CodeRestoreConfig(enable=True),
+    )
+    files = json.loads((out / "files-index.json").read_text("utf-8"))
+    published = (out / "files" / files[0]["path"]).read_text("utf-8")
+    if has_header:
+        send.assert_not_awaited()
+        assert "return 42" in published
+    else:
+        send.assert_awaited_once()
+        assert "return 43" in published
+
+
 @pytest.fixture
 def code_fixture(tmp_path: Path) -> tuple[Path, Path]:
     """构造自包含代码模式 fixture：(image_dir, lines_root)。"""

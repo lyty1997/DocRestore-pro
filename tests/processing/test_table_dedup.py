@@ -26,7 +26,9 @@ from __future__ import annotations
 from docrestore.processing.table_dedup import (
     _table_signature,
     dedup_html_tables,
+    table_signature_counts,
 )
+from docrestore.pipeline.pipeline import _preserves_protected_records
 
 
 def _table(*rows: list[str]) -> str:
@@ -47,6 +49,60 @@ class TestSignature:
         t1 = "<table border=1><tr><td>X</td></tr></table>"
         t2 = '<table border=1 style="x"><tr style="y"><td>X</td></tr></table>'
         assert _table_signature(t1) == _table_signature(t2)
+
+
+class TestRecordPreservation:
+    def test_markdown_and_html_have_same_visible_cells(self) -> None:
+        md = (
+            "| **Name** | Value |\n| --- | --- |\n"
+            "| a\\|b | [x & y](https://example.test) |"
+        )
+        html = (
+            "<table><tr><th>Name</th><th>Value</th></tr>"
+            "<tr><td>a|b</td><td>x &amp; y</td></tr></table>"
+        )
+        assert table_signature_counts(md) == table_signature_counts(html)
+        assert _preserves_protected_records(md, html)
+        assert _preserves_protected_records(html, md)
+
+    def test_code_examples_cannot_replace_tables(self) -> None:
+        table = "| Name | Value |\n| --- | --- |\n| A | 5 |"
+        html = "<table><tr><td>Source</td></tr></table>"
+        source = f"{table}\n\n{html}"
+        fenced = f"```markdown\n{source}\n```"
+        assert not table_signature_counts(fenced)
+        assert not _preserves_protected_records(source, fenced)
+
+    def test_reference_link_cells_keep_document_definition_context(self) -> None:
+        md = (
+            "| [Name][topic] | Value |\n| --- | --- |\n| A | 5 |\n\n"
+            "[topic]: /guide\n"
+        )
+        html = (
+            "<table><tr><td>Name</td><td>Value</td></tr>"
+            "<tr><td>A</td><td>5</td></tr></table>"
+        )
+        assert _preserves_protected_records(md, html)
+
+    def test_duplicates_rows_and_empty_cells_are_preserved(self) -> None:
+        table = "| A | B |\n| --- | --- |\n| x | |\n| y | z |"
+        source = f"{table}\n\n{table}"
+        assert sum(table_signature_counts(source).values()) == 2
+        assert not _preserves_protected_records(source, table)
+        assert not _preserves_protected_records(table, table.replace("| y | z |", ""))
+        assert _preserves_protected_records(table, table.replace("| x | |", "| x |"))
+        assert not _preserves_protected_records(
+            table, table.replace("| x | |", "| | x |"),
+        )
+
+    def test_html_spans_and_row_boundaries_are_protected(self) -> None:
+        table = '<table><tr><td colspan="2">A</td></tr><tr><td>B</td></tr></table>'
+        assert not _preserves_protected_records(
+            table, table.replace(' colspan="2"', ""),
+        )
+        assert not _preserves_protected_records(
+            table, table.replace("</tr><tr>", ""),
+        )
 
 
 class TestDedupBasic:

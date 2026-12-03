@@ -73,6 +73,7 @@ class LLMCache:
         self._dir = cache_dir
         self._enabled = enabled
         self._private = private
+        self._used_segment_paths: set[Path] = set()
         if enabled:
             # 提前建目录而不是 lazy，方便权限问题早暴露
             try:
@@ -126,6 +127,15 @@ class LLMCache:
             kind,
             model=model, api_base=api_base, text=text, result=result,
         )
+
+    def discard_used_segments(self) -> None:
+        """只失效本实例实际读取或写入的文档段缓存，保留其他缓存。"""
+        for path in self._used_segment_paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("无法失效未通过完整文档核验的段缓存")
+        self._used_segment_paths.clear()
 
     def get_final(
         self, *, model: str, api_base: str, markdown: str,
@@ -239,12 +249,15 @@ class LLMCache:
                     {k: v if k == "filled" else aliases.unpack(v) for k, v in g.items()}
                     for g in gaps
                 ]
-            return RefinedResult(
+            result = RefinedResult(
                 markdown=markdown,
                 gaps=[Gap(**g) for g in gaps],
                 # 命中的都是 put 时未截断的（put 已过滤），这里稳妥取字段
                 truncated=bool(data.get("truncated", False)),
             )
+            if kind == _KIND_SEGMENT:
+                self._used_segment_paths.add(path)
+            return result
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             logger.warning("LLM 缓存格式不合法（忽略）: %s (%s)", path, exc)
             return None
@@ -288,6 +301,8 @@ class LLMCache:
             if self._private:
                 tmp.chmod(0o600)
             tmp.replace(path)
+            if kind == _KIND_SEGMENT:
+                self._used_segment_paths.add(path)
         except OSError as exc:
             logger.warning("LLM 缓存写入失败（忽略）: %s (%s)", path, exc)
             # 清理可能残留的 tmp

@@ -20,6 +20,25 @@ from __future__ import annotations
 import pytest
 
 from docrestore.processing.heading_dedup import dedup_h2_sections
+from docrestore.pipeline.pipeline import _preserves_protected_records
+
+
+def test_heading_content_survives_level_and_inline_format_changes() -> None:
+    source = "# Guide\n\n## **Details**\n\nBody\n"
+    output = "## Guide\n\n### Details\n\nBody\n"
+    assert _preserves_protected_records(source, output)
+
+
+def test_reference_link_heading_keeps_document_definition_context() -> None:
+    source = "## [Details][topic]\n\n[topic]: /guide\n"
+    output = "### [Details](/guide)\n"
+    assert _preserves_protected_records(source, output)
+
+
+def test_heading_in_code_or_an_existing_same_title_cannot_replace_section() -> None:
+    source = "# Repeated\n\n## Repeated\n\nBody\n"
+    missing = "# Repeated\n\n```markdown\n## Repeated\n```\n\nBody\n"
+    assert not _preserves_protected_records(source, missing)
 
 
 class TestNoDedup:

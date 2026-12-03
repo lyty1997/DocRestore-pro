@@ -36,6 +36,7 @@ import json
 import re
 import zipfile
 from collections.abc import Callable, Collection
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -48,7 +49,10 @@ from PIL import Image
 from docrestore.api import routes
 from docrestore.llm.base import LLMRefiner
 from docrestore.llm.cache import LLMCache
-from docrestore.models import Gap, LayoutRegion, PageOCR, RefineContext, RefinedResult
+from docrestore.llm.egress_gate import CloudEgressPolicy, egress_scope
+from docrestore.models import (
+    Gap, LayoutRegion, MergedDocument, PageOCR, RefineContext, RefinedResult, Region,
+)
 from docrestore.output.doc_meta_sidecar import load_doc_meta
 from docrestore.output.layout_sidecar import DOC_LAYOUT_FILENAME, load_doc_layout
 from docrestore.output.ppt_layout import load_ppt_layout
@@ -1307,6 +1311,229 @@ async def test_refinement_cannot_remove_an_independent_table(
     delivered = result.output_path.read_text("utf-8")
     assert delivered.count("<table>") == len(phones)
     assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
+
+
+async def test_refinement_cannot_remove_a_markdown_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """模型删除 Markdown 表格时回退，但正文仍可正常精修。"""
+    table = "| Item | Value |\n| --- | --- |\n| voltage | 3.3 V |"
+    body = f"## Measurements\n\n{table}\n\nEnd of record."
+    out = tmp_path / "out"
+    page = _make_page(out, "page", body)
+    pipeline, llm, sent, _ = _review_pipeline(
+        [page], monkeypatch, transform=lambda text: text.replace(table, ""),
+    )
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+    )
+    assert sent
+    assert table in result.output_path.read_text("utf-8")
+    assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
+
+
+async def test_refinement_allows_heading_level_correction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """仅修正标题层级时保留精修结果，不能误判为章节丢失。"""
+    body = "## Subsection\n\nOriginal text."
+    out = tmp_path / "out"
+    page = _make_page(out, "page", body)
+    pipeline, llm, sent, _ = _review_pipeline(
+        [page], monkeypatch,
+        transform=lambda text: text.replace("## Subsection", "### Subsection")
+        .replace("Original text.", "Formatted text."),
+    )
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+    )
+    delivered = result.output_path.read_text("utf-8")
+    assert sent
+    assert "### Subsection" in delivered
+    assert "Formatted text." in delivered
+    assert not any(
+        w.code == "pii_record_preservation_fallback" for w in result.warnings
+    )
+
+
+async def test_split_html_table_is_checked_against_complete_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """逐段均不含完整表时，重组结果仍须与完整来源逐表核对。"""
+    from docrestore.processing.segmenter import StreamSegmentExtractor
+
+    rows = [
+        f"<tr><td>record {i}</td><td>value {i} units</td></tr>\n"
+        for i in range(100)
+    ]
+    victim = rows[70]
+    body = "<table>\n" + "".join(rows) + "</table>\n"
+    out = tmp_path / "out"
+    page = _make_page(out, "page", body)
+    deleting = True
+    pipeline, llm, sent, engine = _review_pipeline(
+        [page], monkeypatch,
+        transform=lambda text: text.replace(victim, "") if deleting else text,
+    )
+    llm.enable_cache = True
+    monkeypatch.setattr(RateController, "target_segment_chars", lambda _: 1200)
+
+    def cut(self: object, text: str, offset: int, target: int) -> int:
+        del self
+        first = text.index(rows[35]) + len(rows[35])
+        if offset < first:
+            return first
+        next_line = text.find("\n", offset + target)
+        return len(text) if next_line < 0 else next_line + 1
+
+    monkeypatch.setattr(StreamSegmentExtractor, "_find_cut_position", cut)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+    )
+    assert len(sent) > 1
+    assert all(not ("<table>" in text and "</table>" in text) for _, text in sent)
+    assert victim.strip() in result.output_path.read_text("utf-8")
+    assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
+
+    # 恢复模型后复用输出目录，未通过整表核验的段缓存不能让任务永久回退。
+    previous_calls = len(sent)
+    deleting = False
+    engine.ocr = AsyncMock(side_effect=[page])
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+    )
+    assert len(sent) > previous_calls
+    assert victim.strip() in result.output_path.read_text("utf-8")
+    assert not any(
+        w.code == "pii_record_preservation_fallback" for w in result.warnings
+    )
+
+
+async def test_gap_insertion_cannot_damage_cross_page_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """补缺口内容若提前闭合跨页表，交付前仍须回退完整来源。"""
+    first = "<tr><td>first record</td></tr>"
+    second = "<tr><td>second record</td></tr>"
+    out = tmp_path / "out"
+    pages = [
+        _make_page(out, "first", f"<table>\n{first}\n\n"),
+        _make_page(out, "second", f"{second}\n</table>\n"),
+    ]
+    pipeline, llm, _, _ = _review_pipeline(pages, monkeypatch)
+
+    async def fill(
+        doc: MergedDocument, *args: object, **kwargs: object,
+    ) -> MergedDocument:
+        del args, kwargs
+        damaged = Pipeline._insert_gap_content(
+            doc.markdown, "page-000001.img",
+            ["page-000001.img", "page-000002.img"], "</table>",
+        )
+        return replace(doc, markdown=damaged)
+
+    monkeypatch.setattr(pipeline, "_maybe_fill_gaps", fill)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+    )
+    delivered = result.output_path.read_text("utf-8")
+    assert first in delivered
+    assert second in delivered
+    assert delivered.count("</table>") == 1
+    assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
+
+
+@pytest.mark.parametrize("drop", [False, True])
+async def test_final_refine_compares_complete_table_across_page_chunks(
+    tmp_path: Path, *, drop: bool,
+) -> None:
+    """整篇精修在页锚处分块后，也要以完整表格验证拼接结果。"""
+    first = "<tr><td>first record</td></tr>"
+    second = "<tr><td>second record</td></tr>"
+    source = (
+        f"<!-- page: a -->\n\n<table>\n{first}\n\n"
+        f"<!-- page: b -->\n\n{second}\n</table>\n"
+    )
+    config = LLMConfig(
+        model="stub", enable_final_refine=True, final_refine_chunks=2,
+        final_refine_min_chars=1,
+    )
+    pipeline = Pipeline(PipelineConfig(llm=config))
+    guard = PIIGuard(PIIConfig(enable=True, ner_backend="none"))
+    policy = CloudEgressPolicy(guard=guard, pii_enabled=True, document_mode=True)
+    refiner = AsyncMock()
+
+    async def refine(text: str, **kwargs: object) -> RefinedResult:
+        del kwargs
+        return RefinedResult(markdown=text.replace(second, "") if drop else text)
+
+    refiner.final_refine = AsyncMock(side_effect=refine)
+    cache = LLMCache(tmp_path / "cache", enabled=False)
+    with egress_scope(policy):
+        result, truncated = await pipeline._final_refine(
+            refiner, MergedDocument(markdown=source, images=[], gaps=[]),
+            tmp_path, _report, cache, config,
+        )
+    assert refiner.final_refine.await_count == 2
+    assert not truncated
+    assert first in result.markdown
+    assert second in result.markdown
+    assert policy.record_preservation_failed is drop
+    if drop:
+        assert result.markdown == source
+
+
+@pytest.mark.parametrize("mode", ["pdf", "ppt", "photo"])
+async def test_private_result_images_reference_published_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    """私有工作区清理后，返回的插图路径仍指向本轮实际交付的文件。"""
+    source = tmp_path / "source"
+    source.mkdir()
+    if mode == "pdf":
+        (source / ".render_done.json").write_text("{}", encoding="utf-8")
+    image_path = source / "page.png"
+    Image.new("RGB", (8, 8), "white").save(image_path)
+    out = tmp_path / "output"
+    crop_ref = "images/7.png"
+    crop_bytes = b"synthetic figure bytes"
+    workspaces: list[Path] = []
+
+    async def ocr(path: Path, work: Path) -> PageOCR:
+        workspaces.append(work)
+        page_dir = work / f"{path.stem}_OCR"
+        (page_dir / "images").mkdir(parents=True)
+        crop = page_dir / crop_ref
+        crop.write_bytes(crop_bytes)
+        return PageOCR(
+            image_path=path, image_size=(8, 8),
+            raw_text=f"Figure:\n\n![chart]({crop_ref})", output_dir=page_dir,
+            regions=[Region((0, 0, 8, 8), "image", crop)],
+        )
+
+    llm = LLMConfig(enable_refine=False)
+    pipeline = Pipeline(PipelineConfig(
+        llm=llm, ocr=OCRConfig(enable_content_crop=False),
+    ))
+    engine = MagicMock()
+    engine.ocr = AsyncMock(side_effect=ocr)
+    pipeline.set_ocr_engine(engine)
+    monkeypatch.setattr(
+        pipeline, "_scan_task_images", AsyncMock(return_value=[image_path]),
+    )
+    result = await pipeline.process_many(
+        source, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+        ppt=PowerPointRestoreConfig(enable=mode == "ppt", rectify=False),
+    )
+    assert len(result.images) == 1
+    path = result.images[0].cropped_path
+    assert path is not None
+    assert path.is_file()
+    assert path.is_relative_to(out)
+    assert path.read_bytes() == crop_bytes
+    assert path.relative_to(out).as_posix() in result.output_path.read_text("utf-8")
+    assert workspaces
+    assert not workspaces[0].exists()
 
 
 async def test_final_refinement_cannot_remove_an_independent_table(

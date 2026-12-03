@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -671,3 +672,65 @@ class TestConcurrencyIsolation:
         # 只有非 block 协程进了 litellm，且其内容被实体脱敏
         assert len(contents) == 1
         assert _PERSON not in contents[0]
+
+
+async def test_readme_cloud_example_has_explicit_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """公开 README 样本须安装明确的非脱敏策略才能通过真实闸口。"""
+    from tests.llm import test_cloud
+
+    monkeypatch.setattr(test_cloud, "_API_KEY", "synthetic")
+    send = AsyncMock(return_value=_make_response("Markdown OCR"))
+    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    await test_cloud.TestCloudLLMRefiner().test_refine_basic()
+    send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_real_ocr_example_installs_private_egress_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], *, fail: bool,
+) -> None:
+    """本机 OCR 数据使用脱敏策略，实体检查失败时不发送。"""
+    from docrestore.models import PageOCR
+    from docrestore.processing.cleaner import OCRCleaner
+    from tests import test_integration
+
+    phone = "13812345678"
+    raw = f"Contact: {phone}\n\nDocument body."
+    monkeypatch.setattr(test_integration, "_GLM_API_KEY", "synthetic")
+    monkeypatch.setattr(test_integration, "TEST_IMAGE_DIR", tmp_path)
+    monkeypatch.setattr(test_integration, "TEST_STEMS", ["sample"])
+    monkeypatch.setattr(
+        test_integration, "get_test_image_path", lambda root, stem: root / stem,
+    )
+
+    async def clean(self: object, page: PageOCR) -> None:
+        del self
+        page.cleaned_text = raw
+
+    class Detector:
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            del text
+            if fail:
+                raise NERUnavailableError("synthetic")
+            return ()
+
+    monkeypatch.setattr(OCRCleaner, "clean", clean)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: Detector())
+    send = AsyncMock(return_value=_make_response("Document body."))
+    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    task = test_integration.TestMultiPagePipeline().test_full_chain_with_llm()
+    if fail:
+        with pytest.raises(CloudEgressBlockedError):
+            await task
+        send.assert_not_awaited()
+    else:
+        await task
+        send.assert_awaited_once()
+        assert send.await_args is not None
+        assert phone not in str(send.await_args.kwargs["messages"])
+    captured = capsys.readouterr()
+    assert phone not in captured.out
+    assert "Document body." not in captured.out
