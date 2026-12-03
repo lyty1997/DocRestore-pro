@@ -51,6 +51,15 @@ from .support.ocr_engine import FixtureOCREngine
 
 
 @pytest.fixture
+def explicit_unredacted_egress() -> Iterator[None]:
+    """非隐私测试显式选择不脱敏；隐私闸口测试不使用此 fixture。"""
+    from docrestore.llm.egress_gate import CloudEgressPolicy, egress_scope
+
+    with egress_scope(CloudEgressPolicy(pii_enabled=False)):
+        yield
+
+
+@pytest.fixture
 def stub_canvas_stages(monkeypatch: pytest.MonkeyPatch) -> None:
     """隔离只验证归并、脱敏或调度的合成用例；画布契约另由整链测试执行。"""
     import hashlib

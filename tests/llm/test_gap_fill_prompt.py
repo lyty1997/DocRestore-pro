@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """Gap fill prompt 构造 + CloudLLMRefiner.fill_gap() 测试"""
 
 from __future__ import annotations
@@ -28,6 +35,8 @@ from docrestore.llm.prompts import (
 )
 from docrestore.models import Gap
 from docrestore.pipeline.config import LLMConfig
+
+pytestmark = pytest.mark.usefixtures("explicit_unredacted_egress")
 
 
 def _make_gap(

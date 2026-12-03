@@ -147,6 +147,18 @@ describe("TaskForm", () => {
     cleanup();
   });
 
+  it("在任务设置中说明实体识别和插图脱敏的范围", async () => {
+    const user = userEvent.setup();
+    render(
+      <LanguageProvider>
+        <TaskForm onSubmit={vi.fn()} disabled={false} />
+      </LanguageProvider>,
+    );
+    await user.click(screen.getByRole("button", { name: "mock source" }));
+    expect(screen.getByText(/代码或公式中的人名和机构名可能未被识别/)).not.toBeNull();
+    expect(screen.getByText(/插图像素不会脱敏/)).not.toBeNull();
+  });
+
   it("文档模式区分默认开启的自动正文裁剪与手动调整", async () => {
     const user = userEvent.setup();
     render(

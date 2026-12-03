@@ -582,6 +582,38 @@ def test_mid_document_detector_failure_is_incomplete(
     assert result.text == source.replace(email, cfg.email_placeholder)
 
 
+@pytest.mark.parametrize(("start", "end"), [(-1, 3), (2, 100), (4, 4)])
+def test_invalid_entity_offsets_are_incomplete(
+    monkeypatch: pytest.MonkeyPatch, start: int, end: int,
+) -> None:
+    """模型返回无效位置时不能把本次检查记为成功。"""
+    class Detector:
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            return (EntityOccurrence(start, end, "person_name"),)
+
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: Detector())
+    result = PIIGuard(PIIConfig(enable=True)).check_source_text("Morgan Reed")
+    assert result.status == "incomplete"
+
+
+def test_entity_crossing_protected_source_range_is_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """实体越过不可修改范围时，不能只跳过它并报告检查成功。"""
+    source = "Contact Morgan Reed today."
+    start = source.index("Morgan Reed")
+
+    class Detector:
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            return (EntityOccurrence(start, start + len("Morgan Reed"), "person_name"),)
+
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: Detector())
+    result = PIIGuard(PIIConfig(enable=True)).check_source_text(
+        source, protected_ranges=((start + 3, start + 5),),
+    )
+    assert result.status == "incomplete"
+
+
 def test_tokens_only_redacts_high_confidence_token() -> None:
     """tokens_only 脱高置信密钥 token（sk-/AKIA/JWT）。"""
     cfg = PIIConfig(enable=True)

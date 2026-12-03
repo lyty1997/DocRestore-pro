@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
@@ -100,6 +101,11 @@ def _build_entries(markdown: str) -> list[_TableEntry]:
             cell_count=cell_count,
         ))
     return entries
+
+
+def table_signature_counts(markdown: str) -> Counter[str]:
+    """统计渲染表格的单元格正文，供精修前后保留性检查。"""
+    return Counter(entry.sig for entry in _build_entries(markdown) if entry.sig)
 
 
 def _find_similar_pairs(

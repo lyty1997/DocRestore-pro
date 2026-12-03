@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """BaseLLMRefiner 自适应 timeout 测试。
 
 背景：gpt-5.4-nano profile 出现过 904s 单次 api_call 挂起 —— 那是旧
@@ -38,6 +45,8 @@ import pytest
 from docrestore.llm.cloud import CloudLLMRefiner
 from docrestore.models import RefineContext
 from docrestore.pipeline.config import LLMConfig
+
+pytestmark = pytest.mark.usefixtures("explicit_unredacted_egress")
 
 
 def _make_response(content: str = "ok") -> SimpleNamespace:

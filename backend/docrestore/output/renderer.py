@@ -77,6 +77,7 @@ class PageReferences:
 
     def __init__(self, *, private: bool, page_names: Iterable[str] = ()) -> None:
         self.private = private
+        self._source_check_key = os.urandom(32)
         self.source_names: dict[str, str] = {}
         self._request_names: dict[str, str] = {}
         self._directory_keys: dict[str, str] = {}
@@ -87,6 +88,10 @@ class PageReferences:
         self._published: set[str] = set()
         for name in page_names:
             self.page_key(name)
+
+    def source_check_digest(self, text: str) -> str:
+        """来源检查只在本任务和相同文字上有效，不复用其他任务的标记。"""
+        return hashlib.sha256(self._source_check_key + text.encode("utf-8")).hexdigest()
 
     def page_key(self, name: str) -> str:
         if name not in self._request_names:

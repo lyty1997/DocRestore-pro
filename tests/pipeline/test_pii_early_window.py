@@ -35,7 +35,7 @@ import io
 import json
 import re
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -52,7 +52,7 @@ from docrestore.models import Gap, LayoutRegion, PageOCR, RefineContext, Refined
 from docrestore.output.doc_meta_sidecar import load_doc_meta
 from docrestore.output.layout_sidecar import DOC_LAYOUT_FILENAME, load_doc_layout
 from docrestore.output.ppt_layout import load_ppt_layout
-from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME
+from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME, PageReferences
 from docrestore.pipeline.config import (
     CustomWord,
     LLMConfig,
@@ -61,12 +61,13 @@ from docrestore.pipeline.config import (
     PipelineConfig,
     PowerPointRestoreConfig,
 )
-from docrestore.pipeline.pipeline import Pipeline
+from docrestore.pipeline.pipeline import Pipeline, _check_slide_source
 from docrestore.pipeline.rate_controller import RateController
 from docrestore.pipeline.task_manager import Task, TaskStatus
 from docrestore.privacy import document as document_mod
 from docrestore.privacy import guard as guard_mod
 from docrestore.privacy import markup as markup_mod
+from docrestore.privacy.guard import PIIGuard
 from docrestore.privacy.ner import EntityOccurrence, NERUnavailableError
 from docrestore.processing.dedup import IncrementalMerger
 from docrestore.storage.base import StorageArea
@@ -127,6 +128,14 @@ class _FakeDetector:
         del text
         return list(self._persons), []
 
+    def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+        """返回实际出现在输入中的位置，模拟带原文坐标的模型。"""
+        return tuple(
+            EntityOccurrence(match.start(), match.end(), "person_name")
+            for person in self._persons
+            for match in re.finditer(re.escape(person), text)
+        )
+
 
 def _patch_detector(
     monkeypatch: pytest.MonkeyPatch, persons: list[str],
@@ -134,6 +143,9 @@ def _patch_detector(
     """注入本地 NER detector（返回固定人名），拦截 guard.get_detector。"""
     monkeypatch.setattr(
         guard_mod, "get_detector", lambda models: _FakeDetector(persons),
+    )
+    monkeypatch.setattr(
+        document_mod, "get_detector", lambda models: _FakeDetector(persons),
     )
 
 
@@ -254,6 +266,55 @@ async def test_doc_early_window_redacts_name_before_cloud(
     assert _NAME not in result.markdown
 
 
+async def test_source_check_receipt_does_not_cross_task_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """相同文字的旧任务检查标记不能被新任务直接采信。"""
+    _patch_detector(monkeypatch, [_NAME])
+    out = tmp_path / "out"
+    page = _make_page(out, "page", f"负责人{_NAME}。")
+    page.pii_checked_sha256 = PageReferences(private=True).source_check_digest(
+        page.text,
+    )
+    current = PageReferences(private=True)
+    assert page.pii_checked_sha256 != current.source_check_digest(page.text)
+    cfg = PipelineConfig(llm=LLMConfig(model="stub", enable_cache=False), pii=_pii())
+    pipeline = Pipeline(cfg)
+    fake = _RecordingRefiner()
+    result = await pipeline._stream_process(
+        await _queue_of([page]), [page], out, None, None, cfg.pii,
+        RateController(cfg.llm), _report, refiner=_as_refiner(fake), references=current,
+    )
+    assert fake.refine_inputs
+    assert all(_NAME not in text for text in fake.refine_inputs)
+    assert _NAME not in result.output_path.read_text("utf-8")
+
+
+def test_slide_check_failure_remains_visible_after_later_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """正文首次失败后，即使版面及正文重查成功也不能抹去未完成状态。"""
+    name = "Morgan Reed"
+
+    class Detector:
+        calls = 0
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            self.calls += 1
+            if self.calls == 1:
+                raise NERUnavailableError("fixture")
+            return ()
+
+    detector = Detector()
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    page = _make_page(tmp_path, "page", f"Speaker {name}")
+    page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", f"Author: {name}")]
+    checked = _check_slide_source(page, PIIGuard(PIIConfig(enable=True)))
+    assert detector.calls >= 2
+    assert checked.pii_check_incomplete
+    assert checked.pii_layout_unavailable
+
+
 async def test_finalize_output_uses_request_pii_when_startup_off(
     tmp_path: Path,
 ) -> None:
@@ -358,7 +419,7 @@ async def test_no_refine_document_occurrence_redaction(
     redacted_signature = signature.replace(name, pii.person_name_placeholder)
     assert redacted_signature in rendered
     assert technical in rendered
-    assert len(visited) == 1
+    assert len(visited) == 1 + int(with_layout)
     legacy.assert_not_called()
     cache_read.assert_not_called()
     assert not stale_dump.exists()
@@ -584,7 +645,9 @@ async def test_generated_alias_and_real_author_across_pipeline(
 
     class Detector:
         def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
-            start = text.rindex(person)
+            start = text.rfind(person)
+            if start < 0:
+                return ()
             return (EntityOccurrence(start, start + len(person), "person_name"),)
 
     monkeypatch.setattr(document_mod, "get_detector", lambda _: Detector())
@@ -649,7 +712,7 @@ async def test_generated_alias_and_real_author_across_pipeline(
             assert person not in payload
             assert word not in payload
             assert expected[1] in payload
-        caches = list((out / ".llm_cache").glob("*.json"))
+        caches = list((out / ".llm_cache_private_v1").glob("*/*.json"))
         assert caches
         assert all(person not in path.read_text("utf-8") for path in caches)
     else:
@@ -760,9 +823,9 @@ async def test_local_document_uses_one_original_for_all_outputs(
     monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
 
     result = await pipeline.process_many(tmp_path, out, llm=cfg.llm, pii=pii)
-    assert len(seen) == 1
-    assert signature in seen[0]
-    assert word in seen[0]
+    assert len(seen) == 2
+    assert signature in seen[-1]
+    assert word in seen[-1]
     copied, = (out / "images").iterdir()
     output_image = copied.relative_to(out).as_posix()
     expected = source.replace(word, code).replace(name, pii.person_name_placeholder)
@@ -778,10 +841,10 @@ async def test_local_document_uses_one_original_for_all_outputs(
     send.assert_not_awaited()
 
 
-async def test_local_document_duplicate_report_publishes_counts_and_positions(
+async def test_local_document_duplicate_report_avoids_unproven_deletion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api_client: AsyncClient,
 ) -> None:
-    """同名不同段、被移除章节和重复表三类信号均不能将正文摘录带回质量报告。"""
+    """同页相同内容缺少重拍证据，保留原样且质量报告不发布正文摘录。"""
     private = "Morgan Reed"
     heading = f"## Author: {private}"
     cells = (private, "a second cell", "a third cell")
@@ -806,15 +869,16 @@ async def test_local_document_duplicate_report_publishes_counts_and_positions(
         return_value=[page.image_path],
     ))
     pii = PIIConfig(enable=True, ner_backend="none")
-    await pipeline.process_many(tmp_path, out, llm=cfg.llm, pii=pii)
+    result = await pipeline.process_many(tmp_path, out, llm=cfg.llm, pii=pii)
+    delivered = result.output_path.read_text("utf-8")
+    assert delivered.count("<table>") == 2
+    assert delivered.count("## Author:") == 3
     saved = (out / ".quality_report.json").read_text("utf-8")
     issues = {issue["code"]: issue for issue in json.loads(saved)["issues"]}
     assert private not in saved
     assert issues["llm.final_duplicate_h2"]["metadata"] == {"count": 1}
     for code in ("llm.final_duplicate_table_removed", "llm.final_duplicate_h2_removed"):
-        metadata = issues[code]["metadata"]
-        assert metadata["count"] == 1
-        assert set(metadata["details"][0]) == {"kept_index", "removed_index"}
+        assert code not in issues
 
     manager = routes._get_manager()
     storage = LocalFileSystemStorage({
@@ -953,6 +1017,559 @@ def _review_pipeline(
     return pipeline, llm, sent, engine
 
 
+@pytest.mark.parametrize("ppt", [False, True])
+async def test_late_ner_occurrence_is_checked_without_masking_homonym(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool,
+) -> None:
+    """首窗以后的新实体按出现位置保护，同形技术术语保持原位。"""
+    name = "Rowan Alder"
+    person_context = f"A colleague met {name} yesterday."
+    technical_context = f"The {name} protocol is enabled."
+
+    class ContextDetector:
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            start = text.find(person_context)
+            if start < 0:
+                return ()
+            start += person_context.index(name)
+            return (EntityOccurrence(start, start + len(name), "person_name"),)
+
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return ([name] if person_context in text else [], [])
+
+    detector = ContextDetector()
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _models: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _models: detector)
+    out = tmp_path / "out"
+    pages = [
+        _make_page(out, f"page{i}", f"Page {i}\n\n" + "Ordinary text.\n" * 160)
+        for i in range(5)
+    ]
+    pages.append(_make_page(out, "late", f"{person_context}\n\n{technical_context}"))
+    pages[-1].layout_regions = [
+        LayoutRegion((0, 0, 300, 20), "text", person_context),
+        LayoutRegion((0, 20, 300, 40), "text", technical_context),
+    ]
+    pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch)
+    pii = PIIConfig(enable=True, redact_person_name=True, redact_org_name=False)
+
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=pii,
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    assert sent
+    for prompt, prediction in sent:
+        assert person_context not in prompt
+        assert person_context not in prediction
+    assert person_context not in result.output_path.read_text("utf-8")
+    assert technical_context in result.output_path.read_text("utf-8")
+    assert any(technical_context in prediction for _, prediction in sent)
+    if ppt:
+        layout = load_ppt_layout(out)
+        assert layout is not None
+        values = [region.content for region in layout.pages[-1].regions]
+    else:
+        doc_layout = load_doc_layout(out)
+        assert doc_layout is not None
+        values = [block.text for block in doc_layout.pages[-1].blocks]
+    assert person_context not in values
+    assert technical_context in values
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+async def test_model_reply_is_checked_before_cache_and_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool,
+) -> None:
+    """模型追加的新实体按位置检查，缓存及续跑不能引入新明文。"""
+    name = "Rowan Alder"
+    person_context = f"A colleague met {name} yesterday."
+    technical_context = f"The {name} protocol is enabled."
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return ([name] if person_context in text else [], [])
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            start = text.find(person_context)
+            if start < 0:
+                return ()
+            start += person_context.index(name)
+            return (EntityOccurrence(start, start + len(name), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    page = _make_page(out, "page", "Stable source content.")
+    pipeline, llm, sent, engine = _review_pipeline(
+        [page], monkeypatch,
+        transform=lambda text: f"{text}\n\n{person_context}\n\n{technical_context}",
+    )
+    llm.enable_cache = True
+    pii = PIIConfig(enable=True, redact_person_name=True, redact_org_name=False)
+    options = PowerPointRestoreConfig(enable=ppt, rectify=False)
+    for _ in range(2):
+        fresh = _make_page(out, "page", "Stable source content.")
+        engine.ocr = AsyncMock(return_value=fresh)
+        result = await pipeline.process_many(
+            tmp_path, out, llm=llm, pii=pii, ppt=options,
+        )
+        delivered = result.output_path.read_text("utf-8")
+        assert person_context not in delivered
+        assert technical_context in delivered
+    assert len(sent) == 1
+    files = list((out / ".llm_cache_private_v1").glob("*/*.json"))
+    assert files
+    assert all(person_context not in path.read_text("utf-8") for path in files)
+
+
+async def test_legacy_cache_is_not_a_private_output(
+    tmp_path: Path,
+) -> None:
+    """旧明文缓存留给用户，脱敏重跑在任何写入前拒绝复用目录。"""
+    from docrestore.pipeline.quality_report import validate_private_output_tree
+
+    cache = tmp_path / "nested" / ".llm_cache"
+    cache.mkdir(parents=True)
+    stale = cache / "seg_stale.json"
+    original = '{"markdown": "Sensitive cached material"}'
+    stale.write_text(original, encoding="utf-8")
+    with pytest.raises(ValueError, match="脱敏任务不能复用"):
+        validate_private_output_tree(tmp_path)
+    assert stale.read_text("utf-8") == original
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+async def test_detector_failure_in_model_reply_stops_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool,
+) -> None:
+    """回复中途检查失败时回退已检查来源，不能写缓存或掩盖未完成状态。"""
+    marker = "synthetic detector failure"
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return [], []
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            if marker in text:
+                raise NERUnavailableError("fixture")
+            return ()
+
+    detector = Detector()
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    page = _make_page(out, "page", "Stable source content.")
+    pipeline, llm, sent, _ = _review_pipeline(
+        [page], monkeypatch, transform=lambda text: f"{text}\n\n{marker}",
+    )
+    llm.enable_cache = True
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True),
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    assert len(sent) == 1
+    assert marker not in result.output_path.read_text("utf-8")
+    assert any(w.code == "pii_entity_check_incomplete" for w in result.warnings)
+    assert not list((out / ".llm_cache_private_v1").glob("*/*.json"))
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+async def test_later_page_detection_failure_blocks_subsequent_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool,
+) -> None:
+    """首窗成功不掩盖后续来源检查失败，已有发送与后续阻断分别核验。"""
+    marker = "synthetic later failure"
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return [], []
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            if marker in text:
+                raise NERUnavailableError("fixture")
+            return ()
+
+    detector = Detector()
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    pages = [
+        _make_page(out, f"page{i}", f"Page {i}\n\n" + "Ordinary text.\n" * 160)
+        for i in range(7)
+    ]
+    pages.append(_make_page(out, "failure", marker))
+    pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True),
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    assert sent
+    assert all(marker not in field for pair in sent for field in pair)
+    assert any(w.code == "pii_entity_check_incomplete" for w in result.warnings)
+
+
+async def test_ppt_unprojectable_redaction_exports_checked_vertical_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """区域切入实体替换范围时不交付半个姓名，实际 PPTX 使用已检查正文。"""
+    from pptx import Presentation
+
+    from docrestore.output.exporters.pptx import PptxExporter
+
+    name = "Rowan Alder"
+    source = f"A colleague met {name} yesterday."
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return ([name] if source in text else [], [])
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            start = text.find(source)
+            if start < 0:
+                return ()
+            start += source.index(name)
+            return (EntityOccurrence(start, start + len(name), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    page = _make_page(out, "page", source)
+    page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", name[1:5])]
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch, refine=False)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True),
+        ppt=PowerPointRestoreConfig(enable=True, rectify=False),
+    )
+    assert any(w.code == "pii_layout_unavailable" for w in result.warnings)
+    exported = out / "checked.pptx"
+    PptxExporter().export(result.output_path, out, exported)
+    presentation = Presentation(str(exported))
+    text = "\n".join(
+        str(shape.text) for slide in presentation.slides for shape in slide.shapes
+        if shape.has_text_frame
+    )
+    assert name not in text
+    assert PIIConfig().person_name_placeholder in text
+
+
+@pytest.mark.parametrize("refine", [False, True])
+async def test_distinct_sensitive_table_records_survive_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refine: bool,
+) -> None:
+    """来源值不同的两张长表遮盖后相同，不能仅凭相似度删除。"""
+    phones = ("13800000001", "13800000002")
+    rows = "".join(
+        f"<tr><td>Item {i}</td><td>measurement {i} units</td></tr>"
+        for i in range(18)
+    )
+    tables = [
+        f"<table>{rows}<tr><td>Contact</td><td>{phone}</td></tr></table>"
+        for phone in phones
+    ]
+    out = tmp_path / "out"
+    pages = [_make_page(out, f"p{i}", table) for i, table in enumerate(tables)]
+    pipeline, llm, _, _ = _review_pipeline(pages, monkeypatch, refine=refine)
+    pii = PIIConfig(enable=True, ner_backend="none")
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+    delivered = result.output_path.read_text("utf-8")
+    assert delivered.count("<table>") == len(tables)
+    assert delivered.count(pii.phone_placeholder) == len(tables)
+    assert all(phone not in delivered for phone in phones)
+
+
+async def test_refinement_cannot_remove_an_independent_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """模拟模型删除一张脱敏后同形的表，任务须回退并报告。"""
+    phones = ("13800000001", "13800000002")
+    rows = "".join(
+        f"<tr><td>Item {i}</td><td>measurement {i}</td></tr>" for i in range(8)
+    )
+    pages = [_make_page(
+        tmp_path / "out", f"p{i}",
+        f"<table>{rows}<tr><td>Contact</td><td>{phone}</td></tr></table>",
+    ) for i, phone in enumerate(phones)]
+
+    def drop_second(text: str) -> str:
+        tables = list(re.finditer(r"<table>.*?</table>", text, re.DOTALL))
+        if len(tables) < 2:
+            return text
+        second = tables[1]
+        return text[:second.start()] + text[second.end():]
+
+    pipeline, llm, _, _ = _review_pipeline(pages, monkeypatch, transform=drop_second)
+    result = await pipeline.process_many(
+        tmp_path, tmp_path / "out", llm=llm,
+        pii=PIIConfig(enable=True, ner_backend="none"),
+    )
+    delivered = result.output_path.read_text("utf-8")
+    assert delivered.count("<table>") == len(phones)
+    assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
+
+
+async def test_final_refinement_cannot_remove_an_independent_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """整篇精修仍以已检查的来源数量为准，不能靠占位符相同删除表格。"""
+    from docrestore.llm.prompts import FINAL_REFINE_SYSTEM_PROMPT
+
+    phones = ("13800000001", "13800000002")
+    rows = "".join(f"<tr><td>Item {i}</td><td>value {i}</td></tr>" for i in range(8))
+    pages = [_make_page(
+        tmp_path / "out", f"p{i}",
+        f"<table>{rows}<tr><td>Contact</td><td>{phone}</td></tr></table>",
+    ) for i, phone in enumerate(phones)]
+    pipeline, llm, _, _ = _review_pipeline(pages, monkeypatch)
+    llm.enable_final_refine = True
+
+    async def send(
+        *, messages: list[dict[str, str]], prediction: dict[str, str], **_: object,
+    ) -> SimpleNamespace:
+        content = prediction["content"]
+        if messages[0]["content"] == FINAL_REFINE_SYSTEM_PROMPT:
+            tables = list(re.finditer(r"<table>.*?</table>", content, re.DOTALL))
+            if len(tables) >= 2:
+                content = content[:tables[1].start()] + content[tables[1].end():]
+        return SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content=content), finish_reason="stop",
+        )])
+
+    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    result = await pipeline.process_many(
+        tmp_path, tmp_path / "out", llm=llm,
+        pii=PIIConfig(enable=True, ner_backend="none"),
+    )
+    assert result.output_path.read_text("utf-8").count("<table>") == len(phones)
+    assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize("fail", [False, True])
+async def test_private_non_photo_ocr_isolated_from_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    *, ppt: bool, fail: bool,
+) -> None:
+    """PDF 渲染页和 PPT 的原始 OCR 只进入私有工作区，成功及失败均清理。"""
+    source_dir = tmp_path / "input"
+    source_dir.mkdir()
+    if not ppt:
+        (source_dir / ".render_done.json").write_text("{}", encoding="utf-8")
+    image_path = source_dir / "page.png"
+    with Image.new("RGB", (400, 300), "white") as image:
+        image.save(image_path)
+    name = "Morgan Reed"
+    raw = f"Author: {name}\n\nRetained document text."
+    output = tmp_path / "output"
+    observed_roots: list[Path] = []
+
+    async def ocr(path: Path, work: Path) -> PageOCR:
+        from docrestore.pipeline.quality_report import document_delivery_ready
+
+        assert not document_delivery_ready(output, private=True, registered=True)
+        observed_roots.append(work)
+        page_dir = work / f"{path.stem}_OCR"
+        page_dir.mkdir(parents=True, exist_ok=True)
+        (page_dir / "result.mmd").write_text(raw, encoding="utf-8")
+        if fail:
+            raise RuntimeError(f"synthetic OCR failure: {name}")
+        return PageOCR(
+            image_path=path, image_size=(400, 300), raw_text=raw,
+            output_dir=page_dir,
+        )
+
+    llm = LLMConfig(enable_refine=False)
+    pipeline = Pipeline(PipelineConfig(
+        llm=llm, ocr=OCRConfig(enable_content_crop=False),
+    ))
+    engine = MagicMock()
+    engine.ocr = AsyncMock(side_effect=ocr)
+    pipeline.set_ocr_engine(engine)
+    monkeypatch.setattr(
+        pipeline, "_scan_task_images", AsyncMock(return_value=[image_path]),
+    )
+    pii = PIIConfig(enable=True, ner_backend="none")
+    options = PowerPointRestoreConfig(enable=ppt, rectify=False)
+    if fail:
+        with pytest.raises(RuntimeError, match="ocr_failed"):
+            await pipeline.process_many(
+                source_dir, output, llm=llm, pii=pii, ppt=options,
+            )
+        assert name not in caplog.text
+    else:
+        result = await pipeline.process_many(
+            source_dir, output, llm=llm, pii=pii, ppt=options,
+        )
+        assert name not in result.output_path.read_text("utf-8")
+    assert len(observed_roots) == 1
+    assert not observed_roots[0].exists()
+    assert not list(output.glob("*_OCR/result.mmd"))
+    for path in output.rglob("*"):
+        if path.is_file() and path.suffix in {".md", ".json", ".mmd"}:
+            assert name not in path.read_text("utf-8")
+
+
+async def test_private_llm_failure_and_profile_do_not_publish_raw_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """异常和性能跟踪均不得把合成敏感值写入任务日志或交付目录。"""
+    name = "Morgan Reed"
+    out = tmp_path / "out"
+    page = _make_page(out, "page", f"Author: {name}\n\nStable source.")
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch)
+    pipeline._config.profiling_enable = True
+    monkeypatch.setattr(
+        "docrestore.llm.base.litellm.acompletion",
+        AsyncMock(side_effect=RuntimeError(f"provider echoed {name}")),
+    )
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+    )
+    assert name not in caplog.text
+    assert not (out / "profile.json").exists()
+    assert name not in result.output_path.read_text("utf-8")
+    assert any(w.code == "pii_profiling_disabled" for w in result.warnings)
+
+
+async def test_private_delivery_failure_reports_safe_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """发布阶段异常也不能把其文件名或内容写入结果、质量报告和日志。"""
+    name = "Morgan Reed"
+    out = tmp_path / "out"
+    page = _make_page(out, "page", "Stable source.")
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch, refine=False)
+    monkeypatch.setattr(
+        "docrestore.pipeline.pipeline.publish_private_document",
+        AsyncMock(side_effect=OSError(f"synthetic path contains {name}")),
+    )
+    with pytest.raises(RuntimeError, match="pipeline_failed") as error:
+        await pipeline.process_many(
+            tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+        )
+    assert name not in str(error.value)
+    assert name not in caplog.text
+    assert name not in (out / ".quality_report.json").read_text("utf-8")
+
+
+async def test_html_comment_entities_are_not_sent_or_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """非代码 HTML 注释仍属于发送与发布文本，实体须按原位遮盖。"""
+    name = "Rowan Alder"
+    person = f"A colleague met {name} yesterday."
+    technical = f"The {name} protocol is enabled."
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return ([name] if person in text else [], [])
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            start = text.find(person)
+            if start < 0:
+                return ()
+            start += person.index(name)
+            return (EntityOccurrence(start, start + len(name), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    page = _make_page(out, "page", f"<!-- {person} -->\n\n{technical}")
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm,
+        pii=PIIConfig(enable=True, redact_person_name=True, redact_org_name=False),
+    )
+    assert sent
+    assert all(person not in field for pair in sent for field in pair)
+    delivered = result.output_path.read_text("utf-8")
+    assert person not in delivered
+    assert technical in delivered
+    assert "<!-- " in delivered
+    assert " -->" in delivered
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize(("unavailable", "block"), [
+    (True, True), (True, False), (False, True),
+])
+async def test_entity_failure_is_visible_and_raw_debug_is_not_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api_client: AsyncClient, *,
+    ppt: bool, unavailable: bool, block: bool,
+) -> None:
+    """检测失败、查无命中与显式放行分别核对传输、产物状态和旧调试稿。"""
+    name = "Aster Brooks"
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            del text
+            if unavailable:
+                raise NERUnavailableError("fixture")
+            return [], []
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            del text
+            if unavailable:
+                raise NERUnavailableError("fixture")
+            return ()
+
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _models: Detector())
+    monkeypatch.setattr(document_mod, "get_detector", lambda _models: Detector())
+    out = tmp_path / "out"
+    page = _make_page(out, "page", f"The colleague {name} arrived.")
+    debug = out / "debug"
+    debug.mkdir()
+    stale = [debug / "old_cleaned.md", debug / "merged_raw.md"]
+    for path in stale:
+        path.write_text(name, encoding="utf-8")
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch)
+    pipeline._config.debug = True
+    cache_read = MagicMock(return_value=RefinedResult(markdown=name))
+    if unavailable and block:
+        llm.enable_cache = True
+        monkeypatch.setattr(LLMCache, "get_segment", cache_read)
+    pii = PIIConfig(
+        enable=True, redact_person_name=True, redact_org_name=False,
+        block_cloud_on_detect_failure=block,
+    )
+
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=pii,
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    assert bool(sent) is not (unavailable and block)
+    if unavailable and block:
+        cache_read.assert_not_called()
+    assert any(
+        w.code == "pii_entity_check_incomplete" for w in result.warnings
+    ) is unavailable
+    meta = load_doc_meta(out)
+    assert meta is not None
+    assert any(
+        w.code == "pii_entity_check_incomplete" for w in meta.warnings
+    ) is unavailable
+    assert all(not path.exists() for path in stale)
+    assert all(name not in path.read_text("utf-8") for path in debug.glob("*.md"))
+    manager = routes._get_manager()
+    monkeypatch.setattr(manager, "_storage", LocalFileSystemStorage({
+        StorageArea.OUTPUTS: out.parent, StorageArea.UPLOADS: tmp_path / "uploads",
+    }))
+    task = Task("pii-check", TaskStatus.COMPLETED, str(tmp_path), str(out), pii=pii)
+    task.results = [result]
+    monkeypatch.setitem(manager._tasks, task.task_id, task)
+    for suffix in ("result", "results"):
+        response = await api_client.get(f"/api/v1/tasks/{task.task_id}/{suffix}")
+        assert response.status_code == 200
+        payload = response.json()
+        item = payload["results"][0] if suffix == "results" else payload
+        assert any(
+            warning["code"] == "pii_entity_check_incomplete"
+            for warning in item["warnings"]
+        ) is unavailable
+
+
 async def test_late_slide_field_shared_by_request_layout_and_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -990,12 +1607,246 @@ async def test_late_slide_field_shared_by_request_layout_and_cache(
     assert [r.content for r in layout.pages[-1].regions] == [
         "A running header", "Presenter:", cfg.person_name_placeholder,
     ]
-    files = [result.output_path, *list((out / ".llm_cache").glob("*.json"))]
+    files = [
+        result.output_path, *list((out / ".llm_cache_private_v1").glob("*/*.json")),
+    ]
     assert len(files) > 1
     for path in files:
         text = path.read_text("utf-8")
         assert person not in text
         assert added not in text
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize("refine", [False, True])
+async def test_layout_only_signature_reaches_document_and_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool, refine: bool,
+) -> None:
+    """版面中的署名为正文提供上下文；下载稿和请求均须使用同一处编辑。"""
+    person = "Avery Vale"
+    source = f"Presentation by {person}.\n\nFurther technical discussion."
+    out = tmp_path / "out"
+    page = _make_page(out, "page", source)
+    page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", f"Author: {person}")]
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=refine)
+    pii = PIIConfig(enable=True, ner_backend="none")
+
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=pii,
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+
+    assert person not in result.output_path.read_text("utf-8")
+    assert pii.person_name_placeholder in result.markdown
+    assert bool(sent) is refine
+    assert all(person not in content for pair in sent for content in pair)
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.parametrize("block", [False, True])
+async def test_ambiguous_layout_signature_never_publishes_raw_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool, refine: bool,
+    block: bool,
+) -> None:
+    """无法确定版面署名对应哪一处正文时，拒绝输出而非静默丢弃证据。"""
+    person = "Avery Vale"
+    source = f"First {person}.\n\nSecond {person}."
+    out = tmp_path / "out"
+    page = _make_page(out, "page", source)
+    page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", f"Author: {person}")]
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=refine)
+    pii = PIIConfig(
+        enable=True, ner_backend="none", block_cloud_on_detect_failure=block,
+    )
+
+    with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
+        await pipeline.process_many(
+            tmp_path, out, llm=llm, pii=pii,
+            ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+        )
+
+    assert not sent
+    assert not (out / "document.md").exists()
+    report = (out / ".quality_report.json").read_text("utf-8")
+    assert "pii_layout_mapping_ambiguous" in report
+    assert person not in report
+
+
+@pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.parametrize("evidence_first", [False, True])
+async def test_layout_signature_survives_overlapping_document_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refine: bool,
+    evidence_first: bool,
+) -> None:
+    """首张照片的已确认署名位于重叠区时，后页留存的原文也须遮盖。"""
+    person = "Avery Vale"
+    shared = f"Presenter {person}\nShared explanation"
+    out = tmp_path / "out"
+    pages = [
+        _make_page(out, "first", f"Opening paragraph.\n\n{shared}"),
+        _make_page(out, "second", f"{shared}\n\nClosing paragraph."),
+    ]
+    pages[1].layout_regions = [
+        LayoutRegion((0, 30, 100, 50), "text", shared.splitlines()[0]),
+    ]
+    pages[0 if evidence_first else 1].layout_regions.append(
+        LayoutRegion((0, 0, 100, 20), "text", f"Author: {person}"),
+    )
+    pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch, refine=refine)
+    pii = PIIConfig(enable=True, ner_backend="none")
+
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+
+    delivered = result.output_path.read_text("utf-8")
+    assert person not in delivered
+    assert delivered.count(pii.person_name_placeholder) == 1
+    assert bool(sent) is refine
+    assert all(person not in content for pair in sent for content in pair)
+    if (out / DOC_LAYOUT_FILENAME).exists():
+        assert person not in (out / DOC_LAYOUT_FILENAME).read_text("utf-8")
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+async def test_partly_redacted_duplicate_still_requires_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool,
+) -> None:
+    """正文命中一处同名项不能证明版面署名恰好对应那一处。"""
+    person = "Avery Vale"
+    out = tmp_path / "out"
+    page = _make_page(out, "page", f"Author: {person}\n\nMention {person}.")
+    page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", f"Speaker: {person}")]
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch)
+
+    with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
+        await pipeline.process_many(
+            tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+            ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+        )
+    assert not sent
+    assert not (out / "document.md").exists()
+
+
+@pytest.mark.parametrize("refine", [False, True])
+async def test_layout_evidence_cannot_rewrite_cross_page_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refine: bool,
+) -> None:
+    """跨页代码围栏内的同形内容不能被只在版面出现的署名误改。"""
+    person = "Avery Vale"
+    out = tmp_path / "out"
+    pages = [
+        _make_page(out, "first", "Example:\n\n```text\n"),
+        _make_page(out, "second", f"{person}\n```\n\nEnd of example."),
+    ]
+    pages[1].layout_regions = [
+        LayoutRegion((0, 0, 100, 20), "text", f"Author: {person}"),
+    ]
+    pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch, refine=refine)
+    with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
+        await pipeline.process_many(
+            tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+        )
+    assert all(person not in content for pair in sent for content in pair)
+    assert not (out / "document.md").exists()
+
+
+@pytest.mark.parametrize("refine", [False, True])
+async def test_unprojectable_layout_keeps_its_body_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refine: bool,
+) -> None:
+    """某个定位块切入姓名时放弃该定位，不得同时丢失正文里的脱敏编辑。"""
+    person = "Avery Vale"
+    out = tmp_path / "out"
+    page = _make_page(out, "page", f"Presentation by {person}.")
+    page.layout_regions = [
+        LayoutRegion((0, 0, 100, 20), "text", f"Author: {person}"),
+        LayoutRegion((0, 30, 100, 50), "text", person[1:5]),
+    ]
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=refine)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+    )
+    assert person not in result.output_path.read_text("utf-8")
+    assert all(person not in content for pair in sent for content in pair)
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize("refine", [False, True])
+async def test_unique_layout_context_preserves_homonymous_technical_term(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool, refine: bool,
+) -> None:
+    """块上下文可定位某一处人名时，另一处同形技术术语不得被全局替换。"""
+    person = "Avery Vale"
+    mention = f"By {person}"
+    technical = f"The {person} protocol remains enabled."
+    layout_context = f"Author\n{mention}"
+    source = f"Author\n\n{mention}\n\n{technical}"
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return [], []
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            start = text.find(layout_context)
+            if start < 0:
+                return ()
+            start += layout_context.index(person)
+            return (EntityOccurrence(start, start + len(person), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    page = _make_page(out, "page", source)
+    page.layout_regions = [
+        LayoutRegion((0, 0, 100, 20), "text", "Author"),
+        LayoutRegion((0, 30, 100, 50), "text", mention),
+    ]
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=refine)
+    pii = PIIConfig(enable=True, redact_org_name=False)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=pii,
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    delivered = result.output_path.read_text("utf-8")
+    assert technical in delivered
+    assert mention not in delivered
+    assert f"By {pii.person_name_placeholder}" in delivered
+    assert all(mention not in content for pair in sent for content in pair)
+
+
+async def test_page_entity_hit_is_not_lost_when_window_ner_differs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """页内模型命中不能因为相邻页改变模型上下文而在窗口检查时消失。"""
+    person = "Avery Vale"
+    first = f"Colleague {person} contributed."
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return [], []
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            if text != first:
+                return ()
+            start = text.index(person)
+            return (EntityOccurrence(start, start + len(person), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    pages = [
+        _make_page(out, "first", first),
+        _make_page(out, "second", "Unrelated following page."),
+    ]
+    pages[0].layout_regions = [LayoutRegion((0, 0, 100, 20), "text", first)]
+    pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, redact_org_name=False),
+    )
+    assert person not in result.output_path.read_text("utf-8")
+    assert all(person not in content for pair in sent for content in pair)
 
 
 @pytest.mark.parametrize("ppt", [False, True])
@@ -1222,9 +2073,12 @@ async def test_review_bounded_container_history(
     offsets: list[int] = []
     original = markup_mod._page_blocks
 
-    def observe(text: str, offset: int) -> tuple[markup_mod.MarkdownBlocks, str]:
-        offsets.append(offset)
-        return original(text, offset)
+    def observe(
+        text: str, offset: int, *, page_names: Collection[str] | None = None,
+    ) -> tuple[markup_mod.MarkdownBlocks, str]:
+        if page_names is None:
+            offsets.append(offset)
+        return original(text, offset, page_names=page_names or ())
 
     monkeypatch.setattr(markup_mod, "_page_blocks", observe)
     pipeline, llm, _, _ = _review_pipeline(pages, monkeypatch)

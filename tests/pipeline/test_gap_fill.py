@@ -126,7 +126,8 @@ class TestFillGaps:
         names = [refs.register(page)[0] for page in pages]
         gap = _make_gap(after_image=names[0])
         doc = MergedDocument(markdown=_make_doc_with_markers(names))
-        pii = PIIConfig(enable=True)
+        # 本例核验重识别来源与结构化规则；实体模型行为由独立用例覆盖。
+        pii = PIIConfig(enable=True, ner_backend="none")
         filled = await pipeline._maybe_fill_gaps(
             doc, [gap], pages, tmp_path, None, None, lambda *_a, **_kw: None,
             pii_cfg=pii, references=refs,

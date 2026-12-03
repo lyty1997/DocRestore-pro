@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """LLM 精修器接口与公共实现。
 
 - LLMRefiner：Protocol，定义精修器对外暴露的全部能力。
@@ -247,10 +254,10 @@ class BaseLLMRefiner:
         不记 timing log），由上层 fallback 捕获退到原文/reassembled。
 
         出云闸口（#67）：在熔断/限流之前强制 fail-closed 拒发 + 实体兜底脱敏
-        （本地 provider / 无任务策略时放行）；拒发抛 CloudEgressBlockedError，
+        （本地和云端调用共用策略）；拒发抛 CloudEgressBlockedError，
         与熔断同样被上层 fallback 接住，不占 semaphore、不计熔断。
         """
-        enforce_egress(kwargs, self._config.provider)
+        await asyncio.to_thread(enforce_egress, kwargs, self._config.provider)
 
         prof = current_profiler()
         model = str(kwargs.get("model", ""))
