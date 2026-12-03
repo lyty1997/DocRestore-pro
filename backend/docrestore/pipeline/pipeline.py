@@ -4534,9 +4534,9 @@ class Pipeline:
         `slide_mode=True`（PPT 按页精修）：ctx 标记 is_slide → 用 slide prompt
         （不跨页去重），缓存走独立 slide 命名空间，与文档分段缓存互不串味。
 
-        `guard` + `entity_lexicon` 非空时，先把人名/机构名替换在送云端精修前
-        （缓存键也用脱敏后文本，resume 一致）；`entity_lexicon=None`（早窗口/未开
-        脱敏/检测失败）则跳过——结构化 PII 已由 producer 入队前正则脱敏。
+        `guard` 存在且来源尚未检查时，在调用或查缓存前按原文位置检查整个片段；
+        生产者已检查的来源由调用方标记。旧 `entity_lexicon` 不证明本段已检查，
+        此处不将它扩散到同形词。模型回复和缓存命中分别重新检查。
 
         `overlap_lines` 为 `StreamSegmentExtractor` 组合进段首的 backward overlap
         行数（#19）：非 LLM 路径（refiner=None / 精修回退 / 熔断 / PII block_cloud）

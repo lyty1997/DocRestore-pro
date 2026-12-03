@@ -21,9 +21,9 @@
 
 """全链路实体脱敏前置（人名/机构名）单测。
 
-覆盖 `docs/zh/backend/privacy.md §9` + `pii-local-ner.md` 的设计与验收：
-- 核心：`_refine_segment_with_cache` 在词表非空时把人名/机构名替换在送精修器前；
-  词表为 None 时不改（早窗口 / 关脱敏 / 检测失败）。
+覆盖 `docs/zh/backend/privacy.md` + `pii-local-ner.md` 的设计与验收：
+- 核心：`_refine_segment_with_cache` 在送精修器前按原文位置检查实体；检测失败
+  按请求策略阻断，旧词表不能证明新来源已完成检查。
 - 助手：`_detect_entities` 在 name 开关关时返回 None（不调本地 NER）、开时建词表。
 - PPT 集成：`_ppt_pipeline` 开脱敏 → 最终输出不含人名（输出兜底）；关脱敏 →
   原样保留且不调实体检测。
@@ -344,19 +344,23 @@ def _disabled_cache(tmp_path: Path) -> LLMCache:
 
 
 @pytest.mark.asyncio
-async def test_segment_redacts_entity_before_refine(tmp_path: Path) -> None:
-    """词表非空：人名在送精修器前被替换（送云端前脱敏）。"""
+async def test_segment_checks_entity_occurrence_before_refine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """本地检测到的原文人名在送精修器前被替换，不依赖已安装模型。"""
+    detector = _CountingDetector(persons=(_PERSON,))
+    _patch_detector(monkeypatch, detector)
     refiner = _RecordingRefiner()
     guard = PIIGuard(PIIConfig(enable=True, redact_person_name=True))
-    lexicon = EntityLexicon(person_names=(_PERSON,), org_names=())
 
     result, used = await Pipeline._refine_segment_with_cache(
         _as_refiner(refiner), f"联系人 {_PERSON} 负责", 0, 1,
         _disabled_cache(tmp_path), LLMConfig(model="m", api_key="k"), None,
-        guard=guard, entity_lexicon=lexicon,
+        guard=guard, entity_lexicon=None,
     )
 
     assert used is True
+    assert detector.calls > 0
     # 送精修器的文本已不含人名
     assert _PERSON not in refiner.received[0]
     # 精修结果（echo）也不含人名

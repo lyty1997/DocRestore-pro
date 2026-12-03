@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """PPT 版面 sidecar 落盘集成测试（Phase-2b · subtask 2）。
 
 驱动 ``_ppt_pipeline`` 端到端，断言 ``.ppt_layout.json`` 落盘内容：画布按首页
@@ -178,7 +185,7 @@ async def test_sidecar_text_redacted_when_pii_enabled(tmp_path: Path) -> None:
     queue = await _queue_of([page])
     await pipeline._ppt_pipeline(
         queue, out, _report, llm=None, total=1,
-        pii_cfg=PIIConfig(enable=True),
+        pii_cfg=PIIConfig(enable=True, ner_backend="none"),
     )
 
     layout = load_ppt_layout(out)
