@@ -1,10 +1,10 @@
 /*
  * SPDX-FileCopyrightText: 2026 lyty1997
- * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ * SPDX-License-Identifier: Apache-2.0
  *
  * This file contains material from the public DocRestore baseline at
  * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
- * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ * DocRestore Pro modified this file after 2026-07-03.
  */
 
 /**
@@ -49,7 +49,7 @@ export const zhCN = {
   "sidebar.apiToken": "API Token",
   "sidebar.resizeSidebar": "调整侧边栏宽度",
   "sidebar.copyright": "© 2026 DocRestore Pro",
-  "sidebar.licenseSummary": "商业许可 · 含开源组件",
+  "sidebar.licenseSummary": "Apache License 2.0",
 
   // ── 任务列表 ──
   "taskList.title": "任务列表",
@@ -104,6 +104,7 @@ export const zhCN = {
   "taskForm.codeOcrLockedHint":
     "代码模式固定使用 PaddleOCR basic，以获得行级文字与坐标；预加载和正式任务使用同一档位。",
   "taskForm.pptOcrLockedName": "PaddleOCR VL（PPT 模式固定）",
+  "taskForm.docUnverifiedHint": "仍使用 PP 画布前置；当前引擎不支持 PP/VL 纠错和成稿核验。",
   "taskForm.pptOcrLockedHint":
     "PPT 模式固定使用 PaddleOCR VL，以保留公式、结构与阅读顺序；预加载和正式任务使用同一档位。",
   "taskForm.engineWarmup": "预加载引擎",
@@ -190,6 +191,7 @@ export const zhCN = {
 
   // ── 任务进度 ──
   "taskProgress.stageInit": "引擎初始化",
+  "taskProgress.stagePreprocess": "画布与版面识别",
   "taskProgress.stageOcr": "OCR 识别",
   "taskProgress.stageClean": "文本清洗",
   "taskProgress.stageMerge": "去重合并",
@@ -206,6 +208,7 @@ export const zhCN = {
   "taskProgress.streamingCount": "第 {current} 小段（流式切分）",
   // 服务端结构化进度消息（pipeline report_fn 下发的 message_key 对应）
   "progress.waiting": "等待开始",
+  "progress.canvasPreprocess": "画布和 PP 版面识别 {current}/{total}",
   "progress.ocrPage": "OCR {current}/{total}...",
   "progress.refineStream": "流式精修 第 {index} 小段",
   "progress.refineSegment": "精修第 {current}/{total} 段...",
@@ -266,6 +269,8 @@ export const zhCN = {
   "taskDetail.warnings.segment_truncated": "段 {index} 精修输出疑似被截断",
   "taskDetail.warnings.document_truncated": "整篇文档级精修输出疑似被截断",
   "taskDetail.warnings.pii_entity_check_incomplete": "人名和机构名脱敏检查未完成，文档可能仍含敏感内容",
+  "taskDetail.warnings.ppvl_review_required": "PP 与 VL 发现 {count} 条待核查线索，已归为 {groups} 组；请查看质量报告",
+  "taskDetail.warnings.ppvl_audit_unavailable": "所选 OCR 不支持 PP/VL 纠错与成稿核验，结果尚未经该核验",
   "taskDetail.warnings.gap_unfilled": "缺口（{after_image} 之后）未能自动补充",
   "taskDetail.warnings.code_files_summary": "代码模式：{files} 个文件，{skipped} 个跳过",
   "taskDetail.warnings.code_pages_missing_lines": "代码模式：{count} 页缺行级 OCR 输出被跳过（{pages}），成品缺这些页的代码，请检查这些页的 OCR",

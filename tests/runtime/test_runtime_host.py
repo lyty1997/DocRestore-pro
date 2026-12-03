@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """runtime-host 的 Linux 单实例 lease 与稳定 CLI 输出。"""
 
@@ -1003,8 +1003,27 @@ def test_production_assembly_binds_explicit_ocr_runtime(
         prefix / "share/docrestore/paddle-runtime.json",
     )
     assert ocr.paddle_profile_id == "docrestore-paddle-suite"
-    assert ocr.paddle_profile_revision == "paddleocr-3.7.0-v1"
+    assert ocr.paddle_profile_revision == "paddleocr-3.7.0-v2"
     assert ocr.paddle_profile_manifest_digest == paddle_profile.digest
+    from docrestore.canvas.paddle_worker import _bindings
+    from docrestore.canvas.preprocess import _profile_models
+
+    monkeypatch.setenv("DOCRESTORE_RUNTIME_PREFIX", str(prefix))
+    identity = [
+        ocr.paddle_profile_path, ocr.paddle_profile_id, ocr.paddle_profile_revision,
+        ocr.paddle_profile_manifest_digest,
+    ]
+    command = _profile_models(identity, Path(ocr.paddle_python))
+    models = _bindings(None, [command[i + 1:i + 4] for i in range(0, len(command), 4)])
+    for slot in ("canvas_text_detection", "canvas_text_recognition",
+                 "structure_layout", "vl_layout"):
+        artifact = paddle_profile.artifact_for_slot(slot)
+        assert models[slot].name == artifact.id
+        assert models[slot].directory == prefix / artifact.path
+    assert models["canvas_text_detection"].name == "PP-OCRv5_mobile_det"
+    assert models["canvas_text_recognition"].name == "PP-OCRv5_server_rec"
+    with pytest.raises(ValueError, match="固定的 Paddle client"):
+        _profile_models(identity, Path(sys.executable))
     assert ocr.paddle_basic_text_det_model == "PP-OCRv6_medium_det"
     assert ocr.paddle_basic_text_det_model_dir == str(
         prefix / "share/docrestore/models/paddle/text-detection",
@@ -1036,7 +1055,7 @@ def test_production_assembly_binds_explicit_ocr_runtime(
             "paddlex": "3.7.2",
             "paddlepaddle": "3.3.0",
             "model_id": "docrestore-paddle-suite",
-            "model_revision": "paddleocr-3.7.0-v1",
+            "model_revision": "paddleocr-3.7.0-v2",
             "model_manifest_digest": paddle_profile.digest,
         },
     )

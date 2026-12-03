@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """ProcessSupervisor 契约：子进程启动、进程树终止、紧急兜底与残留扫描。
 
@@ -41,6 +41,14 @@ class StdioSpec:
     stdout: bool = False
     stderr: bool = False
     buffer_limit: int | None = None
+    merged_log_fd: int | None = None
+
+    def __post_init__(self) -> None:
+        """合并日志使用调用方打开的描述符，不能同时请求输出管道。"""
+        if self.merged_log_fd is not None and (
+            self.merged_log_fd < 0 or self.stdout or self.stderr
+        ):
+            raise ValueError("合并日志需要有效描述符，且不能同时打开输出管道")
 
 
 class ProcessCleanupHandle(Protocol):

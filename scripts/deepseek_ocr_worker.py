@@ -14,11 +14,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """DeepSeek-OCR-2 worker — 在 deepseek_ocr conda 环境中运行
 
@@ -434,7 +434,10 @@ class Worker:
             }
 
     async def handle_reocr_page(
-        self, image_path: str
+        self,
+        image_path: str,
+        enable_column_filter: bool = False,
+        column_filter_min_sidebar: int = 5,
     ) -> dict[str, object]:
         """对整页图片重新 OCR，返回清洗后的 markdown（gap fill 用）。"""
         if self._engine is None or self._preprocessor is None:
@@ -444,6 +447,10 @@ class Worker:
             img_path = Path(image_path)
             image = self._preprocessor.load_image(img_path)
             raw_text = await self._reocr(image, img_path.stem)
+            if enable_column_filter:
+                raw_text, _, _ = await self._apply_column_filter(
+                    raw_text, image, img_path.stem, None, column_filter_min_sidebar,
+                )
             cleaned = self._replace_grounding_tags(raw_text)
             return {"ok": True, "raw_text": cleaned}
         except Exception as exc:
@@ -613,7 +620,7 @@ class Worker:
         full_text: str,
         image: Any,
         stem: str,
-        ocr_dir: Path,
+        ocr_dir: Path | None,
         min_sidebar_count: int,
     ) -> tuple[str, Any, tuple[int, int]]:
         """侧栏检测与过滤。"""
@@ -648,13 +655,15 @@ class Worker:
                 stem, crop_box,
             )
             new_text = await self._reocr(cropped, stem)
-            reocr_path = ocr_dir / "result_ori_reocr.mmd"
-            reocr_path.write_text(new_text, encoding="utf-8")
+            if ocr_dir is not None:
+                reocr_path = ocr_dir / "result_ori_reocr.mmd"
+                reocr_path.write_text(new_text, encoding="utf-8")
             return new_text, cropped, cropped.size
 
         rebuilt = col_filter.rebuild_text(content_regions)
-        filtered_path = ocr_dir / "result_ori_filtered.mmd"
-        filtered_path.write_text(rebuilt, encoding="utf-8")
+        if ocr_dir is not None:
+            filtered_path = ocr_dir / "result_ori_filtered.mmd"
+            filtered_path.write_text(rebuilt, encoding="utf-8")
         return rebuilt, image, image.size
 
     @staticmethod
@@ -851,6 +860,12 @@ def main() -> None:
                 _send(loop.run_until_complete(
                     worker.handle_reocr_page(
                         image_path=str(request.get("image_path", "")),
+                        enable_column_filter=bool(
+                            request.get("enable_column_filter", False)
+                        ),
+                        column_filter_min_sidebar=int(
+                            str(request.get("column_filter_min_sidebar", 5))
+                        ),
                     )
                 ), seq=seq)
             elif cmd == "shutdown":

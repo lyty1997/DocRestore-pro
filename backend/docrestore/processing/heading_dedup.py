@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """H2 章节程序化去重（post-final_refine 兜底，配合 table_dedup）。
 
 场景：
@@ -19,28 +26,19 @@
   开头出现「## 编译方式 + 完整的正文」 → final_refine 偶尔识别不出
 - LLM 重做 (signal 4) 也只能改善到 1-2 个剩余（实测 4/6 doc 留有重复 H2）
 
-合并判定（双轨）：
-- 路径 A — **近乎相同**：`SequenceMatcher.ratio() ≥ 0.95`
-  覆盖完全相同的拍照重复
-- 路径 B — **截断 + 完整**：dup 显著更短（≤ keeper 的 70%）且 dup 的字符
-  ≥ 90% 都包含在 keeper 中（asymmetric overlap）
-  覆盖"半截 OCR 内容 + 后页完整版"的常见场景
+合并判定：
+- 正文逐字相同，或待删节为空。
+- 待删节显著更短（≤ 保留节的 70%），且是保留节的逐字前缀。
 
 策略（满足任一路径）：
-- 保留 body 最长的那份（更完整）
+- 按实际正文长度从长到短选择保留项，每次删除须与最终保留项直接匹配
 - 删除其他副本及其 body 到下一个 H1/H2 之前的所有内容
 
 不动：
 - 单独出现的 H2
 - H1 / H3+
-- table（已在 table_dedup 处理）
-- 同名 H2 但内容差异大（真"同名不同章节"，罕见但合法）
-
-为什么不用单一 sim 阈值：
-- 0.6-0.8 阈值会误删「内容相同但结尾几行不同」的章节
-  （body 拼到下个 H2 之前，可能尾部含本来不属于本节的"邻居正文"）
-- 0.95 阈值漏掉「截断半截 + 完整」（前缀同但后半完全缺失，ratio≈0.67）
-- 双轨能同时覆盖两类，且各自风险都低
+- 代码和 HTML 中的标题样例
+- 同名但正文不同的章节，包括缩进、否定词、单位和图片引用不同的情况
 """
 
 from __future__ import annotations
@@ -48,7 +46,9 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from difflib import SequenceMatcher
+from itertools import accumulate
+
+from markdown_it import MarkdownIt
 
 logger = logging.getLogger(__name__)
 
@@ -59,23 +59,16 @@ class _H2Section:
     section_end: int
     title: str
     body: str
+    comparison_body: str
+    page_markers: list[str]
 
 
-_H2_LINE_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
-#: 章节边界：H1 / H2（同级或更高级）。H3+ 视为节内子分块，不切。
-_SECTION_BOUNDARY_RE = re.compile(r"^(#|##)\s+", re.MULTILINE)
-#: HTML 注释（page marker / GAP 等）—— 比对正文相似度时剥掉，仅是元数据
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-
-
-def _normalize_body_for_compare(body: str) -> str:
-    """剥 HTML 注释（page marker、GAP 注释等）+ 压空白，用于相似度比对。
-
-    比 body 原文短：避免章节体在 strip 后还混入"<!-- page: xxx -->"等
-    metadata，干扰 SequenceMatcher 的 ratio 计算。
-    """
-    cleaned = _HTML_COMMENT_RE.sub("", body)
-    return " ".join(cleaned.split())
+_BLOCKS = MarkdownIt("commonmark").disable("inline")
+_ATX_HEADING_RE = re.compile(r"^(#{1,2})[ \t]+(.+?)[ \t]*\r?$")
+# 与归并器单独插入一行的页锚点格式一致。
+_PAGE_LINE_RE = re.compile(
+    r"<!-- page: (?:(?!-->)[^\r\n])+ -->[ \t]*(?:\r?\n|$)",
+)
 
 
 def _normalize_title(s: str) -> str:
@@ -83,114 +76,79 @@ def _normalize_title(s: str) -> str:
     return " ".join(s.split()).rstrip("：:。.")
 
 
-def _section_body(markdown: str, h2_end: int) -> tuple[int, str]:
-    """从 h2_end（标题行尾）开始，找到下个 H1/H2 之前的内容。
-
-    返回 (body_end_pos, body_text)。body_end_pos 是下个章节边界的起始位置
-    （或文末），body_text 已 strip。
-    """
-    next_match = _SECTION_BOUNDARY_RE.search(markdown, pos=h2_end)
-    body_end = next_match.start() if next_match else len(markdown)
-    return body_end, markdown[h2_end:body_end].strip()
-
-
 def _should_merge(
     body_a: str,
     body_b: str,
     *,
-    near_identical_threshold: float = 0.98,
-    asymmetric_overlap_threshold: float = 0.9,
-    contiguous_anchor_ratio: float = 0.5,
     truncation_length_ratio: float = 0.7,
-    ending_check_chars: int = 12,
 ) -> tuple[bool, float, str]:
-    """判定两节 body 是否应合并。
-
-    双轨：
-    - **near_identical**：`SequenceMatcher.ratio() ≥ 0.98` AND 末尾几字符
-      相同。两节几乎完全一样的拍照重复才合并；中间区间（0.95-0.98）一
-      些"长度相同但局部内容不同"的 false positive 被保留。
-    - **truncated_prefix**：dup 显著短（≤ keeper 70%）+ dup 90% 字符（子序列）
-      包含在 keeper 里 + 存在一段 ≥50% 的【连续】匹配块作为截断锚。
-      覆盖"半截 OCR + 后页完整版"；连续性闸门排除"短文本+共享词散点凑
-      够 90% 子序列"的同名异容节误删（issue #20）。
-
-    返回 `(should_merge, score, reason)`。
-    reason ∈ {"identical", "near_identical", "truncated_prefix", "no_match"}。
-    """
-    if not body_a and not body_b:
+    """比较最终保留节与候选节，只采纳全文一致或完整前缀。"""
+    if body_a == body_b:
         return True, 1.0, "identical"
     if not body_a or not body_b:
-        return True, 0.5, "identical"
-
-    matcher = SequenceMatcher(None, body_a, body_b)
-    ratio = matcher.ratio()
-
-    # 路径 A：近乎相同 + 末尾匹配（防"前段同后段不同"误删）
-    if ratio >= near_identical_threshold:
-        tail_a = body_a[-ending_check_chars:]
-        tail_b = body_b[-ending_check_chars:]
-        if tail_a == tail_b:
-            return True, ratio, "near_identical"
-
-    # 路径 B：dup（短的）的内容大部分包含在 keeper（长的）里
+        return True, 0.5, "empty_body"
     short, long_ = (body_a, body_b) if len(body_a) <= len(body_b) else (body_b, body_a)
-    if not short:
-        return True, 1.0, "identical"
-    is_significantly_shorter = len(short) <= len(long_) * truncation_length_ratio
-    if is_significantly_shorter:
-        m2 = SequenceMatcher(None, short, long_)
-        match_size = sum(b.size for b in m2.get_matching_blocks())
-        asymm = match_size / len(short)
-        # 子序列总和高只说明"字符大多按序出现过"——短文本 + 共享词散点也能
-        # 轻易达 0.9，会把同名但内容不同的节误删（issue #20）。追加连续性闸门：
-        # 要求存在一段 ≥ contiguous_anchor_ratio 的【连续】匹配块作为截断锚。
-        # 真截断（短 = 长的前缀 + 少量 OCR 噪声尾）连续块占比高，散点则极低。
-        longest = m2.find_longest_match()
-        contiguity = longest.size / len(short)
-        if (
-            asymm >= asymmetric_overlap_threshold
-            and contiguity >= contiguous_anchor_ratio
-        ):
-            return True, asymm, "truncated_prefix"
+    if len(short) <= len(long_) * truncation_length_ratio and long_.startswith(short):
+        return True, 1.0, "truncated_prefix"
+    return False, 0.0, "no_match"
 
-    return False, ratio, "no_match"
+
+def _markdown_boundaries(
+    markdown: str,
+) -> tuple[list[int], list[tuple[int, int, str]], list[tuple[int, int, str]]]:
+    """获取真实标题和独立页锚点，跳过围栏代码及 HTML 内容。"""
+    lines = markdown.splitlines(keepends=True)
+    offsets = [0, *accumulate(map(len, lines))]
+    headings: list[tuple[int, int, str]] = []
+    markers: list[tuple[int, int, str]] = []
+    for token in _BLOCKS.parse(markdown):
+        if token.map is None or token.level != 0:
+            continue
+        row, after = token.map
+        if token.type == "heading_open" and token.tag in {"h1", "h2"}:
+            match = _ATX_HEADING_RE.match(lines[row])
+            if match:
+                headings.append((row, len(match[1]), _normalize_title(match[2])))
+        elif token.type == "html_block" and after == row + 1:
+            if _PAGE_LINE_RE.fullmatch(lines[row]):
+                markers.append((offsets[row], offsets[after], lines[row]))
+    return offsets, headings, markers
 
 
 def _build_sections(markdown: str) -> list[_H2Section]:
+    """仅在 Markdown 实际的 H1/H2 之间分节。"""
+    offsets, headings, markers = _markdown_boundaries(markdown)
     sections: list[_H2Section] = []
-    for m in _H2_LINE_RE.finditer(markdown):
-        body_end, body = _section_body(markdown, m.end())
+    for i, (row, level, title) in enumerate(headings):
+        if level != 2:
+            continue
+        body_start = offsets[row + 1]
+        body_end = (
+            offsets[headings[i + 1][0]]
+            if i + 1 < len(headings) else len(markdown)
+        )
+        body = markdown[body_start:body_end]
+        page_spans = [
+            marker for marker in markers if body_start <= marker[0] < body_end
+        ]
+        parts: list[str] = []
+        cursor = body_start
+        for start, end, _ in page_spans:
+            parts.append(markdown[cursor:start])
+            cursor = end
+        parts.append(markdown[cursor:body_end])
+        comparison = "".join(parts).replace("\r\n", "\n").strip("\r\n")
+        if not comparison.strip():
+            comparison = ""
         sections.append(_H2Section(
-            h2_start=m.start(),
+            h2_start=offsets[row],
             section_end=body_end,
-            title=_normalize_title(m.group(1)),
+            title=title,
             body=body,
+            comparison_body=comparison,
+            page_markers=[marker[2] for marker in page_spans],
         ))
     return sections
-
-
-def _union_find_groups(
-    n: int, edges: list[tuple[int, int]],
-) -> dict[int, list[int]]:
-    parent = list(range(n))
-
-    def find(x: int) -> int:
-        root = x
-        while parent[root] != root:
-            root = parent[root]
-        while parent[x] != root:
-            parent[x], x = root, parent[x]
-        return root
-
-    for a, b in edges:
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[rb] = ra
-    groups: dict[int, list[int]] = {}
-    for x in range(n):
-        groups.setdefault(find(x), []).append(x)
-    return groups
 
 
 def _process_title_group(
@@ -199,45 +157,30 @@ def _process_title_group(
     title: str,
 ) -> tuple[set[int], list[dict[str, object]]]:
     """对同 title 的一组 H2 索引做合并判定，返回要删的全局索引 + 记录。"""
-    n_local = len(idxs)
-    edges: list[tuple[int, int]] = []
-    decision: dict[tuple[int, int], tuple[float, str]] = {}
-    for a in range(n_local):
-        body_a = _normalize_body_for_compare(sections[idxs[a]].body)
-        for b in range(a + 1, n_local):
-            body_b = _normalize_body_for_compare(sections[idxs[b]].body)
-            ok, score, reason = _should_merge(body_a, body_b)
-            decision[(a, b)] = (score, reason)
-            if ok:
-                edges.append((a, b))
-    if not edges:
-        return set(), []
-
-    groups_local = _union_find_groups(n_local, edges)
+    bodies = {i: sections[i].comparison_body for i in idxs}
+    keepers: list[int] = []
     to_remove: set[int] = set()
     records: list[dict[str, object]] = []
-    for members in groups_local.values():
-        if len(members) < 2:
-            continue
-        members.sort(
-            key=lambda li: (-len(sections[idxs[li]].body), idxs[li]),
-        )
-        keeper_local = members[0]
-        keeper_global = idxs[keeper_local]
-        for dup_local in members[1:]:
-            dup_global = idxs[dup_local]
-            a, b = sorted([keeper_local, dup_local])
-            score, reason = decision.get((a, b), (0.0, "?"))
-            to_remove.add(dup_global)
+    # “半截与完整版相符”没有传递性。先定较长的保留项，空白节及截断节均
+    # 不能作为删除另一节的中间证人。页锚点长度不参与排序。
+    for candidate in sorted(idxs, key=lambda i: (-len(bodies[i]), i)):
+        for keeper in keepers:
+            ok, score, reason = _should_merge(bodies[candidate], bodies[keeper])
+            if not ok:
+                continue
+            to_remove.add(candidate)
             records.append({
                 "title": title,
-                "kept_index": keeper_global,
-                "removed_index": dup_global,
+                "kept_index": keeper,
+                "removed_index": candidate,
                 "score": round(score, 3),
                 "reason": reason,
-                "kept_body_chars": len(sections[keeper_global].body),
-                "removed_body_chars": len(sections[dup_global].body),
+                "kept_body_chars": len(sections[keeper].body),
+                "removed_body_chars": len(sections[candidate].body),
             })
+            break
+        else:
+            keepers.append(candidate)
     return to_remove, records
 
 
@@ -246,7 +189,7 @@ def dedup_h2_sections(
 ) -> tuple[str, list[dict[str, object]]]:
     """扫 markdown 中所有 H2 章节，删除重复副本（保留章节体最长的）。
 
-    判定见 `_should_merge` 的双轨规则。
+    判定见 `_should_merge`。
 
     Returns:
         `(new_markdown, removed_records)`
@@ -277,34 +220,19 @@ def dedup_h2_sections(
     if not to_remove:
         return markdown, []
 
-    removal_spans = sorted(
-        (
-            (
-                sections[i].h2_start,
-                sections[i].section_end,
-            )
-            for i in to_remove
-        ),
-        reverse=True,
-    )
-    new_md = markdown
-    for start, end in removal_spans:
-        # 向前吃多余空行
-        left = start
-        while left > 0 and new_md[left - 1] == "\n":
-            left -= 1
-        # 向后吃多余空行
-        right = end
-        while right < len(new_md) and new_md[right] == "\n":
-            right += 1
-        if left > 0 and right < len(new_md):
-            replacement = "\n\n"
-        else:
-            replacement = ""
-        new_md = new_md[:left] + replacement + new_md[right:]
+    # 只删除节的正文，内部的独占行页锚点按原序传下去。后继保留节仍归属其
+    # 实际原页；按原文坐标一次拼接，避免相邻删除区间互相吃掉换行。
+    kept: list[str] = []
+    cursor = 0
+    for index in sorted(to_remove):
+        section = sections[index]
+        kept.append(markdown[cursor:section.h2_start])
+        kept.extend(section.page_markers)
+        cursor = section.section_end
+    kept.append(markdown[cursor:])
 
     logger.info(
         "H2 章节去重：从 %d 个 H2 中移除了 %d 个重复",
         len(sections), len(to_remove),
     )
-    return new_md, removed_records
+    return "".join(kept), removed_records

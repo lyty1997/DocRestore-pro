@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """HTML 表格解析（导出公共件）：``document.md`` 里的表**一律是 HTML ``<table>``**。
 
 xlsx（每表一 sheet）与 pptx（每表一 slide table）都需要把携 ``rowspan/colspan``
@@ -24,12 +31,11 @@ xlsx（每表一 sheet）与 pptx（每表一 slide table）都需要把携 ``ro
 
 from __future__ import annotations
 
-import re
 from html.parser import HTMLParser
 from typing import TypeAlias
 
-#: 匹配一个 HTML 表格块（与 ``table_dedup.py`` 同口径）
-TABLE_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.DOTALL | re.IGNORECASE)
+from docrestore.output.markdown_refs import TABLE_RE as TABLE_RE
+from docrestore.output.markdown_refs import rendered_tables
 
 #: 解析出的一行单元格：(文本, rowspan, colspan)
 RawCell: TypeAlias = tuple[str, int, int]
@@ -107,7 +113,7 @@ class _TableHTMLParser(HTMLParser):
 def parse_tables(markdown: str) -> list[list[list[RawCell]]]:
     """抽取 markdown 中所有 ``<table>`` → 各表的 ``rows``（丢弃空表）。"""
     tables: list[list[list[RawCell]]] = []
-    for match in TABLE_RE.finditer(markdown):
+    for match in rendered_tables(markdown):
         tables_rows = parse_one_table(match.group(0))
         if tables_rows:
             tables.append(tables_rows)

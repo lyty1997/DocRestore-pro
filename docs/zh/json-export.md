@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 -->
 
 # 机器可读 JSON 结构化导出（#5）

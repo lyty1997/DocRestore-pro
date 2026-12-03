@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """process_tree 的 PDF 摄取入口展开端到端测试（纯 mock OCR，CI 友好）。
 
 覆盖 Epic A A1-②：
@@ -89,7 +96,7 @@ async def test_single_pdf_root_fastpath(tmp_path: Path) -> None:
     assert "doc_page_0001.png" in md
     assert "doc_page_0002.png" in md
     assert md.index("doc_page_0001.png") < md.index("doc_page_0002.png")
-    # content_crop 对 PDF 关闭 → 无裁剪 debug 目录
+    assert not (output_dir / ".ppvl_runs").exists()
     assert not (output_dir / ".content_crop").exists()
 
 
@@ -153,8 +160,10 @@ async def test_corrupt_pdf_partial_failure(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_pure_image_dir_unaffected(tmp_path: Path) -> None:
-    """无 PDF 的纯图片目录：展开零作用，照常单结果。"""
+async def test_photos_enter_canvas_after_pdf_dispatch(
+    tmp_path: Path, stub_canvas_stages: None,
+) -> None:
+    """纯图片目录经摄取分流后仍产出一份经过画布核验的文档。"""
     image_dir = tmp_path / "in"
     output_dir = tmp_path / "out"
     image_dir.mkdir()
@@ -166,4 +175,4 @@ async def test_pure_image_dir_unaffected(tmp_path: Path) -> None:
     assert len(results) == 1
     assert results[0].doc_dir == ""
     assert results[0].error == ""
-    # 无 sentinel → content_crop 未被 PDF 分支关闭（不在此断言其行为，仅证未崩）
+    assert (output_dir / ".ppvl_runs").is_dir()

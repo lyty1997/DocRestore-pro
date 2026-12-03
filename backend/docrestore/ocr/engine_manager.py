@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """OCR 引擎生命周期管理器
 
@@ -189,6 +189,11 @@ class EngineManager:
         self._termination_failure_process_id: int | None = None
         # production 顶层握手拒绝当前 runtime 身份后，本 manager 永久停用。
         self._runtime_rejection_code: str | None = None
+
+    @property
+    def gpu_lock(self) -> asyncio.Lock:
+        """OCR、引擎切换与同机画布推理共用的设备锁。"""
+        return self._gpu_lock
 
     @property
     def current_model(self) -> str:

@@ -1,10 +1,10 @@
 /*
  * SPDX-FileCopyrightText: 2026 lyty1997
- * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+ * SPDX-License-Identifier: Apache-2.0
  *
  * This file contains material from the public DocRestore baseline at
  * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
- * DocRestore Pro modifications made after 2026-07-03 are proprietary.
+ * DocRestore Pro modified this file after 2026-07-03.
  */
 
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
@@ -36,13 +36,13 @@ vi.mock("../../src/components/SourcePicker", () => ({
   SourcePicker: ({
     onComplete,
   }: {
-    readonly onComplete: (imageDir: string) => void;
+    readonly onComplete: (imageDir: string, kind: "image" | "pdf") => void;
   }): React.JSX.Element => (
     <>
       <button
         type="button"
         onClick={() => {
-          onComplete("/tmp/code-images");
+          onComplete("/tmp/code-images", "image");
         }}
       >
         mock source
@@ -50,10 +50,13 @@ vi.mock("../../src/components/SourcePicker", () => ({
       <button
         type="button"
         onClick={() => {
-          onComplete("/tmp/other-images");
+          onComplete("/tmp/other-images", "image");
         }}
       >
         mock other source
+      </button>
+      <button type="button" onClick={() => { onComplete("/tmp/pdf", "pdf"); }}>
+        mock pdf
       </button>
     </>
   ),
@@ -191,10 +194,11 @@ describe("TaskForm", () => {
     await waitFor(() => {
       expect(detectCropBoxesMock).toHaveBeenCalledWith(
         "/tmp/code-images",
-        true,
+        false,
       );
       expect(screen.getAllByText("page.jpg").length).toBeGreaterThan(0);
     });
+    await user.click(screen.getByRole("button", { name: "手动框选裁剪" }));
     await user.click(screen.getByRole("button", { name: "开始处理" }));
 
     expect(onSubmit.mock.calls[0]?.[4]).toEqual({
@@ -205,7 +209,9 @@ describe("TaskForm", () => {
       enable_content_crop: false,
       exclude_images: undefined,
     });
-    expect(onSubmit.mock.calls[0]?.[7]).toEqual({ "page.jpg": box });
+    expect(onSubmit.mock.calls[0]?.[7]).toEqual({
+      "page.jpg": { x0: 100, y0: 0, x1: 900, y1: 800 },
+    });
   });
 
   it("代码模式锁定 Paddle basic，并从高级设置提交分栏二次 OCR", async () => {
@@ -218,7 +224,6 @@ describe("TaskForm", () => {
     );
 
     await user.click(screen.getByRole("button", { name: "mock source" }));
-    await user.click(getDocUnwarpingToggle());
     const toggle = document.querySelector<HTMLInputElement>("#mode-code");
     if (toggle === null) {
       throw new Error("找不到代码模式开关");
@@ -399,6 +404,7 @@ describe("TaskForm", () => {
     await user.click(screen.getByRole("button", { name: "mock source" }));
     await user.click(getDocContentCropToggle());
     await user.click(getManualCropToggle());
+    await user.click(await screen.findByRole("button", { name: "手动框选裁剪" }));
     await screen.findByRole("button", { name: "保持整图" });
 
     const pptMode = document.querySelector<HTMLInputElement>("#mode-ppt");
@@ -435,6 +441,7 @@ describe("TaskForm", () => {
 
     await user.click(screen.getByRole("button", { name: "mock source" }));
     await user.click(getManualCropToggle());
+    await user.click(await screen.findByRole("button", { name: "手动框选裁剪" }));
     await screen.findByRole("button", { name: "保持整图" });
 
     await user.click(
@@ -487,7 +494,7 @@ describe("TaskForm", () => {
     expect(getPptRectifyToggle().checked).toBe(true);
   });
 
-  it("文档 PaddleOCR 默认关闭曲面矫正并显式提交 false", async () => {
+  it("照片可选择 OCR，PDF 曲面矫正不会泄漏到照片", async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn();
     render(
@@ -496,6 +503,7 @@ describe("TaskForm", () => {
       </LanguageProvider>,
     );
 
+    await user.click(screen.getByRole("button", { name: "mock pdf" }));
     const unwarpingTitle = await screen.findByText("曲面书页畸变矫正");
     const unwarpingDesc = screen.getByText(
       "仅卷曲书页开启；屏幕/PDF/扫描/平整页请关闭，页边缺字时关闭重试。",
@@ -526,10 +534,15 @@ describe("TaskForm", () => {
     );
 
     await user.click(screen.getByRole("button", { name: "mock source" }));
+    expect(screen.queryByText("曲面书页畸变矫正")).toBeNull();
+    expect(getOcrEngineSelect().disabled).toBe(false);
+    await user.selectOptions(getOcrEngineSelect(), "deepseek/ocr-2");
+    expect(screen.getByText("仍使用 PP 画布前置；当前引擎不支持 PP/VL 纠错和成稿核验。"))
+      .not.toBeNull();
     await user.click(screen.getByRole("button", { name: "开始处理" }));
 
     expect(onSubmit.mock.calls[0]?.[4]).toEqual({
-      model: "paddle-ocr/ppocr-v4",
+      model: "deepseek/ocr-2",
       gpu_id: undefined,
       paddle_pipeline: undefined,
       paddle_use_doc_unwarping: false,
@@ -547,6 +560,7 @@ describe("TaskForm", () => {
       </LanguageProvider>,
     );
 
+    await user.click(screen.getByRole("button", { name: "mock pdf" }));
     await screen.findByText("曲面书页畸变矫正");
     await user.click(getDocUnwarpingToggle());
     expect(getDocUnwarpingToggle().checked).toBe(true);
@@ -559,7 +573,6 @@ describe("TaskForm", () => {
       "vl",
     );
 
-    await user.click(screen.getByRole("button", { name: "mock source" }));
     await user.click(screen.getByRole("button", { name: "开始处理" }));
     expect(onSubmit.mock.calls[0]?.[4]).toEqual({
       model: "paddle-ocr/ppocr-v4",
@@ -572,6 +585,7 @@ describe("TaskForm", () => {
   });
 
   it("文档默认 pipeline 为 basic 时禁用曲面矫正并提示可用档位", async () => {
+    const user = userEvent.setup();
     getOcrStatusMock.mockResolvedValue({
       current_model: "paddle-ocr/ppocr-v4",
       default_model: "paddle-ocr/ppocr-v4",
@@ -592,6 +606,7 @@ describe("TaskForm", () => {
       </LanguageProvider>,
     );
 
+    await user.click(screen.getByRole("button", { name: "mock pdf" }));
     await waitFor(() => {
       expect(getDocUnwarpingToggle().disabled).toBe(true);
     });
@@ -626,7 +641,7 @@ describe("TaskForm", () => {
     await waitFor(() => {
       expect(getOcrStatusMock).toHaveBeenCalled();
     });
-
+    await user.click(screen.getByRole("button", { name: "mock pdf" }));
     await user.click(getDocUnwarpingToggle());
     await user.click(screen.getByRole("button", { name: "预加载引擎" }));
 
@@ -639,6 +654,7 @@ describe("TaskForm", () => {
   });
 
   it("上一笔代码任务为 basic 时仍按文档默认 structure 提供曲面矫正", async () => {
+    const user = userEvent.setup();
     getOcrStatusMock.mockResolvedValue({
       current_model: "paddle-ocr/ppocr-v4",
       default_model: "paddle-ocr/ppocr-v4",
@@ -659,6 +675,7 @@ describe("TaskForm", () => {
       </LanguageProvider>,
     );
 
+    await user.click(screen.getByRole("button", { name: "mock pdf" }));
     await waitFor(() => {
       expect(getDocUnwarpingToggle().disabled).toBe(false);
     });
@@ -725,7 +742,7 @@ describe("TaskForm", () => {
       </LanguageProvider>,
     );
 
-    await user.click(screen.getByRole("button", { name: "mock source" }));
+    await user.click(screen.getByRole("button", { name: "mock pdf" }));
     const ocrSelect = getOcrEngineSelect();
     await user.selectOptions(ocrSelect, "deepseek/ocr-2");
 
@@ -796,6 +813,7 @@ describe("TaskForm", () => {
     await waitFor(() => {
       expect(getOcrStatusMock).toHaveBeenCalled();
     });
+    await user.click(screen.getByRole("button", { name: "mock pdf" }));
     await user.click(getDocUnwarpingToggle());
     await user.selectOptions(
       screen.getByLabelText("OCR 引擎"),
@@ -803,7 +821,6 @@ describe("TaskForm", () => {
     );
     expect(screen.queryByText("曲面书页畸变矫正")).toBeNull();
 
-    await user.click(screen.getByRole("button", { name: "mock source" }));
     await user.click(screen.getByRole("button", { name: "开始处理" }));
     expect(onSubmit.mock.calls[0]?.[4]).toEqual({
       model: "deepseek/ocr-2",

@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """PaddleOCR 引擎实现（subprocess 调用独立 conda 环境）
 
@@ -61,6 +61,7 @@ from docrestore.ocr.region_color import (
     estimate_white_balance,
     sample_region_color,
 )
+from docrestore.output.markdown_refs import rendered_images
 from docrestore.pipeline.config import OCRConfig
 from docrestore.runtime.subprocess_environment import (
     build_production_ocr_subprocess_environment,
@@ -163,27 +164,8 @@ def _parse_image_refs(markdown: str) -> list[Region]:
 
     匹配 ![...](images/N.jpg) 和 <img src="images/..." /> 两种格式。
     """
-    regions: list[Region] = []
-
-    # markdown 格式：![alt](images/N.jpg)
-    md_pattern = re.compile(r"!\[[^\]]*\]\((images/[^)]+)\)")
-    for match in md_pattern.finditer(markdown):
-        regions.append(Region(
-            bbox=(0, 0, 0, 0),
-            label="image",
-            cropped_path=Path(match.group(1)),
-        ))
-
-    # HTML 格式：<img src="images/..." />
-    html_pattern = re.compile(r'<img\s+[^>]*src="(images/[^"]+)"')
-    for match in html_pattern.finditer(markdown):
-        regions.append(Region(
-            bbox=(0, 0, 0, 0),
-            label="image",
-            cropped_path=Path(match.group(1)),
-        ))
-
-    return regions
+    return [Region(bbox=(0, 0, 0, 0), label="image", cropped_path=Path(src))
+            for src in _iter_image_refs(markdown)]
 
 
 # image/chart 类版面区域：block_content 为空，按阅读序认领 raw_text 的 <img src>。
@@ -195,25 +177,9 @@ _STRUCTURE_IMAGE_REGION_LABELS = frozenset(
     {"image", "chart", "table", "figure"},
 )
 
-# 阅读序提取 raw_text 里的图片 src（markdown ![](...) 与 HTML <img src> 混排保序）。
-_IMG_REF_RE = re.compile(
-    r"!\[[^\]]*\]\((images/[^)]+)\)"
-    r'|<img\s+[^>]*src="(images/[^"]+)"',
-)
-
-
 def _iter_image_refs(markdown: str) -> list[str]:
-    """按文档阅读序提取 markdown/HTML 图片的 src（images/...）。
-
-    与 _parse_image_refs 不同：保留两种格式的**交错出现顺序**，供版面区域
-    按阅读序认领（_parse_image_refs 先扒 md 再扒 html，跨格式顺序会错）。
-    """
-    refs: list[str] = []
-    for match in _IMG_REF_RE.finditer(markdown):
-        src = match.group(1) or match.group(2)
-        if src:
-            refs.append(src)
-    return refs
+    """按显示顺序认领实际图片，源码中的示例不占用图片区域。"""
+    return [src for _, src in rendered_images(markdown)]
 
 
 def _coerce_bbox(raw: object) -> tuple[int, int, int, int] | None:

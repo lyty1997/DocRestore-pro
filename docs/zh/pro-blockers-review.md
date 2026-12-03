@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 -->
 
 # Pro 版能力阻碍点评审（现状 → 四大目标）

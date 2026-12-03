@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """assets/download 接口测试（AGE-13）。"""
 
@@ -69,7 +69,7 @@ async def test_asset_ownership_follows_registered_documents(
     assert (await api_client.get(f"{base}/{directory}/{image}")).content == b"published"
 
 
-@pytest.mark.usefixtures("require_ocr_data")
+@pytest.mark.usefixtures("require_ocr_data", "stub_canvas_stages")
 class TestResultDelivery:
     """结果资源访问与下载测试"""
 

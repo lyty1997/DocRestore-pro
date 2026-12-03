@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 lyty1997
- * SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 /**
@@ -60,7 +60,6 @@ vi.mock("../../src/components/CropEditor", () => ({
 const detectCropBoxesMock = vi.mocked(detectCropBoxes);
 
 function renderPanel(
-  seedSuggestedBoxes = true,
   onBoxesChange: (boxes: Record<string, {
     x0: number;
     y0: number;
@@ -73,7 +72,6 @@ function renderPanel(
       <CropPanel
         imageDir="/imgs"
         enabled
-        seedSuggestedBoxes={seedSuggestedBoxes}
         onBoxesChange={onBoxesChange}
         onExcludeChange={vi.fn()}
       />
@@ -133,7 +131,8 @@ describe("CropPanel 手动裁剪按钮位置", () => {
     expect(screen.queryByRole("button", { name: "手动框选裁剪" })).toBeNull();
   });
 
-  it("已有普通框时，导航行是保持整图而非手动裁剪按钮", async () => {
+  it("用户建立普通框后，导航行可选择保持整图", async () => {
+    const user = userEvent.setup();
     detectCropBoxesMock.mockResolvedValue({
       images: [
         {
@@ -145,14 +144,14 @@ describe("CropPanel 手动裁剪按钮位置", () => {
       ],
     });
     renderPanel();
-
+    await user.click(await screen.findByRole("button", { name: "手动框选裁剪" }));
     expect(
       await screen.findByRole("button", { name: "保持整图" }),
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: "手动框选裁剪" })).toBeNull();
   });
 
-  it("关闭建议框播种时只读取图片尺寸，不自动采用检测框", async () => {
+  it("旧服务返回建议框时仍只采用用户自己的选择", async () => {
     const onBoxesChange = vi.fn();
     detectCropBoxesMock.mockResolvedValue({
       images: [
@@ -164,7 +163,7 @@ describe("CropPanel 手动裁剪按钮位置", () => {
         },
       ],
     });
-    renderPanel(false, onBoxesChange);
+    renderPanel(onBoxesChange);
 
     expect(
       await screen.findByRole("button", { name: "手动框选裁剪" }),
@@ -189,7 +188,8 @@ describe("CropPanel 手动裁剪按钮位置", () => {
         },
       ],
     });
-    renderPanel(true, onBoxesChange);
+    renderPanel(onBoxesChange);
+    await user.click(await screen.findByRole("button", { name: "手动框选裁剪" }));
 
     await user.click(
       await screen.findByRole("button", { name: "保持整图" }),

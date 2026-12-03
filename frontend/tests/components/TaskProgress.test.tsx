@@ -1,3 +1,12 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modified this file after 2026-07-03.
+ */
+
 /**
  * TaskProgress 第二轨（LLM 精修 / 后处理）展示规则测试。
  *
@@ -59,6 +68,21 @@ function llmPhaseLabel(c: HTMLElement): string | undefined {
 }
 
 describe("TaskProgress 第二轨展示", () => {
+  it("前置阶段显示独立页数和名称", () => {
+    const { container } = render(
+      <LanguageProvider>
+        <TaskProgress
+          taskId="t1"
+          progresses={{ "": { ocr: frame("preprocess") } }}
+          wsState="open"
+          pollingEnabled={false}
+        />
+      </LanguageProvider>,
+    );
+    expect(container.querySelector(".phase-row-ocr .stage")?.textContent).toBe("画布与版面识别");
+    expect(container.querySelector(".phase-row-ocr .counts")?.textContent).toContain("1/3");
+  });
+
   it("精修开 + 文档模式：显示第二轨，标签「LLM 精修」", () => {
     const c = renderProgress({ refineEnabled: true, mode: "doc" });
     expect(c.querySelector(".phase-row-llm")).not.toBeNull();

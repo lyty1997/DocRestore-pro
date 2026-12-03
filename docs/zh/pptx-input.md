@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 -->
 
 # PPTX 输入支持（#6）
@@ -25,6 +25,9 @@ SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
 ## 2. 方案选择
 
 ### 2.1 内容抽取：python-pptx 直接解析
+
+任务开启隐私脱敏时，流水线在开始摄取前拒绝 PPTX 输入。直解析同时产生正文、嵌入图片和逐页预览，
+目前缺少覆盖这三类产物的脱敏流程；更换输出目录也不能使这类输入具备脱敏能力。
 
 | 候选 | 取舍 | 结论 |
 |---|---|---|

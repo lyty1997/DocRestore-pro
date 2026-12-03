@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """任务生命周期管理（内存 + SQLite 混合存储）"""
 
@@ -50,6 +50,10 @@ from docrestore.pipeline.config import (
     PowerPointRestoreConfig,
 )
 from docrestore.pipeline.pipeline import Pipeline
+from docrestore.pipeline.quality_report import (
+    PRIVATE_OUTPUT_CONFLICT,
+    validate_private_output_tree,
+)
 from docrestore.pipeline.scheduler import PipelineScheduler
 from docrestore.privacy.sanitization import (
     opaque_text_metadata,
@@ -1745,7 +1749,7 @@ class TaskManager:
         # 用原任务配置创建新任务。代码 / PPT 互斥：code 命中时不再推断 ppt，
         # 避免旧 output_dir 同时残留 files-index.json 与 .rectified/ 时二者都
         # enable（pipeline 调度按 code→ppt 顺序会静默落到代码模式）。
-        code, ppt = await self._retry_configs(task)
+        code, ppt = await self.recovery_modes(task)
         return self.create_task(
             image_dir=task.image_dir,
             llm=task.llm,
@@ -1802,6 +1806,13 @@ class TaskManager:
             async with self._storage.local_workspace(
                 output_prefix,
             ) as output_workspace:
+                if (task.pii or self._pipeline.config.pii).enable:
+                    try:
+                        await asyncio.to_thread(
+                            validate_private_output_tree, output_workspace,
+                        )
+                    except (ValueError, OSError):
+                        return PRIVATE_OUTPUT_CONFLICT
                 code = self._retry_code_config(task, output_workspace)
                 ppt = (
                     self._retry_ppt_config(task, output_workspace)
@@ -1843,7 +1854,7 @@ class TaskManager:
             async with self._lock:
                 self._resuming_output_prefixes.discard(output_prefix)
 
-    async def _retry_configs(
+    async def recovery_modes(
         self,
         task: Task,
     ) -> tuple[CodeRestoreConfig | None, PowerPointRestoreConfig | None]:

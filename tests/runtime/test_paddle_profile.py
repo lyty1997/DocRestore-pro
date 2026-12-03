@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """Paddle-only runtime profile、模型树与环境身份契约。"""
 
@@ -85,9 +85,9 @@ def _materialize_inference_model(model_dir: Path, key: str) -> None:
     yaml_lines = ["Global:", f"  model_name: {PADDLE_ARTIFACT_IDS[key]}"]
     if key in {"structure-layout", "vl-layout"}:
         yaml_lines.append("arch: DETR")
-    if key == "text-detection":
+    if key in {"canvas-text-detection", "text-detection"}:
         yaml_lines.extend(("PostProcess:", "  name: DBPostProcess"))
-    if key == "text-recognition":
+    if key in {"canvas-text-recognition", "text-recognition"}:
         yaml_lines.extend(
             (
                 "PostProcess:",
@@ -625,6 +625,21 @@ def test_profile_rejects_vl_artifact_identity_drift(tmp_path: Path) -> None:
     vl_artifact["id"] = PADDLE_VL_SERVER_MODEL_NAME
 
     with pytest.raises(ValidationError, match="固定模型 ID"):
+        profile_module.PaddleRuntimeProfile.model_validate(payload)
+
+
+def test_canvas_migration_rejects_legacy_profile_and_rebound_line_models(
+    tmp_path: Path,
+) -> None:
+    """旧安装缺前置行模型，已有 v6 结构槽也不能代替实际验收的 v5 槽。"""
+    payload = _profile_payload(tmp_path / "prefix")
+    with pytest.raises(ValidationError, match="schema_version"):
+        profile_module.PaddleRuntimeProfile.model_validate({
+            **payload, "schema_version": 1,
+        })
+    slots = cast(dict[str, str], payload["slots"])
+    slots["canvas_text_detection"] = slots["structure_text_detection"]
+    with pytest.raises(ValidationError, match="canvas-text-detection"):
         profile_module.PaddleRuntimeProfile.model_validate(payload)
 
 

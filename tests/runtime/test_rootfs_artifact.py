@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """可复现 WSL rootfs artifact 的 Linux-only、安全与审计验收。"""
 
@@ -318,9 +318,9 @@ def _materialise_inference_model(model_dir: Path, key: str) -> None:
     yaml_lines = ["Global:", f"  model_name: {PADDLE_ARTIFACT_IDS[key]}"]
     if key in {"structure-layout", "vl-layout"}:
         yaml_lines.append("arch: DETR")
-    if key == "text-detection":
+    if key in {"canvas-text-detection", "text-detection"}:
         yaml_lines.extend(("PostProcess:", "  name: DBPostProcess"))
-    if key == "text-recognition":
+    if key in {"canvas-text-recognition", "text-recognition"}:
         yaml_lines.extend(
             (
                 "PostProcess:",
@@ -805,7 +805,7 @@ def _provenance_files(
         records.append(
             {
                 "kind": "file",
-                "license": "LicenseRef-DocRestore-Commercial",
+                "license": "Apache-2.0",
                 "path": path.relative_to(prefix).as_posix(),
                 "scope": "runtime-prefix",
                 "sha256": _file_sha256(path),

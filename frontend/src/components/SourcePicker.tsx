@@ -1,3 +1,12 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modified this file after 2026-07-03.
+ */
+
 /**
  * 统一来源选择器：Tab 切换本地上传 / 服务器浏览，最终输出 imageDir。
  *
@@ -11,7 +20,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { browseDirs, getCropImageUrl, stageServerSources } from "../api/client";
 import type { DirEntry } from "../api/schemas";
-import { isPdfFilename } from "../features/task/fileKind";
+import { classifySelection, isPdfFilename, type SelectionKind } from "../features/task/fileKind";
 import { useTranslation } from "../i18n";
 import { FileUploader } from "./FileUploader";
 
@@ -19,7 +28,7 @@ type SourceTab = "local" | "server";
 
 interface SourcePickerProps {
   /** 选定后回调，传入可直接用于 create_task 的 image_dir */
-  readonly onComplete: (imageDir: string) => void;
+  readonly onComplete: (imageDir: string, kind: SelectionKind) => void;
   /** 外部传入的禁用开关（如任务提交中） */
   readonly disabled: boolean;
 }
@@ -97,9 +106,14 @@ export function SourcePicker({
     });
   };
 
+  const confirmSource = useCallback((dir: string, kind: SelectionKind): void => {
+    setConfirmedDir(dir);
+    onComplete(dir, kind);
+  }, [onComplete]);
+
   const handleUseThisDir = (): void => {
-    setConfirmedDir(currentPath);
-    onComplete(currentPath);
+    const files = entries.filter((entry) => !entry.is_dir).map((entry) => entry.name);
+    confirmSource(currentPath, classifySelection(files));
   };
 
   const handleUseSelectedFiles = async (): Promise<void> => {
@@ -111,8 +125,7 @@ export function SourcePicker({
     setStageError(undefined);
     try {
       const resp = await stageServerSources(paths);
-      setConfirmedDir(resp.image_dir);
-      onComplete(resp.image_dir);
+      confirmSource(resp.image_dir, classifySelection([...selectedFiles]));
     } catch (error_: unknown) {
       setStageError(
         error_ instanceof Error ? error_.message : t("sourcePicker.stageError"),
@@ -187,10 +200,7 @@ export function SourcePicker({
       {tab === "local" && (
         <div className="source-tab-panel">
           <FileUploader
-            onComplete={(dir) => {
-              setConfirmedDir(dir);
-              onComplete(dir);
-            }}
+            onComplete={confirmSource}
             disabled={disabled}
           />
         </div>

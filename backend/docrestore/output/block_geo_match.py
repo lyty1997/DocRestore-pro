@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """内容块 ↔ 版面几何块的模糊匹配（JSON 导出 #5，设计 json-export.md §6）。
 

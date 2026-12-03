@@ -1,10 +1,10 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 
 This file contains material from the public DocRestore baseline at
 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-DocRestore Pro modifications made after 2026-07-03 are proprietary.
+DocRestore Pro modified this file after 2026-07-03.
 -->
 
 # DocRestore
@@ -29,6 +29,10 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 | 文档模式（默认） | 书籍 / 论文 / 网页文档的屏摄照片或 PDF | `document.md`（含裁剪插图、公式、表格） |
 | 代码模式 | IDE 代码截图 | 还原的源文件 + `files-index.json` + 语法诊断 |
 | PPT 模式 | 幻灯片屏摄照片 | 逐页保序合并的 `document.md`（透视矫正 + 化学结构裁图） |
+
+普通文档照片先识别画布，用 PP-StructureV3 定位正文，再将选区送入 PaddleOCR-VL。
+成稿后，任务会对照同一页的 PP、VL 和最终 Markdown，报告仍需复核的线索。
+安装版需要 `paddleocr-3.7.0-v2` 模型包和可用的 CUDA VL 服务。[文档照片流程](docs/zh/doc-content-crop.md#正式文档照片流程)
 
 ## 环境要求
 
@@ -117,7 +121,7 @@ bash scripts/start.sh --help
 BACKEND_PORT=8080 bash scripts/start.sh backend       # 后端改 8080
 PPOCR_GPU_ID=1 bash scripts/start.sh ppocr-server     # 绑 GPU 1 启 OCR server
 DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu DOCRESTORE_OCR_CPU_THREADS=8 bash scripts/start.sh backend  # 强制 CPU/basic OCR，使用 8 线程
-DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu_structure DOCRESTORE_OCR_CPU_THREADS=16 bash scripts/start.sh backend  # 纯 CPU 保版面/插图质量档，建议系统内存 ≥16GB
+DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu_structure DOCRESTORE_OCR_CPU_THREADS=16 bash scripts/start.sh backend  # 用 CPU 处理 PDF 渲染页，建议系统内存 ≥16GB
 FRONTEND_PORT=3000 bash scripts/start.sh frontend     # 前端改 3000
 ```
 
@@ -127,12 +131,10 @@ FRONTEND_PORT=3000 bash scripts/start.sh frontend     # 前端改 3000
 
 OCR 引擎由 `EngineManager` 按需管理：前端选择引擎并提交任务后，后端自动启动对应 worker（含 ppocr-server），切换引擎时自动释放旧引擎 GPU。
 
-OCR 硬件自适应默认使用 `DOCRESTORE_OCR_ACCELERATION_PROFILE=auto`：高显存服务器走 `gpu_server` 高吞吐，12GB 级桌面卡走 `gpu_balanced`，低显存 GPU 走 `gpu_low`，无 GPU / 强制 CPU 走 `cpu`。`gpu_low` 和 `cpu` 会降级到 PaddleOCR basic，优先保证能跑。纯 CPU 机器若处理拍摄质量不佳、卷曲或需保留版面/插图的文档，应显式使用 `cpu_structure`；它不运行 VL 模型，采用 PP-StructureV3，当前单 worker 实测峰值约 6.4GB，部署按 **16GB 系统内存、16 线程**验收。若需完全保留手写 OCR 参数，设为 `manual`。修改该变量后需重启后端。
+OCR 硬件自适应默认使用 `DOCRESTORE_OCR_ACCELERATION_PROFILE=auto`。高显存服务器走 `gpu_server`，12GB 级桌面卡走 `gpu_balanced`。普通文档照片必须使用 VL。`gpu_low` 和 `cpu` 提供的 basic 可处理代码或 PDF；纯 CPU 机器需要保留 PDF 渲染页的版面与插图时，可选 `cpu_structure`，单 worker 实测峰值约 6.4GB，部署按 **16GB 系统内存、16 线程**验收。若需保留手写 OCR 参数，可设为 `manual`。修改该变量后需重启后端。
 
-前端“曲面书页畸变矫正”默认关闭。屏幕拍摄、平整纸页、扫描件和规范 PDF 等电子文档都应保持
-关闭；手机/相机拍摄且纸页明显卷曲时才考虑开启。请先手动裁到单页正文；若开启后出现首字/页末缺失，
-应关闭后重试。该开关使用 UVDoc 非线性重映射，误用于平面内容可能拉伸或裁掉页边文字。
-`cpu`/`gpu_low` 的 basic OCR 不支持此开关；纯 CPU 需要先使用 `cpu_structure`（建议系统内存 ≥16GB）。
+文档照片固定关闭 UVDoc 非线性去畸变，让 PP 和 VL 的坐标能对应同一张图。照片可按原图坐标手动框选，
+也可关闭自动裁剪以核验整页。直接处理 PDF 时，在支持 UVDoc 的 Paddle 档位可单独启用曲面书页矫正。
 
 `cpu_structure` 与同管线的 GPU structure 共用一套内容级验证参数：
 `text_det_thresh=0.4`、`text_det_box_thresh=0.3`、`text_det_unclip_ratio=1.1`、
@@ -236,7 +238,8 @@ OPENAI_API_BASE=https://your-proxy/v1
 - `CodeRestoreConfig` — 代码模式开关、二级列 OCR、上下文根目录
 - `PowerPointRestoreConfig` — PPT 模式开关、透视矫正
 - `PdfRenderConfig` — PDF 逐页渲染 DPI、页数上限（默认 500）、降采样长边
-- `ContentCropConfig` — 文档模式正文区自动裁剪（去左右侧栏 / 顶部 UI，仅文档模式生效）
+- `ContentCropConfig` — 文档照片的自动裁剪开关
+- `CanvasOCRConfig` — 画布与 PP 前置设备、运行时限和局部纠错
 
 字段说明详见 [docs/zh/backend/data-models.md](docs/zh/backend/data-models.md)。
 
@@ -371,16 +374,8 @@ docrestore/
 
 ## 许可状态 / License status
 
-DocRestore Pro 是混合许可的闭源商业软件。除文件头、
-[开源来源记录](OPEN_SOURCE_PROVENANCE.md)和
-[第三方声明](THIRD_PARTY_NOTICES.md)明确列出的 Apache-2.0 基线及第三方组件外，DocRestore Pro
-的私有期自研代码与修改适用
-[`LicenseRef-DocRestore-Commercial`](LICENSES/LicenseRef-DocRestore-Commercial.txt)，保留所有权利。
-仅取得本仓库或源码副本不会自动获得使用、复制、修改或分发专有材料的许可。
+DocRestore Pro 的首方代码和文档采用 [Apache License 2.0](LICENSE)，与原 DocRestore 一致。
+上游代码的版权、来源和修改记录见 [开源来源记录](OPEN_SOURCE_PROVENANCE.md)。
 
-截至
-[`19ca6b1`](https://github.com/lyty1997/DocRestore/tree/19ca6b1444758d076d5c3e66b78f68d0066a4694)
-的历史公开版本继续按 Apache License 2.0 提供，既有开源权利不受本次迁移影响。许可证作用域以根
-[`LICENSE`](LICENSE)为准；正式对外发行仍须先完成第三方依赖清单、发行物 SBOM 与经律师审核的 EULA。
-完整边界和发行门禁见
-[开源基线与商业闭源边界](docs/zh/commercial-boundary.md)。
+第三方依赖、模型权重、字体、品牌素材和样本各自的权属与许可见
+[第三方声明](THIRD_PARTY_NOTICES.md)。源码许可变更不替代对这些素材和实际发行物的核对。

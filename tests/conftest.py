@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """测试配置和公共 fixture"""
 
@@ -48,6 +48,50 @@ from docrestore.pipeline.task_manager import TaskManager
 from docrestore.privacy.ner_install import NERSetupManager
 
 from .support.ocr_engine import FixtureOCREngine
+
+
+@pytest.fixture
+def stub_canvas_stages(monkeypatch: pytest.MonkeyPatch) -> None:
+    """隔离只验证归并、脱敏或调度的合成用例；画布契约另由整链测试执行。"""
+    import hashlib
+    import json
+    import shutil
+    from unittest.mock import Mock
+
+    from docrestore.pipeline import canvas_ocr
+
+    async def prepare(
+        images: list[Path], output: Path, *args: object, **kwargs: object,
+    ) -> canvas_ocr.CanvasRun:
+        run = output / ".ppvl_runs" / "synthetic"
+        preocr = run / "preocr"
+        preocr.mkdir(parents=True, exist_ok=True)
+        hashes = {
+            image: hashlib.sha256(image.read_bytes()).hexdigest() for image in images
+        }
+        manifest = {"pages": [
+            {"source": str(image), "content_box": None, "preprocess_image": image.name,
+             "canvas_to_source": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]}
+            for image in images
+        ]}
+        for image in images:
+            shutil.copyfile(image, preocr / image.name)
+        (preocr / "manifest.json").write_text(json.dumps(manifest))
+        return canvas_ocr.CanvasRun(
+            images[0].parent, preocr, run / "review", {p: p for p in images}, hashes,
+        )
+
+    async def audit(
+        run: canvas_ocr.CanvasRun, output: Path, config: object,
+    ) -> canvas_ocr.CanvasReview:
+        report = run.review / "summary.md"
+        report.parent.mkdir(exist_ok=True)
+        report.write_text("合成核验结果")
+        return canvas_ocr.CanvasReview(report.resolve(), 0, 0, 0, 0, 0, 0)
+
+    monkeypatch.setattr(canvas_ocr, "prepare_canvas", prepare)
+    monkeypatch.setattr(canvas_ocr, "correct_canvas_page", Mock(return_value=None))
+    monkeypatch.setattr(canvas_ocr, "audit_canvas", audit)
 
 #: 无 OCR fixture 数据（无 GPU 生成、也未入库 _OCR 目录）时 require_ocr_data 的统一
 #: skip 理由。单一真相源：session 级统计钩子据此识别并计数（避免字符串漂移），

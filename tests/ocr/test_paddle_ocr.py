@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """PaddleOCREngine 单元测试（mock subprocess）"""
 
@@ -464,7 +464,7 @@ def test_production_init_binds_complete_paddle_profile() -> None:
         production_runtime=True,
         paddle_profile_path="/release/share/docrestore/paddle-runtime.json",
         paddle_profile_id="docrestore-paddle-suite",
-        paddle_profile_revision="paddleocr-3.7.0-v1",
+        paddle_profile_revision="paddleocr-3.7.0-v2",
         paddle_profile_manifest_digest="a" * 64,
         paddle_server_model_name="PaddleOCR-VL-1.6-0.9B",
         paddle_server_model_dir="/release/models/vl-recognition",
@@ -486,7 +486,7 @@ def test_production_init_binds_complete_paddle_profile() -> None:
     environment = engine._build_subprocess_env()
 
     assert init_cmd["profile_id"] == "docrestore-paddle-suite"
-    assert init_cmd["profile_revision"] == "paddleocr-3.7.0-v1"
+    assert init_cmd["profile_revision"] == "paddleocr-3.7.0-v2"
     assert init_cmd["profile_manifest_digest"] == "a" * 64
     assert init_cmd["server_model_name"] == "PaddleOCR-VL-1.6-0.9B"
     assert init_cmd["pipeline_version"] == "v1.6"

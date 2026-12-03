@@ -1,12 +1,15 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 -->
 
 # DocRestore Pro Windows 外壳与 WSL2 运行时架构
 
 > 状态：**主路线已确认（2026-07-30），详细安全、更新和卸载契约待评审；尚未实现、尚未通过
 > Windows 实机认证，也未通过外部发行 `C0` 生效门**。
+>
+> 2026-12-02 起首方源码采用 Apache-2.0。本文中 `C0` 和商业 EULA 是此前商业安装计划的历史
+> 表述，第三方素材、安装物料与真实设备的审计状态仍以实际证据为准。
 >
 > 2026-08-24 产品方向调整后，Windows 外壳与 WSL2 被定位为个人移动图书馆的电脑工作台和高保真
 > Quality lane 计算节点；本文的安装、安全、运行时和数据边界仍有效，但独立于移动闭环的首发优先级已由

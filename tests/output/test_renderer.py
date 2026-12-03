@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """Renderer 单元测试"""
 
@@ -27,15 +27,17 @@ from pathlib import Path
 
 import pytest
 
-from docrestore.models import MergedDocument
+from docrestore.models import MergedDocument, PageOCR
 from docrestore.output.renderer import (
     ANCHORED_DOCUMENT_FILENAME,
+    PageReferences,
     Renderer,
     strip_page_markers,
 )
 from docrestore.pipeline.config import CustomWord, OutputConfig, PIIConfig
 from docrestore.privacy.aliases import alias_scope
 from docrestore.privacy.guard import PIIGuard
+from docrestore.processing.dedup import rewrite_image_refs_to_ocr_dir
 
 
 def test_strip_page_markers_removes_only_markers() -> None:
@@ -49,6 +51,27 @@ def test_strip_page_markers_removes_only_markers() -> None:
     assert "# 标题" in out
     assert "正文段" in out
     assert "结尾段" in out
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_only_rendered_image_references_are_bound_and_copied(
+    tmp_path: Path, private: bool,
+) -> None:
+    ref = "![](images/0.png)"
+    scoped_example = "`![](input_OCR/images/1.png)`"
+    text = f"`{ref}` {ref}\n\n~~~html\n<img src='images/2.png'>\n~~~\n{scoped_example}"
+    ocr = tmp_path / "input_OCR"
+    (ocr / "images").mkdir(parents=True)
+    (ocr / "images/0.png").write_bytes(b"image")
+    page = PageOCR(image_path=Path("input.png"), image_size=(1, 1),
+                   raw_text=text, output_dir=ocr)
+    refs = PageReferences(private=private, page_names=[page.image_path.name])
+    _, directory = refs.register(page)
+    merged = rewrite_image_refs_to_ocr_dir(page, directory)
+    final, _ = Renderer.resolve_images(merged, tmp_path, references=refs)
+    published, = (tmp_path / "images").iterdir()
+    assert published.read_bytes() == b"image"
+    assert final == text.replace(f"` {ref}\n", f"` ![](images/{published.name})\n")
 
 
 @pytest.fixture

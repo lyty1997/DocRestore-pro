@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 lyty1997
-// SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+// SPDX-License-Identifier: Apache-2.0
 
 const EXPECTED_DEBUG_NETWORK_CONFIG = `<?xml version="1.0" encoding="utf-8"?>
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />

@@ -1,13 +1,13 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 -->
 
 # Paddle-only runtime 与模型供应链契约（#46）
 
 本文冻结 Linux production runtime 的 Paddle-only OCR 物料边界。它是
 `linux-production-runtime.md` 和 `backend/ocr.md` 的专项事实源，不包含 Windows / WSL 调用、
-DeepSeek-OCR-2，也不表示第三方再分发许可、正式 EULA、签名或 C0 已通过。
+DeepSeek-OCR-2，也不表示第三方再分发许可、签名或发行物审核已完成。
 
 ## 1. 目标与非目标
 
@@ -160,7 +160,7 @@ serve 必须使用非 root 专用账号，并在产生可写 roots 前证明：p
 {
   "engine": "paddle",
   "id": "docrestore-paddle-suite",
-  "revision": "paddleocr-3.7.0-v1",
+  "revision": "paddleocr-3.7.0-v2",
   "manifest_digest": "<sha256-of-paddle-runtime.json>",
   "required": true
 }
@@ -171,9 +171,9 @@ serve 必须使用非 root 专用账号，并在产生可写 roots 前证明：p
 `files` allowlist 绑定。readiness 继续使用现有单 engine / 单 required model 握手，不为每个请求动态
 改写身份。
 
-首版 aggregate profile 身份本身也是固定供应链常量：control schema、stager、CLI 与 host 共用
+当前 aggregate profile 身份也是固定供应链常量：control schema、stager、CLI 与 host 共用
 `PADDLE_PROFILE_ID="docrestore-paddle-suite"`、
-`PADDLE_PROFILE_REVISION="paddleocr-3.7.0-v1"`，不得只检查调用方输入是安全 label。为兼容既有自动化，
+`PADDLE_PROFILE_REVISION="paddleocr-3.7.0-v2"`，不得只检查调用方输入是安全 label。为兼容既有自动化，
 CLI 继续保留两个显式参数，但只接受上述唯一值；非固定值必须在创建 target 前失败。独立 worker 不导入
 control package，须复制同一常量并同时核对调用参数、profile 内容与固定值，不能让顶层 manifest、profile
 和 worker 对任意自洽 label 形成伪 canonical 身份。
@@ -197,11 +197,13 @@ source umask/group-write 位影响可复现性。模型来源不得包含 symlin
 `__pycache__`、bytecode、`.git`、下载 cache、锁文件、客户数据或未列入输出的额外文件。
 
 整树摘要只能证明“复制后的字节与 profile 相同”，不能证明 profile 把 Git LFS pointer 或错误模型
-当成了权重。首版 profile 因此进一步固定六个上游 revision，必须是下表中的小写 40 位 commit ID；
+当成了权重。当前 profile 进一步固定八个上游 revision，必须是下表中的小写 40 位 commit ID；
 builder、host 和 worker 都按同一 key → ID → revision 映射核对，不能接受调用方自报的其它 label：
 
 | Artifact key | 模型 ID | 固定 revision |
 |---|---|---|
+| `canvas-text-detection` | `PP-OCRv5_mobile_det` | `0d63e78e2b680928f6b1747d76a08db6e645efb7` |
+| `canvas-text-recognition` | `PP-OCRv5_server_rec` | `b26c3587fda8da3c8ec0ce357214b4d661ff1558` |
 | `doc-unwarping` | `UVDoc` | `16c3f0ea9c2f0c6a57e24160f7eeaa7574613fa3` |
 | `structure-layout` | `PP-DocLayout_plus-L` | `aa52b8528c84f9b1a34ac3a88fe0e576edb9d11d` |
 | `text-detection` | `PP-OCRv6_medium_det` | `8e0f56fb2ef86b461d99cfc7ac5c137738985f61` |
@@ -213,7 +215,7 @@ builder、host 和 worker 都按同一 key → ID → revision 映射核对，�
 扩展名、文件大小、`.gitattributes` 或后续 `oid` / `size` 行是否完整。这样损坏或扩展过的 pointer 也不能
 通过整树摘要被固化成“有效权重”。
 
-五个 Paddle inference artifact（除 `vl-recognition` 外）都必须在目录根包含非空的
+七个 Paddle inference artifact（除 `vl-recognition` 外）都必须在目录根包含非空的
 `inference.yml`、`inference.json`、`inference.pdiparams`。YAML 使用 safe loader 并拒绝重复 mapping key，
 control 环境必须把 `PyYAML` 声明为直接依赖，不能依靠 OCR wheel 或其他依赖碰巧传入 parser。
 `Global.model_name` 必须与固定模型 ID 相同；两个 layout 模型还要求 `arch=DETR`，detector 要求
@@ -240,10 +242,12 @@ control 环境必须把 `PyYAML` 声明为直接依赖，不能依靠 OCR wheel 
 
 ## 4. 固定能力槽位
 
-首个 Paddle-only profile 必须完整提供下列槽位；同一 artifact 可以被多个槽位复用：
+当前 Paddle-only profile 必须完整提供下列槽位；同一 artifact 可以被多个槽位复用：
 
 | 槽位 | 使用位置 | 预期模型 |
 |---|---|---|
+| `canvas_text_detection` | 画布前置文字行检测 | `PP-OCRv5_mobile_det` |
+| `canvas_text_recognition` | 画布前置文字行识别 | `PP-OCRv5_server_rec` |
 | `basic_text_detection` | `PaddleOCR.text_detection_model_dir` | `PP-OCRv6_medium_det` |
 | `basic_text_recognition` | `PaddleOCR.text_recognition_model_dir` | `PP-OCRv6_medium_rec` |
 | `structure_layout` | `PPStructureV3.layout_detection_model_dir` | `PP-DocLayout_plus-L` |
@@ -252,6 +256,17 @@ control 环境必须把 `PyYAML` 声明为直接依赖，不能依靠 OCR wheel 
 | `vl_layout` | `PaddleOCRVL.layout_detection_model_dir` | `PP-DocLayoutV3` |
 | `vl_recognition` | server `--model_dir` | `PaddleOCR-VL-1.6` |
 | `doc_unwarping` | structure/VL `doc_unwarping_model_dir` | `UVDoc` |
+
+生产文档的画布前置使用 `structure_layout`、`canvas_text_detection`、
+`canvas_text_recognition`、`vl_layout` 四个槽。两种前置行模型沿用经过真实文档对照的 v5，
+原有 basic 和 structure 能力继续使用 v6。控制 wheel 携带前置、核验及独立 Paddle worker。
+前两个入口在 control 环境运行，worker 在 profile 的 client 解释器运行。每轮核对 profile
+与模型树摘要，并在清单中记录实际推理的模型文件摘要。
+
+从 v1 升级时，按表中 revision 准备两份干净模型目录，用 staging 的 `--paddle-model`
+参数加入 `canvas-text-detection` 和 `canvas-text-recognition` 两项，使用新版 control wheel
+与 VL worker 重建 prefix，执行 `runtime-host --verify-install`。新 host 与 worker 要求
+`paddle-runtime.json` schema 2 和 profile revision v2。缺少任一前置行模型都会使校验失败。
 
 构造 pipeline 时必须同时传显式 `*_model_name` 和 `*_model_dir`。即使
 `paddle_use_doc_unwarping=false`，profile 仍携带 UVDoc，保证请求切换该功能不会触发下载。
@@ -278,7 +293,7 @@ worker 只有在目标 pipeline 实际构造成功后才返回：
     "paddleocr": "...",
     "paddlex": "...",
     "model_id": "docrestore-paddle-suite",
-    "model_revision": "paddleocr-3.7.0-v1",
+    "model_revision": "paddleocr-3.7.0-v2",
     "model_manifest_digest": "..."
   }
 }
@@ -335,6 +350,5 @@ manifest 和 profile digest。
    导出，覆盖正常关闭、初始化失败、任务失败和强制终止后的端口/worker/GPU/孤儿检查。
 
 本机 RTX 4070 SUPER 只支持 Paddle `gpu_balanced` 目标；DeepSeek-OCR-2 不属于本 profile。
-正式外发仍受 `commercial-boundary.md` 的 C0 约束，特别是 PaddleX 的 `aistudio-sdk` 许可、模型再分发、
-CUDA/NVIDIA 物料、完整 SBOM/notices、EULA、签名与真实安装包复核。技术上的内部 prefix 通过不能替代
-这些审批。
+正式外发须核对 PaddleX 的 `aistudio-sdk` 许可、模型再分发、CUDA/NVIDIA 物料、SBOM/notices、
+签名与真实安装包。技术上的内部 prefix 通过不能替代这些核对。

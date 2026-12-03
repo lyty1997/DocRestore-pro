@@ -6,9 +6,18 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """H2 章节去重测试。"""
 
 from __future__ import annotations
+
+import pytest
 
 from docrestore.processing.heading_dedup import dedup_h2_sections
 
@@ -59,14 +68,13 @@ class TestDedupSameContent:
 
 class TestKeepsLongerVersion:
     def test_truncated_then_complete_keeps_complete(self) -> None:
-        """半截 + 完整 → 保完整版（asymmetric prefix path）。"""
+        """逐字前缀 + 完整正文 → 保留完整版。"""
         truncated = (
             "完成 DDR 配置后，重新编译完整镜像或单独编译"
-            " u-boot image 和 Linux, theod jn"
+            " u-boot image 和 "
         )
         complete = (
-            "完成 DDR 配置后，重新编译完整镜像或单独编译"
-            " u-boot image 和 linux-thead image"
+            truncated + "linux-thead image"
             "（编译方式参考 SDK 使用说明）。"
             "更多详细的内容若干字符填充让 complete"
             "明显比 truncated 长，触发 length_ratio ≤ 0.7 路径。"
@@ -81,7 +89,7 @@ class TestKeepsLongerVersion:
         assert out.count("## 编译方式") == 1
         # 必须保留完整版
         assert "linux-thead image" in out
-        assert "theod jn" not in out
+        assert out.count(truncated.strip()) == 1
         # 删除记录：reason 应为 truncated_prefix
         assert removed[0]["reason"] == "truncated_prefix"
         kept_chars = removed[0]["kept_body_chars"]
@@ -90,8 +98,141 @@ class TestKeepsLongerVersion:
         assert isinstance(removed_chars, int)
         assert kept_chars > removed_chars
 
+    def test_unverified_ocr_variation_is_preserved(self) -> None:
+        """技术术语不同无法用相似度确认是 OCR 的错误。"""
+        prefix = "完成配置后，重新编译完整镜像或单独编译 u-boot image 和 "
+        short = prefix + "Linux, theod jn"
+        long = prefix + "linux-thead image（更多构建步骤和配置说明）。" * 4
+        md = f"## 编译方式\n{short}\n## 编译方式\n{long}\n"
+        out, removed = dedup_h2_sections(md)
+        assert out == md
+        assert removed == []
+
 
 class TestDifferentSectionsKept:
+    def test_similar_sections_keep_different_instructions(self) -> None:
+        context = "样本已经保存且确认传感器处于正常工作状态。" * 30
+        first = context + "这个阀门不得关闭。" + context
+        second = context + "这个阀门可以关闭。" + context
+        md = f"## 控制\n{first}\n## 控制\n{second}\n"
+        out, removed = dedup_h2_sections(md)
+        assert out == md
+        assert removed == []
+
+    def test_shorter_section_with_different_instruction_is_not_truncated(
+        self,
+    ) -> None:
+        first = "压力达到10巴时立即停机"
+        second = "压力达到10巴时不用立即停机，后续继续运行并记录足够长的诊断信息。"
+        md = f"## 规范\n{first}\n## 规范\n{second}\n"
+        out, removed = dedup_h2_sections(md)
+        assert out == md
+        assert removed == []
+
+    def test_different_code_indentation_or_comments_are_kept(self) -> None:
+        pairs = [
+            ("if ready:\n    send()\n    stop()", "if ready:\n    send()\nstop()"),
+            ("same body\n<!-- APPROVED -->", "same body\n<!-- PENDING -->"),
+        ]
+        for first, second in pairs:
+            md = f"## 步骤\n{first}\n## 步骤\n{second}\n"
+            out, removed = dedup_h2_sections(md)
+            assert out == md
+            assert removed == []
+
+    def test_heading_examples_inside_code_fences_remain_intact(self) -> None:
+        code = "## Guide\nB\n## Guide\nB"
+        md = f"## 使用\n```markdown\n{code}\n```\n## 附录\n完成\n"
+        out, removed = dedup_h2_sections(md)
+        assert out == md
+        assert removed == []
+
+    def test_dedup_keeps_actual_page_markers_outside_code(self) -> None:
+        example = "<!-- page: example -->"
+        body = f"说明\n```html\n{example}\n```\n"
+        pages = ["<!-- page: one -->", "<!-- page: two -->"]
+        md = (
+            f"{pages[0]}\n## 配置\n{body}{pages[1]}\n"
+            f"## 配置\n{body}"
+        )
+        out, removed = dedup_h2_sections(md)
+        assert len(removed) == 1
+        assert out.count(example) == 1
+        assert all(page in out for page in pages)
+        assert out.index(pages[0]) < out.index(pages[1])
+
+    def test_headings_inside_html_table_are_not_sections(self) -> None:
+        table = "<table>\n## 例子\n文字\n## 例子\n文字\n</table>\n"
+        md = f"## 内容\n{table}\n## 附录\n完成\n"
+        out, removed = dedup_h2_sections(md)
+        assert out == md
+        assert removed == []
+
+    @pytest.mark.parametrize("bridge", ["", "仪器校准流程"])
+    def test_common_short_section_cannot_bridge_two_observations(
+        self, bridge: str,
+    ) -> None:
+        common = "仪器校准流程"
+        pump = f"{common}：泵的流量维持在每分钟八毫升。"
+        photo = f'{common}：操作员应核对传感器读数并附图。<img src="images/0.jpg">'
+        md = f"## 参数\n{pump}\n## 参数\n{bridge}\n## 参数\n{photo}\n"
+        out, removed = dedup_h2_sections(md)
+        assert pump in out
+        assert photo in out
+        assert [item["removed_index"] for item in removed] == [1]
+        assert removed[0]["reason"] == ("truncated_prefix" if bridge else "empty_body")
+
+    def test_page_marker_does_not_make_truncated_body_the_keeper(self) -> None:
+        short = "低速采样记录"
+        long = f"{short}，停机前每秒采样两次，重复三轮。"
+        marker = "<!-- page: " + "source-" * 20 + ".png -->"
+        md = f"## 校准\n{short}\n{marker}\n## 校准\n{long}\n"
+        out, removed = dedup_h2_sections(md)
+        assert long in out
+        assert len(removed) == 1
+        assert removed[0]["kept_index"] == 1
+        assert out.index(marker) < out.index(long)
+
+    def test_adjacent_removals_preserve_page_of_surviving_content(self) -> None:
+        pages = [f"<!-- page: capture-{i}.png -->" for i in range(1, 5)]
+        title, short = "## 观察", "设备完成初始化。"
+        long = f"{short}运行进入稳定期，继续保存结果；采样完成后停机。"
+        last = "## 附录\n实验完成。\n"
+        md = (f"{pages[0]}\n{title}\n{short}\n{pages[1]}\n{title}\n{short}\n"
+              f"{pages[2]}\n{title}\n{long}\n{pages[3]}\n{last}")
+        out, removed = dedup_h2_sections(md)
+        assert [r["removed_index"] for r in removed] == [0, 1]
+        expected = [*pages[:3], title, long, pages[3], *last.splitlines()]
+        assert out.splitlines() == expected
+
+    @pytest.mark.parametrize(("first", "second"), [
+        ("延迟 8 ms", "延迟 9 ms"),
+        ("延迟 8 ms", "延迟 8 ns"),
+        ("延迟 8 毫秒", "延迟 8 微秒"),
+        ("电压 .8 V", "电压 8 V"),
+        ('<img src="images/0.jpg">', '<img src="images/1.jpg">'),
+        ("![读数](images/a.jpg)", "![读数](images/b.jpg)"),
+    ])
+    def test_nearly_identical_measurements_and_figures_are_kept(
+        self, first: str, second: str,
+    ) -> None:
+        context = "采集稳定后保存原始结果，完成采样后关闭电源。" * 6
+        md = "".join(
+            f"## 校准\n{context}{value}{context}\n" for value in (first, second)
+        )
+        out, removed = dedup_h2_sections(md)
+        assert out == md
+        assert removed == []
+
+    def test_truncated_measurements_may_gain_new_readings_at_the_end(self) -> None:
+        short = "延迟 8 ms，开始二次测量。"
+        long = f"{short}再运行下一组，延迟为 9 ms。所有结果保存到日志。"
+        md = f"## 校准\n{short}\n## 校准\n{long}\n"
+        out, removed = dedup_h2_sections(md)
+        assert out.count(short) == 1
+        assert long in out
+        assert removed[0]["reason"] == "truncated_prefix"
+
     def test_same_title_different_content_both_kept(self) -> None:
         """同名 H2 但内容差异极大（真不同章节）→ 全部保留。"""
         md = (

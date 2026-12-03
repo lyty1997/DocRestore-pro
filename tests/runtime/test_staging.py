@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """Linux runtime staging prefix 的离线与 fail-closed 回归。"""
 
@@ -120,9 +120,9 @@ def _materialize_paddle_model(model_root: Path, key: str) -> None:
         yaml_lines = ["Global:", f"  model_name: {PADDLE_ARTIFACT_IDS[key]}"]
         if key in {"structure-layout", "vl-layout"}:
             yaml_lines.append("arch: DETR")
-        if key == "text-detection":
+        if key in {"canvas-text-detection", "text-detection"}:
             yaml_lines.extend(("PostProcess:", "  name: DBPostProcess"))
-        if key == "text-recognition":
+        if key in {"canvas-text-recognition", "text-recognition"}:
             yaml_lines.extend(
                 (
                     "PostProcess:",
@@ -290,6 +290,7 @@ def _write_minimal_wheel(
     root: Path,
     *,
     include_host: bool = True,
+    include_canvas: bool = True,
     empty_host: bool = False,
     traversal_member: bool = False,
     requires_dist: str | None = None,
@@ -335,6 +336,15 @@ def _write_minimal_wheel(
         ).read_text(encoding="utf-8")
     elif include_host:
         payloads.update(_runtime_host_payloads())
+    canvas_root = _PROJECT_ROOT / "backend/docrestore/canvas"
+    if include_canvas:
+        payloads.update({
+            f"docrestore/canvas/{path.name}": path.read_text(encoding="utf-8")
+            for path in canvas_root.glob("*.py")
+        })
+        payloads["docrestore/source_formats.py"] = (
+            canvas_root.parent / "source_formats.py"
+        ).read_text(encoding="utf-8")
     if traversal_member:
         payloads["../outside.py"] = "escaped = True\n"
     record_name = f"{dist_info}/RECORD"
@@ -2568,6 +2578,17 @@ def test_rejects_non_fixed_python_before_creating_target(tmp_path: Path) -> None
             replace(spec, python_executable=Path("/usr/bin/false")),
         )
 
+    assert not spec.target.exists()
+
+
+def test_rejects_wheel_without_production_canvas_before_target(tmp_path: Path) -> None:
+    """缺失画布 worker 的旧 wheel 不能构建可启动的新版 prefix。"""
+    source, spec = _make_sources(tmp_path)
+    wheel = _write_minimal_wheel(source, include_canvas=False)
+    with pytest.raises(StagingError, match="缺少文档画布组件"):
+        build_runtime_prefix(
+            replace(spec, wheels=(wheel.relative_to(source), *spec.wheels[1:])),
+        )
     assert not spec.target.exists()
 
 

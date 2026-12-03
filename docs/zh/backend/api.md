@@ -16,11 +16,11 @@ limitations under the License.
 
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 
 This file contains material from the public DocRestore baseline at
 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-DocRestore Pro modifications made after 2026-07-03 are proprietary.
+DocRestore Pro modified this file after 2026-07-03.
 -->
 
 # API 层（api/）
@@ -112,7 +112,7 @@ class OCRConfigRequest(BaseModel):
     exclude_images: list[str] | None = None  # 任务级排除的输入图（相对 image_dir）
     enable_content_crop: bool | None = None  # 文档照片自动正文裁剪；默认 true，可按任务关闭
     paddle_pipeline: Literal["basic", "vl", "structure"] | None = None
-    paddle_use_doc_unwarping: bool | None = None  # 默认 false；仅明显卷曲纸页开启
+    paddle_use_doc_unwarping: bool | None = None  # 默认 false；文档照片固定关闭
     paddle_ocr_timeout: int | None = None
 
 class CustomSensitiveWord(BaseModel):
@@ -366,7 +366,7 @@ class GPUListResponse(BaseModel):
 | `GET` | `/uploads/{sid}/files/{fid}` | 预览会话内单个文件 |
 | `DELETE` | `/uploads/{sid}/files/{fid}` | 删除会话内单个文件 |
 | `POST` | `/uploads/{sid}/complete` | 完成会话，返回可用于 `image_dir` 的临时目录 |
-| `POST` | `/crop/detect` | 列出输入图、尺寸并可选检测正文建议框；`suggest=false` 时只做手动裁剪所需的轻量列图，不运行文档正文检测 |
+| `POST` | `/crop/detect` | 列出原图相对名和尺寸，供用户画框。兼容旧请求字段 `suggest`，每页初始 `box` 为空。自动裁图在任务内执行。 |
 | `GET` | `/crop/image` | 获取裁剪预览图；按未跟随软链的词法路径校验 `image_dir` 边界，拒绝绝对路径、`..` 和中间级链接，仅允许最终文件为软链；链接名与真实目标均须为图片后缀，目标须为普通文件 |
 | `GET` | `/ocr/status` | OCR 引擎就绪状态 |
 | `POST` | `/ocr/warmup` | 预热 OCR 引擎（首图前加载模型） |
@@ -394,7 +394,14 @@ class GPUListResponse(BaseModel):
 #### POST /api/v1/tasks — 创建任务
 
 - 行为：创建任务记录 → `asyncio.create_task(run_task(...))` 异步运行 → 立即返回 `TaskResponse`
-- 备注：`llm` / `ocr` / `pii` 字段用于"请求级覆盖"默认配置（不传则使用服务启动时的默认 `PipelineConfig`）。路由合成最终 `LLMConfig` / `OCRConfig` / `PIIConfig` 完整快照后传入 `TaskManager.create_task`，下游 Pipeline 直接消费。`ocr.enable_content_crop=false` 仅关闭文档照片无手动框页面的自动正文检测；`ppt.rectify=false` 仅关闭 PPT 透视矫正；`code.secondary_column_ocr` 控制代码栏识别增强。`crop_boxes` 对文档 / 代码 / PPT 图片模式始终优先，PDF / PPTX 仍按输入门禁跳过照片裁剪。
+- 可选字段 `llm`、`ocr`、`pii` 覆盖服务启动时的配置。路由合成完整快照，任务与续跑沿用同一请求选择。
+- 文档照片固定使用画布预处理、PP 版面识别、PaddleOCR-VL 与成稿核验。创建、重试和续跑时，
+  若选中的照片配置了其他引擎、其他 Paddle pipeline、UVDoc 或 VL 二次裁图，API 在登记任务前返回
+  `400 OCR_OPTION_UNSUPPORTED`。代码、PPT、PDF 渲染页和直接解析的 PPTX 各按原有输入契约处理。
+- `ocr.enable_content_crop=false` 让无手动框的照片保留全幅。指定 `crop_boxes` 的照片以原图像素框作为
+  此页画布。两者都经过 PP、VL 和成稿核验。`ppt.rectify` 控制 PPT 透视矫正，`code.secondary_column_ocr` 控制代码栏识别增强。
+- 文档照片在质量报告写入本轮核验摘要、任务登记成功结果后开放正文、插图和导出。批量 ZIP 只收录可交付的分册。
+  运行中可从 `/tasks/{id}/quality` 查看核验状态。核验已完成且仍有待复核线索时，成稿可读并附线索数量。
 
 请求示例：
 

@@ -16,11 +16,11 @@ limitations under the License.
 
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 
 This file contains material from the public DocRestore baseline at
 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-DocRestore Pro modifications made after 2026-07-03 are proprietary.
+DocRestore Pro modified this file after 2026-07-03.
 -->
 
 # DocRestore 文档索引
@@ -84,7 +84,7 @@ docs/zh/
 ├── export-mode.md               # 输出导出设计（Epic D）
 ├── json-export.md               # JSON 结构化导出（#5）
 ├── ppt-layout-export.md         # PPT 版面位置导出（Epic D Phase-2b）
-├── commercial-boundary.md       # 历史开源基线与商业闭源边界
+├── commercial-boundary.md       # 当前开源许可与历史商业边界记录
 ├── offline-backup.md             # 私有仓离线备份与无 Actions 同步（#50）
 ├── third-party-license-audit.md # Python/npm/模型/工具/素材的开发期许可审计
 ├── pro-blockers-review.md       # Pro 版能力阻碍点评审
@@ -196,8 +196,8 @@ docs/zh/
   累计工作量、验收矩阵和已确认产品决策
 - [托管本地 LLM L1 详细设计](managed-local-llm-design.md) - registry/schema、模型事务、sandbox、
   校准、停机切换、管理 API、任务快照与 token budget
-- [开源基线与商业闭源边界](commercial-boundary.md) - 公开 SHA、仓库级许可证迁移、商业资产范围与
-  外部发行 C0 生效门
+- [开源许可与历史商业边界](commercial-boundary.md) - 公开 SHA、仓库级许可证迁移、第三方素材与
+  历史商业发行记录
 - [私有仓离线备份与无 Actions 同步](offline-backup.md) - `git bundle`、加密 benchmark 证据、恢复演练
   与无远端 CI 阶段的本地门禁（#50）
 - [第三方许可审计](third-party-license-audit.md) - Python/npm、OCR 模型、GPU/外部工具和素材的

@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """文件上传路由：会话管理 + 文件写入 + 清理"""
 
@@ -39,6 +39,7 @@ from fastapi import APIRouter, Form, Request, UploadFile
 from fastapi.responses import FileResponse
 
 from docrestore.api.errors import APIErrorCode, ApiBusinessError
+from docrestore.source_formats import PHOTO_SUFFIXES
 from docrestore.api.schemas import (
     UploadCompleteResponse,
     UploadFilesResponse,
@@ -80,20 +81,10 @@ class UploadStorage(Storage, Protocol):
 
 
 # 允许的扩展名：图片 + PDF + PPTX。一批上传三类输入互斥（闸见 upload_files）。
-_IMAGE_EXTENSIONS = frozenset(
-    {
-        ".jpg",
-        ".jpeg",
-        ".png",
-        ".bmp",
-        ".tiff",
-        ".tif",
-    }
-)
 _PDF_EXTENSION = ".pdf"
 _PPTX_EXTENSION = ".pptx"
 _DOC_EXTENSIONS = frozenset({_PDF_EXTENSION, _PPTX_EXTENSION})
-_ALLOWED_EXTENSIONS = _IMAGE_EXTENSIONS | _DOC_EXTENSIONS
+_ALLOWED_EXTENSIONS = PHOTO_SUFFIXES | _DOC_EXTENSIONS
 
 # 输入类型标识（会话内互斥）
 _IMAGE_KIND = "image"

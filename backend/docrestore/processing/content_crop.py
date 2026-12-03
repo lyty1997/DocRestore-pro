@@ -13,21 +13,15 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
-"""文档正文区裁剪：OCR 前检测正文主列、裁掉左右侧栏。
+"""手动选区和插图裁剪工具，以及供离线实验对照的旧版横向投影算法。
 
-屏摄文档照片含左侧导航树 / 右侧大纲 / 顶部浏览器 UI；文档模式无行号锚定，
-这些非正文元素会污染正文 OCR（用户此前靠人工裁剪规避）。本模块在 OCR 前用图像
-版面分析检测正文主列的左右边界、裁出正文，替代人工裁剪。
-
-MVP：只检测左右边界、纵向取整高。详见 ``docs/zh/doc-content-crop.md``。
-
-契约：任何失败 / 检测不可靠都**回退原图**，绝不中断下游 OCR。
+普通文档照片由 pipeline.canvas_ocr 编排画布、PP 版面和成稿核验。
 """
 
 from __future__ import annotations
@@ -42,6 +36,7 @@ from cv2.typing import MatLike
 from numpy.typing import NDArray
 
 from docrestore.processing.slide_rectify import Quad, warp_quad
+from docrestore.source_formats import PHOTO_SUFFIXES
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +199,44 @@ _SKIP_RATIO = 0.9
 _MIN_RATIO = 0.2
 
 
+def _crosses_crop_boundary(image_bgr: ImageBGR, box: tuple[int, int]) -> bool:
+    """检测候选裁剪线是否切进文字行、表格线或插图等横向结构。
+
+    分别检查暗字和亮字，横向闭运算仅连接相近笔画。一个足够长的跨界结构
+    或同侧多个跨界结构都视为裁剪有歧义；整页放行比只扩大一侧更能保护
+    与被截断结构相连、但不直接穿过边界的内容。
+    """
+    h, w = image_bgr.shape[:2]
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_RECT, (max(3, int(w * 0.012)), 3),
+    )
+    margin = max(1, int(w * 0.006))
+    for threshold_type, offset in (
+        (cv2.THRESH_BINARY_INV, 15), (cv2.THRESH_BINARY, -15),
+    ):
+        binary = cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, threshold_type,
+            _ADAPTIVE_BLOCK, offset,
+        )
+        band = binary[int(_BAND_TOP * h):int(_BAND_BOTTOM * h), :]
+        closed = cv2.morphologyEx(band, cv2.MORPH_CLOSE, kernel)
+        contours, _ = cv2.findContours(
+            closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE,
+        )
+        for boundary in box:
+            crossings = 0
+            for contour in contours:
+                x, _, width, height = cv2.boundingRect(contour)
+                if (x >= boundary - margin or x + width <= boundary + margin
+                        or height <= 2 or height >= h * 0.08):
+                    continue
+                crossings += 1
+                if width >= w * 0.2 or crossings >= 2:
+                    return True
+    return False
+
+
 def compute_crop_box(image_bgr: ImageBGR) -> tuple[int, int] | None:
     """计算正文裁剪框 ``(x0, x1)``；应跳过则返回 ``None``（恒等放行原图）。
 
@@ -211,6 +244,7 @@ def compute_crop_box(image_bgr: ImageBGR) -> tuple[int, int] | None:
 
     - 框宽占比 > ``_SKIP_RATIO``：图中无明显侧栏（已人工裁剪 / 全屏文档）→ 跳过。
     - 框宽占比 < ``_MIN_RATIO``：正文不应这么窄，视为误检 → 跳过回退原图。
+    - 文字或图形明显横跨候选边界：存在切入正文的歧义 → 跳过回退原图。
 
     其余（合理占比）返回裁剪框；纵向由调用方取整高（MVP）。
     """
@@ -224,6 +258,9 @@ def compute_crop_box(image_bgr: ImageBGR) -> tuple[int, int] | None:
     ratio = (x1 - x0) / w
     if ratio > _SKIP_RATIO or ratio < _MIN_RATIO:
         return None
+    if _crosses_crop_boundary(image_bgr, box):
+        logger.debug("正文裁剪边界与横向内容相交，保留原图")
+        return None
     return box
 
 
@@ -235,6 +272,7 @@ def _save_cropped(
     *,
     save_debug: bool,
     debug_dir: str,
+    lossless: bool = False,
 ) -> Path:
     """按 ``(x0,y0,x1,y1)`` 裁剪并落盘到 ``output_dir/<debug_dir>``。
 
@@ -246,7 +284,10 @@ def _save_cropped(
     crop_dir = output_dir / debug_dir
     stem = image_path.stem
     suffix = image_path.suffix or ".jpg"
-    after_path = crop_dir / f"{stem}_crop{suffix}"
+    # 后缀区分同页处理阶段；与另一来源页的隔离由流水线分配的 output_dir 保证。
+    after_path = crop_dir / (
+        f"{stem}_content.png" if lossless else f"{stem}_crop{suffix}"
+    )
     try:
         crop_dir.mkdir(parents=True, exist_ok=True)
         if not cv2.imwrite(str(after_path), cropped):
@@ -272,6 +313,7 @@ def _crop_sync(
     *,
     save_debug: bool,
     debug_dir: str,
+    lossless: bool = False,
 ) -> Path:
     """``crop_page`` 的同步实现（在 to_thread 中运行）。
 
@@ -289,10 +331,10 @@ def _crop_sync(
         )
         return image_path
     x0, x1 = box
-    # MVP：纵向取整高
+    # 保存源图解码后的裁剪像素，避免 JPEG 再次量化细笔画。
     return _save_cropped(
         image, image_path, output_dir, (x0, 0, x1, int(image.shape[0])),
-        save_debug=save_debug, debug_dir=debug_dir,
+        save_debug=save_debug, debug_dir=debug_dir, lossless=lossless,
     )
 
 
@@ -359,8 +401,9 @@ async def crop_page(
     *,
     save_debug: bool = True,
     debug_dir: str = ".content_crop",
+    lossless: bool = False,
 ) -> Path:
-    """逐页正文裁剪异步入口。OpenCV 阻塞调用走 to_thread，不阻塞事件循环。
+    """用于离线对照的旧版投影裁剪。OpenCV 阻塞调用走 to_thread。
 
     任何失败（读图失败 / 检测不可靠 / 已裁剪跳过 / 写盘失败）都回退原图路径，
     保证下游 OCR 不中断。返回供 OCR 使用的图片路径。
@@ -371,11 +414,10 @@ async def crop_page(
         output_dir,
         save_debug=save_debug,
         debug_dir=debug_dir,
+        lossless=lossless,
     )
 
 
-#: 支持的图片扩展名（小写比较，兼容 .JPG/.jpg）。
-_IMAGE_EXTS = (".jpg", ".jpeg", ".png")
 #: 检测框 (x0, y0, x1, y1)，原图像素坐标系。
 CropBoxTuple = tuple[int, int, int, int]
 #: 四角点 (左上, 右上, 右下, 左下)，每点 (x, y)，原图像素坐标系。顺序即角色，
@@ -392,33 +434,20 @@ class DegenerateQuadError(Exception):
     """
 
 
-def detect_boxes_for_dir(
-    image_dir: Path,
-    *,
-    suggest: bool = True,
-) -> list[tuple[str, int, int, CropBoxTuple | None]]:
-    """列出 image_dir 下的图片尺寸，并可选检测建议正文框（MVP 纵向整高）。
-
-    返回 ``[(相对名, 宽, 高, (x0,y0,x1,y1) | None), ...]``；box=None 表示无需裁剪
-    （已裁剪 / 无侧栏 / 检测失败或 ``suggest=False``）。供前端“裁剪预览 +
-    拖拽微调”取图片清单；代码/PPT 手动裁剪传 ``suggest=False``，不运行文档正文检测。
-    """
-    items: list[tuple[str, int, int, CropBoxTuple | None]] = []
+def list_crop_images(image_dir: Path) -> list[tuple[str, int, int]]:
+    """返回手动画框所需的原图相对名、宽、高，自动裁图由任务内的 PP 负责。"""
+    items: list[tuple[str, int, int]] = []
     for p in sorted(image_dir.rglob("*")):
-        if not p.is_file() or p.suffix.lower() not in _IMAGE_EXTS:
+        if not p.is_file() or p.suffix.lower() not in PHOTO_SUFFIXES:
             continue
         img = cv2.imread(str(p))
         if img is None:
             # 与 _crop_sync 对齐：读图失败要可见，否则整批损坏/权限问题被静默吞、
             # 前端无法区分"无需裁剪"与"读不出来"。
-            logger.warning("裁剪建议读图失败，跳过: %s", p)
+            logger.warning("手动裁剪清单读图失败，跳过: %s", p)
             continue
         h, w = img.shape[:2]
-        box = compute_crop_box(img) if suggest else None
-        rel = str(p.relative_to(image_dir))
-        items.append(
-            (rel, w, h, None if box is None else (box[0], 0, box[1], h)),
-        )
+        items.append((str(p.relative_to(image_dir)), w, h))
     return items
 
 

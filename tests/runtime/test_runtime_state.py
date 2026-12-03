@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """RuntimeState 固定 readiness schema 与失败持久化。"""
 
@@ -373,7 +373,7 @@ def test_runtime_loss_demotes_required_model_and_component() -> None:
     required_model = _model(
         "paddle",
         "docrestore-paddle-suite",
-        "paddleocr-3.7.0-v1",
+        "paddleocr-3.7.0-v2",
         "d",
         required=True,
     )
@@ -398,7 +398,7 @@ def test_component_switch_is_starting_until_new_handshake() -> None:
     required_model = _model(
         "paddle",
         "docrestore-paddle-suite",
-        "paddleocr-3.7.0-v1",
+        "paddleocr-3.7.0-v2",
         "d",
         required=True,
     )
@@ -429,7 +429,7 @@ def test_component_switch_failure_becomes_unavailable() -> None:
     required_model = _model(
         "paddle",
         "docrestore-paddle-suite",
-        "paddleocr-3.7.0-v1",
+        "paddleocr-3.7.0-v2",
         "d",
         required=True,
     )
@@ -454,7 +454,7 @@ def test_switch_identity_mismatch_revokes_stale_component_evidence() -> None:
     required_model = _model(
         "paddle",
         "docrestore-paddle-suite",
-        "paddleocr-3.7.0-v1",
+        "paddleocr-3.7.0-v2",
         "d",
         required=True,
     )

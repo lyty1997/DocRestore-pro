@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 # 本文件只保存脱敏后的可复现元数据与数值，不包含 OCR 正文、原图、裁图、
 # 用户名、hostname、绝对路径、GPU UUID 或完整环境变量。

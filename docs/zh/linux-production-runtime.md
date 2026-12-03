@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 -->
 
 # Linux 生产运行时与独立 staging 契约
@@ -28,7 +28,7 @@ React SPA，并把所有可写状态限制在调用方显式声明的数据根�
 
 - 任何 Windows/WSL 实机安装或运行代码；
 - `.wsl`、MSIX、安装器、Windows WebView2 外壳、Job Object、更新器或签名；
-- EULA、对外发行许可或已通过 `C0` 的安装包；
+- 已完成第三方许可与实机验证的对外发行包；
 - 运行时 PDF 公式导出的 Node/KaTeX 去依赖。#46 的导出验收限 Markdown 与对应 Office 格式。
 
 开发入口 `scripts/start.sh` 可以继续为源码开发保留自动探测和多进程便利逻辑，但它不是生产入口。
@@ -230,7 +230,7 @@ profile 直接相关的记录，真实制品必须按后文要求穷举 prefix �
     {
       "engine": "paddle",
       "id": "docrestore-paddle-suite",
-      "revision": "paddleocr-3.7.0-v1",
+      "revision": "paddleocr-3.7.0-v2",
       "manifest_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "required": true
     }
@@ -244,7 +244,7 @@ profile 直接相关的记录，真实制品必须按后文要求穷举 prefix �
 `files` 是严格 allowlist，不是方便性的抽样清单。stager 只复制 wheel 安装结果、显式 worker/config、构建后
 frontend 和 manifest 文件；不得夹带 `.git`、源码 checkout、tests、内部 docs、`node_modules`、source
 map、cache、凭据、客户输入或输出。`runtime-dependencies.json` 保存精确 Python/npm/系统 ABI 和外部驱动
-要求，供 #48 的 inventory/SBOM 继续消费；它本身不代表 `C0` 通过。
+要求，供 #48 的 inventory/SBOM 继续消费；它本身不代表发行物审计已经完成。
 
 上游 wheel 可以合法携带仅供其自身开发使用的 `test`、`tests`、`benchmark`、`benchmarks` 或 `examples`
 目录，因此不能在 wheel 输入审计阶段仅因这些成员存在而拒绝整个依赖。stager 必须在离线安装和 `pip check`
@@ -287,7 +287,7 @@ frontend 复制阶段对 `.js`、`.mjs`、`.css` 扩展名按 ASCII 大小写不
 扫描必须与复制绑定到同一来源 descriptor，或改为扫描已经复制到私有 staging 的目标文件；不得先按来源路径
 扫描、再重新打开同一路径复制，以免原子替换输入绕过门禁。
 
-这一步只缩小内部 Linux prefix 的第三方交付面，不改变依赖许可证判断，也不代表这些 wheel 已通过 `C0`
+这一步只缩小内部 Linux prefix 的第三方交付面，不改变依赖许可证判断，也不代表这些 wheel 已通过
 再分发审核。
 
 role 不能只绑定 basename。worker 只能出现在协议对应的固定 release 路径：Paddle 为
@@ -336,7 +336,7 @@ JSON/YAML；host 必须按该精确路径解析，不得在 release tree 中按�
         "paddlex": "3.7.2",
         "paddlepaddle": "3.3.0",
         "model_id": "docrestore-paddle-suite",
-        "model_revision": "paddleocr-3.7.0-v1",
+        "model_revision": "paddleocr-3.7.0-v2",
         "model_manifest_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       }
     }
@@ -345,7 +345,7 @@ JSON/YAML；host 必须按该精确路径解析，不得在 release tree 中按�
     {
       "engine": "paddle",
       "id": "docrestore-paddle-suite",
-      "revision": "paddleocr-3.7.0-v1",
+      "revision": "paddleocr-3.7.0-v2",
       "manifest_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "required": true,
       "status": "ready"
@@ -517,8 +517,8 @@ sentinel OCR 文本、文件名、token 和绝对路径扫描 stdout/stderr 与 
 - #46 完成本文的 Linux runtime 与独立 staging prefix；
 - #48 只能把该 prefix 作为整体输入，增加确定性 rootfs、双净构建、inventory/SBOM 和内部 artifact；
 - WSL `--install`/`--import`、默认用户、GPU、localhost、ACL 与 Windows 生命周期验证留给 W3/W5；
-- C0 在正式 EULA、第三方/模型再分发、SBOM、签名和真实安装包复核前仍关闭。
+- 对外发行包仍需核对第三方/模型再分发、SBOM、签名和真实安装包。
 
 相关事实源：[系统架构](architecture.md)、[部署指南](deployment.md)、
 [Storage](backend/storage.md)、[ProcessSupervisor](backend/process-supervisor.md)、
-[商业发行边界](commercial-boundary.md)、[Windows/WSL2 产品架构](windows-wsl2-product-architecture.md)。
+[许可与历史边界](commercial-boundary.md)、[Windows/WSL2 产品架构](windows-wsl2-product-architecture.md)。

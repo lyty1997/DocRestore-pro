@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """跨模块数据对象定义
 
@@ -56,12 +56,9 @@ class TextLine:
 
 @dataclass
 class LayoutRegion:
-    """VL 版面块：bbox（原图像素）+ 类型 + 内容 + 裁图引用。
+    """OCR 版面块，含所在像素空间的 bbox、类型、内容和裁图引用。
 
-    PPT 版面定位导出（Epic D Phase-2b）专用：把 OCR 引擎原生输出的版面分区
-    （标题/正文/表格/图片）按原屏摄图位置摆放，取代「逐页竖向堆叠」。文档/
-    代码模式忽略此字段，零影响。引擎可选——不产出版面分区的引擎留空，导出端
-    fail-safe 退回竖排。
+    文档模式用原生块核实侧栏和定位来源，PPT 模式用它按版面摆放图文。
     """
 
     bbox: tuple[int, int, int, int]  # (x1, y1, x2, y2) 像素坐标（落在 image_size 内）
@@ -91,8 +88,7 @@ class PageOCR:
     #: 行级 bbox + text + score。代码模式必填，用于行号列锚点布局识别。
     #: 不支持行级输出的 OCR 引擎可留空，代码模式会给出能力错误。
     text_lines: list[TextLine] = field(default_factory=list)
-    #: VL 版面区域（bbox + 类型 + 内容/裁图引用）。PPT 版面定位导出专用，
-    #: 不产出版面分区的 OCR 引擎留空，导出端 fail-safe 退回竖排。
+    #: 文档清洗/定位和 PPT 版面导出共用原生区域。无版面能力的引擎留空。
     layout_regions: list[LayoutRegion] = field(default_factory=list)
     #: bbox 所属像素空间相对该次 worker 输入的来源。``input`` 表示与该次
     #: OCR 输入逐像素一致；``derived`` 表示 UVDoc 等预处理后的独立像素平面。
@@ -105,6 +101,15 @@ class PageOCR:
     geometry_sha256: str | None = None
     #: 生产者已按相邻原页归并时，记录本页之前的实际分隔。
     source_join: str | None = None
+    #: 来源页使用独占缓存目录时，归并与发布都使用这个唯一的插图引用前缀。
+    asset_directory_key: str | None = None
+
+    @property
+    def artifact_stem(self) -> str:
+        """逐页调试文件与插图共用来源身份，普通文件沿用原名。"""
+        if self.asset_directory_key is not None:
+            return self.asset_directory_key.removesuffix("_OCR")
+        return self.image_path.stem
 
     @property
     def text(self) -> str:

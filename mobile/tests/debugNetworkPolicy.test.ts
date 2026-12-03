@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 lyty1997
-// SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+// SPDX-License-Identifier: Apache-2.0
 
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -73,7 +73,7 @@ const prebuildPolicySchema = z.object({
 const validNetworkConfig = `<?xml version="1.0" encoding="utf-8"?>
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />

@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """HTML <table> 程序化去重（post-final_refine 兜底）。
 
 场景：
@@ -39,6 +46,8 @@ import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
+from docrestore.output.markdown_refs import rendered_tables
+
 logger = logging.getLogger(__name__)
 
 
@@ -51,10 +60,6 @@ class _TableEntry:
     cell_count: int
 
 
-_TABLE_RE = re.compile(
-    r"<table\b[^>]*>.*?</table>",
-    re.DOTALL | re.IGNORECASE,
-)
 _TR_RE = re.compile(
     r"<tr\b[^>]*>(.*?)</tr>",
     re.DOTALL | re.IGNORECASE,
@@ -84,7 +89,7 @@ def _table_signature(table_html: str) -> str:
 
 def _build_entries(markdown: str) -> list[_TableEntry]:
     entries: list[_TableEntry] = []
-    for m in _TABLE_RE.finditer(markdown):
+    for m in rendered_tables(markdown):
         sig = _table_signature(m.group(0))
         cell_count = sig.count(" | ") + 1 if sig else 0
         entries.append(_TableEntry(

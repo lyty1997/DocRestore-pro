@@ -16,11 +16,11 @@ limitations under the License.
 
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 
 This file contains material from the public DocRestore baseline at
 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-DocRestore Pro modifications made after 2026-07-03 are proprietary.
+DocRestore Pro modified this file after 2026-07-03.
 -->
 
 # PII 脱敏层
@@ -30,6 +30,13 @@ DocRestore Pro modifications made after 2026-07-03 are proprietary.
 PII（Personally Identifiable Information）脱敏层在文档发送到云端 LLM 前，对敏感信息进行脱敏处理，降低隐私风险。
 
 位置：`backend/docrestore/privacy/`
+
+文档照片启用 PII 时，前置版面、OCR、纠错和 PP/VL 核验共用任务输出树之外的本机临时目录。
+成稿先经过该任务的脱敏策略，核验读取实际交付的脱敏 Markdown。脱敏引起的文字差异也可能进入待查统计。
+任务目录接收成稿、带页锚的本机预览、渲染器登记的交付插图、脱敏定位和质量摘要。
+显式启用精修缓存时继续复用经过任务脱敏闸口的分段缓存。
+预览框从裁图经画布映射回原始照片，质量摘要只含计数，详细原文、局部截图与日志随临时目录清理。
+插图沿用交付清单机制，文字脱敏不具备图片像素涂黑能力。核验失败或任务取消时不发布本轮成稿。
 
 ## 2. 模块结构
 

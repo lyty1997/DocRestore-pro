@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """从干净 base tar 与已验证 runtime prefix 构建内部-only ``.wsl``。"""
 
@@ -78,7 +78,7 @@ _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]{0,127}$")
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _BUILDER_SOURCE = "docrestore-rootfs-builder"
-_BUILDER_LICENSE = "LicenseRef-DocRestore-Commercial"
+_BUILDER_LICENSE = "Apache-2.0"
 # 默认签名也会扫描安装后的 builder 源码，因此 marker 继续分段构造；
 # 只有带合法 Base64 body 和对应 END 的完整 block 才属于私钥泄漏。
 _PRIVATE_KEY_BLOCKS = tuple(
@@ -1357,7 +1357,7 @@ def _verify_paddle_release(  # noqa: C901 — profile 全契约需集中闭合
             raise RootfsArtifactError("Paddle 模型未绑定到 paddle-model role")
         model_keys.append(artifact.key)
     if tuple(model_keys) != PADDLE_ARTIFACT_KEYS:
-        raise RootfsArtifactError("Paddle profile 未完整绑定六个固定模型")
+        raise RootfsArtifactError("Paddle profile 未完整绑定八个固定模型")
 
 
 def _verify_prefix(  # noqa: C901 — manifest、core 与内部发行门需共同验证

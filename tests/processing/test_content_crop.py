@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 # Copyright 2026 @lyty1997
 #
@@ -31,6 +31,7 @@ pytest.importorskip("cv2")
 import cv2  # noqa: E402
 from cv2.typing import MatLike  # noqa: E402
 
+from docrestore.processing import content_crop  # noqa: E402
 from docrestore.processing.content_crop import (  # noqa: E402
     _next_manual_figure_name,
     _runs,
@@ -38,7 +39,7 @@ from docrestore.processing.content_crop import (  # noqa: E402
     crop_page,
     crop_page_manual,
     crop_region_to_images,
-    detect_boxes_for_dir,
+    list_crop_images,
     detect_content_lr,
 )
 
@@ -127,9 +128,56 @@ class TestComputeCropBox:
         """检测失败 → 跳过 None。"""
         assert compute_crop_box(np.full((400, 600, 3), 255, np.uint8)) is None
 
+    @pytest.mark.parametrize(("background", "foreground"), [(255, 0), (0, 255)])
+    @pytest.mark.parametrize("boundary", [250, 750])
+    def test_candidate_crossing_text_or_diagram_is_rejected(
+        self, monkeypatch: pytest.MonkeyPatch, background: int, foreground: int,
+        boundary: int,
+    ) -> None:
+        """候选边界切过长结构时保留原图；明暗两种字色和左右边均覆盖。"""
+        image = np.full((1000, 1000, 3), background, np.uint8)
+        cv2.rectangle(image, (boundary - 160, 350), (boundary + 160, 365),
+                      (foreground,) * 3, -1)
+        monkeypatch.setattr(content_crop, "detect_content_lr", lambda _: (250, 750))
+        assert compute_crop_box(image) is None
+
+    def test_disjoint_columns_remain_crop_candidates(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        image = np.full((1000, 1000, 3), 255, np.uint8)
+        cv2.rectangle(image, (300, 350), (650, 365), (0, 0, 0), -1)
+        cv2.rectangle(image, (30, 400), (180, 415), (0, 0, 0), -1)
+        monkeypatch.setattr(content_crop, "detect_content_lr", lambda _: (250, 750))
+        assert compute_crop_box(image) == (250, 750)
+
+    def test_multiple_short_crossings_also_reject_a_candidate(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        image = np.full((1000, 1000, 3), 255, np.uint8)
+        for y in (350, 450):
+            cv2.rectangle(image, (680, y), (820, y + 12), (0, 0, 0), -1)
+        monkeypatch.setattr(content_crop, "detect_content_lr", lambda _: (250, 750))
+        assert compute_crop_box(image) is None
+
 
 class TestCropPage:
     """crop_page 异步入口：裁剪落盘 / 失败 / 跳过都回退原图。"""
+
+    @pytest.mark.asyncio
+    async def test_lossless_crop_preserves_decoded_pixels(self, tmp_path: Path) -> None:
+        src = tmp_path / "photo.jpg"
+        assert cv2.imwrite(str(src), _make_three_column())
+        decoded = cv2.imread(str(src))
+        assert decoded is not None
+        box = compute_crop_box(decoded)
+        assert box is not None
+        old_crop = await crop_page(src, tmp_path, save_debug=False)
+        lossless = await crop_page(src, tmp_path, save_debug=False, lossless=True)
+        assert lossless.suffix == ".png"
+        assert lossless.stem != old_crop.stem
+        result = cv2.imread(str(lossless))
+        assert result is not None
+        assert np.array_equal(result, decoded[:, box[0]:box[1]])
 
     @pytest.mark.asyncio
     async def test_three_column_crops(self, tmp_path: Path) -> None:
@@ -163,38 +211,23 @@ class TestCropPage:
 class TestCropHelpers:
     """S4 后端 API 辅助：目录建议框检测 + 就地预裁剪。"""
 
-    def test_detect_boxes_for_dir(self, tmp_path: Path) -> None:
-        """有侧栏图给框（纵向整高）、无侧栏图给 None。"""
-        cv2.imwrite(str(tmp_path / "threecol.jpg"), _make_three_column())
-        cv2.imwrite(str(tmp_path / "fullwidth.jpg"), _make_full_width())
-        by_name = {n: box for n, _w, _h, box in detect_boxes_for_dir(tmp_path)}
-        assert by_name["fullwidth.jpg"] is None  # 无侧栏 → 跳过
-        box = by_name["threecol.jpg"]
-        assert box is not None
-        assert box[1] == 0  # 纵向整高：y0=0
-        assert box[3] == 900  # y1=h
-        assert box[0] > 200  # 排除左导航
-        assert box[2] < 1080  # 排除右大纲
-
     def test_list_only_does_not_run_document_detection(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """代码/PPT 手动裁剪只取图片清单与尺寸，不运行文档正文检测。"""
+        """手动裁剪只取图片清单与尺寸。"""
         cv2.imwrite(str(tmp_path / "page.jpg"), _make_three_column())
 
         def fail_if_called(_image: MatLike) -> None:
-            pytest.fail("suggest=False 不应调用文档正文检测")
+            pytest.fail("手动框清单不应引用旧的自动检测")
 
         monkeypatch.setattr(
             "docrestore.processing.content_crop.compute_crop_box",
             fail_if_called,
         )
 
-        assert detect_boxes_for_dir(tmp_path, suggest=False) == [
-            ("page.jpg", 1280, 900, None),
-        ]
+        assert list_crop_images(tmp_path) == [("page.jpg", 1280, 900)]
 
 
 class TestCropPageManual:

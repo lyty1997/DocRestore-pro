@@ -1,8 +1,17 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modified this file after 2026-07-03.
+ */
+
 /**
  * 进度帧按阶段分轨工具。
  *
  * 流式 Pipeline 并发发 OCR 帧与 LLM 精修帧：
- *   - OCR Producer: stage ∈ {init, ocr}
+ *   - 画布前置与 OCR Producer: stage ∈ {preprocess, init, ocr}
  *   - Stream Processor / 终结化: stage ∈ {clean, merge, refine,
  *     final_refine, render}
  *
@@ -22,7 +31,7 @@ export type ProgressBuckets = Record<string, SubtaskProgress>;
 
 /** stage → phase 映射（未识别的 stage 默认归入 llm 轨，避免丢帧） */
 export function phaseOfStage(stage: string): ProgressPhase {
-  if (stage === "ocr" || stage === "init") return "ocr";
+  if (stage === "preprocess" || stage === "ocr" || stage === "init") return "ocr";
   return "llm";
 }
 

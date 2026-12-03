@@ -14,11 +14,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """PaddleOCR worker — 在 PaddleOCR conda 环境中运行
 
@@ -62,7 +62,7 @@ _PADDLE_PROFILE_RELATIVE_PATH = PurePosixPath(
     "share/docrestore/paddle-runtime.json",
 )
 _PADDLE_PROFILE_ID = "docrestore-paddle-suite"
-_PADDLE_PROFILE_REVISION = "paddleocr-3.7.0-v1"
+_PADDLE_PROFILE_REVISION = "paddleocr-3.7.0-v2"
 _PADDLE_MODELS_RELATIVE_ROOT = PurePosixPath(
     "share/docrestore/models/paddle",
 )
@@ -73,6 +73,8 @@ _PADDLE_VL_ARTIFACT_ID = "PaddleOCR-VL-1.6"
 _PADDLE_VL_SERVER_MODEL_NAME = "PaddleOCR-VL-1.6-0.9B"
 _PADDLE_VL_PIPELINE_VERSION = "v1.6"
 _PADDLE_ARTIFACT_KEYS = (
+    "canvas-text-detection",
+    "canvas-text-recognition",
     "doc-unwarping",
     "structure-layout",
     "text-detection",
@@ -81,6 +83,8 @@ _PADDLE_ARTIFACT_KEYS = (
     "vl-recognition",
 )
 _PADDLE_ARTIFACT_IDS = {
+    "canvas-text-detection": "PP-OCRv5_mobile_det",
+    "canvas-text-recognition": "PP-OCRv5_server_rec",
     "doc-unwarping": "UVDoc",
     "structure-layout": "PP-DocLayout_plus-L",
     "text-detection": "PP-OCRv6_medium_det",
@@ -89,6 +93,8 @@ _PADDLE_ARTIFACT_IDS = {
     "vl-recognition": _PADDLE_VL_ARTIFACT_ID,
 }
 _PADDLE_ARTIFACT_REVISIONS = {
+    "canvas-text-detection": "0d63e78e2b680928f6b1747d76a08db6e645efb7",
+    "canvas-text-recognition": "b26c3587fda8da3c8ec0ce357214b4d661ff1558",
     "doc-unwarping": "16c3f0ea9c2f0c6a57e24160f7eeaa7574613fa3",
     "structure-layout": "aa52b8528c84f9b1a34ac3a88fe0e576edb9d11d",
     "text-detection": "8e0f56fb2ef86b461d99cfc7ac5c137738985f61",
@@ -97,6 +103,8 @@ _PADDLE_ARTIFACT_REVISIONS = {
     "vl-recognition": "676e2aad67375fec9c7dcc9740babec7a0d0d110",
 }
 _PADDLE_SLOT_TO_ARTIFACT = {
+    "canvas_text_detection": "canvas-text-detection",
+    "canvas_text_recognition": "canvas-text-recognition",
     "basic_text_detection": "text-detection",
     "basic_text_recognition": "text-recognition",
     "doc_unwarping": "doc-unwarping",
@@ -144,6 +152,8 @@ _PADDLE_INFERENCE_ARCH = {
     "vl-layout": "DETR",
 }
 _PADDLE_INFERENCE_POSTPROCESS = {
+    "canvas-text-detection": "DBPostProcess",
+    "canvas-text-recognition": "CTCLabelDecode",
     "text-detection": "DBPostProcess",
     "text-recognition": "CTCLabelDecode",
 }
@@ -502,7 +512,7 @@ def _verify_pir_inference_artifact(artifact_key: str, root: Path) -> None:
         )
         if postprocess.get("name") != expected_postprocess:
             raise _ProfileValidationError("Paddle PostProcess 身份不匹配")
-        if artifact_key == "text-recognition":
+        if expected_postprocess == "CTCLabelDecode":
             character_dict = postprocess.get("character_dict")
             if (
                 not isinstance(character_dict, list)
@@ -1193,7 +1203,7 @@ def _verify_paddle_profile(
         label="root",
         keys=_PROFILE_TOP_LEVEL_KEYS,
     )
-    if type(profile["schema_version"]) is not int or profile["schema_version"] != 1:
+    if type(profile["schema_version"]) is not int or profile["schema_version"] != 2:
         raise _ProfileValidationError("Paddle profile schema_version 无效")
 
     identity = _profile_object(

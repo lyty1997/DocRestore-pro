@@ -1,9 +1,17 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 -->
 
-# DocRestore 开源基线与商业闭源边界
+# DocRestore 开源许可与历史商业边界
+
+> **现行决定（2026-12-02）**：持权人决定将 DocRestore Pro 的首方代码和文档按与原
+> DocRestore 相同的 Apache License 2.0 授权，许可证正文见 [LICENSE](../../LICENSE)。
+> 公开基线版权与修改声明继续保留。第三方组件、模型、品牌素材及用户内容按实际权属与许可处理，
+> 来源未确认的资料见 [来源记录](../../OPEN_SOURCE_PROVENANCE.md)。
+>
+> 本页余下内容保留 2026-07-30 商业迁移的历史决策与审计证据。其闭源许可、正式 EULA 和 `C0`
+> 表述描述当时的商业计划；当前首方源码的授权以根 `LICENSE` 和本段决定为准。
 
 > 状态：**仓库级许可证迁移已落地（2026-07-30），外部发行 `C0` 仍未完成**。
 >

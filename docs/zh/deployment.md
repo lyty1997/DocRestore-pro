@@ -16,11 +16,11 @@ limitations under the License.
 
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 
 This file contains material from the public DocRestore baseline at
 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-DocRestore Pro modifications made after 2026-07-03 are proprietary.
+DocRestore Pro modified this file after 2026-07-03.
 -->
 
 # DocRestore 部署指南
@@ -416,19 +416,18 @@ DOCRESTORE_OCR_ACCELERATION_PROFILE=manual bash scripts/start.sh backend
 # 普通无 GPU PC：强制 CPU/basic fallback
 DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu DOCRESTORE_OCR_CPU_THREADS=8 bash scripts/start.sh backend
 
-# 纯 CPU 文档质量档：保留 structure 版面/插图，建议系统内存 ≥16GB
+# 纯 CPU 下以 structure 识别 PDF 渲染页，建议系统内存 ≥16GB
 DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu_structure DOCRESTORE_OCR_CPU_THREADS=16 bash scripts/start.sh backend
 
 # GPU 服务器：强制高吞吐 profile
 DOCRESTORE_OCR_ACCELERATION_PROFILE=gpu_server bash scripts/start.sh backend
 ```
 
-注意：`gpu_low` / `cpu` 会牺牲 PaddleOCR-VL 的版面结构、公式/图表裁图和 markdown 结构能力，只适合作为“能跑”的 fallback。CPU-only 环境不能运行项目当前基于 vLLM/CUDA 的 PaddleOCR-VL server；拍摄质量不佳、卷曲或需要版面/插图时使用 `cpu_structure`，它以 PP-StructureV3 替代 VL，仍不等价于 VL 的公式/复杂表格能力。当前单 worker 代表页峰值约 6.4GB，按 16GB 系统内存留余量部署。
+普通文档照片要求可用的 PaddleOCR-VL，前置 PP 默认使用 CPU。当前 VL 服务依赖 CUDA。
+仅支持 basic 或 structure 的配置可用于相应的代码或 PDF 任务，无法单独完成照片成稿核验。
 
-UVDoc 曲面书页矫正由前端任务开关或请求字段 `ocr.paddle_use_doc_unwarping` 显式控制，默认
-`false`。屏幕拍摄、平整纸页、扫描件和 PDF 渲染页保持关闭；明显卷曲纸页先手动裁到单页正文，
-再视识别结果考虑开启，若首字/页末缺失则关闭重试。`basic` 不支持该开关，因此纯 CPU 需要
-`cpu_structure`。切换该值会重建 OCR worker，并使旧的 geometry cache 失效。
+文档照片须关闭 `ocr.paddle_use_doc_unwarping` 和 VL 二次裁图，以便将版面证据绑定到同一底图。
+单独处理 PDF 时可按 Paddle 档位选择 UVDoc，默认关闭。切换该值会重建 OCR worker 并使旧几何缓存失效。
 
 ### 4.2 PaddleOCR 配置
 

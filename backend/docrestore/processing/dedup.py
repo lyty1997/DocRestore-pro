@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """相邻页重叠检测与合并
 
@@ -30,6 +30,7 @@ import logging
 import re
 from collections.abc import Callable
 from difflib import SequenceMatcher
+from heapq import merge
 
 from docrestore.models import (
     MergedDocument,
@@ -37,6 +38,7 @@ from docrestore.models import (
     PageOCR,
     Region,
 )
+from docrestore.output.markdown_refs import rendered_image_matches
 from docrestore.pipeline.config import DedupConfig
 
 logger = logging.getLogger(__name__)
@@ -52,21 +54,23 @@ def rewrite_image_refs_to_ocr_dir(page: PageOCR, ocr_dirname: str | None = None)
     确保图片引用重写规则单一真相源。
     """
     if ocr_dirname is None:
-        ocr_dirname = (page.output_dir.name if page.output_dir
-                       else f"{page.image_path.stem}_OCR")
+        ocr_dirname = page.asset_directory_key or (
+            page.output_dir.name if page.output_dir else f"{page.image_path.stem}_OCR"
+        )
     text = page.text
-    # markdown 格式：![alt](images/...) → ![alt]({ocr_dirname}/images/...)
-    text = re.sub(
-        r"!\[([^\]]*)\]\(images/",
-        lambda m: f"![{m[1]}]({ocr_dirname}/images/",
-        text,
+    matches = merge(
+        re.finditer(r"!\[[^\]]*\]\((?P<target>images/)", text),
+        re.finditer(r"""(?<![\w:-])src\s*=\s*["'](?P<target>images/)""", text, re.I),
+        key=lambda m: m.start(),
     )
-    # HTML 格式：src="images/..." → src="{ocr_dirname}/images/..."
-    return re.sub(
-        r"""(?<![\w:-])(src\s*=\s*["'])images/""",
-        lambda m: f"{m[1]}{ocr_dirname}/images/",
-        text, flags=re.IGNORECASE,
-    )
+    parts: list[str] = []
+    cursor = 0
+    for match in rendered_image_matches(text, matches):
+        start = match.start("target")
+        parts.extend((text[cursor:start], f"{ocr_dirname}/"))
+        cursor = start
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _normalize_line(line: str) -> str:

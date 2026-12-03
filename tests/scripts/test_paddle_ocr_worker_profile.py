@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """Paddle worker 对自包含 aggregate profile 的独立验证。"""
 
@@ -19,6 +19,8 @@ import pytest
 
 
 _ARTIFACT_IDS = {
+    "canvas-text-detection": "PP-OCRv5_mobile_det",
+    "canvas-text-recognition": "PP-OCRv5_server_rec",
     "doc-unwarping": "UVDoc",
     "structure-layout": "PP-DocLayout_plus-L",
     "text-detection": "PP-OCRv6_medium_det",
@@ -28,6 +30,8 @@ _ARTIFACT_IDS = {
 }
 _ARTIFACT_KEYS = tuple(sorted(_ARTIFACT_IDS))
 _ARTIFACT_REVISIONS = {
+    "canvas-text-detection": "0d63e78e2b680928f6b1747d76a08db6e645efb7",
+    "canvas-text-recognition": "b26c3587fda8da3c8ec0ce357214b4d661ff1558",
     "doc-unwarping": "16c3f0ea9c2f0c6a57e24160f7eeaa7574613fa3",
     "structure-layout": "aa52b8528c84f9b1a34ac3a88fe0e576edb9d11d",
     "text-detection": "8e0f56fb2ef86b461d99cfc7ac5c137738985f61",
@@ -36,6 +40,8 @@ _ARTIFACT_REVISIONS = {
     "vl-recognition": "676e2aad67375fec9c7dcc9740babec7a0d0d110",
 }
 _SLOTS = {
+    "canvas_text_detection": "canvas-text-detection",
+    "canvas_text_recognition": "canvas-text-recognition",
     "basic_text_detection": "text-detection",
     "basic_text_recognition": "text-recognition",
     "doc_unwarping": "doc-unwarping",
@@ -46,7 +52,7 @@ _SLOTS = {
     "vl_recognition": "vl-recognition",
 }
 _PROFILE_ID = "docrestore-paddle-suite"
-_PROFILE_REVISION = "paddleocr-3.7.0-v1"
+_PROFILE_REVISION = "paddleocr-3.7.0-v2"
 _RUNTIME_VERSIONS = {
     "paddlepaddle": "3.3.0",
     "paddleocr": "3.7.0",
@@ -110,9 +116,9 @@ def _materialize_model(path: Path, key: str) -> None:
         yaml_lines = ["Global:", f"  model_name: {_ARTIFACT_IDS[key]}"]
         if key in {"structure-layout", "vl-layout"}:
             yaml_lines.append("arch: DETR")
-        if key == "text-detection":
+        if key in {"canvas-text-detection", "text-detection"}:
             yaml_lines.extend(("PostProcess:", "  name: DBPostProcess"))
-        if key == "text-recognition":
+        if key in {"canvas-text-recognition", "text-recognition"}:
             yaml_lines.extend(
                 (
                     "PostProcess:",
@@ -257,7 +263,7 @@ def _write_profile(
         )
 
     payload: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "profile": {
             "id": _PROFILE_ID,
             "revision": _PROFILE_REVISION,

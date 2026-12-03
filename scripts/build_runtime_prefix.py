@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """从预构建输入生成 DocRestore Linux 内部 runtime prefix。"""
 
@@ -98,7 +98,7 @@ def _parser() -> argparse.ArgumentParser:
         required=True,
         dest="paddle_models",
         metavar="KEY=ID=REVISION=PATH",
-        help="来源根内固定 Paddle 模型目录；必须完整声明六个固定 key",
+        help="来源根内固定 Paddle 模型目录；必须完整声明八个固定 key",
     )
     parser.add_argument(
         "--paddle-profile-id",

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
-"""商业许可证边界门禁的纯逻辑测试。"""
+"""开源许可证、上游来源与品牌资产门禁测试。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import ModuleType
+
+import pytest
 
 
 def _load_checker() -> ModuleType:
@@ -46,21 +48,21 @@ def test_parse_name_status_handles_modify_add_delete_and_rename() -> None:
     ]
 
 
-def test_license_class_distinguishes_private_and_public_derived_additions() -> None:
+def test_license_class_distinguishes_project_and_public_derived_additions() -> None:
     checker = _load_checker()
 
     assert checker.license_class(
         checker.Change(status="A", path="scripts/check_license_boundary.py"),
-    ) == "commercial"
+    ) == "apache"
     assert checker.license_class(
         checker.Change(
             status="A",
             path="backend/docrestore/output/doc_meta_sidecar.py",
         ),
-    ) == "mixed"
+    ) == "apache-derived"
     assert checker.license_class(
         checker.Change(status="M", path="README.en.md"),
-    ) == "mixed"
+    ) == "apache-derived"
     assert checker.license_class(
         checker.Change(status="D", path="scripts/obsolete.py"),
     ) == "deleted"
@@ -73,11 +75,11 @@ def test_license_class_routes_notices_and_binary_assets_explicitly() -> None:
         "frontend/public/logo_dark.png",
         "frontend/public/logo_light.png",
     }
-    assert set(checker.COMMERCIAL_BINARY_ASSETS) == expected_logo_paths
+    assert set(checker.BRAND_BINARY_ASSETS) == expected_logo_paths
     for path in expected_logo_paths:
         assert checker.license_class(
             checker.Change(status="M", path=path),
-        ) == "commercial-binary"
+        ) == "brand-binary"
 
     assert checker.license_class(
         checker.Change(status="A", path="OPEN_SOURCE_PROVENANCE.md"),
@@ -102,16 +104,45 @@ def test_license_class_routes_notices_and_binary_assets_explicitly() -> None:
     ) == "provenance"
     assert checker.license_class(
         checker.Change(status="M", path="frontend/public/logo-dark.png"),
-    ) == "mixed"
+    ) == "apache-derived"
     assert checker.license_class(
         checker.Change(status="M", path="frontend/public/other.png"),
-    ) == "mixed"
+    ) == "apache-derived"
     assert checker.license_class(
         checker.Change(status="A", path="frontend/public/other.png"),
-    ) == "commercial"
+    ) == "apache"
 
 
-def test_commercial_binary_assets_accept_exact_regular_png(
+def test_changed_project_files_require_apache_and_derived_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checker = _load_checker()
+    monkeypatch.setattr(checker, "ROOT", tmp_path)
+    (tmp_path / "OPEN_SOURCE_PROVENANCE.md").write_text("")
+    (tmp_path / "added.py").write_text("# SPDX-License-Identifier: Apache-2.0\n")
+    (tmp_path / "derived.py").write_text(
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        "# DocRestore Pro modified this file after 2026-07-03.\n",
+    )
+    changes = [
+        checker.Change(status="A", path="added.py"),
+        checker.Change(status="M", path="derived.py"),
+    ]
+    assert checker.check_changed_paths(changes) == []
+
+    (tmp_path / "added.py").write_text(
+        "# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Old\n",
+    )
+    (tmp_path / "derived.py").write_text("# SPDX-License-Identifier: Apache-2.0\n")
+    errors = checker.check_changed_paths(changes)
+    assert any("added.py: first-party change must use Apache-2.0" in e for e in errors)
+    assert any(
+        "derived.py: missing public-baseline modification notice" in error
+        for error in errors
+    )
+
+
+def test_brand_binary_assets_accept_exact_regular_png(
     tmp_path: Path,
 ) -> None:
     checker = _load_checker()
@@ -121,7 +152,7 @@ def test_commercial_binary_assets_accept_exact_regular_png(
     asset.parent.mkdir(parents=True)
     asset.write_bytes(payload)
 
-    errors = checker.check_commercial_binary_assets(
+    errors = checker.check_brand_binary_assets(
         tmp_path,
         {relative: hashlib.sha256(payload).hexdigest()},
     )
@@ -129,7 +160,7 @@ def test_commercial_binary_assets_accept_exact_regular_png(
     assert errors == []
 
 
-def test_commercial_binary_assets_reject_missing_or_renamed_path(
+def test_brand_binary_assets_reject_missing_or_renamed_path(
     tmp_path: Path,
 ) -> None:
     checker = _load_checker()
@@ -139,17 +170,17 @@ def test_commercial_binary_assets_reject_missing_or_renamed_path(
     renamed.parent.mkdir(parents=True)
     renamed.write_bytes(payload)
 
-    errors = checker.check_commercial_binary_assets(
+    errors = checker.check_brand_binary_assets(
         tmp_path,
         {expected: hashlib.sha256(payload).hexdigest()},
     )
 
     assert errors == [
-        f"{expected}: required commercial binary asset is missing",
+        f"{expected}: required brand asset is missing",
     ]
 
 
-def test_commercial_binary_assets_reject_symlink(
+def test_brand_binary_assets_reject_symlink(
     tmp_path: Path,
 ) -> None:
     checker = _load_checker()
@@ -161,17 +192,17 @@ def test_commercial_binary_assets_reject_symlink(
     asset.parent.mkdir(parents=True)
     asset.symlink_to(target)
 
-    errors = checker.check_commercial_binary_assets(
+    errors = checker.check_brand_binary_assets(
         tmp_path,
         {relative: hashlib.sha256(payload).hexdigest()},
     )
 
     assert errors == [
-        f"{relative}: commercial binary asset must not be a symlink",
+        f"{relative}: brand asset must not be a symlink",
     ]
 
 
-def test_commercial_binary_assets_reject_bad_signature_and_hash(
+def test_brand_binary_assets_reject_bad_signature_and_hash(
     tmp_path: Path,
 ) -> None:
     checker = _load_checker()
@@ -181,12 +212,12 @@ def test_commercial_binary_assets_reject_bad_signature_and_hash(
     asset.parent.mkdir(parents=True)
     asset.write_bytes(payload)
 
-    errors = checker.check_commercial_binary_assets(
+    errors = checker.check_brand_binary_assets(
         tmp_path,
         {relative: "0" * 64},
     )
 
-    assert f"{relative}: commercial binary asset is not a PNG" in errors
+    assert f"{relative}: brand asset is not a PNG" in errors
     assert any("SHA-256 mismatch" in error for error in errors)
 
 
@@ -198,13 +229,13 @@ def test_changed_paths_reject_required_logo_deletion() -> None:
         checker.Change(status="D", path=path),
     ])
 
-    assert f"{path}: required commercial binary asset may not be deleted" in errors
+    assert f"{path}: required brand asset may not be deleted" in errors
 
 
 def test_changed_paths_require_exact_logo_hash_provenance() -> None:
     checker = _load_checker()
     path = "frontend/public/logo_dark.png"
-    checker.COMMERCIAL_BINARY_ASSETS[path] = "0" * 64
+    checker.BRAND_BINARY_ASSETS[path] = "0" * 64
 
     errors = checker.check_changed_paths([
         checker.Change(status="M", path=path),

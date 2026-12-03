@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """Linux runtime 测试的最小合法 staging tree。"""
 
@@ -31,7 +31,7 @@ from docrestore.runtime.paddle_profile import (
 
 
 _PROFILE_ID = "docrestore-paddle-suite"
-_PROFILE_REVISION = "paddleocr-3.7.0-v1"
+_PROFILE_REVISION = "paddleocr-3.7.0-v2"
 def _file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -142,9 +142,9 @@ def _write_inference_model(model_dir: Path, key: str) -> None:
     yaml_lines = ["Global:", f"  model_name: {PADDLE_ARTIFACT_IDS[key]}"]
     if key in {"structure-layout", "vl-layout"}:
         yaml_lines.append("arch: DETR")
-    if key == "text-detection":
+    if key in {"canvas-text-detection", "text-detection"}:
         yaml_lines.extend(("PostProcess:", "  name: DBPostProcess"))
-    if key == "text-recognition":
+    if key in {"canvas-text-recognition", "text-recognition"}:
         yaml_lines.extend(
             (
                 "PostProcess:",

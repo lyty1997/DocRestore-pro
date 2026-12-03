@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 #
 # This file contains material from the public DocRestore baseline at
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
-# DocRestore Pro modifications made after 2026-07-03 are proprietary.
+# DocRestore Pro modified this file after 2026-07-03.
 
 """质量检测器：收集每阶段的异常信号，产出 `.quality_report.json`。
 
@@ -40,15 +40,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
-
-import aiofiles
 
 from docrestore.privacy.aliases import active_aliases, display_aliases
 
@@ -57,6 +57,92 @@ if TYPE_CHECKING:
     from docrestore.processing.code_file_grouping import SourceFile
 
 logger = logging.getLogger(__name__)
+
+PRIVATE_OUTPUT_CONFLICT = "脱敏任务不能复用含原始证据或未确认脱敏报告的目录，请换目录"
+
+
+def quality_report_allows_private_reuse(report: object) -> bool:
+    """按生成时的摘录策略识别可发布报告，兼容无正文可泄露的旧零计数报告。"""
+    if not isinstance(report, dict):
+        return False
+    if report.get("include_document_excerpts") is False:
+        return isinstance(report.get("issues"), list) and isinstance(
+            report.get("summary"), dict,
+        )
+    summary = report.get("summary")
+    return (
+        report.keys() <= {"summary", "issues", "include_document_excerpts"}
+        and report.get("issues") == []
+        and isinstance(summary, dict) and summary.get("total") == 0
+        and summary.keys() <= {"total", "by_stage", "by_severity", "by_code"}
+        and all(value == {} for key, value in summary.items() if key != "total")
+    )
+
+
+def validate_private_output_tree(output_dir: Path) -> None:
+    """在创建任务或改动产物前检查整个复用目录，包括已排除的叶子。"""
+    if output_dir.is_symlink():
+        raise ValueError(PRIVATE_OUTPUT_CONFLICT)
+    if not output_dir.exists():
+        return
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    for parent, directories, files in os.walk(output_dir, onerror=raise_walk_error):
+        root = Path(parent)
+        if (".ppvl_runs" in directories or ".ppvl_runs" in files
+                or ".quality_report.json" in directories
+                or any((root / name).is_symlink() for name in directories)):
+            raise ValueError(PRIVATE_OUTPUT_CONFLICT)
+        if ".quality_report.json" in files:
+            document_delivery_ready(root, private=True, registered=False)
+
+
+def document_delivery_ready(
+    directory: Path, *, private: bool, registered: bool,
+) -> bool:
+    """画布交付需要本轮质量摘要和已登记的结果，历史普通目录沿用原契约。"""
+    evidence = directory / ".ppvl_runs"
+    report = directory / ".quality_report.json"
+    has_evidence = evidence.exists() or evidence.is_symlink()
+    if (private and has_evidence) or report.is_symlink():
+        raise ValueError(PRIVATE_OUTPUT_CONFLICT)
+    codes: set[str] = set()
+    if report.exists():
+        if not report.is_file():
+            raise ValueError(PRIVATE_OUTPUT_CONFLICT)
+        try:
+            saved = json.loads(report.read_bytes())
+        except ValueError as exc:
+            raise ValueError(PRIVATE_OUTPUT_CONFLICT) from exc
+        if private and not quality_report_allows_private_reuse(saved):
+            raise ValueError(PRIVATE_OUTPUT_CONFLICT)
+        issues = saved.get("issues", []) if isinstance(saved, dict) else []
+        if isinstance(issues, list):
+            codes = {issue["code"] for issue in issues if isinstance(issue, dict)
+                     and isinstance(issue.get("code"), str)}
+    if "ppvl.audit_pending" in codes:
+        return False
+    completion = {"ppvl.audit", "ppvl.audit_unavailable"}
+    if has_evidence or codes & completion:
+        return registered and bool(codes & completion)
+    return registered or not private
+
+
+def _publish_report(path: Path, content: str) -> None:
+    """将完整报告一次替换为当前状态，读者始终读到完整 JSON。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(
+        dir=path.parent, mode="w", encoding="utf-8", delete=False,
+    ) as f:
+        temporary = Path(f.name)
+        try:
+            f.write(content)
+            f.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 @dataclass
@@ -148,20 +234,17 @@ class QualityReport:
         if active_aliases.get() is not None:
             issues = [_display_issue_values(issue) for issue in issues]
         return {
+            "include_document_excerpts": self.include_document_excerpts,
             "summary": self.summary(),
             "issues": issues,
         }
 
     async def dump_to_file(self, path: Path) -> None:
         """写入 JSON 文件（异步）。父目录不存在则创建。"""
-        await asyncio.to_thread(
-            path.parent.mkdir, parents=True, exist_ok=True,
-        )
         content = json.dumps(
             self.to_dict(), ensure_ascii=False, indent=2,
         )
-        async with aiofiles.open(path, "w", encoding="utf-8") as f:
-            await f.write(content)
+        await asyncio.to_thread(_publish_report, path, content)
         logger.info(
             "质量报告写入: %s (共 %d 条 issue)",
             path, len(self._issues),

@@ -1,13 +1,13 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+SPDX-License-Identifier: Apache-2.0
 -->
 
 # 可复现 WSL rootfs 与内部 artifact 契约
 
 > 状态：issue #48 的 Linux 构建事实源。本阶段只在 Linux 上生成供内部审计的现代 `.wsl` 输入，
 > 不实现或调用 PowerShell、`wsl.exe`、注册表、Windows launcher、安装/卸载，也不声称完成 Windows
-> 导入或实机验收。artifact 必须标记 `internal-only`；商业发行门 `C0` 关闭前不得对外发布或交付。
+> 导入或实机验收。当前技术 artifact 标记为 `internal-only`，发行物的第三方材料和实机验证仍待核对。
 
 ## 1. 上游与规范基线
 
@@ -142,7 +142,7 @@ UID/GID 冲突门不得因此放宽：
       "sha256": "64-lowercase-hex",
       "source": "docrestore-runtime-prefix",
       "version": "1.0.0",
-      "license": "LicenseRef-DocRestore-Commercial"
+      "license": "Apache-2.0"
     }
   ],
   "components": [
@@ -240,7 +240,7 @@ fragment 同目录的固定 base tar 与每份 notice 还要重新核对普通�
 runtime prefix 必须先通过 rootfs builder 使用的完整 #46 Paddle release verifier，再进行逐文件归属：三个
 venv 的 `site-packages` 文件只能由唯一顶层 `.dist-info/RECORD` 拥有，除 RECORD 自身外每条记录必须同时
 提供且匹配 hash/size；distribution 名称、版本和许可证只取同一 owner 的 `METADATA`，缺失、占位或无法
-唯一解释时失败。六个模型按已验证 profile 的固定 id/revision 归属，许可证只接受已纳入模型 tree digest
+唯一解释时失败。八个模型按已验证 profile 的固定 id/revision 归属，许可证只接受已纳入模型 tree digest
 与 manifest allowlist 的 `README.md` front matter 声明。其余 entrypoint、worker、frontend、config 和
 生成元数据按 manifest role 与 build/version 映射；venv 解释器骨架单独映射到已验证的 CPython base
 身份。manifest 自身也必须作为普通文件加入，最终 `runtime-prefix` 记录必须与 prefix 全部非目录 member
@@ -363,7 +363,7 @@ rootfs builder 不能把“通用 manifest hash 正确”解释为完整 #46 通
 
 - manifest 只声明唯一 required Paddle aggregate profile；
 - client/server 两套 venv 的 `pyvenv.cfg`、复制解释器和 base identity 与 control 使用同一系统 Python；
-- profile digest、固定 profile id/revision、六模型固定 revision/content/tree digest、八个 slot、server config、
+- profile digest、固定 profile id/revision、八个模型固定 revision/content/tree digest、十个 slot、server config、
   worker/bootstrap 路径全部通过共享校验；
 - runtime prefix 的路径排除规则与 #46 staging allowlist 一致。运行时确需的 NumPy `_natype.py` 只能使用
   精确路径例外；Ray dashboard/source map、模型 `.gitattributes`、包内 `pyproject.toml`、AGENTS/CLAUDE/
@@ -416,7 +416,7 @@ base 计费或把被 overlay 覆盖的输入排除在前置检查之外。
 
 `artifact-inventory.json` 记录 `.wsl` 的 SHA-256/大小，以及 rootfs 每个 member 的规范 path、type、
 SHA-256、size、uid、gid、mode、mtime、source、version、license；generated overlay 使用固定 builder
-来源和商业 LicenseRef。它还记录 SBOM、notice sidecar 与双重 internal-only marker 的 hash，但不递归
+来源和项目许可。它还记录 SBOM、notice sidecar 与双重 internal-only marker 的 hash，但不递归
 登记自身。
 
 `sbom.cdx.json` 是 CycloneDX JSON 风格的技术骨架：固定 `bomFormat`、`specVersion`、由规范输入计算的
@@ -460,8 +460,8 @@ installed tree、component 或 package lock 漂移均 fail-closed。不得按 EL
 预先创建的空 target 目录应由 Linux `rename`/`os.replace` 直接原子替换；不得先 `rmdir` 再发布，否则
 替换失败会删除调用方目录并产生可见空窗。
 
-此门禁不替代[商业发行边界](commercial-boundary.md) §7–§8：当前依赖/模型许可证、正式 EULA、完整
-SBOM、签名和真实安装包复核仍未完成，`C0` 保持关闭。CLI 不提供 publish、push、sign、install、import
+此门禁不替代发行物审计：当前依赖/模型许可证、完整 SBOM、签名和真实安装包复核仍未完成。
+CLI 不提供 publish、push、sign、install、import
 或 unregister 子命令。
 
 ## 9. Linux 验收与明确遗留
@@ -499,8 +499,8 @@ SBOM、notices-input、notices tree 和 internal-only marker 逐字节一致。�
 容器 smoke 都不能替代该证据。
 
 Windows `.wsl` 安装/导入、localhost/GPU、启动、保留数据/完整删除卸载和 Windows 生命周期证据属于
-W3/W5；在 Windows 设备就绪前保持明确未验，不用 Linux 容器结果冒充。正式 EULA、完整许可批准、签名和
-`C0` tag 继续属于 #47；#48 的 Linux technical artifact 仍必须标记 internal-only。
+W3/W5；在 Windows 设备就绪前保持明确未验，不用 Linux 容器结果冒充。完整许可核对与签名仍待完成；
+#48 的 Linux technical artifact 仍标记 internal-only。
 
 #46 的 `runtime/control` 仍由 `venv --copies` 生成，但已通过 `rootfs-system-v1` 把外部 base 依赖变成冻结
 契约。rootfs builder 在 overlay 前严格加载 `runtime-dependencies.json`，核对 prefix 内 control executable

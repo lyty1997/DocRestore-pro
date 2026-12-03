@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """OCR 输出清洗器
 
 对单页 OCR 结果做页内去重、乱码移除、空行规范化。
@@ -21,9 +28,15 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterator
 from difflib import SequenceMatcher
+from heapq import merge
+from html import unescape
+from uuid import uuid4
 
 import aiofiles
+from markdown_it import MarkdownIt
+from markdown_it.helpers import parseLinkDestination
 
 from docrestore.models import PageOCR
 from docrestore.ocr.base import OCR_RESULT_FILENAME
@@ -63,6 +76,180 @@ DEGENERATE_DIVIDER_CHARS = frozenset("-=*#_~|+. \t")
 #: 线性匹配（单元长度仅 4 种选择），无灾难性回溯。
 DEGENERATE_RUN_RE = re.compile(r"(.{1,4}?)\1{8,}")
 
+#: 解码器也会循环输出整段路径、类型或格式串。只折叠至少 16 份、合计至少
+#: 256 字符的精确副本；保留普通 printf 的多参数格式串和少量相同技术词。
+_TOKEN_RUN_RE = re.compile(r"(.{5,64}?)\1{15,}")
+_TOKEN_RUN_MIN_CHARS = 256
+_IDENTIFIER_RUN_MIN_CHARS = 1024
+_IDENTIFIER_RUN_MIN_REPETITIONS = 64
+_IDENTIFIER_UNIT_RE = re.compile(r"[A-Za-z0-9_]+\Z")
+_TECHNICAL_TOKEN_RE = re.compile(
+    r"/[A-Za-z_][\w.-]*/|\*[A-Za-z_]\w*_[A-Za-z0-9]+\b|"
+    r"%[-+#0-9.*]*[diouxXeEfFgGaAcspn]\b|"
+    r"\w+::\w+<|<[A-Za-z_]\w*>",
+)
+
+#: OCR Markdown 可能把幻觉输出到 HTML 单元格内。拆开真实标签，避免跨单元格
+#: 折叠并破坏行列、图片引用或属性。转义后的文字仍然可以参加游程检测。
+_MARKUP_RE = re.compile(
+    r"""(</?[A-Za-z][\w:-]*(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>)""",
+)
+
+_LINK_TARGET = re.compile(
+    r"\](?:\(|:)[ \t]*(?:\r?\n[ \t]*)?|\b(?:https?://|www\.)[^\s<>]+", re.I,
+)
+_CODE_BLOCK_PARSER = MarkdownIt("commonmark")
+_BACKTICKS = re.compile(r"`+")
+_HTML_CODE = re.compile(r"<(pre|code)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+
+
+def _code_block_ranges(text: str) -> Iterator[tuple[int, int]]:
+    """按 Markdown 块语义保护围栏及缩进代码，包括嵌套容器。"""
+    starts = [0, *(m.end() for m in re.finditer(r"\n", text))]
+    starts.append(len(text))
+    markdown_ranges = (
+        (starts[token.map[0]], starts[token.map[1]])
+        for token in _CODE_BLOCK_PARSER.parse(text)
+        if token.type in {"fence", "code_block"} and token.map
+    )
+    cursor = 0
+    html_ranges = (m.span() for m in _HTML_CODE.finditer(text))
+    for start, end in merge(markdown_ranges, html_ranges):
+        if end <= cursor:
+            continue
+        yield max(start, cursor), end
+        cursor = end
+
+
+def _inline_code_ranges(text: str) -> Iterator[tuple[int, int]]:
+    """匹配等长反引号的行内代码，允许代码跨行及内含较短反引号。"""
+    matches = list(_BACKTICKS.finditer(text))
+    i = 0
+    while i < len(matches):
+        opening = matches[i]
+        # 被奇数个反斜杠转义的反引号不是定界符。
+        before = opening.start()
+        while before and text[before - 1] == "\\":
+            before -= 1
+        if (opening.start() - before) % 2:
+            i += 1
+            continue
+        closing = next((j for j in range(i + 1, len(matches))
+                        if len(matches[j][0]) == len(opening[0])), None)
+        if closing is None:
+            i += 1
+            continue
+        yield opening.start(), matches[closing].end()
+        i = closing + 1
+
+
+def _quoted_ranges(text: str) -> Iterator[tuple[int, int]]:
+    """保守保护成对的字符串；未闭合引号不吞掉后续整篇正文。"""
+    i = 0
+    while i < len(text):
+        if text[i] not in "\"'":
+            i += 1
+            continue
+        start = i
+        quote = text[i]
+        if quote == "'" and i and text[i - 1].isalnum():
+            i += 1
+            continue
+        triple = text.startswith(quote * 3, i)
+        delimiter = quote * (3 if triple else 1)
+        i += len(delimiter)
+        while i < len(text):
+            if text[i] == "\\":
+                i += 2
+            elif text.startswith(delimiter, i):
+                i += len(delimiter)
+                yield start, i
+                break
+            elif text[i] == "\n" and not triple:
+                break
+            else:
+                i += 1
+
+
+
+def _link_target_ranges(text: str) -> Iterator[tuple[int, int]]:
+    """定位链接目的地，包括嵌套括号、转义和另起一行的引用定义。"""
+    cursor = 0
+    for match in _LINK_TARGET.finditer(text):
+        if match.start() < cursor:
+            continue
+        if match[0].startswith("]"):
+            destination = parseLinkDestination(text, match.end(), len(text))
+            if not destination.ok:
+                continue
+            end = destination.pos
+        else:
+            end = match.end()
+        yield match.start(), end
+        cursor = end
+
+
+def _in_literal_or_link(text: str, start: int) -> bool:
+    """保守识别当前行的引号和链接上下文，避免把用户数据折叠成标记。"""
+    prefix = text[text.rfind("\n", 0, start) + 1:start]
+    if re.search(r"(?:https?://|www\.|\]\(|/|[A-Za-z]:\\)\S*$", prefix):
+        return True
+    quote: str | None = None
+    escaped = False
+    for char in prefix:
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif quote is None and char in "\"'`":
+            quote = char
+        elif char == quote:
+            quote = None
+    return quote is not None
+
+
+def _partition_ranges(
+    text: str, ranges: Iterator[tuple[int, int]],
+) -> Iterator[tuple[bool, str]]:
+    """合并已经排序的重叠保护区，保留原文全部字符。"""
+    cursor = 0
+    for start, end in ranges:
+        if start > cursor:
+            yield True, text[cursor:start]
+        if end > cursor:
+            yield False, text[max(start, cursor):end]
+            cursor = end
+    yield True, text[cursor:]
+
+
+def _editable_runs(text: str) -> Iterator[tuple[bool, str]]:
+    """以原文坐标合并代码、字面量、标签和链接的保护范围。"""
+    ranges = merge(
+        _link_target_ranges(text), (m.span() for m in _MARKUP_RE.finditer(text)),
+        _code_block_ranges(text), _inline_code_ranges(text), _quoted_ranges(text),
+    )
+    yield from _partition_ranges(text, ranges)
+
+
+def _degenerate_match(
+    match: re.Match[str], min_chars: int, *, protect_context: bool,
+) -> bool:
+    """统一折叠与线索检测的重复阈值；检测可包含受保护的代码和字符串。"""
+    run, unit = match.group(0), match.group(1)
+    if len(run) < min_chars or "|" in unit:
+        return False
+    if match.re is not _TOKEN_RUN_RE:
+        return not all(ch in DEGENERATE_DIVIDER_CHARS for ch in unit)
+    technical = bool(_TECHNICAL_TOKEN_RE.search(unescape(unescape(unit * 3))))
+    identifier = (
+        len(run) >= _IDENTIFIER_RUN_MIN_CHARS
+        and len(run) // len(unit) >= _IDENTIFIER_RUN_MIN_REPETITIONS
+        and "_" in unit and bool(_IDENTIFIER_UNIT_RE.fullmatch(unit))
+        and (not protect_context
+             or not _in_literal_or_link(match.string, match.start()))
+    )
+    return len(run) >= _TOKEN_RUN_MIN_CHARS and (technical or identifier)
+
 
 class OCRCleaner:
     """OCR 输出清洗器"""
@@ -98,17 +285,43 @@ class OCRCleaner:
             text = page.raw_text
 
         text = self.collapse_degenerate_runs(text)
+        # 用唯一占位符保留代码、链接等片段后，对整篇执行清洗。逐片清洗会让
+        # 标签两侧的空行或同一行上的 UI 文本失去上下文，造成格式破坏和误删。
+        prefix = f"DRPROTECTED{uuid4().hex}I"
+        while prefix in text:
+            prefix = f"DRPROTECTED{uuid4().hex}I"
+        protected: list[str] = []
+        fragments: list[str] = []
+        for editable, part in _editable_runs(text):
+            if editable:
+                fragments.append(part)
+            else:
+                fragments.append(f"{prefix}{len(protected)}X")
+                protected.append(part)
+        text = "".join(fragments)
         text = self.remove_ui_noise(text)
         text = self.remove_repetitions(text)
         text = self.remove_garbage(text)
         text = self.normalize_whitespace(text)
+        seen: set[int] = set()
+
+        def restore(match: re.Match[str]) -> str:
+            index = int(match.group(1))
+            if index >= len(protected) or index in seen:
+                raise ValueError("清洗保护片段的占位符无效")
+            seen.add(index)
+            return protected[index]
+
+        text = re.sub(re.escape(prefix) + r"(\d+)X", restore, text)
+        if len(seen) != len(protected):
+            raise ValueError("清洗过程丢失了受保护的内容")
         page.cleaned_text = text
         return page
 
     def collapse_degenerate_runs(
         self, text: str, min_run_chars: int = DEGENERATE_RUN_MIN_CHARS,
     ) -> str:
-        """折叠"短单元超长重复"的退化行（OCR 撞二进制 / 内存 dump 的产物）。
+        """折叠页内精确的超长游程，包括字节、路径、格式串和类型片段。
 
         典型来源：GDB 内存 dump（``pui8Src=0x... "..."``）里不可读的字节串被
         OCR 识别成 ``wm``/``nt``/``mu``/``00`` 这类 1–4 字符单元重复成百上千次的
@@ -135,19 +348,41 @@ class OCRCleaner:
             nonlocal collapsed
             run = m.group(0)
             unit = m.group(1)
-            if len(run) < min_run_chars:
-                return run
-            if all(ch in DEGENERATE_DIVIDER_CHARS for ch in unit):
+            if not _degenerate_match(m, min_run_chars, protect_context=True):
                 return run
             collapsed += 1
             reps = len(run) // len(unit)
             sample = unit * min(3, reps)
             return f"{sample}…[退化重复折叠 {len(run)}字符]"
 
-        result = DEGENERATE_RUN_RE.sub(_collapse, text)
+        def _clean_fragment(fragment: str) -> str:
+            part = DEGENERATE_RUN_RE.sub(_collapse, fragment)
+            if len(part) >= _TOKEN_RUN_MIN_CHARS:
+                part = _TOKEN_RUN_RE.sub(_collapse, part)
+            return part
+
+        result = "".join(
+            _clean_fragment(part) if editable else part
+            for editable, part in _editable_runs(text)
+        )
         if collapsed:
             logger.debug("退化重复折叠: 处理 %d 处超长重复", collapsed)
         return result
+
+    def has_suspected_degenerate_run(self, text: str) -> bool:
+        """报告包括受保护代码在内的超长重复，但不据此改写原文。"""
+        ranges = merge(
+            _link_target_ranges(text), (m.span() for m in _MARKUP_RE.finditer(text)),
+        )
+        for editable, part in _partition_ranges(text, ranges):
+            if not editable:
+                continue
+            for pattern in (DEGENERATE_RUN_RE, _TOKEN_RUN_RE):
+                if any(_degenerate_match(m, DEGENERATE_RUN_MIN_CHARS,
+                                         protect_context=False)
+                       for m in pattern.finditer(part)):
+                    return True
+        return False
 
     def remove_ui_noise(self, text: str) -> str:
         """移除拍照网页文档产生的稳定字面 UI 噪音行。
@@ -173,7 +408,7 @@ class OCRCleaner:
     def remove_repetitions(
         self, text: str, threshold: float = 0.9
     ) -> str:
-        """按空行分段，相邻段落相似度 > threshold 的只保留第一个。"""
+        """按空行分段，只合并词项和标点相同、排版足够接近的相邻段落。"""
         paragraphs = re.split(r"\n\s*\n", text)
         if len(paragraphs) <= 1:
             return text
@@ -184,6 +419,13 @@ class OCRCleaner:
             curr = para.strip()
             if not prev or not curr:
                 result.append(para)
+                continue
+            # 日志、公式、相邻实验结果可能仅差一个数值或标识符。相似度不能
+            # 证明是 OCR 抄重；保留每一处实质差异。
+            if prev.split() != curr.split():
+                result.append(para)
+                continue
+            if prev == curr and threshold < 1:
                 continue
             similarity = SequenceMatcher(
                 None, prev, curr

@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+# SPDX-License-Identifier: Apache-2.0
 
 """合并受控 base 与 Paddle-only runtime prefix 的逐文件 provenance。"""
 
@@ -91,16 +91,16 @@ _MODEL_LICENSES: Mapping[str, str] = {
     "apache-2.0": "Apache-2.0",
     "mit": "MIT",
 }
-_PROJECT_MIXED_LICENSE = "Apache-2.0 AND LicenseRef-DocRestore-Commercial"
-_COMMERCIAL_LICENSE = "LicenseRef-DocRestore-Commercial"
+_PROJECT_LICENSE = "Apache-2.0"
+# 角色映射记录项目自身授权。前端构建产物可含第三方组件，完整许可仍须逐制品核对。
 _ROLE_LICENSES: Mapping[str, str] = {
-    "config": _PROJECT_MIXED_LICENSE,
-    "entrypoint": _COMMERCIAL_LICENSE,
-    "frontend": _PROJECT_MIXED_LICENSE,
-    "metadata": _COMMERCIAL_LICENSE,
-    "paddle-profile": _COMMERCIAL_LICENSE,
-    "server-bootstrap": _COMMERCIAL_LICENSE,
-    "worker": _PROJECT_MIXED_LICENSE,
+    "config": _PROJECT_LICENSE,
+    "entrypoint": _PROJECT_LICENSE,
+    "frontend": _PROJECT_LICENSE,
+    "metadata": _PROJECT_LICENSE,
+    "paddle-profile": _PROJECT_LICENSE,
+    "server-bootstrap": _PROJECT_LICENSE,
+    "worker": _PROJECT_LICENSE,
 }
 _MODEL_LICENSE_LINE = re.compile(
     rb"^license:[ \t]*([A-Za-z0-9.+-]+)[ \t]*$",
@@ -783,7 +783,7 @@ def _runtime_component(verified: _VerifiedPrefix) -> dict[str, object]:
             "pkg:generic/docrestore-runtime@"
             f"{quote(verified.manifest.build.runtime_version, safe='._+-')}"
         ),
-        "licenses": [_PROJECT_MIXED_LICENSE],
+        "licenses": [_PROJECT_LICENSE],
         "name": "docrestore-runtime-prefix",
         "sha256": verified.manifest_sha256,
         "source": f"internal-staging:{verified.manifest.build.source_revision}",
@@ -844,7 +844,7 @@ def _prefix_provenance(
     records.append(
         {
             "kind": "file",
-            "license": _COMMERCIAL_LICENSE,
+            "license": _PROJECT_LICENSE,
             "owner": "manifest-role:metadata",
             "path": DEFAULT_MANIFEST_RELATIVE_PATH.as_posix(),
             "scope": "runtime-prefix",
