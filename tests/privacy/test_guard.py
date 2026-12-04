@@ -82,6 +82,8 @@ def test_local_review_binds_input_kind_and_position(
     final = guard.redact_document(source, page_names=pages)
     expected = word + source[len(word):].replace(word, cfg.person_name_placeholder)
     assert final.text == expected
+    assert len(final.entity_evidence) == 2
+    assert all(source[hit.start:hit.end] == word for hit in final.entity_evidence)
     assert final.project(source, 0, len(word)) == word
     assert word not in guard.redact_document(source + "!", page_names=pages).text
     lex = EntityLexicon((word,), ())

@@ -194,8 +194,9 @@ async def test_cache_hit_is_rechecked_and_rewritten(
     assert technical in result.markdown
 
 
+@pytest.mark.parametrize("with_ner", [False, True])
 async def test_model_cannot_move_checked_text_into_a_new_credential(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, with_ner: bool,
 ) -> None:
     """相同字节出现在新字段时不继承原文的检查结论。"""
     source = "fixture-value"
@@ -205,7 +206,15 @@ async def test_model_cannot_move_checked_text_into_a_new_credential(
             del context
             return RefinedResult(markdown=f"password={text}\n{text}")
 
-    guard = PIIGuard(PIIConfig(enable=True, ner_backend="none"))
+    class Detector:
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            del text
+            return ()
+
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: Detector())
+    guard = PIIGuard(PIIConfig(
+        enable=True, ner_backend="spacy" if with_ner else "none",
+    ))
     policy = CloudEgressPolicy(guard=guard, pii_enabled=True, document_mode=True)
     with egress_scope(policy):
         result, used = await Pipeline._refine_segment_with_cache(
@@ -215,6 +224,47 @@ async def test_model_cannot_move_checked_text_into_a_new_credential(
     assert not used
     assert result.markdown == source
     assert policy.redaction_projection_failed
+
+
+@pytest.mark.parametrize("field_only", [False, True])
+async def test_reply_entity_evidence_survives_overlapping_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, field_only: bool,
+) -> None:
+    """回复中的姓名命中即使与凭据范围重叠，来源回退仍须遮盖。"""
+    name, trigger = "Morgan", "met the team"
+    source = f"## {name}"
+
+    class Detector:
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            start = text.find(name)
+            if start < 0 or trigger not in text:
+                return ()
+            return (EntityOccurrence(start, start + len(name), "person_name"),)
+
+    class Refiner(_RecordingRefiner):
+        async def refine(self, text: str, context: RefineContext) -> RefinedResult:
+            del text, context
+            return RefinedResult(markdown=(
+                f"Author: {name}" if field_only else f"password={name}\n{trigger}"
+            ))
+
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: Detector())
+    pii = PIIConfig(enable=True, ner_backend="none" if field_only else "spacy")
+    guard = PIIGuard(pii)
+    policy = CloudEgressPolicy(guard=guard, pii_enabled=True, document_mode=True)
+    reply = f"Author: {name}" if field_only else f"password={name}\n{trigger}"
+    checked = guard.check_source_text(reply)
+    assert any(edit.kind == "person_name" for edit in checked.entity_evidence)
+    if not field_only:
+        assert any(edit.kind == "credential" for edit in checked.applied_spans)
+    with egress_scope(policy):
+        result, used = await Pipeline._refine_segment_with_cache(
+            _as_refiner(Refiner()), source, 0, 1, LLMCache(tmp_path, enabled=False),
+            LLMConfig(model="stub"), guard=guard,
+        )
+    assert not used
+    assert name not in result.markdown
+    assert pii.person_name_placeholder in result.markdown
 
 
 class _RecordingRefiner:

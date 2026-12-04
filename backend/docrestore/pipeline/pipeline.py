@@ -721,10 +721,10 @@ def _without_echoed_context(
 
 def _project_reply_redaction(
     text: str, checked: DocumentRedaction, trusted: str,
-) -> tuple[str | None, tuple[RedactionSpan, ...]]:
+) -> str | None:
     """不重复修改已检查来源；编辑跨越已检查和新文本时拒绝投影。"""
     if not trusted or not checked.applied_spans:
-        return checked.text, checked.applied_spans
+        return checked.text
     matching = ([(0, 0, len(text))] if text == trusted else [
         (block.a, block.b, block.size)
         for block in SequenceMatcher(
@@ -742,9 +742,9 @@ def _project_reply_redaction(
                 continue
             if any(left < edit.end and edit.start < left + size
                    for _, left, size in matching):
-                return None, ()
+                return None
         edits.append(edit)
-    return apply_redaction_spans(text, edits)[0], tuple(edits)
+    return apply_redaction_spans(text, edits)[0]
 
 
 def _reply_has_partial_source_overlap(
@@ -813,6 +813,9 @@ def _record_reply_source_edits(
         None, trusted, text, autojunk=max(len(trusted), len(text)) > 4_000,
     ).get_matching_blocks())
     for edit in edits:
+        if edit.kind not in {"person_name", "org_name"}:
+            # 模型可以新造 password 等字段，不能把新字段的语义反推到原文。
+            continue
         start = _mapped_reply_source_offset(trusted, text, edit, matching)
         if start is None:
             continue
@@ -965,12 +968,12 @@ def _check_untrusted_reply(
         nonlocal incomplete, unsafe_projection
         result = guard.check_source_text(text)
         incomplete = incomplete or result.status == "incomplete"
-        projected, edits = _project_reply_redaction(text, result, trusted)
+        # 结构化规则可能吞并同范围的 NER 命中；来源回退仍需保留该实体证据。
+        _record_reply_source_edits(text, trusted, result.entity_evidence)
+        projected = _project_reply_redaction(text, result, trusted)
         if projected is None:
-            _record_reply_source_edits(text, trusted, result.applied_spans)
             unsafe_projection = True
             return text
-        _record_reply_source_edits(text, trusted, edits)
         return projected
 
     markdown = check(reply.markdown, trusted_text)
