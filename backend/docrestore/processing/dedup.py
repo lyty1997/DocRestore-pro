@@ -21,7 +21,7 @@
 
 """相邻页重叠检测与合并
 
-使用 difflib.SequenceMatcher 做模糊匹配，滚动合并所有页面。
+按相邻页的原文行边界确认重叠，滚动合并所有页面。
 """
 
 from __future__ import annotations
@@ -42,6 +42,8 @@ from docrestore.output.markdown_refs import rendered_image_matches
 from docrestore.pipeline.config import DedupConfig
 
 logger = logging.getLogger(__name__)
+_RECORD_FIELD = re.compile(r"^\s*([^:：|<>]{1,32})\s*[:：]\s*(\S.{0,200})\s*$")
+_FIELD_CONTEXT_LINES = 32
 
 
 def rewrite_image_refs_to_ocr_dir(page: PageOCR, ocr_dirname: str | None = None) -> str:
@@ -73,9 +75,35 @@ def rewrite_image_refs_to_ocr_dir(page: PageOCR, ocr_dirname: str | None = None)
     return "".join(parts)
 
 
-def _normalize_line(line: str) -> str:
-    """归一化行文本：去首尾空白 + 压缩连续空格。"""
-    return " ".join(line.split())
+def _line_prefix_table(lines: list[str]) -> list[int]:
+    """建立行序列的最长真前后缀表。"""
+    prefix = [0] * len(lines)
+    for index in range(1, len(lines)):
+        matched = prefix[index - 1]
+        while matched and lines[matched] != lines[index]:
+            matched = prefix[matched - 1]
+        if lines[matched] == lines[index]:
+            matched += 1
+        prefix[index] = matched
+    return prefix
+
+
+def _nearby_field_conflict(
+    before: list[str], after: list[str], overlap: int,
+) -> bool:
+    """重叠两侧的同名字段值不同，不能把公共模板当成重拍证据。"""
+    def fields(lines: list[str]) -> dict[str, set[str]]:
+        result: dict[str, set[str]] = {}
+        for line in lines:
+            match = _RECORD_FIELD.fullmatch(line)
+            if match:
+                key = " ".join(match.group(1).split()).casefold()
+                result.setdefault(key, set()).add(match.group(2).strip())
+        return result
+
+    left = fields(before[max(0, len(before) - overlap - _FIELD_CONTEXT_LINES):-overlap])
+    right = fields(after[overlap:overlap + _FIELD_CONTEXT_LINES])
+    return any(left[key] != right[key] for key in left.keys() & right.keys())
 
 
 class PageDeduplicator:
@@ -108,27 +136,29 @@ class PageDeduplicator:
         a_content: list[str],
         b_content: list[str],
     ) -> int:
-        """返回满足 A[-k:] 归一化等于 B[:k] 归一化的最大 k。
+        """返回满足 A[-k:] 逐行等于 B[:k] 的最大 k。
 
         锚定到 A 真正尾部和 B 真正头部，避免 find_longest_match 误中页中间巧合。
-        - 归一化：压缩连续空白，空白行与 "" 视为相等
-        - 非空行数 < 2 时返回 0（单行重叠不够可信）
-        - 搜索上限：页面重叠一般 ≤ 20 行
+        - 原样比较空白，避免改写代码缩进、字符串和 Markdown 换行
+        - 至少两条不同的非空行，只有单一重复行不能证明同一记录
+        - 使用线性时间的前缀表查找完整重叠，避免长重叠被短重复前缀截断
         """
-        max_k = min(len(a_content), len(b_content), 20)
+        max_k = min(len(a_content), len(b_content))
         if max_k < 1:
             return 0
 
-        norm_a = [_normalize_line(line) for line in a_content]
-        norm_b = [_normalize_line(line) for line in b_content]
-
-        for k in range(max_k, 0, -1):
-            if norm_a[-k:] != norm_b[:k]:
-                continue
-            non_empty = sum(1 for line in norm_a[-k:] if line)
-            if non_empty >= 2:
-                return k
-        return 0
+        # 重叠长度不会大于后页行数，避免随累积文档增长重复扫描全文。
+        tail_a = a_content[-max_k:]
+        head_b = b_content[:max_k]
+        prefix = _line_prefix_table(head_b)
+        matched = 0
+        for line in tail_a:
+            while matched and (matched == max_k or head_b[matched] != line):
+                matched = prefix[matched - 1]
+            if head_b[matched] == line:
+                matched += 1
+        distinct = {line for line in head_b[:matched] if line.strip()}
+        return matched if len(distinct) >= 2 else 0
 
     def merge_two_pages(
         self, text_a: str, text_b: str
@@ -137,7 +167,7 @@ class PageDeduplicator:
 
         检测策略：
         1. 先做 suffix-prefix 精确锚定（A 真正尾部 == B 真正头部）
-        2. 否则退回 SequenceMatcher 最长块，但要求**同时**锚定 A 尾 + B 头
+        2. 否则仅接受 SequenceMatcher 返回的首尾锚定完整行
 
         Page marker 行（<!-- page: xxx -->）会被保留，不参与重叠检测。
         """
@@ -174,6 +204,8 @@ class PageDeduplicator:
             a_content_lines, b_content_lines,
         )
         if sp_overlap > 0:
+            if _nearby_field_conflict(a_content_lines, b_content_lines, sp_overlap):
+                return 0, 0.0
             return sp_overlap, 1.0
 
         # 路径 2：对纯内容做 SequenceMatcher 最长块检测
@@ -203,10 +235,10 @@ class PageDeduplicator:
 
         # 检查匹配区域中非空行数量，太少则视为无效重叠
         matched_lines = tail_a[match.a : match.a + match.size]
-        non_empty_count = sum(
-            1 for line in matched_lines if line.strip()
-        )
-        if non_empty_count < 2:
+        distinct_lines = {line for line in matched_lines if line.strip()}
+        if len(distinct_lines) < 2:
+            return 0, 0.0
+        if _nearby_field_conflict(a_content_lines, b_content_lines, match.size):
             return 0, 0.0
 
         # 计算匹配区域的相似度

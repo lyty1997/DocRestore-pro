@@ -8,6 +8,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
+import os
+import select
+import sys
+import threading
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -32,6 +38,8 @@ class CanvasCommand(BaseModel):
     auto_correct: bool = True
     gpu_id: str = Field(default="0", pattern=r"^(0|[1-9][0-9]{0,2})$")
     server_port: int = Field(default=18291, ge=1, le=65535)
+    pii_review_session: Path | None = None
+    keep_host_addresses: bool = False
 
 
 def _arguments() -> CanvasCommand:
@@ -48,6 +56,13 @@ def _arguments() -> CanvasCommand:
                         help="只生成复核线索，不自动修正")
     parser.add_argument("--gpu-id", default="0", help="VL 与可选 PP 前置的 GPU 编号")
     parser.add_argument("--server-port", type=int, default=18291)
+    parser.add_argument(
+        "--pii-review-session", type=Path, help="生成本机 Markdown 清单并等待复核",
+    )
+    parser.add_argument(
+        "--keep-host-addresses", action="store_true",
+        help="本机复核时保留主机地址，其他敏感规则仍生效",
+    )
     return CanvasCommand.model_validate(vars(parser.parse_args()))
 
 
@@ -72,12 +87,61 @@ def _validate(args: CanvasCommand) -> tuple[Path, Path]:
         raise ValueError("来源目录没有可处理的照片")
     if any(is_pdf_rendered_dir(leaf) for leaf in leaves):
         raise ValueError("该命令只处理照片；PDF 渲染页请使用既有入口")
+    review = args.pii_review_session
+    if args.keep_host_addresses and review is None:
+        raise ValueError("保留主机地址需要本机复核会话")
+    if review is not None:
+        if len(leaves) != 1 or not review.is_absolute():
+            raise ValueError("本机逐处复核要求单个照片目录及绝对清单路径")
+        parent = review.parent.resolve(strict=True)
+        if (parent.is_relative_to(source) or source.is_relative_to(parent)
+                or parent.is_relative_to(output) or output.is_relative_to(parent)):
+            raise ValueError("复核清单目录必须独立于来源和正式输出")
     return source, output
 
 
 async def _run(args: CanvasCommand) -> None:
     with private_ocr_command():
-        await _run_pipeline(args)
+        previous = logging.root.manager.disable
+        if args.pii_review_session:
+            logging.disable(logging.CRITICAL)
+        try:
+            await _run_pipeline(args)
+        finally:
+            logging.disable(previous)
+
+
+def _wait_for_review(cancelled: threading.Event, count: int, retry: bool) -> bool:
+    """等待用户在同一会话中明确继续；取消或输入关闭时停止交付。"""
+    if retry:
+        print("清单未完成或已修改其他内容，请修正后重新输入 confirm。", flush=True)
+    else:
+        print(f"已生成受保护的复核清单（{count} 项）；完成后输入 confirm 并回车。",
+              flush=True)
+    try:
+        descriptor = sys.stdin.fileno()
+        buffer = bytearray()
+        while not cancelled.is_set():
+            ready, _, _ = select.select([descriptor], [], [], 0.25)
+            if not ready:
+                continue
+            chunk = os.read(descriptor, 256)
+            if not chunk:
+                return False
+            buffer.extend(chunk)
+            if len(buffer) > 1024:
+                return False
+            while b"\n" in buffer:
+                line, _, remainder = buffer.partition(b"\n")
+                buffer = bytearray(remainder)
+                if line.strip() == b"confirm":
+                    return True
+                if line.strip() == b"cancel":
+                    return False
+                print("请输入 confirm 继续，或输入 cancel 停止。", flush=True)
+    except (OSError, ValueError):
+        return False
+    return False
 
 
 async def _run_pipeline(args: CanvasCommand) -> None:
@@ -87,12 +151,36 @@ async def _run_pipeline(args: CanvasCommand) -> None:
         CanvasOCRConfig,
         LLMConfig,
         OCRConfig,
+        PIIConfig,
         PipelineConfig,
     )
     from docrestore.pipeline.pipeline import Pipeline
     from docrestore.pipeline.scheduler import PipelineScheduler
+    from docrestore.privacy.layout_review import (
+        LayoutReviewResourceError,
+        LayoutReviewSession,
+        layout_review_scope,
+    )
 
     source, output = _validate(args)
+    loop = asyncio.get_running_loop()
+    pipeline: Pipeline | None = None
+
+    def wait_for_review(cancelled: threading.Event, count: int, retry: bool) -> bool:
+        if not retry:
+            if pipeline is None:
+                raise LayoutReviewResourceError("无法释放 OCR 引擎")
+            shutdown = asyncio.run_coroutine_threadsafe(pipeline.shutdown(), loop)
+            try:
+                shutdown.result(timeout=30)
+            except Exception:  # noqa: BLE001 — 无法安全释放资源时终止复核会话
+                shutdown.cancel()
+                raise LayoutReviewResourceError("无法释放 OCR 引擎") from None
+        return _wait_for_review(cancelled, count, retry)
+
+    session = (LayoutReviewSession(
+        "interactive", args.pii_review_session, waiter=wait_for_review,
+    ) if args.pii_review_session else None)
     model_root = args.model_root.resolve(strict=True)
     ocr = OCRConfig(
         model="paddle-ocr/ppocr-v4", paddle_pipeline="vl", gpu_id=args.gpu_id,
@@ -112,6 +200,7 @@ async def _run_pipeline(args: CanvasCommand) -> None:
         ),
         llm=LLMConfig(model="", enable_refine=False, enable_final_refine=False,
                       enable_gap_fill=False),
+        pii=PIIConfig(enable=session is not None, redact_host=not args.keep_host_addresses),
     )
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     scheduler = PipelineScheduler()
@@ -124,15 +213,25 @@ async def _run_pipeline(args: CanvasCommand) -> None:
         print(f"{stage}{suffix}", flush=True)
 
     try:
-        results = await pipeline.process_tree(source, output, progress, gpu_lock=scheduler.gpu_lock)
+        with layout_review_scope(session) if session is not None else nullcontext():
+            results = await pipeline.process_tree(
+                source, output, progress, gpu_lock=scheduler.gpu_lock,
+            )
         failures = [result for result in results if result.error]
         for result in results:
             status = "失败" if result.error else "已完成"
-            print(f"{status}: {result.doc_dir or '.'}；警告 {len(result.warnings)} 条")
+            if session is not None:
+                print(f"{status}；警告 {len(result.warnings)} 条")
+            else:
+                print(f"{status}: {result.doc_dir or '.'}；警告 {len(result.warnings)} 条")
         if failures:
             raise RuntimeError(f"{len(failures)} 篇文档处理失败，请检查任务输出")
+        if session is not None and not session.applied:
+            raise RuntimeError("本机复核会话未完成，不能交付")
         print("质量摘要位于各文档的 .quality_report.json；详细报告见其中 report_path。")
     finally:
+        if session is not None:
+            session.cancel()
         await pipeline.shutdown()
 
 

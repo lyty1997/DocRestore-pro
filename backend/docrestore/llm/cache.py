@@ -137,6 +137,28 @@ class LLMCache:
                 logger.warning("无法失效未通过完整文档核验的段缓存")
         self._used_segment_paths.clear()
 
+    def discard_segment(
+        self, *, model: str, api_base: str, text: str, slide: bool = False,
+    ) -> None:
+        """失效本次复核未通过的文档段或幻灯片缓存。"""
+        self._discard(_KIND_SLIDE if slide else _KIND_SEGMENT,
+                      model=model, api_base=api_base, text=text)
+
+    def discard_final(self, *, model: str, api_base: str, markdown: str) -> None:
+        """失效本次复核未通过的整篇精修缓存。"""
+        self._discard(_KIND_FINAL, model=model, api_base=api_base, text=markdown)
+
+    def _discard(self, kind: str, *, model: str, api_base: str, text: str) -> None:
+        if not self._enabled:
+            return
+        path = self._path(kind, self._make_key(kind, model=model, api_base=api_base,
+                                               text=text))
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("无法失效未通过来源核验的精修缓存")
+        self._used_segment_paths.discard(path)
+
     def get_final(
         self, *, model: str, api_base: str, markdown: str,
     ) -> RefinedResult | None:

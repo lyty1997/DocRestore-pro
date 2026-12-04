@@ -1530,6 +1530,40 @@ async def test_disabled_privacy_ignores_stale_layout_status(
 
 
 @pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize("refine", [False, True])
+async def test_disabled_privacy_ignores_stale_entity_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool, refine: bool,
+) -> None:
+    """关闭隐私时不能继承旧页的失败状态或因此停用精修。"""
+    out = tmp_path / "out"
+    page = _make_page(out, "page", "Ordinary content for this document.")
+    page.pii_check_incomplete = True
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=refine)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=False),
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    assert bool(sent) is refine
+    assert not any(w.code == "pii_entity_check_incomplete" for w in result.warnings)
+
+
+@pytest.mark.parametrize("refine", [False, True])
+async def test_enabled_privacy_still_reports_entity_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refine: bool,
+) -> None:
+    """启用隐私时，不完整状态仍须报告并阻断精修传输。"""
+    out = tmp_path / "out"
+    page = _make_page(out, "page", "Ordinary content for this document.")
+    page.pii_check_incomplete = True
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=refine)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+    )
+    assert not sent
+    assert any(w.code == "pii_entity_check_incomplete" for w in result.warnings)
+
+
+@pytest.mark.parametrize("ppt", [False, True])
 async def test_late_ner_occurrence_is_checked_without_masking_homonym(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool,
 ) -> None:
@@ -1791,6 +1825,334 @@ async def test_distinct_sensitive_table_records_survive_redaction(
     assert all(phone not in delivered for phone in phones)
 
 
+@pytest.mark.parametrize("refine", [False, True])
+async def test_distinct_long_tables_survive_distinct_temporary_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refine: bool,
+) -> None:
+    """长表只有关键值不同且替换成不同临时代号时，仍交付两张来源表。"""
+    names = ("Project Orchard", "Project Alpine")
+    aliases = ("TEMP-A", "TEMP-B")
+    rows = "".join(
+        f"<tr><td>Item {i}</td><td>measurement {i} units</td></tr>"
+        for i in range(18)
+    )
+    tables = [
+        f"<table>{rows}<tr><td>Approval</td><td>{name}</td></tr></table>"
+        for name in names
+    ]
+    out = tmp_path / "out"
+    pages = [_make_page(out, f"p{i}", table) for i, table in enumerate(tables)]
+    pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch, refine=refine)
+    pii = PIIConfig(enable=True, ner_backend="none", custom_sensitive_words=[
+        CustomWord(word=name, code=alias)
+        for name, alias in zip(names, aliases, strict=True)
+    ])
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+    delivered = result.output_path.read_text("utf-8")
+    assert delivered.count("<table>") == 2
+    assert all(delivered.count(alias) == 1 for alias in aliases)
+    assert all(name not in delivered for name in names)
+    assert all(name not in part for name in names for event in sent for part in event)
+
+
+@pytest.mark.parametrize("refine", [False, True])
+async def test_plain_document_preserves_distinct_source_tables_and_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refine: bool,
+) -> None:
+    """不脱敏时，关键值不同的相似来源表不能被全文去重吞掉。"""
+    from docrestore.output.markdown_refs import rendered_images
+
+    rows = "".join(
+        f"<tr><td>Item {i}</td><td>measurement {i} units</td></tr>"
+        for i in range(18)
+    )
+    first = f"<table>{rows}<tr><td>Approval</td><td>TEAM-A</td></tr></table>"
+    second = f"<table>{rows}<tr><td>Approval</td><td>TEAM-B</td></tr></table>"
+    out = tmp_path / "out"
+    page = _make_page(out, "source", (
+        f"{first}\n\nFirst note.\n\n{second}\n\nSecond note.\n\n{first}\n\n"
+        "![figure](source_OCR/images/0.png)"
+    ))
+    assert page.output_dir is not None
+    source_image = page.output_dir / "images" / "0.png"
+    with Image.new("RGB", (12, 8), "blue") as image:
+        image.save(source_image)
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=refine)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=False),
+    )
+    delivered = result.output_path.read_text("utf-8")
+    assert bool(sent) is refine
+    assert delivered.count(first) == 2
+    assert delivered.count(second) == 1
+    assert "First note." in delivered
+    assert "Second note." in delivered
+    images = [path for _, path in rendered_images(delivered)]
+    assert len(images) == 1
+    assert (out / images[0]).read_bytes() == source_image.read_bytes()
+    if refine:
+        report = json.loads((out / ".quality_report.json").read_text("utf-8"))
+        assert any(issue["code"] == "llm.final_duplicate_table_unverified"
+                   for issue in report["issues"])
+
+
+async def test_plain_no_refine_restores_source_when_cleanup_drops_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """非隐私直接成稿的后处理不能静默删除来源记录。"""
+    from docrestore.pipeline import pipeline as pipeline_mod
+
+    target = "This distinct observation must remain in the document."
+    out = tmp_path / "out"
+    page = _make_page(out, "source", f"First paragraph.\n\n{target}\n\nLast paragraph.")
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=False)
+    monkeypatch.setattr(
+        pipeline_mod, "strip_residual_ui_noise",
+        lambda text: (text.replace(target, ""), 1),
+    )
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=False),
+    )
+    assert not sent
+    assert target in result.output_path.read_text("utf-8")
+    assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
+
+
+@pytest.mark.parametrize("refine", [False, True])
+async def test_plain_document_preserves_distinct_source_sections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refine: bool,
+) -> None:
+    """相同标题与前缀并不能证明来源中的两个章节为同一记录。"""
+    out = tmp_path / "out"
+    source = (
+        "## Status\n\nCommon opening.\n\n"
+        "## Status\n\nCommon opening.\n\nAdditional independent observation.\n"
+    )
+    page = _make_page(out, "source", source)
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch, refine=refine)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=False),
+    )
+    delivered = result.output_path.read_text("utf-8")
+    assert delivered.count("## Status") == 2
+    assert "Additional independent observation." in delivered
+    if refine:
+        report = json.loads((out / ".quality_report.json").read_text("utf-8"))
+        assert any(issue["code"] == "llm.final_duplicate_h2_unverified"
+                   for issue in report["issues"])
+
+
+@pytest.mark.parametrize("kind", ["phone", "name"])
+@pytest.mark.parametrize("shape", ["single_page", "adjacent_pages"])
+async def test_refinement_preserves_distinct_long_heading_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: str, shape: str,
+) -> None:
+    """长 H2 记录仅关键字段不同时，遮盖和模型回显不能合并来源记录。"""
+    if kind == "phone":
+        values = ("13800001111", "13800002222")
+        label = "联系方式"
+        pii = PIIConfig(enable=True, ner_backend="none")
+        placeholder = pii.phone_placeholder
+    else:
+        values = ("Rowan Alder", "Morgan Birch")
+        label = "Author"
+        _patch_detector(monkeypatch, list(values))
+        pii = _pii()
+        placeholder = pii.person_name_placeholder
+    filler = "\n".join(
+        f"共同说明第 {i} 项经过验证且按固定顺序保存。" for i in range(36)
+    )
+    sections = [f"## 巡检记录\n\n{filler}\n\n{label}: {value}" for value in values]
+    out = tmp_path / "out"
+    if shape == "single_page":
+        pages = [_make_page(out, "first", "\n\n".join(sections))]
+    else:
+        pages = [_make_page(out, f"page{i}", section)
+                 for i, section in enumerate(sections)]
+    # 把两个长章节放进同一次模拟请求，覆盖模型看到两个相同占位符的情况。
+    monkeypatch.setattr(RateController, "target_segment_chars", lambda _self: 12000)
+    pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch)
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+    delivered = result.output_path.read_text(encoding="utf-8")
+    assert sent
+    assert max(prediction.count(placeholder) for _, prediction in sent) == 2
+    assert delivered.count("## 巡检记录") == 2
+    assert delivered.count(placeholder) == 2
+    assert all(value not in delivered for value in values)
+    assert all(
+        value not in part for value in values for event in sent for part in event
+    )
+
+
+@pytest.mark.parametrize("kind", ["phone", "name"])
+@pytest.mark.parametrize(
+    "change", ["drop", "replace", "move", "hidden", "code", "prose"],
+)
+async def test_plain_refinement_preserves_conflicting_source_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: str, change: str,
+) -> None:
+    """无脱敏精修不得保留标题却丢失或移动不同记录的字段。"""
+    values = (("13800001111", "13800002222") if kind == "phone"
+              else ("Rowan Alder", "Morgan Birch"))
+    label = "Contact" if kind == "phone" else "Author"
+    first, second = (f"{label}: {value}" for value in values)
+    filler = "\n".join(f"共同说明第 {i} 项。" for i in range(36))
+    sections = [f"## 记录\n\n{filler}\n\n{field}" for field in (first, second)]
+    out = tmp_path / "out"
+    page = _make_page(out, "page", "\n\n".join(sections))
+    monkeypatch.setattr(RateController, "target_segment_chars", lambda _self: 12000)
+
+    def transform(text: str) -> str:
+        if change == "drop":
+            return text.replace(second, "")
+        if change == "replace":
+            return text.replace(second, first)
+        if change == "move":
+            return text.replace(second, "").replace(first, f"{first}\n\n{second}", 1)
+        if change == "hidden":
+            return text.replace(second, "") + f"\n\n<div hidden>\n\n{second}\n\n</div>"
+        if change == "code":
+            return text.replace(second, "") + f"\n\n```text\n{second}\n```"
+        return text.replace("共同说明第 0 项。", "普通说明第 0 项。")
+
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, transform=transform)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=False),
+    )
+    delivered = result.output_path.read_text("utf-8")
+    assert sent
+    assert any(first in prediction and second in prediction for _, prediction in sent)
+    assert delivered.count("## 记录") == 2
+    assert delivered.count(first) == delivered.count(second) == 1
+    fallback = any(
+        w.code == "pii_record_preservation_fallback" for w in result.warnings
+    )
+    assert fallback is (change != "prose")
+    if change == "prose":
+        assert "普通说明第 0 项。" in delivered
+
+
+async def test_plain_final_refinement_cannot_drop_conflicting_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """整篇精修保留两个标题但删去一个字段时，同样回退并报告。"""
+    from docrestore.llm.prompts import FINAL_REFINE_SYSTEM_PROMPT
+
+    first, second = "Contact: 13800001111", "Contact: 13800002222"
+    filler = "\n".join(f"共同说明第 {i} 项。" for i in range(36))
+    sections = [f"## 记录\n\n{filler}\n\n{field}" for field in (first, second)]
+    out = tmp_path / "out"
+    page = _make_page(out, "page", "\n\n".join(sections))
+    monkeypatch.setattr(RateController, "target_segment_chars", lambda _self: 12000)
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch)
+    llm.enable_final_refine = True
+    llm.enable_cache = True
+    final_requests = 0
+
+    async def send(
+        *, messages: list[dict[str, str]], prediction: dict[str, str], **_: object,
+    ) -> SimpleNamespace:
+        nonlocal final_requests
+        content = prediction["content"]
+        if messages[0]["content"] == FINAL_REFINE_SYSTEM_PROMPT:
+            final_requests += 1
+            content = content.replace(second, "")
+        return SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content=content), finish_reason="stop",
+        )])
+
+    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=False),
+    )
+    delivered = result.output_path.read_text("utf-8")
+    assert final_requests > 0
+    assert delivered.count("## 记录") == 2
+    assert delivered.count(first) == delivered.count(second) == 1
+    assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
+    assert not list((out / ".llm_cache").glob("final_*.json"))
+
+
+async def test_plain_final_refinement_discards_incomplete_existing_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """旧整篇缓存若丢失独立字段，续跑时回退并移除该缓存。"""
+    first, second = "Contact: 13800001111", "Contact: 13800002222"
+    filler = "\n".join(f"共同说明第 {i} 项。" for i in range(36))
+    sections = [f"## 记录 {i}\n\n{filler}\n\n{field}"
+                for i, field in enumerate((first, second), 1)]
+    out = tmp_path / "out"
+    page = _make_page(out, "page", "\n\n".join(sections))
+    monkeypatch.setattr(RateController, "target_segment_chars", lambda _self: 12000)
+    pipeline, llm, sent, engine = _review_pipeline([page], monkeypatch)
+    llm.enable_final_refine = True
+    llm.enable_cache = True
+    first_result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=False),
+    )
+    assert first in first_result.markdown
+    assert second in first_result.markdown
+    paths = list((out / ".llm_cache").glob("final_*.json"))
+    assert len(paths) == 1
+    cache_path = paths[0]
+    cached = json.loads(cache_path.read_text("utf-8"))
+    assert second in cached["markdown"]
+    cached["markdown"] = cached["markdown"].replace(second, "")
+    cache_path.write_text(json.dumps(cached, ensure_ascii=False), "utf-8")
+    previous_requests = len(sent)
+    engine.ocr = AsyncMock(side_effect=[page])
+
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=False),
+    )
+    assert len(sent) == previous_requests
+    delivered = result.output_path.read_text("utf-8")
+    assert delivered.count(first) == delivered.count(second) == 1
+    assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
+    assert not cache_path.exists()
+
+
+async def test_plain_no_refine_still_merges_verified_photo_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """直接成稿仍复用来源照片之间的既有重叠判定。"""
+    from docrestore.pipeline.config import DedupConfig
+
+    out = tmp_path / "out"
+    overlap = "shared line A\nshared line B\nshared line C"
+    pages = [
+        _make_page(out, "first", f"first unique\n{overlap}"),
+        _make_page(out, "second", f"{overlap}\nsecond unique"),
+    ]
+    pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch, refine=False)
+    pipeline.config.dedup = DedupConfig(similarity_threshold=0.5, search_ratio=0.5)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=False),
+    )
+    delivered = result.output_path.read_text("utf-8")
+    assert not sent
+    assert delivered.count("shared line A") == 1
+    assert "first unique" in delivered
+    assert "second unique" in delivered
+
+
+async def test_plain_refinement_can_remove_model_added_duplicate_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """有来源计数证明时，仍可清理模型额外生成的重复表。"""
+    table = "<table><tr><td>A</td><td>B</td><td>C</td></tr></table>"
+    out = tmp_path / "out"
+    page = _make_page(out, "source", table)
+    pipeline, llm, sent, _ = _review_pipeline(
+        [page], monkeypatch, transform=lambda text: f"{text}\n\n{table}",
+    )
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=False),
+    )
+    assert sent
+    assert result.output_path.read_text("utf-8").count(table) == 1
+
+
 async def test_refinement_cannot_remove_an_independent_table(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1840,6 +2202,129 @@ async def test_refinement_cannot_remove_a_markdown_table(
     assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
 
 
+@pytest.mark.parametrize("shape", ["single_page", "adjacent_pages", "slide"])
+@pytest.mark.parametrize("reply", ["echo", "drop", "hide_in_code", "hide_in_html"])
+async def test_refinement_preserves_distinct_plain_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, shape: str, reply: str,
+) -> None:
+    """来源电话不同的普通记录即使遮盖后同形，也必须逐条交付。"""
+    pii = PIIConfig(enable=True, ner_backend="none")
+    phones = ("13800001111", "13800002222")
+    records = [f"例行巡检记录\n联系方式：{phone}" for phone in phones]
+    filler = "\n".join(f"普通背景说明项目 {i} 保持原样。" for i in range(30))
+    out = tmp_path / "out"
+    if shape == "adjacent_pages":
+        pages = [
+            _make_page(out, "first", f"{filler}\n\n{records[0]}"),
+            _make_page(out, "second", f"{records[1]}\n\n{filler}"),
+        ]
+    else:
+        pages = [_make_page(out, "first", f"{filler}\n\n" + "\n\n".join(records))]
+    protected = f"例行巡检记录\n联系方式：{pii.phone_placeholder}"
+    seen: list[int] = []
+
+    def transform(text: str) -> str:
+        seen.append(text.count(protected))
+        if reply == "echo" or text.count(protected) < 2:
+            return text
+        changed = text.replace(protected, "", 1)
+        if reply == "drop":
+            return changed
+        if reply == "hide_in_code":
+            return f"{changed}\n\n```text\n{protected}\n```"
+        return f"{changed}\n\n<div hidden>\n\n{protected}\n\n</div>"
+
+    pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch, transform=transform)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=pii,
+        ppt=PowerPointRestoreConfig(enable=shape == "slide", rectify=False),
+    )
+    delivered = result.output_path.read_text("utf-8")
+    assert sent
+    assert max(seen) >= 2
+    assert delivered.count(protected) == len(records)
+    assert all(phone not in delivered for phone in phones)
+    has_warning = any(
+        w.code == "pii_record_preservation_fallback" for w in result.warnings
+    )
+    assert has_warning == (reply != "echo")
+    if reply == "hide_in_code":
+        assert "```text" not in delivered
+    if reply == "hide_in_html":
+        assert "<div hidden>" not in delivered
+
+
+@pytest.mark.parametrize("kind", ["seg", "slide", "final"])
+async def test_bad_plain_record_cache_is_rejected_and_invalidated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: str,
+) -> None:
+    """旧缓存删掉一条记录时回退并失效，续跑可重新调用精修。"""
+    pii = PIIConfig(enable=True, ner_backend="none")
+    phones = ("13800001111", "13800002222")
+    record = f"巡检记录\n联系方式：{pii.phone_placeholder}"
+    source = "\n\n".join(f"巡检记录\n联系方式：{phone}" for phone in phones)
+    out = tmp_path / "out"
+    page = _make_page(out, "source", source)
+    pipeline, llm, sent, engine = _review_pipeline([page], monkeypatch)
+    llm.enable_cache = True
+    llm.enable_final_refine = kind == "final"
+    llm.final_refine_min_chars = 1
+    ppt = PowerPointRestoreConfig(enable=kind == "slide", rectify=False)
+
+    first = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii, ppt=ppt)
+    assert first.markdown.count(record) == 2
+    paths = list((out / ".llm_cache_private_v2").rglob(f"{kind}_*.json"))
+    assert len(paths) == 1
+    path = paths[0]
+    payload = json.loads(path.read_text("utf-8"))
+    assert isinstance(payload["markdown"], str)
+    assert payload["markdown"].count(record) == 2
+    payload["markdown"] = payload["markdown"].replace(record, "", 1)
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    engine.ocr = AsyncMock(side_effect=[_make_page(out, "source", source)])
+    second = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii, ppt=ppt)
+    assert second.markdown.count(record) == 2
+    assert any(w.code == "pii_record_preservation_fallback" for w in second.warnings)
+    assert not path.exists()
+
+    previous_calls = len(sent)
+    engine.ocr = AsyncMock(side_effect=[_make_page(out, "source", source)])
+    third = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii, ppt=ppt)
+    assert len(sent) > previous_calls
+    assert third.markdown.count(record) == 2
+    assert not any(w.code == "pii_record_preservation_fallback" for w in third.warnings)
+
+
+@pytest.mark.parametrize("drop", [False, True])
+async def test_final_refine_preserves_plain_records(
+    tmp_path: Path, *, drop: bool,
+) -> None:
+    """整篇精修删除普通记录时，同样必须回退完整来源。"""
+    record = "巡检记录\n联系方式：[手机号]"
+    source = f"开篇说明。\n\n{record}\n\n{record}\n\n结束说明。"
+    config = LLMConfig(model="stub", enable_final_refine=True, final_refine_min_chars=1)
+    pipeline = Pipeline(PipelineConfig(llm=config))
+    guard = PIIGuard(PIIConfig(enable=True, ner_backend="none"))
+    policy = CloudEgressPolicy(guard=guard, pii_enabled=True, document_mode=True)
+    refiner = AsyncMock()
+
+    async def refine(text: str, **kwargs: object) -> RefinedResult:
+        del kwargs
+        return RefinedResult(markdown=text.replace(record, "", 1) if drop else text)
+
+    refiner.final_refine = AsyncMock(side_effect=refine)
+    with egress_scope(policy):
+        result, truncated = await pipeline._final_refine(
+            refiner, MergedDocument(markdown=source, images=[], gaps=[]),
+            tmp_path, _report, LLMCache(tmp_path / "cache", enabled=False), config,
+        )
+    assert refiner.final_refine.await_count == 1
+    assert not truncated
+    assert result.markdown.count(record) == 2
+    assert policy.record_preservation_failed is drop
+
+
 async def test_refinement_allows_heading_level_correction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1850,7 +2335,7 @@ async def test_refinement_allows_heading_level_correction(
     pipeline, llm, sent, _ = _review_pipeline(
         [page], monkeypatch,
         transform=lambda text: text.replace("## Subsection", "### Subsection")
-        .replace("Original text.", "Formatted text."),
+        .replace("Original text.", "**Original text.**"),
     )
     result = await pipeline.process_many(
         tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
@@ -1858,7 +2343,7 @@ async def test_refinement_allows_heading_level_correction(
     delivered = result.output_path.read_text("utf-8")
     assert sent
     assert "### Subsection" in delivered
-    assert "Formatted text." in delivered
+    assert "**Original text.**" in delivered
     assert not any(
         w.code == "pii_record_preservation_fallback" for w in result.warnings
     )
@@ -2309,6 +2794,10 @@ async def test_late_slide_field_shared_by_request_layout_and_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """早窗结束后出现署名；模型还追加另一条署名。分别核对请求、缓存和定位。"""
+    from pptx import Presentation
+
+    from docrestore.output.exporters.pptx import PptxExporter
+
     out = tmp_path / "out"
     person, added = "Arden Vale", "Sorrel Wren"
     title = "Presentation"
@@ -2350,6 +2839,17 @@ async def test_late_slide_field_shared_by_request_layout_and_cache(
         text = path.read_text("utf-8")
         assert person not in text
         assert added not in text
+    exported = out / "checked-split-field.pptx"
+    PptxExporter().export(result.output_path, out, exported)
+    presentation_file = Presentation(str(exported))
+    slide_text = "\n".join(
+        str(shape.text) for slide in presentation_file.slides for shape in slide.shapes
+        if shape.has_text_frame
+    )
+    assert person not in slide_text
+    assert added not in slide_text
+    assert "Presenter:" in slide_text
+    assert cfg.person_name_placeholder in slide_text
 
 
 @pytest.mark.parametrize("ppt", [False, True])
@@ -2375,6 +2875,71 @@ async def test_layout_only_signature_reaches_document_and_requests(
     assert pii.person_name_placeholder in result.markdown
     assert bool(sent) is refine
     assert all(person not in content for pair in sent for content in pair)
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.parametrize("form", ["html", "inline", "url", "mixed"])
+async def test_layout_entity_encoded_in_source_never_leaks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+    ppt: bool, refine: bool, form: str,
+) -> None:
+    """版面姓名以等价写法出现在正文时，不可误判为正文不存在。"""
+    person = "Avery Vale"
+    variants = {
+        "html": person.replace(" ", "&#32;"),
+        "inline": person.replace("Vale", "**Vale**"),
+        "url": person.replace(" ", "%20"),
+        "mixed": f"{person} and {person.replace(' ', '&#32;')}",
+    }
+    out = tmp_path / "out"
+    page = _make_page(out, "page", f"Presentation by {variants[form]}.")
+    page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", f"Author: {person}")]
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=refine)
+
+    with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
+        await pipeline.process_many(
+            tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+            ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+        )
+    assert not sent
+    assert not (out / "document.md").exists()
+    assert person not in (out / ".quality_report.json").read_text("utf-8")
+
+
+async def test_already_masked_encoded_layout_entity_can_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """等价写法已被显式敏感词覆盖时，不应再次误报映射歧义。"""
+    person = "Avery Vale"
+    encoded = person.replace(" ", "&#32;")
+    out = tmp_path / "out"
+    page = _make_page(out, "page", f"Presentation by {encoded}.")
+    page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", f"Author: {person}")]
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch, refine=False)
+    pii = PIIConfig(
+        enable=True, ner_backend="none",
+        custom_sensitive_words=[CustomWord(word=encoded)],
+    )
+
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+    delivered = result.output_path.read_text("utf-8")
+    assert encoded not in delivered
+    assert pii.custom_words_placeholder in delivered
+
+
+def test_layout_variant_does_not_join_text_across_redacted_span() -> None:
+    """已遮盖范围不能删除后拼接成一个原本不存在的版面实体。"""
+    from docrestore.pipeline.pipeline import _has_unmapped_layout_variant
+
+    source = "AverySECRET Vale"
+    pii = PIIConfig(
+        enable=True, ner_backend="none",
+        custom_sensitive_words=[CustomWord(word="SECRET")],
+    )
+    checked = PIIGuard(pii).check_source_fields(source)
+    assert checked.applied_spans
+    assert not _has_unmapped_layout_variant(source, "Avery Vale", checked)
 
 
 @pytest.mark.parametrize("ppt", [False, True])
@@ -2503,6 +3068,170 @@ async def test_unprojectable_layout_keeps_its_body_edit(
     )
     assert person not in result.output_path.read_text("utf-8")
     assert all(person not in content for pair in sent for content in pair)
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize("refine", [False, True])
+async def test_layout_partial_context_locates_only_its_occurrence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool, refine: bool,
+) -> None:
+    """整块有 OCR 差异时，唯一局部上下文仍可定位而不改同形术语。"""
+    person = "Avery Vale"
+    occurrence = f"Recorded by {person} for the committee"
+    technical = f"The {person} protocol remains enabled."
+    layout_text = f"{occurrence}; layout-only suffix"
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return [], []
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            if layout_text not in text:
+                return ()
+            start = text.index(person)
+            return (EntityOccurrence(start, start + len(person), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    page = _make_page(out, "page", f"{occurrence}.\n\n{technical}")
+    page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", layout_text)]
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=refine)
+    pii = PIIConfig(enable=True, redact_org_name=False)
+
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=pii,
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    delivered = result.output_path.read_text("utf-8")
+    assert occurrence not in delivered
+    assert occurrence.replace(person, pii.person_name_placeholder) in delivered
+    assert technical in delivered
+    assert all(occurrence not in item for pair in sent for item in pair)
+
+
+@pytest.mark.parametrize("all_checked", [False, True])
+async def test_local_ambiguous_layout_requires_all_occurrences_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, all_checked: bool,
+) -> None:
+    """同形版面无法定位时，只能交付整篇检查已独立遮盖所有候选的结果。"""
+    person = "Avery Vale"
+    repeated = f"Recorded by {person} for the committee."
+    source = (
+        f"{repeated}\n\nFirst independent note.\n\n"
+        f"{repeated}\n\nSecond independent note."
+    )
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return [], []
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            matches = list(re.finditer(re.escape(person), text))
+            if len(matches) > 1 and not all_checked:
+                matches = matches[:1]
+            return tuple(
+                EntityOccurrence(m.start(), m.end(), "person_name") for m in matches
+            )
+
+    detector = Detector()
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    page = _make_page(out, "page", source)
+    page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", repeated)]
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=False)
+    pii = PIIConfig(enable=True, redact_org_name=False)
+    if not all_checked:
+        with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
+            await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+        assert not (out / "document.md").exists()
+    else:
+        result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+        delivered = result.output_path.read_text("utf-8")
+        assert delivered.count(pii.person_name_placeholder) == 2
+        assert person not in delivered
+    assert not sent
+
+
+async def test_local_layout_ner_respects_exact_reviewed_occurrence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """人工放行的精确正文命中不能被同一处版面 NER 命中重新遮盖。"""
+    person = "Avery Vale"
+    occurrence = f"Recorded by {person} for the committee"
+    source = f"{occurrence}.\n\nThe {person} protocol remains enabled."
+    layout_text = f"{occurrence}; layout-only suffix"
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return [], []
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            if occurrence not in text:
+                return ()
+            start = text.index(person)
+            return (EntityOccurrence(start, start + len(person), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    page = _make_page(out, "page", source)
+    page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", layout_text)]
+    pii = PIIConfig(enable=True, redact_org_name=False)
+    anchored = f"<!-- page: {page.image_path.name} -->\n{source}"
+    review = PIIGuard(pii).redact_document(
+        anchored, for_review=True, page_names={page.image_path.name},
+    )
+    assert len(review.review_ids) == 1
+    pii.reviewed_local_entities = frozenset(review.review_ids)
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=False)
+
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+    delivered = result.output_path.read_text("utf-8")
+    assert occurrence in delivered
+    assert pii.person_name_placeholder not in delivered
+    assert not sent
+
+
+async def test_local_review_cannot_override_layout_signature_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """用户放行正文模型误检，不会放行版面中确定的署名字段。"""
+    person = "Avery Vale"
+    source = f"{person} described the procedure."
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return [], []
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            if person not in text:
+                return ()
+            start = text.index(person)
+            return (EntityOccurrence(start, start + len(person), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    page = _make_page(out, "page", source)
+    page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", f"Author: {person}")]
+    pii = PIIConfig(enable=True, redact_org_name=False)
+    anchored = f"<!-- page: {page.image_path.name} -->\n{source}"
+    review = PIIGuard(pii).redact_document(
+        anchored, for_review=True, page_names={page.image_path.name},
+    )
+    assert len(review.review_ids) == 1
+    pii.reviewed_local_entities = frozenset(review.review_ids)
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch, refine=False)
+
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+    delivered = result.output_path.read_text("utf-8")
+    assert person not in delivered
+    assert pii.person_name_placeholder in delivered
 
 
 @pytest.mark.parametrize("ppt", [False, True])

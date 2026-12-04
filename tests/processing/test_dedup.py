@@ -12,11 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """PageDeduplicator 单元测试"""
 
 from __future__ import annotations
 
 from pathlib import Path
+
+import pytest
 
 from docrestore.models import PageOCR, Region
 from docrestore.pipeline.config import DedupConfig
@@ -71,6 +80,70 @@ class TestMergeTwoPages:
         result = dedup.merge_two_pages("", "内容B")
         assert "内容B" in result.text
         assert result.overlap_lines == 0
+
+    def test_long_overlap_with_repeated_lines_uses_the_full_match(self) -> None:
+        """超过 20 行且局部重复时，不能只裁掉较短的偶然前后缀。"""
+        repeated = "重复的采样说明"
+        anchor = "本轮校验的唯一记录"
+        overlap = [repeated] * 12 + [anchor] + [repeated] * 17
+        first = "\n".join(["上一页独有", *overlap])
+        second = "\n".join([*overlap, "下一页独有"])
+        result = _make_dedup().merge_two_pages(first, second)
+        assert result.overlap_lines == len(overlap)
+        assert result.text.splitlines() == ["上一页独有", *overlap, "下一页独有"]
+
+    def test_repeated_one_line_cannot_prove_independent_records_overlap(self) -> None:
+        """公共模板只有一类重复行时，不删后页的独立记录。"""
+        repeated = "共同模板行"
+        first = "\n".join(["编号：A", *([repeated] * 25)])
+        second = "\n".join([*([repeated] * 25), "编号：B"])
+        result = _make_dedup().merge_two_pages(first, second)
+        assert result.overlap_lines == 0
+        assert result.text.count(repeated) == 50
+        assert "编号：A" in result.text
+        assert "编号：B" in result.text
+
+    @pytest.mark.parametrize("field", ["姓名", "联系方式", "record id"])
+    def test_conflicting_neighbor_fields_block_apparent_long_overlap(
+        self, field: str,
+    ) -> None:
+        """公共模板前后的关键字段不同，不能删掉后面记录的相同部分。"""
+        shared = [f"共同说明 {number}" for number in range(30)]
+        first = "\n".join([f"{field}: 值甲", *shared])
+        second = "\n".join([*shared, f"{field}: 值乙"])
+        result = _make_dedup().merge_two_pages(first, second)
+        assert result.overlap_lines == 0
+        assert result.text.count(shared[0]) == 2
+        assert result.text.count(shared[-1]) == 2
+        assert f"{field}: 值甲" in result.text
+        assert f"{field}: 值乙" in result.text
+
+    def test_matching_neighbor_fields_allow_verified_overlap(self) -> None:
+        shared = ["明确的首行", "明确的续行"]
+        first = "\n".join(["姓名: 合成值", *shared])
+        second = "\n".join([*shared, "姓名: 合成值"])
+        result = _make_dedup().merge_two_pages(first, second)
+        assert result.overlap_lines == len(shared)
+        assert result.text.count(shared[0]) == 1
+        assert result.text.count("姓名: 合成值") == 2
+
+    @pytest.mark.parametrize(
+        ("first_line", "second_line"),
+        [
+            ('message = "one  two"', 'message = "one two"'),
+            ("  execute()", "    execute()"),
+        ],
+    )
+    def test_code_whitespace_difference_is_not_overlap(
+        self, first_line: str, second_line: str,
+    ) -> None:
+        """字符串中的空格与代码缩进可能改变含义，不能作为同一来源。"""
+        first = f"上页独有\n{first_line}\nreturn result"
+        second = f"{second_line}\nreturn result\n下页独有"
+        result = _make_dedup().merge_two_pages(first, second)
+        assert result.overlap_lines == 0
+        assert first_line in result.text
+        assert second_line in result.text
 
     def test_short_tail_head_overlap(self) -> None:
         """短跨页重叠（2-3 行）必须被检测到。

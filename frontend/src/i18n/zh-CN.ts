@@ -273,7 +273,7 @@ export const zhCN = {
   "taskDetail.warnings.pii_layout_unavailable": "{count} 页的脱敏文字无法可靠对应版面，部分原图定位不可用；导出 PPTX 时受影响页面改用竖排正文",
   "taskDetail.warnings.pii_reply_projection_failed": "模型回复无法与已检查的原文安全对齐，已回退原文",
   "taskDetail.warnings.pii_reply_redaction_fallback": "模型回复中新发现来源敏感内容，已遮盖并回退受影响的精修内容",
-  "taskDetail.warnings.pii_record_preservation_fallback": "精修删去了原表格或章节，已回退并保留来源内容",
+  "taskDetail.warnings.pii_record_preservation_fallback": "无法确认处理结果完整保留来源内容，已回退至来源",
   "taskDetail.warnings.pii_profiling_disabled": "为避免记录来源内容，本次脱敏任务已关闭性能剖析",
   "taskDetail.warnings.ppvl_review_required": "PP 与 VL 发现 {count} 条待核查线索，已归为 {groups} 组；请查看质量报告",
   "taskDetail.warnings.ppvl_audit_unavailable": "所选 OCR 不支持 PP/VL 纠错与成稿核验，结果尚未经该核验",

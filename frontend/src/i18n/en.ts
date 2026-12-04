@@ -264,7 +264,7 @@ export const en: Record<TranslationKey, string> = {
   "taskDetail.warnings.pii_layout_unavailable": "Privacy edits could not be mapped on {count} page(s); some source locations are unavailable, and affected PPTX slides use a vertical layout.",
   "taskDetail.warnings.pii_reply_projection_failed": "A model reply could not be safely reconciled with the checked source and was discarded.",
   "taskDetail.warnings.pii_reply_redaction_fallback": "The model reply revealed sensitive source content; the affected refinement was replaced with the redacted source.",
-  "taskDetail.warnings.pii_record_preservation_fallback": "Refinement removed a source table or section; the checked source was retained.",
+  "taskDetail.warnings.pii_record_preservation_fallback": "The result could not be verified to preserve the source; the source was retained.",
   "taskDetail.warnings.pii_profiling_disabled": "Profiling is disabled for this privacy-enabled task to avoid recording source content.",
   "taskDetail.warnings.ppvl_review_required": "PP and VL found {count} review signals in {groups} groups; see the quality report.",
   "taskDetail.warnings.ppvl_audit_unavailable": "The selected OCR does not support PP/VL correction and final verification; this result has not received that verification.",

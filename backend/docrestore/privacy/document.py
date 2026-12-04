@@ -105,6 +105,8 @@ class DocumentRedaction:
     review_ids: tuple[str, ...] = ()  # 与 review_spans 一一对应。
     #: 合并重叠规则之前的实体证据，不能当作最终实际编辑。
     entity_evidence: tuple[RedactionSpan, ...] = ()
+    #: 用户在这份完整输入上放行的精确模型命中，仅供本机投影。
+    reviewed_spans: tuple[EntityOccurrence, ...] = ()
 
     def project(self, source: str, start: int, end: int) -> str | None:
         """把已执行的编辑投影到原文子区间，无法完整覆盖的子区间不发布。"""
@@ -403,6 +405,13 @@ def _check_document_body(
         if contains_source_range(editable, hit.start, hit.end)
         and _pending_model_hit(hit, source_digest, cfg.reviewed_local_entities, fields)
     ]
+    reviewed = tuple(
+        hit for hit in candidates
+        if contains_source_range(editable, hit.start, hit.end)
+        and not _pending_model_hit(
+            hit, source_digest, cfg.reviewed_local_entities, fields,
+        )
+    )
     field_spans = tuple(
         RedactionSpan(hit.start, hit.end, hit.kind, enabled[hit.kind]) for hit in fields
     )
@@ -432,7 +441,7 @@ def _check_document_body(
     return DocumentRedaction(
         result, status, tuple(records), review, tuple(applied_spans),
         tuple(_review_id(source_digest, hit) for hit in review),
-        (*field_spans, *model_spans),
+        (*field_spans, *model_spans), reviewed,
     )
 
 
@@ -490,7 +499,13 @@ def _restore_page_anchors(
         replace(hit, start=a, end=b)
         for hit in checked.entity_evidence for a, b in view.ranges(hit.start, hit.end)
     )
+    reviewed = []
+    for hit in checked.reviewed_spans:
+        ranges = list(view.ranges(hit.start, hit.end))
+        if len(ranges) == 1:
+            a, b = ranges[0]
+            reviewed.append(replace(hit, start=a, end=b))
     return replace(checked, text=result, applied_spans=tuple(applied),
                    review_spans=tuple(hit for hit, _ in projected),
                    review_ids=tuple(key for _, key in projected),
-                   entity_evidence=entity_evidence)
+                   entity_evidence=entity_evidence, reviewed_spans=tuple(reviewed))

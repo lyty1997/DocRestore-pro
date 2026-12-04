@@ -256,7 +256,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskDetail.warnings.pii_layout_unavailable": "{count} 頁的去識別文字無法可靠對應版面，部分原圖定位不可用；匯出 PPTX 時受影響頁面改用直排正文",
   "taskDetail.warnings.pii_reply_projection_failed": "模型回覆無法與已檢查的原文安全對齊，已回退原文",
   "taskDetail.warnings.pii_reply_redaction_fallback": "模型回覆新發現來源敏感內容，已遮蓋並回退受影響的精修內容",
-  "taskDetail.warnings.pii_record_preservation_fallback": "精修刪除了原表格或章節，已回退並保留來源內容",
+  "taskDetail.warnings.pii_record_preservation_fallback": "無法確認處理結果完整保留來源內容，已回退至來源",
   "taskDetail.warnings.pii_profiling_disabled": "為避免記錄來源內容，本次去識別任務已關閉效能剖析",
   "taskDetail.warnings.ppvl_review_required": "PP 與 VL 發現 {count} 條待查線索，已歸為 {groups} 組；請查看品質報告",
   "taskDetail.warnings.ppvl_audit_unavailable": "所選 OCR 不支援 PP/VL 糾錯與成稿核驗，結果尚未經此核驗",

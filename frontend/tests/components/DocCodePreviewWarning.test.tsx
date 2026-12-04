@@ -71,6 +71,6 @@ it("隐私检查与回退提示可读并包含受影响页数", () => {
   expect(warning.textContent).toContain("部分原图定位不可用");
   expect(warning.textContent).toContain("已回退原文");
   expect(warning.textContent).toContain("已遮盖并回退受影响的精修内容");
-  expect(warning.textContent).toContain("已回退并保留来源内容");
+  expect(warning.textContent).toContain("已回退至来源");
   expect(warning.textContent).toContain("已关闭性能剖析");
 });
