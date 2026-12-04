@@ -32,13 +32,14 @@ import os
 import re
 import shutil
 from collections.abc import Collection, Iterable, Set
+from dataclasses import replace
 from heapq import merge
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import aiofiles
 
-from docrestore.models import MergedDocument, PageOCR
+from docrestore.models import MergedDocument, PageOCR, Region
 from docrestore.output.markdown_refs import iter_page_markers, rendered_image_matches
 from docrestore.pipeline.config import OutputConfig
 from docrestore.privacy.aliases import display_aliases, source_aliases
@@ -77,6 +78,7 @@ class PageReferences:
 
     def __init__(self, *, private: bool, page_names: Iterable[str] = ()) -> None:
         self.private = private
+        self._source_check_key = os.urandom(32)
         self.source_names: dict[str, str] = {}
         self._request_names: dict[str, str] = {}
         self._directory_keys: dict[str, str] = {}
@@ -87,6 +89,10 @@ class PageReferences:
         self._published: set[str] = set()
         for name in page_names:
             self.page_key(name)
+
+    def source_check_digest(self, text: str) -> str:
+        """来源检查只在本任务和相同文字上有效，不复用其他任务的标记。"""
+        return hashlib.sha256(self._source_check_key + text.encode("utf-8")).hexdigest()
 
     def page_key(self, name: str) -> str:
         if name not in self._request_names:
@@ -217,6 +223,25 @@ class PageReferences:
 
     def layout_image(self, page: PageOCR, raw: str) -> str:
         return self._images.get((self._directory_keys[page.image_path.name], raw), "")
+
+    def published_regions(self, pages: list[PageOCR]) -> list[Region]:
+        """返回本轮已复制的区域，路径相对于渲染输出目录。"""
+        regions: list[Region] = []
+        for page in pages:
+            for region in page.regions:
+                path = region.cropped_path
+                if path is None:
+                    continue
+                raw = path.as_posix()
+                if page.output_dir is not None:
+                    absolute = path.absolute()
+                    directory = page.output_dir.absolute()
+                    if absolute.is_relative_to(directory):
+                        raw = absolute.relative_to(directory).as_posix()
+                public = self.layout_image(page, raw)
+                if public:
+                    regions.append(replace(region, cropped_path=Path(public)))
+        return regions
 
     def finish(self, pages: list[PageOCR], output: Path) -> None:
         """定位导出可使用正文未引用的裁图。清单只含这次实际发布的文件。"""

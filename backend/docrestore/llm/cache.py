@@ -44,6 +44,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 from dataclasses import asdict
 from pathlib import Path
 
@@ -66,13 +67,27 @@ class LLMCache:
     异常仅记 warning，不阻断主流程。
     """
 
-    def __init__(self, cache_dir: Path, *, enabled: bool = True) -> None:
+    def __init__(
+        self, cache_dir: Path, *, enabled: bool = True, private: bool = False,
+    ) -> None:
         self._dir = cache_dir
         self._enabled = enabled
+        self._private = private
+        self._used_segment_paths: set[Path] = set()
         if enabled:
             # 提前建目录而不是 lazy，方便权限问题早暴露
             try:
-                self._dir.mkdir(parents=True, exist_ok=True)
+                if private:
+                    # 根和配置子目录均限制为当前用户，不能跟随旧目录软链。
+                    for directory in (self._dir.parent, self._dir):
+                        if directory.is_symlink():
+                            raise ValueError("脱敏缓存目录不能是符号链接")
+                        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        state = directory.stat()
+                        if state.st_uid != os.getuid() or state.st_mode & 0o077:
+                            raise ValueError("脱敏缓存目录的所有者或权限无效")
+                else:
+                    self._dir.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
                 logger.warning(
                     "LLM cache 目录创建失败，降级为无缓存: %s (%s)",
@@ -112,6 +127,15 @@ class LLMCache:
             kind,
             model=model, api_base=api_base, text=text, result=result,
         )
+
+    def discard_used_segments(self) -> None:
+        """只失效本实例实际读取或写入的文档段缓存，保留其他缓存。"""
+        for path in self._used_segment_paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("无法失效未通过完整文档核验的段缓存")
+        self._used_segment_paths.clear()
 
     def get_final(
         self, *, model: str, api_base: str, markdown: str,
@@ -225,12 +249,15 @@ class LLMCache:
                     {k: v if k == "filled" else aliases.unpack(v) for k, v in g.items()}
                     for g in gaps
                 ]
-            return RefinedResult(
+            result = RefinedResult(
                 markdown=markdown,
                 gaps=[Gap(**g) for g in gaps],
                 # 命中的都是 put 时未截断的（put 已过滤），这里稳妥取字段
                 truncated=bool(data.get("truncated", False)),
             )
+            if kind == _KIND_SEGMENT:
+                self._used_segment_paths.add(path)
+            return result
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             logger.warning("LLM 缓存格式不合法（忽略）: %s (%s)", path, exc)
             return None
@@ -271,7 +298,11 @@ class LLMCache:
                 json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            if self._private:
+                tmp.chmod(0o600)
             tmp.replace(path)
+            if kind == _KIND_SEGMENT:
+                self._used_segment_paths.add(path)
         except OSError as exc:
             logger.warning("LLM 缓存写入失败（忽略）: %s (%s)", path, exc)
             # 清理可能残留的 tmp

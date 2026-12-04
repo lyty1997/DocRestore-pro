@@ -28,7 +28,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from docrestore.privacy.patterns import RedactionSpan
 
 
 @dataclass
@@ -101,6 +104,19 @@ class PageOCR:
     geometry_sha256: str | None = None
     #: 生产者已按相邻原页归并时，记录本页之前的实际分隔。
     source_join: str | None = None
+    #: 来源范围的实体检查失败时，消费者须按请求策略阻断并报告。
+    pii_check_incomplete: bool = False
+    #: 已检查文本的摘要；任何后续修改均须重新检查。
+    pii_checked_sha256: str | None = None
+    #: 文字区域已按来源上下文检查并投影。
+    pii_layout_checked: bool = False
+    #: 版面文字无法完整映射到已检查来源时，该页导出退回正文流。
+    pii_layout_unavailable: bool = False
+    #: 原页或版面确认、正文尚未应用的编辑；坐标只对清洗原页有效。
+    pii_source_edits: tuple[RedactionSpan, ...] = ()
+    #: 版面首次检查前的区域和随后跨页继承的编辑，仅供生产者完成定位投影。
+    pii_layout_source_regions: tuple[LayoutRegion, ...] = ()
+    pii_layout_pending_edits: tuple[RedactionSpan, ...] = ()
     #: 来源页使用独占缓存目录时，归并与发布都使用这个唯一的插图引用前缀。
     asset_directory_key: str | None = None
 

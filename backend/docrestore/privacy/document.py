@@ -103,6 +103,8 @@ class DocumentRedaction:
     review_spans: tuple[EntityOccurrence, ...] = ()
     applied_spans: tuple[RedactionSpan, ...] = ()
     review_ids: tuple[str, ...] = ()  # 与 review_spans 一一对应。
+    #: 合并重叠规则之前的实体证据，不能当作最终实际编辑。
+    entity_evidence: tuple[RedactionSpan, ...] = ()
 
     def project(self, source: str, start: int, end: int) -> str | None:
         """把已执行的编辑投影到原文子区间，无法完整覆盖的子区间不发布。"""
@@ -316,6 +318,50 @@ def _pending_model_hit(
             or any(f.start < hit.end and hit.start < f.end for f in fields))
 
 
+def _entity_detection_body(text: str, blocks: MarkdownBlocks, enabled: bool) -> str:
+    """保留注释正文供模型检查，代码块及注释定界符不进入模型。"""
+    if not enabled:
+        return text
+    body = mask_source_ranges(text, blocks.literal_ranges)
+    parts: list[str] = []
+    position = 0
+    while (start := body.find("<!--", position)) >= 0:
+        end = body.find("-->", start + 4)
+        if end < 0:
+            parts.extend((body[position:start], " " * 4, body[start + 4:]))
+            position = len(body)
+            break
+        parts.extend((body[position:start], " " * 4, body[start + 4:end], " " * 3))
+        position = end + 3
+    parts.append(body[position:])
+    return "".join(parts)
+
+
+def _detect_body_occurrences(
+    body: str, cfg: PIIConfig, enabled: bool,
+) -> tuple[DocumentCheck, tuple[EntityOccurrence, ...]]:
+    if not enabled or cfg.ner_backend == "none":
+        return "disabled", ()
+    try:
+        detected = get_detector(cfg.ner_models).detect_occurrences(body)
+        if any(not 0 <= hit.start < hit.end <= len(body) for hit in detected):
+            raise ValueError("实体检测返回越界位置")
+        return "complete", detected
+    except Exception:
+        logger.warning("文档实体脱敏检查未完成")
+        return "incomplete", ()
+
+
+def _crosses_protected_range(
+    candidates: list[EntityOccurrence], protected: tuple[tuple[int, int], ...],
+) -> bool:
+    return any(
+        any(left < hit.end and hit.start < right for left, right in protected)
+        and not any(left <= hit.start and hit.end <= right for left, right in protected)
+        for hit in candidates
+    )
+
+
 def _check_document_body(
     text: str, cfg: PIIConfig, redactor: PIIRedactor, for_review: bool,
     protected_ranges: tuple[tuple[int, int], ...],
@@ -331,7 +377,7 @@ def _check_document_body(
 
     if blocks is None:
         blocks = markdown_blocks(text) if enabled else structured_blocks(text)
-    body = mask_source_ranges(text, blocks.literal_ranges) if enabled else text
+    body = _entity_detection_body(text, blocks, bool(enabled))
     masked = mask_structure(body, preserve_lines=True) if enabled else text
     placeholders = generated_ranges(text) if enabled else ()
     fields, delimiters = _field_occurrences(
@@ -342,28 +388,25 @@ def _check_document_body(
     fields = [
         hit for hit in fields if contains_source_range(editable, hit.start, hit.end)
     ]
-    status: DocumentCheck = "disabled"
-    detected: tuple[EntityOccurrence, ...] = ()
-    if detect_model and enabled and cfg.ner_backend != "none":
-        try:
-            detected = get_detector(cfg.ner_models).detect_occurrences(body)
-            status = "complete"
-        except Exception:
-            logger.warning("文档实体脱敏检查未完成")
-            status = "incomplete"
+    status, detected = _detect_body_occurrences(
+        body, cfg, bool(detect_model and enabled),
+    )
 
+    candidates = _unconfirmed_occurrences(
+        detected, fields, text, masked, enabled, placeholders,
+    )
+    if status == "complete" and _crosses_protected_range(candidates, protected_ranges):
+        status = "incomplete"
     hits = [
         hit
-        for hit in _unconfirmed_occurrences(
-            detected, fields, text, masked, enabled, placeholders,
-        )
+        for hit in candidates
         if contains_source_range(editable, hit.start, hit.end)
         and _pending_model_hit(hit, source_digest, cfg.reviewed_local_entities, fields)
     ]
-    field_spans = (
+    field_spans = tuple(
         RedactionSpan(hit.start, hit.end, hit.kind, enabled[hit.kind]) for hit in fields
     )
-    model_spans = (
+    model_spans = tuple(
         RedactionSpan(hit.start, hit.end, hit.kind, enabled[hit.kind], method="ner")
         for hit in (() if for_review else hits)
     )
@@ -389,6 +432,7 @@ def _check_document_body(
     return DocumentRedaction(
         result, status, tuple(records), review, tuple(applied_spans),
         tuple(_review_id(source_digest, hit) for hit in review),
+        (*field_spans, *model_spans),
     )
 
 
@@ -402,6 +446,20 @@ def check_source_fields(
     return _check_document_body(
         text, cfg, redactor, False, protected_ranges, blocks=blocks,
         detect_model=False, lexicon=lexicon,
+    )
+
+
+def check_source_text(
+    text: str, cfg: PIIConfig, redactor: PIIRedactor,
+    blocks: MarkdownBlocks | None,
+    protected_ranges: tuple[tuple[int, int], ...],
+    lexicon: EntityLexicon | None = None,
+) -> DocumentRedaction:
+    """在原文坐标上完整检查规则与模型，不传播实体值到其他位置。"""
+    if not cfg.enable:
+        return DocumentRedaction(text, "disabled")
+    return _check_document_body(
+        text, cfg, redactor, False, protected_ranges, blocks=blocks, lexicon=lexicon,
     )
 
 
@@ -428,6 +486,11 @@ def _restore_page_anchors(
                  for a, b in view.ranges(hit.start, hit.end)]
     applied: list[RedactionSpan] = []
     result, _ = apply_redaction_spans(source, edits, applied_spans=applied)
+    entity_evidence = tuple(
+        replace(hit, start=a, end=b)
+        for hit in checked.entity_evidence for a, b in view.ranges(hit.start, hit.end)
+    )
     return replace(checked, text=result, applied_spans=tuple(applied),
                    review_spans=tuple(hit for hit, _ in projected),
-                   review_ids=tuple(key for _, key in projected))
+                   review_ids=tuple(key for _, key in projected),
+                   entity_evidence=entity_evidence)

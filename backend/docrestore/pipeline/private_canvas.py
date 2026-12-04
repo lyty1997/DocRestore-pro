@@ -23,6 +23,8 @@ from pydantic import BaseModel, FiniteFloat
 from docrestore.output.doc_meta_sidecar import DOC_META_FILENAME
 from docrestore.output.geometry_reference import (
     GEOMETRY_REFERENCE_DIRNAME,
+    GeometryReference,
+    load_geometry_reference,
     publish_geometry_reference,
 )
 from docrestore.output.layout_sidecar import (
@@ -150,7 +152,32 @@ def project_private_layout(run: CanvasRun, work: Path) -> None:
     write_doc_layout(work / "delivery", replace(layout, pages=projected))
 
 
-def _stage_delivery(work: Path, stage: Path) -> list[tuple[Path, Path]]:
+def _private_geometry_sources(work: Path) -> list[Path]:
+    """只选择通过几何引用校验的底图和引用文件。"""
+    geometry = work / GEOMETRY_REFERENCE_DIRNAME
+    if geometry.is_symlink():
+        raise ValueError("脱敏几何引用目录不能是符号链接")
+    if not geometry.is_dir():
+        return []
+    sources: list[Path] = []
+    for path in geometry.iterdir():
+        if (path.is_symlink() or not path.is_file()
+                or path.stat().st_size > 64 * 1024):
+            raise ValueError("脱敏几何引用无效")
+        reference = GeometryReference.model_validate_json(path.read_bytes())
+        if reference.source_kind == "output":
+            lookup = load_geometry_reference(work, reference.page_filename)
+            if lookup.reference != reference or lookup.image_path is None:
+                raise ValueError("脱敏几何底图未通过校验")
+            if lookup.image_path not in sources:
+                sources.append(lookup.image_path)
+        sources.append(path)
+    return sources
+
+
+def _stage_delivery(
+    work: Path, stage: Path, *, screen_document: bool,
+) -> list[tuple[Path, Path]]:
     """在目标文件系统备好全部已核验字节，暂存文件名不会被当成任务产物。"""
     assets = published_images(work, work)
     if assets is None:
@@ -165,6 +192,12 @@ def _stage_delivery(work: Path, stage: Path) -> list[tuple[Path, Path]]:
     if (delivery / DOC_LAYOUT_FILENAME).is_file():
         sources.extend((delivery / GEOMETRY_REFERENCE_DIRNAME).iterdir())
         sources.append(delivery / DOC_LAYOUT_FILENAME)
+    elif not screen_document:
+        # PDF 和 PPT 没有画布投影，复制自身已检查版面及明确登记的底图。
+        for name in (DOC_LAYOUT_FILENAME, ".ppt_layout.json"):
+            if (work / name).is_file():
+                sources.append(work / name)
+        sources.extend(_private_geometry_sources(work))
     sources.append(work / ".quality_report.json")
     files = []
     for index, source in enumerate(sources):
@@ -179,13 +212,17 @@ def _stage_delivery(work: Path, stage: Path) -> list[tuple[Path, Path]]:
     return files
 
 
-async def publish_private_document(work: Path, output: Path) -> None:
+async def publish_private_document(
+    work: Path, output: Path, *, screen_document: bool = True,
+) -> None:
     """大文件复制在线程中完成。取消时等待它退出，成功后最后提交质量摘要。"""
     from docrestore.output.exporters.base import EXPORT_CACHE_DIRNAME
 
     with TemporaryDirectory(prefix=".delivery-", dir=output) as directory:
         stage = asyncio.create_task(
-            asyncio.to_thread(_stage_delivery, work, Path(directory)),
+            asyncio.to_thread(
+                _stage_delivery, work, Path(directory), screen_document=screen_document,
+            ),
         )
         try:
             files = await asyncio.shield(stage)

@@ -40,11 +40,11 @@ from typing import Literal
 from docrestore.pipeline.config import PIIConfig
 from docrestore.privacy.aliases import CodeRequestAliases, source_aliases
 from docrestore.privacy.document import (
-    DocumentRedaction, check_source_fields, redact_document,
+    DocumentRedaction, check_source_fields, check_source_text, redact_document,
 )
 from docrestore.privacy.markup import MarkdownBlocks, markdown_blocks
 from docrestore.privacy.ner import NERUnavailableError, get_detector
-from docrestore.privacy.patterns import RedactionSpan
+from docrestore.privacy.patterns import RedactionSpan, apply_redaction_spans
 from docrestore.privacy.redactor import EntityLexicon, PIIRedactor
 
 logger = logging.getLogger(__name__)
@@ -78,6 +78,16 @@ class PIIGuard:
     def enabled(self) -> bool:
         """是否启用 PII 脱敏（``pii_cfg.enable``）。"""
         return self._cfg.enable
+
+    @property
+    def block_missing_entity_lexicon(self) -> bool:
+        """按请求配置判断旧词表缺失时是否阻断；词表存在不代表覆盖所有文本。"""
+        cfg = self._cfg
+        return bool(
+            cfg.enable and cfg.block_cloud_on_detect_failure
+            and cfg.ner_backend != "none"
+            and (cfg.redact_person_name or cfg.redact_org_name)
+        )
 
     def redact_structured(
         self, text: str, *, profile: RedactProfile = "full",
@@ -165,18 +175,43 @@ class PIIGuard:
 
     def redact_page_range(
         self, text: str, blocks: MarkdownBlocks, start: int, end: int,
-    ) -> str:
-        """在连续原文上确认命中，再投影本页负责发布的范围。"""
-        checked = self.check_source_fields(text, blocks)
+        *, extra_spans: tuple[RedactionSpan, ...] = (),
+        applied_spans: list[RedactionSpan] | None = None,
+    ) -> tuple[str, bool]:
+        """在连续原文上确认命中，可回传相对完整窗口的实际编辑。"""
+        checked = self.check_source_text(text, blocks)
+        applied = list(checked.applied_spans)
+        if extra_spans:
+            applied = []
+            output, _ = apply_redaction_spans(
+                text, [*checked.applied_spans, *extra_spans], applied_spans=applied,
+            )
+        else:
+            output = checked.text
+
         def project(offset: int) -> int:
             shift = 0
-            for edit in checked.applied_spans:
+            for edit in applied:
                 if edit.start >= offset:
                     break
                 shift += len(edit.placeholder) - (min(edit.end, offset) - edit.start)
             return offset + shift
 
-        return checked.text[project(start):project(end)]
+        if applied_spans is not None:
+            applied_spans.extend(applied)
+        return output[project(start):project(end)], checked.status == "incomplete"
+
+    def check_source_text(
+        self, text: str, blocks: MarkdownBlocks | None = None,
+        *, lexicon: EntityLexicon | None = None,
+        protected_ranges: tuple[tuple[int, int], ...] = (),
+    ) -> DocumentRedaction:
+        """对当前来源文字及其上下文执行模型检查并保留原文坐标。"""
+        references = self._reference_ranges(text) if self._reference_ranges else ()
+        protected = tuple(sorted((*references, *protected_ranges)))
+        return check_source_text(
+            text, self._cfg, self._redactor, blocks, protected, lexicon,
+        )
 
     def check_source_fields(
         self, text: str, blocks: MarkdownBlocks | None = None,

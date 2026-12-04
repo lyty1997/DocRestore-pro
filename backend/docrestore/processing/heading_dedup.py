@@ -45,10 +45,13 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass
 from itertools import accumulate
 
 from markdown_it import MarkdownIt
+
+from docrestore.output.markdown_refs import rendered_inline_text
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +152,24 @@ def _build_sections(markdown: str) -> list[_H2Section]:
             page_markers=[marker[2] for marker in page_spans],
         ))
     return sections
+
+
+def h2_title_counts(markdown: str) -> Counter[str]:
+    """统计实际渲染的二级标题，不把代码或 HTML 示例当成章节。"""
+    return Counter(section.title for section in _build_sections(markdown))
+
+
+def rendered_heading_counts(markdown: str, *, level: int | None = None) -> Counter[str]:
+    """统计真实标题文字；层级可变更，代码和 HTML 示例不计入。"""
+    env: dict[str, object] = {}
+    tokens = _BLOCKS.parse(markdown, env)
+    return Counter(
+        _normalize_title(rendered_inline_text(tokens[i + 1].content, env=env))
+        for i, token in enumerate(tokens[:-1])
+        if token.type == "heading_open" and token.tag.startswith("h")
+        and (level is None or token.tag == f"h{level}")
+        and tokens[i + 1].type == "inline"
+    )
 
 
 def _process_title_group(

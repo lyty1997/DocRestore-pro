@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from docrestore.models import MergedDocument, PageOCR
+from docrestore.models import MergedDocument, PageOCR, Region
 from docrestore.output.renderer import (
     ANCHORED_DOCUMENT_FILENAME,
     PageReferences,
@@ -72,6 +72,37 @@ def test_only_rendered_image_references_are_bound_and_copied(
     published, = (tmp_path / "images").iterdir()
     assert published.read_bytes() == b"image"
     assert final == text.replace(f"` {ref}\n", f"` ![](images/{published.name})\n")
+
+
+def test_published_regions_preserve_page_identity_and_exclude_missing(
+    tmp_path: Path,
+) -> None:
+    """同名裁图按页映射，未实际复制的区域不携带私有路径。"""
+    output = tmp_path / "delivery"
+    (output / "images").mkdir(parents=True)
+    refs = PageReferences(private=True)
+    pages: list[PageOCR] = []
+    for index in range(2):
+        directory = tmp_path / f"page{index}_OCR"
+        (directory / "images").mkdir(parents=True)
+        crop = directory / "images/0.png"
+        crop.write_bytes(f"page{index}".encode())
+        path = crop if index == 0 else Path("images/0.png")
+        page = PageOCR(
+            image_path=Path(f"page{index}.png"), image_size=(1, 1), raw_text="",
+            output_dir=directory, regions=[Region((0, 0, 1, 1), "image", path)],
+        )
+        pages.append(page)
+        _, key = refs.register(page)
+        refs.copy_image(key, "images/0.png", output)
+    pages[0].regions.append(Region((0, 0, 1, 1), "image", Path("images/9.png")))
+    regions = refs.published_regions(pages)
+    assert len(regions) == 2
+    paths = [region.cropped_path for region in regions]
+    assert paths[0] != paths[1]
+    for index, published_path in enumerate(paths):
+        assert published_path is not None
+        assert (output / published_path).read_bytes() == f"page{index}".encode()
 
 
 @pytest.fixture

@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """CloudLLMRefiner 真实调用测试（GLM API）
 
 说明：该用例验证“能调用 + 结构正确 + 不丢失关键内容”。
@@ -27,6 +34,7 @@ import aiofiles
 import pytest
 
 from docrestore.llm.cloud import CloudLLMRefiner
+from docrestore.llm.egress_gate import CloudEgressPolicy, egress_scope
 from docrestore.models import RefineContext
 from docrestore.pipeline.config import LLMConfig
 
@@ -72,7 +80,9 @@ class TestCloudLLMRefiner:
             overlap_after="",
         )
 
-        result = await refiner.refine(raw_md, context)
+        # README 是公开样本，明确声明本次未启用脱敏。
+        with egress_scope(CloudEgressPolicy(pii_enabled=False)):
+            result = await refiner.refine(raw_md, context)
 
         # 验证返回结构
         assert result.markdown != ""

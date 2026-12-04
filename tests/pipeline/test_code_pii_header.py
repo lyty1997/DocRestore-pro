@@ -6,6 +6,13 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """AGE-50 代码模式 PII 头部脱敏单元测试。
 
 覆盖：
@@ -381,6 +388,36 @@ class TestRedactCodePiiFailClosed:
         pipe = Pipeline.__new__(Pipeline)
         block, _lexicon = await pipe._redact_code_pii([src], pii_cfg)
         assert block is False
+
+
+@pytest.mark.asyncio
+async def test_no_code_header_marks_entity_check_ready() -> None:
+    """没有待检查的代码头仍可调用闸口；未就绪和检测失败保持阻断。"""
+    from docrestore.llm.egress_gate import (
+        CloudEgressBlockedError,
+        CloudEgressPolicy,
+        egress_scope,
+        enforce_egress,
+        update_egress_policy,
+    )
+    from docrestore.privacy.guard import PIIGuard
+
+    cfg = PIIConfig(enable=True)
+    source = _build_source("int main() { return 0; }\n")
+    pipe = Pipeline.__new__(Pipeline)
+    policy = CloudEgressPolicy(
+        guard=PIIGuard(cfg), pii_enabled=True, document_mode=False,
+    )
+    messages = [{"role": "user", "content": source.merged_text}]
+    payload: dict[str, object] = {"messages": messages}
+    with egress_scope(policy):
+        with pytest.raises(CloudEgressBlockedError):
+            enforce_egress(payload, "cloud")
+        blocked, lexicon = await pipe._redact_code_pii([source], cfg)
+        assert not blocked
+        update_egress_policy(block_cloud=blocked, lexicon=lexicon)
+        enforce_egress(payload, "cloud")
+    assert messages[0]["content"] == source.merged_text
 
 
 class TestMakeRegexRedactor:

@@ -41,12 +41,21 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from html.parser import HTMLParser
 
-from docrestore.output.markdown_refs import rendered_tables
+from markdown_it import MarkdownIt
+
+from docrestore.output.markdown_refs import (
+    VisibleHTMLText,
+    rendered_inline_text,
+    rendered_tables,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +78,51 @@ _CELL_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _TAG_RE = re.compile(r"<[^>]+>")
+_TABLE_PARSER = MarkdownIt("commonmark").enable("table")
+
+
+class _HTMLTableRecords(HTMLParser):
+    """按表格、行和单元格提取内容，保留合并单元格的跨度。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.depth = 0
+        self.rows: list[list[tuple[str, str, str]]] = []
+        self.row: list[tuple[str, str, str]] | None = None
+        self.cell: VisibleHTMLText | None = None
+        self.spans = ("1", "1")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "table":
+            self.depth += 1
+        elif self.depth == 1 and tag == "tr":
+            self.row = []
+        elif self.depth == 1 and tag in {"th", "td"} and self.row is not None:
+            values = dict(attrs)
+            self.spans = (values.get("rowspan") or "1", values.get("colspan") or "1")
+            self.cell = VisibleHTMLText()
+        elif self.cell is not None:
+            self.cell.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "table":
+            self.depth -= 1
+        elif self.depth == 1 and tag in {"th", "td"} and self.cell is not None:
+            if self.row is not None:
+                self.row.append((self.cell.text(), *self.spans))
+            self.cell = None
+        elif self.depth == 1 and tag == "tr" and self.row is not None:
+            self.rows.append(self.row)
+            self.row = None
+
+    def handle_data(self, data: str) -> None:
+        if self.cell is not None:
+            self.cell.handle_data(data)
+
+
+def _record_signature(rows: list[list[tuple[str, str, str]]]) -> str:
+    """区分行、空单元格与跨度，避免拼接字符串产生歧义。"""
+    return json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
 
 
 def _table_signature(table_html: str) -> str:
@@ -100,6 +154,36 @@ def _build_entries(markdown: str) -> list[_TableEntry]:
             cell_count=cell_count,
         ))
     return entries
+
+
+def table_signature_counts(markdown: str) -> Counter[str]:
+    """统计实际渲染的 HTML 和 Markdown 表格，允许两种形式互转。"""
+    counts: Counter[str] = Counter()
+    for match in rendered_tables(markdown):
+        parser = _HTMLTableRecords()
+        parser.feed(match.group(0))
+        parser.close()
+        if parser.rows:
+            counts[_record_signature(parser.rows)] += 1
+
+    rows: list[list[tuple[str, str, str]]] | None = None
+    row: list[tuple[str, str, str]] | None = None
+    env: dict[str, object] = {}
+    for token in _TABLE_PARSER.parse(markdown, env):
+        if token.type == "table_open":
+            rows = []
+        elif token.type == "tr_open" and rows is not None:
+            row = []
+        elif token.type == "inline" and row is not None:
+            row.append((rendered_inline_text(token.content, env=env), "1", "1"))
+        elif token.type == "tr_close" and rows is not None and row is not None:
+            rows.append(row)
+            row = None
+        elif token.type == "table_close" and rows is not None:
+            if rows:
+                counts[_record_signature(rows)] += 1
+            rows = None
+    return counts
 
 
 def _find_similar_pairs(

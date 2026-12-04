@@ -507,7 +507,7 @@ async def test_sidecar_text_redacted_when_pii_enabled(tmp_path: Path) -> None:
 
     pipeline = Pipeline(_cfg())
     await pipeline._write_doc_layout_sidecar(
-        [page], out, PIIConfig(enable=True), None,
+        [page], out, PIIConfig(enable=True, ner_backend="none"), None,
     )
 
     layout = load_doc_layout(out)

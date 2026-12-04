@@ -157,7 +157,8 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskForm.piiTitle": "脫敏功能",
   "taskForm.piiDesc":
     "開啟後自動檢測並脫敏手機號碼、電子郵件、身分證號等隱私資訊。也可新增自定義敏感詞，無需開啟即生效。",
-  "taskForm.piiRiskNote": "可能誤識別並破壞文件內容。",
+  "taskForm.piiRiskNote":
+    "實體識別可能誤檢或漏檢，程式碼或公式中的人名和機構名稱可能未被識別，插圖像素不會去識別化。請在分享前檢查。",
   "taskForm.piiWordPlaceholder": "輸入自定義敏感詞，按 Enter 新增",
   "taskForm.piiCodePlaceholder": "代號（可選，留空使用預設佔位符）",
   "taskForm.piiWordAdd": "新增",
@@ -252,6 +253,11 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskDetail.warnings.segment_truncated": "段 {index} 精修輸出疑似被截斷",
   "taskDetail.warnings.document_truncated": "整篇文件級精修輸出疑似被截斷",
   "taskDetail.warnings.pii_entity_check_incomplete": "人名和機構名稱去識別檢查未完成，文件可能仍含敏感內容",
+  "taskDetail.warnings.pii_layout_unavailable": "{count} 頁的去識別文字無法可靠對應版面，部分原圖定位不可用；匯出 PPTX 時受影響頁面改用直排正文",
+  "taskDetail.warnings.pii_reply_projection_failed": "模型回覆無法與已檢查的原文安全對齊，已回退原文",
+  "taskDetail.warnings.pii_reply_redaction_fallback": "模型回覆新發現來源敏感內容，已遮蓋並回退受影響的精修內容",
+  "taskDetail.warnings.pii_record_preservation_fallback": "精修刪除了原表格或章節，已回退並保留來源內容",
+  "taskDetail.warnings.pii_profiling_disabled": "為避免記錄來源內容，本次去識別任務已關閉效能剖析",
   "taskDetail.warnings.ppvl_review_required": "PP 與 VL 發現 {count} 條待查線索，已歸為 {groups} 組；請查看品質報告",
   "taskDetail.warnings.ppvl_audit_unavailable": "所選 OCR 不支援 PP/VL 糾錯與成稿核驗，結果尚未經此核驗",
   "taskDetail.warnings.gap_unfilled": "缺口（{after_image} 之後）未能自動補充",

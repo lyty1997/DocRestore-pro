@@ -59,6 +59,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 PRIVATE_OUTPUT_CONFLICT = "脱敏任务不能复用含原始证据或未确认脱敏报告的目录，请换目录"
+PRIVATE_LEGACY_CACHE_CONFLICT = (
+    "脱敏任务不能复用含旧版未验证 LLM 缓存的目录；旧缓存未删除，请换目录"
+)
 
 
 def quality_report_allows_private_reuse(report: object) -> bool:
@@ -91,6 +94,16 @@ def validate_private_output_tree(output_dir: Path) -> None:
 
     for parent, directories, files in os.walk(output_dir, onerror=raise_walk_error):
         root = Path(parent)
+        legacy_cache = root / ".llm_cache"
+        if legacy_cache.is_symlink() or ".llm_cache" in files or (
+            ".llm_cache" in directories and any(legacy_cache.iterdir())
+        ):
+            # 旧缓存没有按当前策略检查全部回复，不能作为脱敏交付的一部分。
+            raise ValueError(PRIVATE_LEGACY_CACHE_CONFLICT)
+        if "profile.json" in files or "profile.json" in directories:
+            raise ValueError(
+                "脱敏任务不能复用含旧版性能剖析文件的目录；原文件未删除，请换目录",
+            )
         if (".ppvl_runs" in directories or ".ppvl_runs" in files
                 or ".quality_report.json" in directories
                 or any((root / name).is_symlink() for name in directories)):
@@ -122,7 +135,7 @@ def document_delivery_ready(
         if isinstance(issues, list):
             codes = {issue["code"] for issue in issues if isinstance(issue, dict)
                      and isinstance(issue.get("code"), str)}
-    if "ppvl.audit_pending" in codes:
+    if {"ppvl.audit_pending", "privacy.processing_pending"} & codes:
         return False
     completion = {"ppvl.audit", "ppvl.audit_unavailable"}
     if has_evidence or codes & completion:

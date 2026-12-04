@@ -165,7 +165,8 @@ export const zhCN = {
   "taskForm.piiTitle": "脱敏功能",
   "taskForm.piiDesc":
     "开启后自动检测并脱敏手机号、邮箱、身份证号等隐私信息。也可添加自定义敏感词，无需开启即生效。",
-  "taskForm.piiRiskNote": "可能误识别破坏文档内容。",
+  "taskForm.piiRiskNote":
+    "实体识别可能误检或漏检，代码或公式中的人名和机构名可能未被识别，插图像素不会脱敏。请在分享前检查。",
   "taskForm.piiWordPlaceholder": "输入自定义敏感词，按回车添加",
   "taskForm.piiCodePlaceholder": "代号（可选，留空用默认占位符）",
   "taskForm.piiWordAdd": "添加",
@@ -269,6 +270,11 @@ export const zhCN = {
   "taskDetail.warnings.segment_truncated": "段 {index} 精修输出疑似被截断",
   "taskDetail.warnings.document_truncated": "整篇文档级精修输出疑似被截断",
   "taskDetail.warnings.pii_entity_check_incomplete": "人名和机构名脱敏检查未完成，文档可能仍含敏感内容",
+  "taskDetail.warnings.pii_layout_unavailable": "{count} 页的脱敏文字无法可靠对应版面，部分原图定位不可用；导出 PPTX 时受影响页面改用竖排正文",
+  "taskDetail.warnings.pii_reply_projection_failed": "模型回复无法与已检查的原文安全对齐，已回退原文",
+  "taskDetail.warnings.pii_reply_redaction_fallback": "模型回复中新发现来源敏感内容，已遮盖并回退受影响的精修内容",
+  "taskDetail.warnings.pii_record_preservation_fallback": "精修删去了原表格或章节，已回退并保留来源内容",
+  "taskDetail.warnings.pii_profiling_disabled": "为避免记录来源内容，本次脱敏任务已关闭性能剖析",
   "taskDetail.warnings.ppvl_review_required": "PP 与 VL 发现 {count} 条待核查线索，已归为 {groups} 组；请查看质量报告",
   "taskDetail.warnings.ppvl_audit_unavailable": "所选 OCR 不支持 PP/VL 纠错与成稿核验，结果尚未经该核验",
   "taskDetail.warnings.gap_unfilled": "缺口（{after_image} 之后）未能自动补充",

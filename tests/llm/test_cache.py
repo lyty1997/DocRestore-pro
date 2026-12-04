@@ -85,6 +85,25 @@ def _make_result(
 
 
 class TestSegmentCache:
+    def test_discard_only_segments_used_by_this_instance(self, tmp_path: Path) -> None:
+        old = LLMCache(tmp_path)
+        for text in ("used", "unrelated"):
+            old.put_segment(model="m", api_base="", text=text, result=_make_result())
+        old.put_segment(model="m", api_base="", text="slide", result=_make_result(),
+                        slide=True)
+        old.put_final(model="m", api_base="", markdown="final", result=_make_result())
+        current = LLMCache(tmp_path)
+        assert current.get_segment(model="m", api_base="", text="used") is not None
+        current.put_segment(model="m", api_base="", text="new", result=_make_result())
+        current.discard_used_segments()
+        assert old.get_segment(model="m", api_base="", text="used") is None
+        assert old.get_segment(model="m", api_base="", text="new") is None
+        assert old.get_segment(model="m", api_base="", text="unrelated") is not None
+        assert old.get_segment(
+            model="m", api_base="", text="slide", slide=True,
+        ) is not None
+        assert old.get_final(model="m", api_base="", markdown="final") is not None
+
     def test_put_then_get_roundtrip(self, tmp_path: Path) -> None:
         cache = LLMCache(tmp_path / ".llm_cache")
         assert cache.enabled

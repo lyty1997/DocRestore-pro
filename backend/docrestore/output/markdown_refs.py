@@ -23,6 +23,34 @@ _PAGE_LINE = re.compile(
 )
 
 
+class VisibleHTMLText(HTMLParser):
+    """取得渲染后 HTML 的可见文字，用于忽略纯格式差异。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "br":
+            self.parts.append(" ")
+        elif tag == "img":
+            self.parts.append(dict(attrs).get("alt") or "")
+
+    def text(self) -> str:
+        return " ".join("".join(self.parts).split())
+
+
+def rendered_inline_text(text: str, *, env: dict[str, object] | None = None) -> str:
+    """以整篇文档的引用定义解析行内格式，再比较实际显示文本。"""
+    parser = VisibleHTMLText()
+    parser.feed(_PARSER.renderInline(text, env))
+    parser.close()
+    return parser.text()
+
+
 def iter_page_markers(
     text: str, page_names: Collection[str] = (),
 ) -> Iterator[re.Match[str]]:

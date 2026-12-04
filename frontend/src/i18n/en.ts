@@ -163,7 +163,7 @@ export const en: Record<TranslationKey, string> = {
   "taskForm.piiDesc":
     "When enabled, automatically detects and masks phone numbers, emails, ID numbers, and other PII. Custom sensitive words can also be added and work even when this is off.",
   "taskForm.piiRiskNote":
-    "May misidentify text and damage document content.",
+    "Entity detection may miss or misidentify text, including names in code or formulas. Image pixels are not redacted. Review before sharing.",
   "taskForm.piiWordPlaceholder": "Enter a sensitive word, press Enter to add",
   "taskForm.piiCodePlaceholder": "Code (optional, falls back to default placeholder)",
   "taskForm.piiWordAdd": "Add",
@@ -261,6 +261,11 @@ export const en: Record<TranslationKey, string> = {
   "taskDetail.warnings.segment_truncated": "Segment {index} refined output appears truncated",
   "taskDetail.warnings.document_truncated": "Document-level refined output appears truncated",
   "taskDetail.warnings.pii_entity_check_incomplete": "The name and organization privacy check did not finish. The document may still contain sensitive content.",
+  "taskDetail.warnings.pii_layout_unavailable": "Privacy edits could not be mapped on {count} page(s); some source locations are unavailable, and affected PPTX slides use a vertical layout.",
+  "taskDetail.warnings.pii_reply_projection_failed": "A model reply could not be safely reconciled with the checked source and was discarded.",
+  "taskDetail.warnings.pii_reply_redaction_fallback": "The model reply revealed sensitive source content; the affected refinement was replaced with the redacted source.",
+  "taskDetail.warnings.pii_record_preservation_fallback": "Refinement removed a source table or section; the checked source was retained.",
+  "taskDetail.warnings.pii_profiling_disabled": "Profiling is disabled for this privacy-enabled task to avoid recording source content.",
   "taskDetail.warnings.ppvl_review_required": "PP and VL found {count} review signals in {groups} groups; see the quality report.",
   "taskDetail.warnings.ppvl_audit_unavailable": "The selected OCR does not support PP/VL correction and final verification; this result has not received that verification.",
   "taskDetail.warnings.gap_unfilled": "Gap (after {after_image}) could not be auto-filled",

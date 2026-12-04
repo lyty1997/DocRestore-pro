@@ -82,6 +82,8 @@ def test_local_review_binds_input_kind_and_position(
     final = guard.redact_document(source, page_names=pages)
     expected = word + source[len(word):].replace(word, cfg.person_name_placeholder)
     assert final.text == expected
+    assert len(final.entity_evidence) == 2
+    assert all(source[hit.start:hit.end] == word for hit in final.entity_evidence)
     assert final.project(source, 0, len(word)) == word
     assert word not in guard.redact_document(source + "!", page_names=pages).text
     lex = EntityLexicon((word,), ())
@@ -580,6 +582,38 @@ def test_mid_document_detector_failure_is_incomplete(
     assert calls == 2
     assert result.status == "incomplete"
     assert result.text == source.replace(email, cfg.email_placeholder)
+
+
+@pytest.mark.parametrize(("start", "end"), [(-1, 3), (2, 100), (4, 4)])
+def test_invalid_entity_offsets_are_incomplete(
+    monkeypatch: pytest.MonkeyPatch, start: int, end: int,
+) -> None:
+    """模型返回无效位置时不能把本次检查记为成功。"""
+    class Detector:
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            return (EntityOccurrence(start, end, "person_name"),)
+
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: Detector())
+    result = PIIGuard(PIIConfig(enable=True)).check_source_text("Morgan Reed")
+    assert result.status == "incomplete"
+
+
+def test_entity_crossing_protected_source_range_is_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """实体越过不可修改范围时，不能只跳过它并报告检查成功。"""
+    source = "Contact Morgan Reed today."
+    start = source.index("Morgan Reed")
+
+    class Detector:
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            return (EntityOccurrence(start, start + len("Morgan Reed"), "person_name"),)
+
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: Detector())
+    result = PIIGuard(PIIConfig(enable=True)).check_source_text(
+        source, protected_ranges=((start + 3, start + 5),),
+    )
+    assert result.status == "incomplete"
 
 
 def test_tokens_only_redacts_high_confidence_token() -> None:

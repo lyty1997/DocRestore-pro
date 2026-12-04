@@ -126,7 +126,8 @@ class TestFillGaps:
         names = [refs.register(page)[0] for page in pages]
         gap = _make_gap(after_image=names[0])
         doc = MergedDocument(markdown=_make_doc_with_markers(names))
-        pii = PIIConfig(enable=True)
+        # 本例核验重识别来源与结构化规则；实体模型行为由独立用例覆盖。
+        pii = PIIConfig(enable=True, ner_backend="none")
         filled = await pipeline._maybe_fill_gaps(
             doc, [gap], pages, tmp_path, None, None, lambda *_a, **_kw: None,
             pii_cfg=pii, references=refs,
@@ -450,13 +451,14 @@ class TestFillGaps:
 
         doc = MergedDocument(markdown=_make_doc_with_markers(["p1.jpg"]))
         gap = _make_gap(after_image="p1.jpg")
+        cfg = PIIConfig(enable=True, ner_backend="none")
 
         await pipeline._fill_gaps(
             doc, [gap],
             {"p1.jpg": Path("/p1.jpg")},
             ["p1.jpg"],
             None, refiner, lambda *_a, **_kw: None,
-            pii_cfg=PIIConfig(enable=True),  # 请求级开 PII
+            pii_cfg=cfg,  # 请求级开 PII；本用例只核对结构化规则
         )
 
         # fill_gap(gap, current_text, next_page_text, next_page_name)
@@ -466,6 +468,5 @@ class TestFillGaps:
         assert raw_phone not in sent_current
         assert raw_email not in sent_current
         # 已替换为请求级 PIIConfig 的占位符（派生自配置，非硬编码字面量）
-        cfg = PIIConfig(enable=True)
         assert cfg.phone_placeholder in sent_current
         assert cfg.email_placeholder in sent_current
