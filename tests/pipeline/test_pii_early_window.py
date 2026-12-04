@@ -65,7 +65,9 @@ from docrestore.pipeline.config import (
     PipelineConfig,
     PowerPointRestoreConfig,
 )
-from docrestore.pipeline.pipeline import Pipeline, _check_slide_source
+from docrestore.pipeline.pipeline import (
+    Pipeline, _check_slide_source, _local_edit_ranges,
+)
 from docrestore.pipeline.rate_controller import RateController
 from docrestore.pipeline.task_manager import Task, TaskStatus
 from docrestore.privacy import document as document_mod
@@ -73,6 +75,7 @@ from docrestore.privacy import guard as guard_mod
 from docrestore.privacy import markup as markup_mod
 from docrestore.privacy.guard import PIIGuard
 from docrestore.privacy.ner import EntityOccurrence, NERUnavailableError
+from docrestore.privacy.patterns import RedactionSpan
 from docrestore.processing.dedup import IncrementalMerger
 from docrestore.storage.base import StorageArea
 from docrestore.storage.local import LocalFileSystemStorage
@@ -2136,6 +2139,145 @@ async def test_plain_no_refine_still_merges_verified_photo_overlap(
     assert "second unique" in delivered
 
 
+@pytest.mark.parametrize("refine", [False, True])
+async def test_plain_document_does_not_match_past_the_previous_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refine: bool,
+) -> None:
+    """中间页整体重拍后，真实成稿不得删除第三页的独立记录。"""
+    out = tmp_path / "out"
+    first = "independent record\nshared first\nshared second"
+    pages = [
+        _make_page(out, "first", first),
+        _make_page(out, "second", "shared first\nshared second"),
+        _make_page(out, "third", f"{first}\nthird page detail"),
+    ]
+    pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch, refine=refine)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=False),
+    )
+    delivered = result.output_path.read_text("utf-8")
+    assert bool(sent) is refine
+    assert delivered.count("independent record") == 2
+    assert delivered.count("shared first") == 2
+    assert "third page detail" in delivered
+
+
+@pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.parametrize("same_record", [False, True])
+async def test_private_document_preserves_context_across_a_repeated_middle_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refine: bool, same_record: bool,
+) -> None:
+    """启用脱敏时，保留上下文冲突的两条记录及各自的共同正文。"""
+    out = tmp_path / "out"
+    following_name = "AliceMarker" if same_record else "BobMarker"
+    pages = [
+        _make_page(out, "first", "姓名: AliceMarker\n共同甲\n共同乙"),
+        _make_page(out, "second", "共同甲\n共同乙"),
+        _make_page(out, "third", f"共同甲\n共同乙\n姓名: {following_name}"),
+    ]
+    pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch, refine=refine)
+    pii = PIIConfig(enable=True, ner_backend="none", custom_sensitive_words=[
+        CustomWord(word="AliceMarker", code="甲"),
+        CustomWord(word="BobMarker", code="乙"),
+    ])
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+    delivered = result.output_path.read_text("utf-8")
+    assert bool(sent) is refine
+    expected = 1 if same_record else 2
+    assert delivered.count("共同甲") == expected
+    assert delivered.count("共同乙") == expected
+    assert "AliceMarker" not in delivered
+    assert "BobMarker" not in delivered
+    assert all("AliceMarker" not in field and "BobMarker" not in field
+               for request in sent for field in request)
+
+
+def test_local_projection_uses_the_accepted_overlap_decision(tmp_path: Path) -> None:
+    """原页文本可匹配、但字段冲突被拒绝时，不得借用邻页定位。"""
+    pages = [
+        _make_page(tmp_path, "first", "姓名: 甲\n共同甲\n共同乙"),
+        _make_page(tmp_path, "second", "共同甲\n共同乙"),
+        _make_page(tmp_path, "third", "共同甲\n共同乙\n姓名: 乙"),
+    ]
+    merger = IncrementalMerger(PipelineConfig().dedup)
+    for page in pages:
+        merger.add_page(page)
+    ranges = {page.image_path.name: (i * 10, (i + 1) * 10)
+              for i, page in enumerate(pages)}
+    edit = RedactionSpan(0, len("共同甲"), "person_name", "[人名]")
+    assert _local_edit_ranges(pages[1], edit, 1, pages, ranges) == [
+        ranges[pages[1].image_path.name], ranges[pages[0].image_path.name],
+    ]
+    assert _local_edit_ranges(pages[2], edit, 2, pages, ranges) == [
+        ranges[pages[2].image_path.name],
+    ]
+    pages[1].source_overlap_before = None
+    assert _local_edit_ranges(pages[1], edit, 1, pages, ranges) == [
+        ranges[pages[1].image_path.name],
+    ]
+
+
+def test_local_projection_stops_an_ambiguous_overlap_chain(tmp_path: Path) -> None:
+    """中间重叠区同一实体出现多次时，不能猜测下一跳位置。"""
+    source = "Avery Vale\nfirst\nAvery Vale\nsecond"
+    pages = [_make_page(tmp_path, f"page{index}", source) for index in range(3)]
+    merger = IncrementalMerger(PipelineConfig().dedup)
+    for page in pages:
+        merger.add_page(page)
+    ranges = {page.image_path.name: (index * 10, (index + 1) * 10)
+              for index, page in enumerate(pages)}
+    edit = RedactionSpan(0, len("Avery Vale"), "person_name", "[人名]")
+    assert _local_edit_ranges(pages[0], edit, 0, pages, ranges) == [
+        ranges[pages[0].image_path.name], ranges[pages[1].image_path.name],
+    ]
+
+
+def test_local_projection_follows_unique_overlap_chain_both_ways(
+    tmp_path: Path,
+) -> None:
+    """连续重拍的原文唯一对应时，可找到链条两侧实际保留的来源。"""
+    source = "Avery Vale\nshared detail"
+    pages = [_make_page(tmp_path, f"page{index}", source) for index in range(3)]
+    merger = IncrementalMerger(PipelineConfig().dedup)
+    for page in pages:
+        merger.add_page(page)
+    ranges = {page.image_path.name: (index * 10, (index + 1) * 10)
+              for index, page in enumerate(pages)}
+    edit = RedactionSpan(0, len("Avery Vale"), "person_name", "[人名]")
+    expected = [ranges[page.image_path.name] for page in pages]
+    assert _local_edit_ranges(pages[0], edit, 0, pages, ranges) == expected
+    assert _local_edit_ranges(pages[2], edit, 2, pages, ranges) == list(
+        reversed(expected),
+    )
+
+
+@pytest.mark.parametrize("refine_after", [False, True])
+async def test_reused_ocr_pages_do_not_reuse_previous_task_joins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refine_after: bool,
+) -> None:
+    """先开启脱敏精修再关闭脱敏时，OCR 页不能继承上次归并分隔。"""
+    out = tmp_path / "out"
+    shared = "共同第一行\n共同第二行"
+    pages = [
+        _make_page(out, "first", f"开始\n{shared}"),
+        _make_page(out, "second", f"{shared}\n结束"),
+    ]
+    pipeline, llm, _, engine = _review_pipeline(pages, monkeypatch)
+    await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+    )
+    assert pages[1].source_join is not None
+    engine.ocr = AsyncMock(side_effect=pages)
+    llm.enable_refine = refine_after
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=False),
+    )
+    delivered = result.output_path.read_text("utf-8")
+    assert delivered.count("共同第一行") == 1
+    assert "开始" in delivered
+    assert "结束" in delivered
+
+
 async def test_plain_refinement_can_remove_model_added_duplicate_table(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3005,6 +3147,34 @@ async def test_layout_signature_survives_overlapping_document_pages(
     assert all(person not in content for pair in sent for content in pair)
     if (out / DOC_LAYOUT_FILENAME).exists():
         assert person not in (out / DOC_LAYOUT_FILENAME).read_text("utf-8")
+
+
+@pytest.mark.parametrize("refine", [False, True])
+async def test_layout_signature_survives_three_repeated_source_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refine: bool,
+) -> None:
+    """连续重拍三次时，首张的署名证据应到达最终保留的第三张。"""
+    person = "Avery Vale"
+    shared = f"Presenter {person}\nShared explanation"
+    out = tmp_path / "out"
+    pages = [
+        _make_page(out, "first", f"Opening paragraph.\n\n{shared}"),
+        _make_page(out, "second", shared),
+        _make_page(out, "third", f"{shared}\n\nClosing paragraph."),
+    ]
+    pages[0].layout_regions = [
+        LayoutRegion((0, 0, 100, 20), "text", f"Author: {person}"),
+    ]
+    pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch, refine=refine)
+    pii = PIIConfig(enable=True, ner_backend="none")
+
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+
+    delivered = result.output_path.read_text("utf-8")
+    assert person not in delivered
+    assert delivered.count(pii.person_name_placeholder) == 1
+    assert bool(sent) is refine
+    assert all(person not in content for pair in sent for content in pair)
 
 
 @pytest.mark.parametrize("ppt", [False, True])

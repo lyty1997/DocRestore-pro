@@ -80,6 +80,12 @@ class OCRCleaner:
 内部复用 `merge_two_pages` 的 suffix-prefix 锚定去重，append-only 不回改已合并文本。
 `PageDeduplicator.merge_all_pages()` 是等价的**批量参考实现**，保留作 `IncrementalMerger`
 的一致性测试基准（`tests/processing/test_incremental_merger.py` 断言两者输出逐字符相等）。
+归并候选必须来自相邻两张清洗来源页，而非累计成稿的任意尾部；即使上一页被完全去重或为空，
+也不能跨过它把更早页面当成相邻页。删除前还要核对累计成稿尾部确实保有该段逐行原文，
+并检查尾部附近已保留的字段与新页是否冲突；不一致或冲突时保留新页。启用逐页隐私检查时沿用
+生产者在原文上确认的范围，不对脱敏后文本重新判重。生产者只在内存持有前面已发布来源的有限
+字段上下文，并与相邻页的重叠共同决策；实际重叠行数随页传递给本机位置投影。归并分隔与重叠
+决定只属于当前任务，复用 OCR 页时重新计算。
 
 ```python
 class IncrementalMerger:

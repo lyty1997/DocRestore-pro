@@ -174,6 +174,7 @@ from docrestore.source_formats import scan_images as scan_images
 from docrestore.processing.dedup import (
     IncrementalMerger,
     PageDeduplicator,
+    retain_field_context,
     rewrite_image_refs_to_ocr_dir,
 )
 
@@ -229,6 +230,7 @@ class _DocumentPageBuffer:
         self.references = references
         self.context = MarkdownPageContext()
         self.pending: PageOCR | None = None
+        self.field_context: list[str] = []
 
     def advance(self, page: PageOCR | None) -> PageOCR | None:
         ready = self.pending
@@ -237,10 +239,17 @@ class _DocumentPageBuffer:
             return None
         overlap = 0
         if page is not None:
-            overlap = self.dedup.source_overlap(ready, page)
+            overlap = self.dedup.source_overlap(
+                ready, page, context_before=self.field_context,
+            )
             page.source_join = "\n" if overlap else "\n\n"
+            page.source_overlap_before = overlap
         window = self.context.window(ready.text, page.text if page else None, overlap)
         source, blocks, start, end = window
+        self.field_context = retain_field_context(
+            self.field_context, source[start:end],
+            separate_next=page is not None and not overlap,
+        )
         kept = end - start
         pending_edits: list[RedactionSpan] = []
         for edit in ready.pii_source_edits:
@@ -863,29 +872,55 @@ def _check_slide_source(
                    pii_source_edits=source_edits)
 
 
+def _adjacent_overlap_bounds(
+    current: PageOCR, other: PageOCR, offset: int, length: int, *, forward: bool,
+) -> tuple[int, int] | None:
+    """确认当前位置位于实际重叠内，并返回另一页的对应范围。"""
+    overlap = (other if forward else current).source_overlap_before or 0
+    if overlap <= 0:
+        return None
+    current_lines = current.text.splitlines(keepends=True)
+    other_lines = other.text.splitlines(keepends=True)
+    if overlap > min(len(current_lines), len(other_lines)):
+        return None
+    if forward:
+        if offset < len(current.text) - len("".join(current_lines[-overlap:])):
+            return None
+        return 0, len("".join(other_lines[:overlap]))
+    if offset + length > len("".join(current_lines[:overlap])):
+        return None
+    return len(other.text) - len("".join(other_lines[-overlap:])), len(other.text)
+
+
 def _local_edit_ranges(
     page: PageOCR, edit: RedactionSpan, index: int, pages: Sequence[PageOCR],
-    ranges: Mapping[str, tuple[int, int] | None], dedup: PageDeduplicator,
+    ranges: Mapping[str, tuple[int, int] | None],
 ) -> list[tuple[int, int]]:
-    """允许查找本页，以及实际重拍重叠后接管该文字的邻页。"""
+    """仅沿已采纳的重叠链寻找接管该文字的来源页。"""
     page_range = ranges.get(page.image_path.name)
     result = [page_range] if page_range is not None else []
-    if index > 0:
-        previous = pages[index - 1]
-        overlap = dedup.source_overlap(previous, page)
-        prefix_end = len("".join(page.text.splitlines(keepends=True)[:overlap]))
-        previous_range = ranges.get(previous.image_path.name)
-        if overlap and edit.end <= prefix_end and previous_range is not None:
-            result.append(previous_range)
-    if index + 1 < len(pages):
-        following = pages[index + 1]
-        overlap = dedup.source_overlap(page, following)
-        tail = (
-            "".join(page.text.splitlines(keepends=True)[-overlap:]) if overlap else ""
-        )
-        following_range = ranges.get(following.image_path.name)
-        if overlap and edit.start >= len(page.text) - len(tail) and following_range:
-            result.append(following_range)
+    value = page.text[edit.start:edit.end]
+    if not value:
+        return result
+    for step in (-1, 1):
+        current = page
+        current_index = index
+        offset = edit.start
+        while 0 <= current_index + step < len(pages):
+            other = pages[current_index + step]
+            bounds = _adjacent_overlap_bounds(
+                current, other, offset, len(value), forward=step > 0,
+            )
+            if bounds is None:
+                break
+            other_range = ranges.get(other.image_path.name)
+            if other_range is not None and other_range not in result:
+                result.append(other_range)
+            # 只有可唯一定位的来源值才能继续向下一页传递。
+            next_offset = _unique_text_offset(other.text, value, *bounds)
+            if next_offset is None:
+                break
+            current, current_index, offset = other, current_index + step, next_offset
     return result
 
 
@@ -1048,7 +1083,7 @@ def _review_candidate(
 
 def _collect_review_edits(
     source: str, redaction: DocumentRedaction, pages: Sequence[PageOCR],
-    dedup: PageDeduplicator, protected_ranges: tuple[tuple[int, int], ...],
+    protected_ranges: tuple[tuple[int, int], ...],
 ) -> tuple[list[RedactionSpan], dict[str, tuple[int, int] | None]]:
     ranges = _document_page_ranges(source, {page.image_path.name for page in pages})
     pending: dict[tuple[int, int, str], RedactionSpan] = {}
@@ -1066,7 +1101,7 @@ def _collect_review_edits(
             *((edit, True) for edit in page.pii_source_edits),
         ]
         for edit, known in entries:
-            candidates = _local_edit_ranges(page, edit, index, pages, ranges, dedup)
+            candidates = _local_edit_ranges(page, edit, index, pages, ranges)
             for pos in _review_edit_positions(
                 source, page, edit, known, candidates, protected_ranges,
             ):
@@ -1238,7 +1273,7 @@ def _known_local_field_covered(
 
 def _check_local_layout_variants(
     source: str, redaction: DocumentRedaction, pages: Sequence[PageOCR],
-    dedup: PageDeduplicator, pending: Sequence[RedactionSpan] = (),
+    pending: Sequence[RedactionSpan] = (),
 ) -> None:
     """只在原页和实际重拍接管范围检查未遮盖、未复核的等价表示。"""
     ranges = _document_page_ranges(source, {page.image_path.name for page in pages})
@@ -1253,7 +1288,7 @@ def _check_local_layout_variants(
             value = page.text[edit.start:edit.end]
             if not value:
                 continue
-            candidates = _local_edit_ranges(page, edit, index, pages, ranges, dedup)
+            candidates = _local_edit_ranges(page, edit, index, pages, ranges)
             field_covered = _known_local_field_covered(
                 source, redaction, page, edit, candidates, known=known,
             )
@@ -1320,7 +1355,7 @@ def _group_technical_review_items(
 
 def _review_local_layout_edits(
     source: str, redaction: DocumentRedaction, pages: Sequence[PageOCR],
-    dedup: PageDeduplicator, protected_ranges: tuple[tuple[int, int], ...],
+    protected_ranges: tuple[tuple[int, int], ...],
     pii_cfg: PIIConfig,
 ) -> DocumentRedaction:
     """仅显式开启本机复核时，按实际成稿位置收集并应用逐项决定。"""
@@ -1331,9 +1366,9 @@ def _review_local_layout_edits(
         raise PrivateProcessingFailure("pii_layout_review_invalid")
     inputs_sha256 = _review_input_digest(pages)
     ordered, ranges = _collect_review_edits(
-        source, redaction, pages, dedup, protected_ranges,
+        source, redaction, pages, protected_ranges,
     )
-    _check_local_layout_variants(source, redaction, pages, dedup, ordered)
+    _check_local_layout_variants(source, redaction, pages, ordered)
     guard, preview_checked, preview_redaction, context_redaction = _review_preview(
         source, redaction, pii_cfg,
     )
@@ -1400,12 +1435,12 @@ def _project_known_local_edit(
 
 def _project_local_layout_edits(
     source: str, redaction: DocumentRedaction, pages: Sequence[PageOCR],
-    dedup: PageDeduplicator, protected_ranges: tuple[tuple[int, int], ...],
+    protected_ranges: tuple[tuple[int, int], ...],
     pii_cfg: PIIConfig,
 ) -> DocumentRedaction:
     """本地归并后，将清洗原页的版面证据映射回同一份成稿原文。"""
     redaction = _review_local_layout_edits(
-        source, redaction, pages, dedup, protected_ranges, pii_cfg,
+        source, redaction, pages, protected_ranges, pii_cfg,
     )
     ranges = _document_page_ranges(source, {page.image_path.name for page in pages})
     extra: list[RedactionSpan] = []
@@ -1414,12 +1449,12 @@ def _project_local_layout_edits(
             value = page.text[edit.start:edit.end]
             if not value or value not in source:
                 continue
-            candidates = _local_edit_ranges(page, edit, index, pages, ranges, dedup)
+            candidates = _local_edit_ranges(page, edit, index, pages, ranges)
             _check_ambiguous_local_edit(
                 source, redaction, edit, value, candidates, protected_ranges,
             )
         for edit in page.pii_source_edits:
-            candidates = _local_edit_ranges(page, edit, index, pages, ranges, dedup)
+            candidates = _local_edit_ranges(page, edit, index, pages, ranges)
             projected = _project_known_local_edit(
                 source, redaction, page, edit, candidates, protected_ranges,
             )
@@ -1431,7 +1466,7 @@ def _project_local_layout_edits(
             source, [*redaction.applied_spans, *extra], applied_spans=applied,
         )
         redaction = replace(redaction, text=text, applied_spans=tuple(applied))
-    _check_local_layout_variants(source, redaction, pages, dedup)
+    _check_local_layout_variants(source, redaction, pages)
     return redaction
 
 
@@ -4641,6 +4676,9 @@ class Pipeline:
         review_source_hashes: Mapping[Path, str] | None = None,
     ) -> None:
         """清洗单页 OCR 结果，入队并上报进度。"""
+        # 归并决定只属于本次任务，复用 OCR 对象时不能继承旧任务的页边界。
+        page.source_join = None
+        page.source_overlap_before = None
         # bbox / image_size 属于实际 OCR 输入图；先保留它，再把 image_path 恢复
         # 为原图来源标识。代码 basic 也据此逐页发布权威 input geometry ref。
         page.ocr_input_path = ocr_input
@@ -5572,7 +5610,6 @@ class Pipeline:
                 try:
                     redaction = await asyncio.to_thread(
                         _project_local_layout_edits, source, redaction, pages_ref,
-                        PageDeduplicator(self._config.dedup),
                         _layout_protected_ranges(source, image_ranges),
                         pii_cfg,
                     )

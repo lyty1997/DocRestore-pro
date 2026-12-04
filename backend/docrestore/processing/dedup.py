@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from difflib import SequenceMatcher
 from heapq import merge
 
@@ -106,6 +106,17 @@ def _nearby_field_conflict(
     return any(left[key] != right[key] for key in left.keys() & right.keys())
 
 
+def retain_field_context(
+    previous: Sequence[str], kept: str, *, separate_next: bool,
+) -> list[str]:
+    """只保留已发布来源末尾的字段行和空占位，不保存其他正文。"""
+    lines = [*previous, *kept.splitlines()]
+    if separate_next:
+        lines.append("")
+    return [line if _RECORD_FIELD.fullmatch(line) else ""
+            for line in lines[-_FIELD_CONTEXT_LINES:]]
+
+
 class PageDeduplicator:
     """相邻页重叠检测与合并"""
 
@@ -161,7 +172,7 @@ class PageDeduplicator:
         return matched if len(distinct) >= 2 else 0
 
     def merge_two_pages(
-        self, text_a: str, text_b: str
+        self, text_a: str, text_b: str, *, previous_source: str | None = None,
     ) -> MergeResult:
         """合并两页文本，检测并去除重叠区域。
 
@@ -169,6 +180,7 @@ class PageDeduplicator:
         1. 先做 suffix-prefix 精确锚定（A 真正尾部 == B 真正头部）
         2. 否则仅接受 SequenceMatcher 返回的首尾锚定完整行
 
+        text_a 为累计成稿时，previous_source 必须是紧邻 text_b 的来源页。
         Page marker 行（<!-- page: xxx -->）会被保留，不参与重叠检测。
         """
         lines_a = text_a.splitlines()
@@ -183,18 +195,38 @@ class PageDeduplicator:
         # 提取 markers 和纯内容
         a_markers, a_content_lines = self._extract_markers_and_content(lines_a)
         b_markers, b_content_lines = self._extract_markers_and_content(lines_b)
-        overlap, similarity = self._match_overlap(a_content_lines, b_content_lines)
+        source_lines = a_content_lines
+        if previous_source is not None:
+            _, source_lines = self._extract_markers_and_content(
+                previous_source.splitlines(),
+            )
+        overlap, similarity = self._match_overlap(source_lines, b_content_lines)
+        # 上一页可能通过其他入口改写或重排；只有成稿尾部仍精确保有
+        # 相邻来源的重叠时才可丢弃新页前缀。
+        if overlap and (
+            a_content_lines[-overlap:] != b_content_lines[:overlap]
+            or _nearby_field_conflict(a_content_lines, b_content_lines, overlap)
+        ):
+            overlap = 0
         if not overlap:
             return MergeResult(text_a + "\n\n" + text_b, 0, similarity)
         return self._assemble_merge(
             a_markers, a_content_lines, b_markers, b_content_lines, overlap, similarity,
         )
 
-    def source_overlap(self, first: PageOCR, following: PageOCR) -> int:
-        """只比较清洗原页的物理行；同名裁图按本地目录区分。"""
+    def source_overlap(
+        self, first: PageOCR, following: PageOCR, *,
+        context_before: Sequence[str] = (),
+    ) -> int:
+        """只比较相邻清洗页，并在本地对照已发布的有限字段上下文。"""
         left = rewrite_image_refs_to_ocr_dir(first).splitlines()
         right = rewrite_image_refs_to_ocr_dir(following).splitlines()
-        return self._match_overlap(left, right)[0]
+        overlap = self._match_overlap(left, right)[0]
+        if overlap and context_before and _nearby_field_conflict(
+            [*context_before, *left], right, overlap,
+        ):
+            return 0
+        return overlap
 
     def _match_overlap(
         self, a_content_lines: list[str], b_content_lines: list[str],
@@ -311,7 +343,7 @@ class PageDeduplicator:
         - 收集所有页的 regions 汇总到 images
 
         合并策略：每页文本先 prepend page marker + 重写图片引用，
-        再滚动调用 merge_two_pages 做重叠检测合并。
+        再按相邻两张来源页的重叠滚动合并。
         page marker 行是唯一的（含不同文件名），不会被误判为重叠。
         """
         if not pages:
@@ -332,7 +364,7 @@ class PageDeduplicator:
         merged_text = page_texts[0]
         for i in range(1, len(page_texts)):
             result = self.merge_two_pages(
-                merged_text, page_texts[i]
+                merged_text, page_texts[i], previous_source=page_texts[i - 1],
             )
             merged_text = result.text
             if on_progress is not None:
@@ -361,6 +393,7 @@ class IncrementalMerger:
     def __init__(self, config: DedupConfig) -> None:
         self._dedup = PageDeduplicator(config)
         self._merged_markdown: str = ""
+        self._previous_page_text: str | None = None
         self._page_names: list[str] = []
         self._all_regions: list[Region] = []
 
@@ -375,14 +408,18 @@ class IncrementalMerger:
 
         if not self._merged_markdown:
             self._merged_markdown = new_page_text
+            page.source_overlap_before = 0
         elif source_join is not None:
             self._merged_markdown += source_join + new_page_text
         else:
             result = self._dedup.merge_two_pages(
                 self._merged_markdown, new_page_text,
+                previous_source=self._previous_page_text,
             )
             self._merged_markdown = result.text
+            page.source_overlap_before = result.overlap_lines
 
+        self._previous_page_text = new_page_text
         self._page_names.append(page.image_path.name)
         self._all_regions.extend(page.regions)
 

@@ -29,7 +29,7 @@ import pytest
 
 from docrestore.models import PageOCR, Region
 from docrestore.pipeline.config import DedupConfig
-from docrestore.processing.dedup import PageDeduplicator
+from docrestore.processing.dedup import PageDeduplicator, retain_field_context
 
 
 def _make_dedup(
@@ -45,6 +45,15 @@ def _make_dedup(
             search_ratio=search_ratio,
         )
     )
+
+
+def test_retained_field_context_is_bounded_and_drops_other_text() -> None:
+    """隐私归并只暂存有限字段行，不保留普通段落。"""
+    context = retain_field_context([], "姓名: 合成值\n普通段落", separate_next=True)
+    assert context == ["姓名: 合成值", "", ""]
+    context = retain_field_context(context, "后续正文\n" * 32, separate_next=False)
+    assert len(context) == 32
+    assert set(context) == {""}
 
 
 class TestMergeTwoPages:
@@ -73,6 +82,18 @@ class TestMergeTwoPages:
         assert result.overlap_lines == 0
         assert "完全不同的内容A" in result.text
         assert "完全不同的内容B" in result.text
+
+    def test_adjacent_source_overlap_requires_a_matching_published_tail(self) -> None:
+        """来源显示重叠，但累计成稿尾部已变化时不得裁掉新页。"""
+        previous = "前页独有\n共同甲\n共同乙"
+        published = "前页独有\n共同甲\n被改写的尾行"
+        following = "共同甲\n共同乙\n后页独有"
+        result = _make_dedup().merge_two_pages(
+            published, following, previous_source=previous,
+        )
+        assert result.overlap_lines == 0
+        assert published in result.text
+        assert following in result.text
 
     def test_empty_text(self) -> None:
         """空文本处理"""

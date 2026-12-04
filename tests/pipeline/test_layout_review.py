@@ -20,7 +20,7 @@ import pytest
 from PIL import Image
 
 from docrestore.models import LayoutRegion
-from docrestore.pipeline.config import DedupConfig, PIIConfig
+from docrestore.pipeline.config import PIIConfig
 from docrestore.pipeline.pipeline import (
     _check_local_layout_variants,
     _group_technical_review_items,
@@ -42,7 +42,6 @@ from docrestore.privacy.layout_review import (
 )
 from docrestore.privacy.ner import EntityOccurrence
 from docrestore.privacy.patterns import RedactionSpan
-from docrestore.processing.dedup import PageDeduplicator
 from tests.pipeline.test_pii_early_window import _make_page, _review_pipeline
 
 pytestmark = pytest.mark.usefixtures("stub_canvas_stages")
@@ -1205,7 +1204,7 @@ def test_layout_edit_cannot_disappear_into_encoded_final_document(
     redaction = PIIGuard(pii).check_source_fields(source)
     with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
         _project_local_layout_edits(
-            source, redaction, [page], PageDeduplicator(DedupConfig()), (), pii,
+            source, redaction, [page], (), pii,
         )
 
 
@@ -1225,7 +1224,7 @@ def test_layout_evidence_does_not_expand_to_unrelated_page_case_variant(
     pii = PIIConfig(enable=True, ner_backend="none")
     redaction = PIIGuard(pii).check_source_fields(source)
     delivered = _project_local_layout_edits(
-        source, redaction, [first, second], PageDeduplicator(DedupConfig()), (), pii,
+        source, redaction, [first, second], (), pii,
     )
     assert "[人名]" in delivered.text
     assert "The avery vale protocol." in delivered.text
@@ -1251,12 +1250,11 @@ def test_pending_variant_must_preserve_reliable_evidence(
     ),)
     guard = PIIGuard(PIIConfig(enable=True, ner_backend="none"))
     redaction = guard.check_source_fields(source)
-    dedup = PageDeduplicator(DedupConfig())
     if blocked:
         with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
-            _check_local_layout_variants(source, redaction, [page], dedup, pending)
+            _check_local_layout_variants(source, redaction, [page], pending)
     else:
-        _check_local_layout_variants(source, redaction, [page], dedup, pending)
+        _check_local_layout_variants(source, redaction, [page], pending)
 
 
 def test_known_layout_edit_in_protected_final_is_included_for_review(
@@ -1282,7 +1280,7 @@ def test_known_layout_edit_in_protected_final_is_included_for_review(
     with layout_review_scope(LayoutReviewSession("plan", path)):
         with pytest.raises(RuntimeError, match="pii_layout_review_required"):
             _project_local_layout_edits(
-                source, redaction, [page], PageDeduplicator(DedupConfig()),
+                source, redaction, [page],
                 markdown_blocks(source).literal_ranges, pii,
             )
     items = json.loads(path.read_text("utf-8"))["candidates"]
@@ -1293,7 +1291,7 @@ def test_known_layout_edit_in_protected_final_is_included_for_review(
     path.write_text(json.dumps(manifest), encoding="utf-8")
     with layout_review_scope(LayoutReviewSession("apply", path)):
         delivered = _project_local_layout_edits(
-            source, redaction, [page], PageDeduplicator(DedupConfig()),
+            source, redaction, [page],
             markdown_blocks(source).literal_ranges, pii,
         )
     assert delivered.text == source

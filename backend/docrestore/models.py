@@ -125,6 +125,8 @@ class PageOCR:
     pii_layout_pending_edits: tuple[RedactionSpan, ...] = ()
     #: 来源页使用独占缓存目录时，归并与发布都使用这个唯一的插图引用前缀。
     asset_directory_key: str | None = None
+    #: 与上一来源页实际采纳的重叠物理行数；None 表示没有可用的归并决定。
+    source_overlap_before: int | None = None
 
     @property
     def artifact_stem(self) -> str:
