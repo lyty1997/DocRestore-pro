@@ -176,8 +176,9 @@ class PIIGuard:
     def redact_page_range(
         self, text: str, blocks: MarkdownBlocks, start: int, end: int,
         *, extra_spans: tuple[RedactionSpan, ...] = (),
+        applied_spans: list[RedactionSpan] | None = None,
     ) -> tuple[str, bool]:
-        """在连续原文上确认命中，再投影本页负责发布的范围。"""
+        """在连续原文上确认命中，可回传相对完整窗口的实际编辑。"""
         checked = self.check_source_text(text, blocks)
         applied = list(checked.applied_spans)
         if extra_spans:
@@ -196,6 +197,8 @@ class PIIGuard:
                 shift += len(edit.placeholder) - (min(edit.end, offset) - edit.start)
             return offset + shift
 
+        if applied_spans is not None:
+            applied_spans.extend(applied)
         return output[project(start):project(end)], checked.status == "incomplete"
 
     def check_source_text(

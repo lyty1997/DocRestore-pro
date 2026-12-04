@@ -38,13 +38,14 @@ from __future__ import annotations
 import contextlib
 import re
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from docrestore.privacy.guard import PIIGuard
+    from docrestore.privacy.patterns import RedactionSpan
     from docrestore.privacy.redactor import EntityLexicon
 
 
@@ -77,6 +78,11 @@ class CloudEgressPolicy:
     entity_check_incomplete: bool = False
     redaction_projection_failed: bool = False
     record_preservation_failed: bool = False
+    reply_redaction_fallback: bool = False
+    #: 本任务中新发现的来源编辑，只在内存中保留原始行和相对位置。
+    reply_source_edits: list[tuple[str, RedactionSpan]] = field(
+        default_factory=list, repr=False,
+    )
 
 
 _egress_policy: ContextVar[CloudEgressPolicy | None] = ContextVar(

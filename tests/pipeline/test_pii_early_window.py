@@ -716,7 +716,7 @@ async def test_generated_alias_and_real_author_across_pipeline(
             assert person not in payload
             assert word not in payload
             assert expected[1] in payload
-        caches = list((out / ".llm_cache_private_v1").glob("*/*.json"))
+        caches = list((out / ".llm_cache_private_v2").glob("*/*.json"))
         assert caches
         assert all(person not in path.read_text("utf-8") for path in caches)
     else:
@@ -1022,6 +1022,514 @@ def _review_pipeline(
 
 
 @pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize("record", ["heading", "table", "html_table"])
+@pytest.mark.parametrize("partial_layout", [False, True])
+async def test_reply_context_redaction_survives_record_comparison(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+    ppt: bool, record: str, partial_layout: bool,
+) -> None:
+    """回复新增的上下文识别来源中的姓名，成稿和定位均须保留该次遮盖。"""
+    name, trigger = "Rowan Alder", "met with the team"
+    if record == "heading":
+        source = f"## {name}\n\nNotes."
+    elif record == "table":
+        source = f"| Item | Value |\n| --- | --- |\n| member | {name} |"
+    else:
+        source = f"<table><tr><td>member</td><td>{name}</td></tr></table>"
+    repeated = "Yes"
+    source += f"\n\n{repeated}\n\nOther text.\n\n{repeated}"
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return ([name] if trigger in text and name in text else [], [])
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            start = text.find(name)
+            if trigger not in text or start < 0:
+                return ()
+            return (EntityOccurrence(start, start + len(name), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    page = _make_page(out, "page", source)
+    layout_text = name[1:5] if partial_layout else name
+    page.layout_regions = [
+        LayoutRegion((0, i * 20, 200, (i + 1) * 20), "text", content)
+        for i, content in enumerate((layout_text, repeated, repeated))
+    ]
+    pipeline, llm, sent, engine = _review_pipeline(
+        [page], monkeypatch, transform=lambda text: f"{text}\n\n{trigger}",
+    )
+    llm.enable_cache = True
+    pii = PIIConfig(enable=True, redact_person_name=True, redact_org_name=False)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=pii,
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    assert sent
+    assert name not in result.markdown
+    assert name not in result.output_path.read_text("utf-8")
+    assert pii.person_name_placeholder in result.markdown
+    layout = load_ppt_layout(out) if ppt else load_doc_layout(out)
+    assert layout is None or name not in str(layout)
+    assert (layout is None) is (ppt and partial_layout)
+    if layout is not None:
+        assert str(layout).count(repeated) == 2
+        assert (pii.person_name_placeholder in str(layout)) is not partial_layout
+    meta = load_doc_meta(out)
+    assert meta is not None
+    for warnings in (result.warnings, meta.warnings):
+        assert any(w.code == "pii_reply_redaction_fallback" for w in warnings)
+        assert (
+            any(w.code == "pii_layout_unavailable" for w in warnings) is partial_layout
+        )
+    assert not list((out / ".llm_cache_private_v2").glob("*/*.json"))
+    fresh = _make_page(out, "page", source)
+    fresh.layout_regions = [
+        LayoutRegion((0, i * 20, 200, (i + 1) * 20), "text", content)
+        for i, content in enumerate((layout_text, repeated, repeated))
+    ]
+    engine.ocr = AsyncMock(return_value=fresh)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=pii,
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    assert len(sent) == 2
+    assert name not in result.output_path.read_text("utf-8")
+    if ppt and partial_layout:
+        from pptx import Presentation
+
+        from docrestore.output.exporters.pptx import PptxExporter
+
+        exported = out / "checked.pptx"
+        PptxExporter().export(result.output_path, out, exported)
+        presentation = Presentation(str(exported))
+        text = "\n".join(
+            [str(shape.text) for slide in presentation.slides for shape in slide.shapes
+             if shape.has_text_frame]
+            + [cell.text for slide in presentation.slides for shape in slide.shapes
+               if shape.has_table for row in shape.table.rows for cell in row.cells]
+        )
+        assert name not in text
+        assert pii.person_name_placeholder in text
+        assert text.count(repeated) == 2
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("block_failure", [False, True])
+async def test_reply_redaction_ambiguous_source_blocks_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+    ppt: bool, partial: bool, block_failure: bool,
+) -> None:
+    """重复同形词或只匹配实体的一部分时，无法定位来源须阻止交付。"""
+    name, trigger = "Rowan Alder", "met with the team"
+    source = ("## Rowan\n\nNotes." if partial else
+              f"## {name}\n\nThe {name} protocol is enabled.")
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return ([name] if trigger in text else [], [])
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            start = text.find(name)
+            if start < 0 or trigger not in text:
+                return ()
+            return (EntityOccurrence(start, start + len(name), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    page = _make_page(out, "page", source)
+    pipeline, llm, _, _ = _review_pipeline(
+        [page], monkeypatch,
+        transform=lambda text: (text.replace("## Rowan", f"## {name}", 1)
+                                if partial else text) + f"\n\n{trigger}",
+    )
+    from docrestore.pipeline.pipeline import PrivateProcessingFailure
+
+    with pytest.raises(PrivateProcessingFailure, match="pii_reply_mapping_ambiguous"):
+        await pipeline.process_many(
+            tmp_path, out, llm=llm,
+            pii=PIIConfig(enable=True, block_cloud_on_detect_failure=block_failure),
+            ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+        )
+    assert not (out / "document.md").exists()
+    report = json.loads((out / ".quality_report.json").read_text("utf-8"))
+    assert name not in json.dumps(report)
+
+
+async def test_ppt_reply_redaction_cannot_spread_to_another_slide(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """后页的新命中不能静默扩散到此前幻灯片中的同形词。"""
+    name, trigger = "Rowan Alder", "met with the team"
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return ([name] if trigger in text else [], [])
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            start = text.find(name)
+            if start < 0 or trigger not in text:
+                return ()
+            return (EntityOccurrence(start, start + len(name), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    pages = [
+        _make_page(out, "first", f"## {name}\n\nFirst slide."),
+        _make_page(out, "second", f"## {name}\n\nSecond slide."),
+    ]
+    pipeline, llm, _, _ = _review_pipeline(
+        pages, monkeypatch,
+        transform=lambda text: (
+            f"{text}\n\n{trigger}" if "Second slide" in text else text
+        ),
+    )
+    from docrestore.pipeline.pipeline import PrivateProcessingFailure
+
+    with pytest.raises(PrivateProcessingFailure, match="pii_reply_mapping_ambiguous"):
+        await pipeline.process_many(
+            tmp_path, out, llm=llm, pii=PIIConfig(enable=True),
+            ppt=PowerPointRestoreConfig(enable=True, rectify=False),
+        )
+    assert not (out / "document.md").exists()
+
+
+async def test_final_reply_redaction_survives_document_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """整篇精修的新上下文识别来源标题，回退和最终记录校验仍保留遮盖。"""
+    name, trigger = "Rowan Alder", "met with the team"
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return ([name] if trigger in text else [], [])
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            start = text.find(name)
+            if start < 0 or trigger not in text:
+                return ()
+            return (EntityOccurrence(start, start + len(name), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    calls = 0
+
+    def transform(text: str) -> str:
+        nonlocal calls
+        calls += 1
+        return f"{text}\n\n{trigger}" if calls > 1 else text
+
+    out = tmp_path / "out"
+    page = _make_page(out, "page", f"## {name}\n\nNotes.")
+    page.layout_regions = [LayoutRegion((0, 0, 200, 20), "text", name)]
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, transform=transform)
+    llm.enable_final_refine = True
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True),
+    )
+    assert len(sent) >= 2
+    assert name not in result.markdown
+    assert PIIConfig().person_name_placeholder in result.markdown
+    layout = load_doc_layout(out)
+    assert layout is not None
+    assert name not in str(layout)
+    assert PIIConfig().person_name_placeholder in str(layout)
+    assert any(w.code == "pii_reply_redaction_fallback" for w in result.warnings)
+
+
+async def test_final_check_failure_keeps_already_discovered_source_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """最后检查同时发现来源编辑和无法使用的回复时，回退仍须遮盖。"""
+    from docrestore.pipeline import pipeline as pipeline_mod
+    from docrestore.privacy.patterns import RedactionSpan
+
+    name = "Rowan Alder"
+    line = f"## {name}"
+    pii = PIIConfig(enable=True, ner_backend="none")
+    config = PipelineConfig(llm=LLMConfig(enable_final_refine=False))
+    pipeline = Pipeline(config)
+    merger = IncrementalMerger(config.dedup)
+    page = _make_page(tmp_path, "page", line)
+    merger.add_page(page)
+    source = merger.get_markdown()
+    policy = CloudEgressPolicy(
+        guard=PIIGuard(pii), pii_enabled=True, document_mode=True,
+    )
+
+    def incomplete(
+        reply: RefinedResult, guard: PIIGuard | None, *,
+        slide: bool = False, trusted_text: str = "",
+    ) -> tuple[RefinedResult | None, bool]:
+        del reply, guard, slide, trusted_text
+        policy.reply_source_edits.append((
+            line, RedactionSpan(
+                3, len(line), "person_name", pii.person_name_placeholder,
+            ),
+        ))
+        policy.entity_check_incomplete = True
+        return None, True
+
+    monkeypatch.setattr(pipeline_mod, "_check_untrusted_reply", incomplete)
+    with egress_scope(policy):
+        result = await pipeline._finalize_single_doc(
+            merger, [], [RefinedResult(markdown=source)], [], tmp_path,
+            None, None, _report, None, LLMCache(tmp_path / "cache", enabled=False),
+            config.llm, pii_cfg=pii, local_document=False, block_cloud=True,
+        )
+    assert name not in result.output_path.read_text("utf-8")
+    assert pii.person_name_placeholder in result.markdown
+    assert any(w.code == "pii_entity_check_incomplete" for w in result.warnings)
+    assert name not in repr(policy)
+
+
+@pytest.mark.parametrize("encoded", [
+    "Rowan&nbsp;Alder", "Rowan&#32;Alder", "Rowan%20Alder", "Rowan **Alder**",
+    "ROWAN ALDER", "Rowan\u200b Alder",
+])
+async def test_formatted_known_reply_edit_cannot_leak_from_another_segment(
+    tmp_path: Path, encoded: str,
+) -> None:
+    """已确认的实体若被另一段改成等价的展示格式，无法映回时须拒绝交付。"""
+    from docrestore.pipeline.pipeline import PrivateProcessingFailure
+    from docrestore.privacy.patterns import RedactionSpan
+
+    name = "Rowan Alder"
+    line = f"A colleague met {name} yesterday."
+    start = line.index(name)
+    pii = PIIConfig(enable=True, ner_backend="none")
+    config = PipelineConfig(llm=LLMConfig(enable_final_refine=False))
+    pipeline = Pipeline(config)
+    merger = IncrementalMerger(config.dedup)
+    merger.add_page(_make_page(tmp_path, "page", line))
+    policy = CloudEgressPolicy(
+        guard=PIIGuard(pii), pii_enabled=True, document_mode=True,
+        reply_source_edits=[(
+            line, RedactionSpan(
+                start, start + len(name), "person_name", pii.person_name_placeholder,
+            ),
+        )],
+    )
+    refined = RefinedResult(markdown=merger.get_markdown().replace(name, encoded))
+    with egress_scope(policy), pytest.raises(
+        PrivateProcessingFailure, match="pii_reply_mapping_ambiguous",
+    ):
+        await pipeline._finalize_single_doc(
+            merger, [], [refined], [], tmp_path, None, None, _report, None,
+            LLMCache(tmp_path / "cache", enabled=False), config.llm,
+            pii_cfg=pii, local_document=False, block_cloud=True,
+        )
+    assert not (tmp_path / "document.md").exists()
+
+
+def test_known_reply_edit_does_not_match_a_longer_technical_word() -> None:
+    """短姓名的大小写归一不能把技术词中的同形片段当成姓名。"""
+    from docrestore.pipeline.pipeline import _protect_reply_source
+    from docrestore.privacy.patterns import RedactionSpan
+
+    line = "Member: Li"
+    policy = CloudEgressPolicy(reply_source_edits=[(
+        line, RedactionSpan(8, len(line), "person_name", "[name]"),
+    )])
+    text = "The client is online."
+    with egress_scope(policy):
+        assert _protect_reply_source(text) == text
+
+
+async def test_late_reply_edit_survives_cross_segment_record_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """后续跨段表格缺行触发整篇回退时，不得恢复先前新识别的姓名。"""
+    from docrestore.processing.segmenter import StreamSegmentExtractor
+
+    name, trigger = "Rowan Alder", "met with the team"
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return ([name] if trigger in text else [], [])
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            start = text.find(name)
+            if start < 0 or trigger not in text:
+                return ()
+            return (EntityOccurrence(start, start + len(name), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    rows = [f"<tr><td>record {i}</td><td>value {i}</td></tr>\n" for i in range(60)]
+    victim = rows[45]
+    out = tmp_path / "out"
+    page = _make_page(
+        out, "page", f"## {name}\n\n<table>\n" + "".join(rows) + "</table>",
+    )
+
+    def transform(text: str) -> str:
+        return f"{text}\n{trigger}" if name in text else text.replace(victim, "")
+
+    def cut(self: object, text: str, offset: int, target: int) -> int:
+        del self, target
+        boundary = text.index(rows[30]) + len(rows[30])
+        return boundary if offset < boundary else len(text)
+
+    monkeypatch.setattr(RateController, "target_segment_chars", lambda _: 500)
+    monkeypatch.setattr(StreamSegmentExtractor, "_find_cut_position", cut)
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, transform=transform)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True),
+    )
+    assert len(sent) >= 2
+    assert name not in result.output_path.read_text("utf-8")
+    assert victim.strip() in result.markdown
+    assert any(w.code == "pii_reply_redaction_fallback" for w in result.warnings)
+    assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
+
+
+@pytest.mark.parametrize("trigger_first", [False, True])
+@pytest.mark.parametrize("partial_layout", [False, True])
+async def test_cross_page_context_edits_only_affected_layout_regions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+    trigger_first: bool, partial_layout: bool,
+) -> None:
+    """相邻页上下文新增姓名编辑时，重复的无关区域仍能定位。"""
+    name, trigger, repeated = "Rowan Alder", "met with the team", "Yes"
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return ([name] if trigger in text and name in text else [], [])
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            start = text.find(name)
+            if start < 0 or trigger not in text:
+                return ()
+            return (EntityOccurrence(start, start + len(name), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    body = f"{name}\n\n{repeated}\n\nOther.\n\n{repeated}"
+    texts = (trigger, body) if trigger_first else (body, trigger)
+    pages = [_make_page(out, f"page{i}", text) for i, text in enumerate(texts)]
+    name_index = int(trigger_first)
+    pages[name_index].layout_regions = [
+        LayoutRegion((0, i * 20, 200, (i + 1) * 20), "text", content)
+        for i, content in enumerate((name, repeated, repeated))
+    ]
+    if partial_layout:
+        pages[name_index].layout_regions.append(
+            LayoutRegion((0, 80, 200, 100), "text", "Contact Rowan"),
+        )
+    pipeline, llm, _, _ = _review_pipeline(pages, monkeypatch)
+    pii = PIIConfig(enable=True)
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+    assert name not in result.markdown
+    layout = load_doc_layout(out)
+    assert layout is not None
+    assert [block.text for block in layout.pages[name_index].blocks] == [
+        pii.person_name_placeholder, repeated, repeated,
+    ]
+    assert (
+        any(w.code == "pii_layout_unavailable" for w in result.warnings)
+        is partial_layout
+    )
+
+
+async def test_refined_document_retains_checked_repeated_layout_regions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """其他区域有脱敏编辑时，两个重复文字块仍能分别定位。"""
+    repeated, email = "Yes", "person@example.org"
+    out = tmp_path / "out"
+    page = _make_page(
+        out, "page", f"{repeated}\n\nOther text.\n\n{repeated}\n\n{email}",
+    )
+    page.layout_regions = [
+        LayoutRegion((0, i * 20, 200, (i + 1) * 20), "text", content)
+        for i, content in enumerate((repeated, repeated, email))
+    ]
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch)
+    pii = PIIConfig(enable=True, ner_backend="none")
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+    assert result.markdown.count(repeated) == 2
+    layout = load_doc_layout(out)
+    assert layout is not None
+    assert [block.text for block in layout.pages[0].blocks] == [
+        repeated, repeated, pii.email_placeholder,
+    ]
+    assert not any(w.code == "pii_layout_unavailable" for w in result.warnings)
+
+
+@pytest.mark.parametrize("refine", [False, True])
+async def test_document_reports_unprojectable_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refine: bool,
+) -> None:
+    """局部版面跨入姓名编辑时，结果和语义 sidecar 均报告定位缺失。"""
+    name = "Rowan Alder"
+    source = f"A colleague met {name} yesterday."
+
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            return ([name] if source in text else [], [])
+
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            start = text.find(source)
+            if start < 0:
+                return ()
+            start += source.index(name)
+            return (EntityOccurrence(start, start + len(name), "person_name"),)
+
+    detector = Detector()
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+    page = _make_page(out, "page", source)
+    page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", name[1:5])]
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch, refine=refine)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True),
+    )
+    meta = load_doc_meta(out)
+    assert meta is not None
+    for warnings in (result.warnings, meta.warnings):
+        assert any(w.code == "pii_layout_unavailable" and w.params == {"count": 1}
+                   for w in warnings)
+    assert name not in result.output_path.read_text("utf-8")
+    layout = load_doc_layout(out)
+    assert layout is None or not layout.pages[0].blocks
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+async def test_disabled_privacy_ignores_stale_layout_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool,
+) -> None:
+    """复用 OCR 页但关闭隐私时，不得沿用旧任务的定位降级标记。"""
+    out = tmp_path / "out"
+    text = "Ordinary content."
+    page = _make_page(out, "page", text)
+    page.layout_regions = [LayoutRegion((0, 0, 200, 20), "text", text)]
+    page.pii_layout_unavailable = True
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch, refine=False)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=False),
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    layout = load_ppt_layout(out) if ppt else load_doc_layout(out)
+    assert layout is not None
+    assert text in str(layout)
+    assert not any(w.code == "pii_layout_unavailable" for w in result.warnings)
+
+
+@pytest.mark.parametrize("ppt", [False, True])
 async def test_late_ner_occurrence_is_checked_without_masking_homonym(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool,
 ) -> None:
@@ -1122,7 +1630,7 @@ async def test_model_reply_is_checked_before_cache_and_delivery(
         assert person_context not in delivered
         assert technical_context in delivered
     assert len(sent) == 1
-    files = list((out / ".llm_cache_private_v1").glob("*/*.json"))
+    files = list((out / ".llm_cache_private_v2").glob("*/*.json"))
     assert files
     assert all(person_context not in path.read_text("utf-8") for path in files)
 
@@ -1175,7 +1683,7 @@ async def test_detector_failure_in_model_reply_stops_reuse(
     assert len(sent) == 1
     assert marker not in result.output_path.read_text("utf-8")
     assert any(w.code == "pii_entity_check_incomplete" for w in result.warnings)
-    assert not list((out / ".llm_cache_private_v1").glob("*/*.json"))
+    assert not list((out / ".llm_cache_private_v2").glob("*/*.json"))
 
 
 @pytest.mark.parametrize("ppt", [False, True])
@@ -1835,7 +2343,7 @@ async def test_late_slide_field_shared_by_request_layout_and_cache(
         "A running header", "Presenter:", cfg.person_name_placeholder,
     ]
     files = [
-        result.output_path, *list((out / ".llm_cache_private_v1").glob("*/*.json")),
+        result.output_path, *list((out / ".llm_cache_private_v2").glob("*/*.json")),
     ]
     assert len(files) > 1
     for path in files:

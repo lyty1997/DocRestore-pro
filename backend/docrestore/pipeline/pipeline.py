@@ -30,16 +30,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import html
 import json
 import logging
 import re
 import time
+import unicodedata
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from difflib import SequenceMatcher
+from difflib import Match, SequenceMatcher
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Protocol
+from urllib.parse import unquote
 
 if TYPE_CHECKING:
     from docrestore.pipeline.canvas_ocr import CanvasRun
@@ -106,7 +109,7 @@ from docrestore.output.geometry_reference import (
     publish_unavailable_geometry_reference,
     remove_legacy_geometry_image,
 )
-from docrestore.output.markdown_refs import iter_page_markers
+from docrestore.output.markdown_refs import iter_page_markers, rendered_inline_text
 from docrestore.output.renderer import PageReferences, Renderer
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
@@ -165,7 +168,7 @@ def _private_llm_cache_path(output_dir: Path, pii_cfg: PIIConfig) -> Path:
     fingerprint = hashlib.sha256(json.dumps(
         values, ensure_ascii=True, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()
-    return output_dir / ".llm_cache_private_v1" / fingerprint
+    return output_dir / ".llm_cache_private_v2" / fingerprint
 
 # 进度回调类型
 class ReportFn(Protocol):
@@ -231,23 +234,44 @@ class _DocumentPageBuffer:
             target = _unique_text_offset(page.text, value, 0, overlap_end)
             if target is None:
                 raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
-            page.pii_source_edits += (
-                replace(edit, start=target, end=target + len(value)),
-            )
+            inherited = replace(edit, start=target, end=target + len(value))
+            page.pii_source_edits += (inherited,)
+            page.pii_layout_pending_edits += (inherited,)
         if any(
             edit.kind in {"person_name", "org_name"}
             and left < edit.end and edit.start < right
             for edit in pending_edits for left, right in blocks.literal_ranges
         ):
             raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
-        _project_pending_layout_edits(ready)
-        ready.cleaned_text, incomplete = self.guard.redact_page_range(
+        window_edits: list[RedactionSpan] = []
+        redacted, incomplete = self.guard.redact_page_range(
             source, blocks, start, end, extra_spans=tuple(pending_edits),
+            applied_spans=window_edits,
         )
+        _add_window_layout_edits(ready, window_edits, start, end)
+        _project_pending_layout_edits(ready)
+        ready.pii_layout_source_regions = ()
+        ready.pii_layout_pending_edits = ()
+        ready.cleaned_text = redacted
         ready.pii_source_edits = ()
         ready.pii_check_incomplete = ready.pii_check_incomplete or incomplete
         ready.pii_checked_sha256 = self.references.source_check_digest(ready.text)
         return ready
+
+
+def _add_window_layout_edits(
+    page: PageOCR, edits: Sequence[RedactionSpan], start: int, end: int,
+) -> None:
+    """仅把窗口中新确认的页内编辑送去版面投影。"""
+    for edit in edits:
+        if edit.end <= start or edit.start >= end:
+            continue
+        if edit.start < start or edit.end > end:
+            raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
+        local = replace(edit, start=edit.start - start, end=edit.end - start)
+        if local not in page.pii_source_edits:
+            page.pii_source_edits += (local,)
+            page.pii_layout_pending_edits += (local,)
 
 
 def _source_join(text: str, cut: int) -> str:
@@ -322,9 +346,19 @@ def _unique_text_offset(
     return found if found != -1 and text.find(fragment, found + 1, end) == -1 else None
 
 
+def _layout_overlaps_edits(
+    source: str, content: str, edits: Sequence[RedactionSpan],
+) -> bool:
+    """判断任一原文匹配是否触及编辑，不为大量重复区域建立位置列表。"""
+    return any(source.find(
+        content, max(0, edit.start - len(content) + 1),
+        min(len(source), edit.end + len(content) - 1),
+    ) != -1 for edit in edits)
+
+
 def _project_pending_layout_edits(page: PageOCR) -> None:
     """把重叠页继承的实体编辑投影到定位块；不确定的块不交付。"""
-    if not page.pii_source_edits or not page.layout_regions:
+    if not page.pii_layout_pending_edits or not page.layout_regions:
         return
     source = page.text
     applied: list[RedactionSpan] = []
@@ -333,18 +367,36 @@ def _project_pending_layout_edits(page: PageOCR) -> None:
     )
     checked = DocumentRedaction(text, "complete", applied_spans=tuple(applied))
     regions = []
-    for region in page.layout_regions:
-        if not region.content:
+    for original, region in zip(
+        page.pii_layout_source_regions, page.layout_regions, strict=True,
+    ):
+        if not original.content:
             regions.append(region)
             continue
-        start = _unique_text_offset(source, region.content)
-        content = (checked.project(source, start, start + len(region.content))
+        found = original.content in source
+        overlaps = _layout_overlaps_edits(
+            source, original.content, page.pii_layout_pending_edits,
+        )
+        if not found:
+            overlaps = any(
+                _layout_may_contain_redaction_fragment(
+                    original.content, source[edit.start:edit.end],
+                )
+                for edit in page.pii_layout_pending_edits
+            )
+        if not overlaps:
+            regions.append(region)
+            continue
+        start = _unique_text_offset(source, original.content) if found else None
+        content = (checked.project(source, start, start + len(original.content))
                    if start is not None else None)
         if content is None:
             page.pii_layout_unavailable = True
         else:
             regions.append(replace(region, content=content))
     page.layout_regions = regions
+    page.pii_layout_pending_edits = ()
+    page.pii_layout_source_regions = ()
 
 
 def _project_doc_layout_text(
@@ -669,10 +721,10 @@ def _without_echoed_context(
 
 def _project_reply_redaction(
     text: str, checked: DocumentRedaction, trusted: str,
-) -> str | None:
+) -> tuple[str | None, tuple[RedactionSpan, ...]]:
     """不重复修改已检查来源；编辑跨越已检查和新文本时拒绝投影。"""
     if not trusted or not checked.applied_spans:
-        return checked.text
+        return checked.text, checked.applied_spans
     matching = ([(0, 0, len(text))] if text == trusted else [
         (block.a, block.b, block.size)
         for block in SequenceMatcher(
@@ -690,9 +742,213 @@ def _project_reply_redaction(
                 continue
             if any(left < edit.end and edit.start < left + size
                    for _, left, size in matching):
-                return None
+                return None, ()
         edits.append(edit)
-    return apply_redaction_spans(text, edits)[0]
+    return apply_redaction_spans(text, edits)[0], tuple(edits)
+
+
+def _reply_has_partial_source_overlap(
+    trusted: str, value: str,
+) -> bool:
+    """实体仅部分来自来源时，不能推断其余来源应如何回退。"""
+    if len(value) > 128:
+        return True
+    matching = SequenceMatcher(None, trusted, value, autojunk=False)
+    for block in matching.get_matching_blocks():
+        if not block.size:
+            continue
+        fragment = value[block.b:block.b + block.size]
+        origin = block.a
+        if any("\u3400" <= char <= "\u9fff" for char in fragment):
+            return True
+        word_start = origin == 0 or not trusted[origin - 1].isalnum()
+        word_end = (origin + len(fragment) == len(trusted)
+                    or not trusted[origin + len(fragment)].isalnum())
+        significant = len(fragment.strip()) >= 2
+        if word_start and word_end and significant and fragment.strip().isalnum():
+            return True
+    return False
+
+
+def _same_reply_source_boundaries(
+    trusted: str, start: int, text: str, edit: RedactionSpan,
+) -> bool:
+    """不把来源中更长词的一部分当成独立实体。"""
+    source_before = trusted[start - 1:start].isalnum()
+    reply_before = text[edit.start - 1:edit.start].isalnum() if edit.start else False
+    end = start + edit.end - edit.start
+    source_after = trusted[end:end + 1].isalnum()
+    reply_after = text[edit.end:edit.end + 1].isalnum()
+    return source_before == reply_before and source_after == reply_after
+
+
+def _mapped_reply_source_offset(
+    trusted: str, text: str, edit: RedactionSpan, matching: Sequence[Match],
+) -> int | None:
+    """只有独立且唯一对齐的回复编辑可以重放到来源。"""
+    value = text[edit.start:edit.end]
+    if not value:
+        return None
+    if value not in trusted:
+        if _reply_has_partial_source_overlap(trusted, value):
+            raise PrivateProcessingFailure("pii_reply_mapping_ambiguous")
+        return None
+    start = _unique_text_offset(trusted, value)
+    if start is None or not any(
+        block.a <= start and start + len(value) <= block.a + block.size
+        and block.b + start - block.a == edit.start for block in matching
+    ) or not _same_reply_source_boundaries(trusted, start, text, edit):
+        raise PrivateProcessingFailure("pii_reply_mapping_ambiguous")
+    return start
+
+
+def _record_reply_source_edits(
+    text: str, trusted: str, edits: Sequence[RedactionSpan],
+) -> None:
+    """把回复中有唯一来源证据的编辑绑定到原始行；歧义时禁止交付。"""
+    if not trusted or not edits:
+        return
+    policy = current_egress_policy()
+    matching = ([Match(0, 0, len(text))] if trusted == text else SequenceMatcher(
+        None, trusted, text, autojunk=max(len(trusted), len(text)) > 4_000,
+    ).get_matching_blocks())
+    for edit in edits:
+        start = _mapped_reply_source_offset(trusted, text, edit, matching)
+        if start is None:
+            continue
+        if policy is None:
+            raise PrivateProcessingFailure("pii_reply_mapping_ambiguous")
+        value = text[edit.start:edit.end]
+        left = trusted.rfind("\n", 0, start) + 1
+        right = trusted.find("\n", start + len(value))
+        if right < 0:
+            right = len(trusted)
+        item = (trusted[left:right], replace(edit, start=start - left,
+                                             end=start - left + len(value)))
+        if item not in policy.reply_source_edits:
+            policy.reply_source_edits.append(item)
+
+
+def _protect_reply_source(text: str) -> str:
+    """在回退来源和完整成稿上重放已确认编辑；无法唯一定位时拒绝交付。"""
+    policy = current_egress_policy()
+    if policy is None or not policy.reply_source_edits:
+        return text
+    edits = []
+    for line, edit in policy.reply_source_edits:
+        value = line[edit.start:edit.end]
+        if value not in text:
+            continue
+        start = _unique_text_offset(text, line)
+        if start is None or _unique_text_offset(text, value) is None:
+            raise PrivateProcessingFailure("pii_reply_mapping_ambiguous")
+        edits.append(replace(edit, start=start + edit.start, end=start + edit.end))
+    protected = apply_redaction_spans(text, edits)[0]
+    visible = _reply_visible_text(protected)
+    decoded = _normalize_reply_text(unquote(html.unescape(protected)))
+    for line, edit in policy.reply_source_edits:
+        source = line[edit.start:edit.end]
+        value = _reply_visible_text(source)
+        raw_value = _normalize_reply_text(unquote(html.unescape(source)))
+        if (_contains_reply_value(visible, value)
+                or _contains_reply_value(decoded, raw_value)):
+            raise PrivateProcessingFailure("pii_reply_mapping_ambiguous")
+    return protected
+
+
+def _reply_visible_text(text: str) -> str:
+    """检测不能安全定位的等价展示形式，不能据此做全局替换。"""
+    return _normalize_reply_text(rendered_inline_text(text))
+
+
+def _normalize_reply_text(text: str) -> str:
+    """统一字符宽度、大小写与不可见格式字符。"""
+    visible = unicodedata.normalize("NFKC", text).casefold()
+    return " ".join("".join(
+        char for char in visible if unicodedata.category(char) != "Cf"
+    ).split())
+
+
+def _contains_reply_value(text: str, value: str) -> bool:
+    """拉丁名字按词边界核验，避免将技术词中的相同片段当成已知实体。"""
+    if not value:
+        return False
+    left = r"(?<![a-z0-9_])" if value[0].isascii() and value[0].isalnum() else ""
+    right = r"(?![a-z0-9_])" if value[-1].isascii() and value[-1].isalnum() else ""
+    return re.search(left + re.escape(value) + right, text) is not None
+
+
+def _project_reply_affected_layouts(pages: Sequence[PageOCR]) -> None:
+    """回复新增编辑复用唯一来源位置，无法确定的定位块不交付。"""
+    policy = current_egress_policy()
+    if policy is None or not policy.reply_source_edits:
+        return
+    for line, edit in policy.reply_source_edits:
+        value = line[edit.start:edit.end]
+        matches = [page for page in pages if value in page.raw_text]
+        if (len(matches) > 1 or (matches
+                and _unique_text_offset(matches[0].raw_text, value) is None)):
+            raise PrivateProcessingFailure("pii_reply_mapping_ambiguous")
+        if not matches:
+            for page in pages:
+                if page.layout_regions:
+                    page.layout_regions = []
+                    page.pii_layout_unavailable = True
+            continue
+        _project_reply_page_layout(matches[0], edit, value)
+
+
+def _project_reply_page_layout(
+    page: PageOCR, edit: RedactionSpan, value: str,
+) -> None:
+    """只重算可能与新编辑相交的区域，保留已检查的其他区域。"""
+    start = page.raw_text.index(value)
+    source_edit = replace(edit, start=start, end=start + len(value))
+    checked = DocumentRedaction("", "complete", applied_spans=(source_edit,))
+    regions = []
+    for region in page.layout_regions:
+        content = region.content
+        if not content:
+            regions.append(region)
+            continue
+        found = content in page.raw_text
+        if found and not _layout_overlaps_edits(page.raw_text, content, (source_edit,)):
+            regions.append(region)
+            continue
+        offset = _unique_text_offset(page.raw_text, content) if found else None
+        if offset is not None:
+            projected = checked.project(
+                page.raw_text, offset, offset + len(content),
+            )
+        elif (not found
+              and not _layout_may_contain_redaction_fragment(content, value)):
+            projected = content
+        else:
+            projected = None
+        if projected is None:
+            page.pii_layout_unavailable = True
+        else:
+            regions.append(replace(region, content=projected))
+    page.layout_regions = regions
+
+
+def _layout_may_contain_redaction_fragment(content: str, value: str) -> bool:
+    """不能对齐的块若可能含实体的一部分，不应作为定位文本发布。"""
+    if content in value or value in content:
+        return True
+    matching = SequenceMatcher(None, value, content, autojunk=False)
+    for match in matching.get_matching_blocks():
+        fragment = value[match.a:match.a + match.size]
+        if sum(char.isalnum() for char in fragment) >= 2 or any(
+            "\u3400" <= char <= "\u9fff" for char in fragment
+        ):
+            return True
+        if (len(fragment) == 1 and fragment.isalnum()
+                and (match.b == 0 or not content[match.b - 1].isalnum())
+                and (match.b + 1 == len(content)
+                     or not content[match.b + 1].isalnum())):
+            return True
+    return False
 
 
 def _check_untrusted_reply(
@@ -709,10 +965,12 @@ def _check_untrusted_reply(
         nonlocal incomplete, unsafe_projection
         result = guard.check_source_text(text)
         incomplete = incomplete or result.status == "incomplete"
-        projected = _project_reply_redaction(text, result, trusted)
+        projected, edits = _project_reply_redaction(text, result, trusted)
         if projected is None:
+            _record_reply_source_edits(text, trusted, result.applied_spans)
             unsafe_projection = True
             return text
+        _record_reply_source_edits(text, trusted, edits)
         return projected
 
     markdown = check(reply.markdown, trusted_text)
@@ -2627,12 +2885,15 @@ class Pipeline:
         # 再脱敏一遍（已脱敏页为占位符，幂等无副作用）。
         if guard is not None:
             for i, body in enumerate(bodies):
+                body = _protect_reply_source(body)
                 checked, incomplete = await asyncio.to_thread(
                     _check_untrusted_reply, RefinedResult(markdown=body), guard,
                     slide=True, trusted_text=body,
                 )
                 if checked is not None:
                     bodies[i] = checked.markdown
+                else:
+                    bodies[i] = _protect_reply_source(body)
                 pii_incomplete = pii_incomplete or incomplete
         policy = current_egress_policy()
         if policy is not None:
@@ -2644,6 +2905,8 @@ class Pipeline:
             message_key="progress.pptRender",
             message_params={"total": str(len(ordered_pages))},
         )
+        _project_reply_affected_layouts(ordered_pages)
+        bodies = [_protect_reply_source(body) for body in bodies]
         # 单页保序组装 + 多页按文件序合并 document.md（复用 Renderer）；
         # bodies 为已重写 + 按页精修结果，render 直接拼装不再重复 rewrite。
         doc_path, memory_md = await render_ppt_document(
@@ -2663,7 +2926,8 @@ class Pipeline:
         )
         warnings = ([PipelineWarning("pii_entity_check_incomplete")]
                     if pii_incomplete else [])
-        unavailable = sum(page.pii_layout_unavailable for page in ordered_pages)
+        unavailable = (sum(page.pii_layout_unavailable for page in ordered_pages)
+                       if guard is not None else 0)
         if unavailable:
             warnings.append(PipelineWarning(
                 "pii_layout_unavailable", {"count": unavailable},
@@ -2672,6 +2936,8 @@ class Pipeline:
             warnings.append(PipelineWarning("pii_reply_projection_failed"))
         if policy is not None and policy.record_preservation_failed:
             warnings.append(PipelineWarning("pii_record_preservation_fallback"))
+        if policy is not None and policy.reply_redaction_fallback:
+            warnings.append(PipelineWarning("pii_reply_redaction_fallback"))
         return PipelineResult(
             output_path=doc_path,
             markdown=memory_md,
@@ -2718,7 +2984,10 @@ class Pipeline:
                         image_ref=references.layout_image(page, region.image_ref),
                         content=display_aliases(_redact(region.content)),
                     )
-                    for region in page.layout_regions
+                    for region in (
+                        [] if guard is not None and page.pii_layout_unavailable
+                        else page.layout_regions
+                    )
                 ],
             )
             for page in ordered_pages
@@ -2796,7 +3065,7 @@ class Pipeline:
                 doc_dir, r, code_enabled=code_enabled,
             )
 
-    async def _write_doc_layout_sidecar(
+    async def _write_doc_layout_sidecar(  # noqa: C901
         self,
         pages_ref: list[PageOCR],
         output_dir: Path,
@@ -2844,15 +3113,22 @@ class Pipeline:
         ) -> list[LayoutBlock]:
             if (guard is not None and checked_document is None
                     and not page.pii_layout_checked):
-                page = _check_slide_source(page, guard)
-            return [
-                layout_block_from_region(
+                checked_page = _check_slide_source(page, guard)
+                page.pii_layout_unavailable = checked_page.pii_layout_unavailable
+                regions = checked_page.layout_regions
+            else:
+                regions = page.layout_regions
+            blocks = []
+            for region in regions:
+                text = _redact(page, region.content, page_range)
+                if text is None:
+                    page.pii_layout_unavailable = True
+                    continue
+                blocks.append(layout_block_from_region(
                     region, text=display_aliases(text),
                     image_ref=references.layout_image(page, region.image_ref),
-                )
-                for region in page.layout_regions
-                if (text := _redact(page, region.content, page_range)) is not None
-            ]
+                ))
+            return blocks
 
         def _build_and_write() -> None:
             """在线程内应用对应位置的编辑并落盘。"""
@@ -3710,8 +3986,8 @@ class Pipeline:
             page.pii_check_incomplete = checked_layout.pii_check_incomplete
             page.pii_layout_unavailable = checked_layout.pii_layout_unavailable
             if page_buffer is not None:
-                if not page.pii_source_edits or page.pii_layout_unavailable:
-                    page.layout_regions = checked_layout.layout_regions
+                page.pii_layout_source_regions = tuple(page.layout_regions)
+                page.layout_regions = checked_layout.layout_regions
                 page.pii_layout_checked = True
         if page_buffer is not None:
             ready = await asyncio.to_thread(page_buffer.advance, page)
@@ -4224,7 +4500,7 @@ class Pipeline:
         """
         profiler = current_profiler()
 
-        source_markdown = merger.get_markdown()
+        source_markdown = _protect_reply_source(merger.get_markdown())
         base = MergedDocument(
             markdown=source_markdown if local_document else "",
             images=merger.get_all_images(),
@@ -4232,6 +4508,8 @@ class Pipeline:
         )
         with profiler.stage("reassemble"):
             doc = self._reassemble(refined_results, base, source_joins=source_joins)
+        if pii_cfg.enable and not local_document:
+            doc = replace(doc, markdown=_protect_reply_source(doc.markdown))
         if (pii_cfg.enable and not local_document
                 and not _preserves_protected_records(source_markdown, doc.markdown)):
             _mark_record_preservation_failure()
@@ -4345,6 +4623,10 @@ class Pipeline:
                     metadata={"count": n_ui},
                 ))
 
+        # 整篇精修也可能新增来源编辑，比较和回退须使用相同的遮盖。
+        source_markdown = _protect_reply_source(source_markdown)
+        if pii_cfg.enable and not local_document:
+            doc = replace(doc, markdown=_protect_reply_source(doc.markdown))
         # 补缺口和程序化清洗也可能改变跨页块，发布前仍以完整来源为准。
         if pii_cfg.enable and not _preserves_protected_records(
             source_markdown, doc.markdown,
@@ -4400,6 +4682,8 @@ class Pipeline:
                 )
                 if checked is not None:
                     redacted_md = checked.markdown
+                else:
+                    redacted_md = _protect_reply_source(doc.markdown)
                 pii_incomplete = pii_incomplete or incomplete
         # 先从已检查的正文解析 GAP 语法，再展开字段里的展示代号。
         _, extra_gaps = parse_gaps(redacted_md)
@@ -4428,6 +4712,7 @@ class Pipeline:
         # document.md 同口径脱敏；非 VL/无区域不落盘，fail-safe 不阻断主流程。
         if references:
             await asyncio.to_thread(references.finish, pages_ref, output_dir)
+        _project_reply_affected_layouts(pages_ref)
         await self._write_doc_layout_sidecar(
             pages_ref, output_dir, pii_cfg, entity_lexicon,
             checked_document=checked_document, references=references,
@@ -4453,10 +4738,18 @@ class Pipeline:
             pii_incomplete = pii_incomplete or policy.entity_check_incomplete
         if pii_incomplete:
             warnings.append(PipelineWarning("pii_entity_check_incomplete"))
+        unavailable = (sum(page.pii_layout_unavailable for page in pages_ref)
+                       if pii_cfg.enable else 0)
+        if unavailable:
+            warnings.append(PipelineWarning(
+                "pii_layout_unavailable", {"count": unavailable},
+            ))
         if policy is not None and policy.redaction_projection_failed:
             warnings.append(PipelineWarning("pii_reply_projection_failed"))
         if policy is not None and policy.record_preservation_failed:
             warnings.append(PipelineWarning("pii_record_preservation_fallback"))
+        if policy is not None and policy.reply_redaction_fallback:
+            warnings.append(PipelineWarning("pii_reply_redaction_fallback"))
         title = extract_first_heading(final_md)
 
         return PipelineResult(
@@ -4584,6 +4877,8 @@ class Pipeline:
                         policy.block_cloud = True
                 if guard.block_missing_entity_lexicon:
                     refiner = None
+        if guard is not None:
+            text = _protect_reply_source(text)
         # 段首 backward overlap（#19）：在 redact 之后按行数切开（redact 不增删换行，
         # 行数稳定）。body=剥除段首 overlap 的正文，overlap_head=供 LLM 去重的定位串。
         # 缓存键仍用完整 text（含 overlap），resume 命中行为不变。
@@ -4602,13 +4897,18 @@ class Pipeline:
                 slide=slide_mode,
             )
             if cached is not None:
+                previous_edits = len(policy.reply_source_edits) if policy else 0
                 checked_cached, cache_incomplete = await asyncio.to_thread(
                     _check_untrusted_reply, cached, guard, slide=slide_mode,
                     trusted_text=text,
                 )
                 if (checked_cached is None
                         or (policy is not None and policy.block_cloud)):
-                    return RefinedResult(markdown=body), False
+                    return RefinedResult(markdown=_protect_reply_source(body)), False
+                if (policy is not None
+                        and len(policy.reply_source_edits) > previous_edits):
+                    policy.reply_redaction_fallback = True
+                    return RefinedResult(markdown=_protect_reply_source(body)), False
                 logger.info(
                     "LLM 段级缓存命中 index=%d len=%d",
                     index + 1, len(text),
@@ -4654,11 +4954,15 @@ class Pipeline:
             # 返回剥除段首 overlap 的正文，避免段边界重复（#19）。
             return RefinedResult(markdown=body), False
 
+        previous_edits = len(policy.reply_source_edits) if policy else 0
         checked_result, reply_incomplete = await asyncio.to_thread(
             _check_untrusted_reply, result, guard, slide=slide_mode, trusted_text=text,
         )
         if checked_result is None or (policy is not None and policy.block_cloud):
-            return RefinedResult(markdown=body), False
+            return RefinedResult(markdown=_protect_reply_source(body)), False
+        if policy is not None and len(policy.reply_source_edits) > previous_edits:
+            policy.reply_redaction_fallback = True
+            return RefinedResult(markdown=_protect_reply_source(body)), False
         result = checked_result
 
         # A-2 信号 2：截断 → 递归二分重试，仍截断回退到原文。
@@ -4672,13 +4976,17 @@ class Pipeline:
             result = await Pipeline._maybe_retry_on_truncation(
                 refiner, text, ctx, result, llm_cfg, quality,
             )
+            previous_edits = len(policy.reply_source_edits) if policy else 0
             checked_result, incomplete = await asyncio.to_thread(
                 _check_untrusted_reply, result, guard, slide=slide_mode,
                 trusted_text=text,
             )
             reply_incomplete = reply_incomplete or incomplete
             if checked_result is None:
-                return RefinedResult(markdown=body), False
+                return RefinedResult(markdown=_protect_reply_source(body)), False
+            if policy is not None and len(policy.reply_source_edits) > previous_edits:
+                policy.reply_redaction_fallback = True
+                return RefinedResult(markdown=_protect_reply_source(body)), False
             result = checked_result
 
         # A-2 信号 3：LLM 越权把整页替换成"本页重复已去除"注释。
@@ -4689,13 +4997,17 @@ class Pipeline:
             refiner, text, ctx, result, quality,
         )
         if result is not before_retry:
+            previous_edits = len(policy.reply_source_edits) if policy else 0
             checked_result, incomplete = await asyncio.to_thread(
                 _check_untrusted_reply, result, guard, slide=slide_mode,
                 trusted_text=text,
             )
             reply_incomplete = reply_incomplete or incomplete
             if checked_result is None:
-                return RefinedResult(markdown=body), False
+                return RefinedResult(markdown=_protect_reply_source(body)), False
+            if policy is not None and len(policy.reply_source_edits) > previous_edits:
+                policy.reply_redaction_fallback = True
+                return RefinedResult(markdown=_protect_reply_source(body)), False
             result = checked_result
 
         # A-2 选择性重跑：段输出仍含 UI 噪音 → 最多重试 1 次，带重试提示
@@ -4704,13 +5016,17 @@ class Pipeline:
             refiner, text, ctx, result, quality,
         )
         if result is not before_retry:
+            previous_edits = len(policy.reply_source_edits) if policy else 0
             checked_result, incomplete = await asyncio.to_thread(
                 _check_untrusted_reply, result, guard, slide=slide_mode,
                 trusted_text=text,
             )
             reply_incomplete = reply_incomplete or incomplete
             if checked_result is None:
-                return RefinedResult(markdown=body), False
+                return RefinedResult(markdown=_protect_reply_source(body)), False
+            if policy is not None and len(policy.reply_source_edits) > previous_edits:
+                policy.reply_redaction_fallback = True
+                return RefinedResult(markdown=_protect_reply_source(body)), False
             result = checked_result
 
         if policy is not None and policy.block_cloud:
@@ -5738,15 +6054,19 @@ class Pipeline:
         policy = current_egress_policy()
         guard = (policy.guard if policy is not None and policy.document_mode else None)
         if policy is not None and policy.block_cloud:
-            return doc, False
+            return replace(doc, markdown=_protect_reply_source(doc.markdown)), False
+        previous_edits = len(policy.reply_source_edits) if policy else 0
         checked_input, input_incomplete = await asyncio.to_thread(
             _check_untrusted_reply, RefinedResult(markdown=doc.markdown), guard,
             trusted_text=doc.markdown,
         )
         if checked_input is None or (policy is not None and policy.block_cloud):
-            return doc, False
+            return replace(doc, markdown=_protect_reply_source(doc.markdown)), False
         if guard is not None:
             doc = replace(doc, markdown=checked_input.markdown)
+        if policy is not None and len(policy.reply_source_edits) > previous_edits:
+            policy.reply_redaction_fallback = True
+            return doc, False
 
         # 先查缓存 — 整文档级精修通常是最昂贵的一步
         # cache key 以完整 markdown 为准，分块是纯实现细节、对缓存透明
@@ -5758,12 +6078,21 @@ class Pipeline:
                 markdown=doc.markdown,
             )
             if cached is not None:
+                previous_edits = len(policy.reply_source_edits) if policy else 0
                 checked_cached, cache_incomplete = await asyncio.to_thread(
                     _check_untrusted_reply, cached, guard, trusted_text=doc.markdown,
                 )
                 if (checked_cached is None
                         or (policy is not None and policy.block_cloud)):
-                    return doc, False
+                    return replace(
+                        doc, markdown=_protect_reply_source(doc.markdown),
+                    ), False
+                if (policy is not None
+                        and len(policy.reply_source_edits) > previous_edits):
+                    policy.reply_redaction_fallback = True
+                    return replace(
+                        doc, markdown=_protect_reply_source(doc.markdown),
+                    ), False
                 if cache_incomplete:
                     cached = None
                 else:
@@ -5875,12 +6204,16 @@ class Pipeline:
                     i + 1, len(chunks),
                 )
                 return doc, True
+            previous_edits = len(policy.reply_source_edits) if policy else 0
             checked_result, incomplete = await asyncio.to_thread(
                 _check_untrusted_reply, r, guard, trusted_text=chunks[i],
             )
             result_incomplete = result_incomplete or incomplete
             if checked_result is None:
-                return doc, False
+                return replace(doc, markdown=_protect_reply_source(doc.markdown)), False
+            if policy is not None and len(policy.reply_source_edits) > previous_edits:
+                policy.reply_redaction_fallback = True
+                return replace(doc, markdown=_protect_reply_source(doc.markdown)), False
             r = checked_result
             if guard is not None and not _preserves_protected_records(
                 chunks[i], r.markdown,

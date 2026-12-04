@@ -114,6 +114,9 @@ class PageOCR:
     pii_layout_unavailable: bool = False
     #: 原页或版面确认、正文尚未应用的编辑；坐标只对清洗原页有效。
     pii_source_edits: tuple[RedactionSpan, ...] = ()
+    #: 版面首次检查前的区域和随后跨页继承的编辑，仅供生产者完成定位投影。
+    pii_layout_source_regions: tuple[LayoutRegion, ...] = ()
+    pii_layout_pending_edits: tuple[RedactionSpan, ...] = ()
     #: 来源页使用独占缓存目录时，归并与发布都使用这个唯一的插图引用前缀。
     asset_directory_key: str | None = None
 
