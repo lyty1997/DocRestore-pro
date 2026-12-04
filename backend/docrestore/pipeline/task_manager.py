@@ -49,9 +49,12 @@ from docrestore.pipeline.config import (
     PIIConfig,
     PowerPointRestoreConfig,
 )
-from docrestore.pipeline.pipeline import Pipeline
+from docrestore.pipeline.pipeline import (
+    Pipeline, PrivateProcessingFailure, PrivateValidationFailure,
+)
 from docrestore.pipeline.quality_report import (
     PRIVATE_OUTPUT_CONFLICT,
+    PRIVATE_REUSE_CONFLICTS,
     validate_private_output_tree,
 )
 from docrestore.pipeline.scheduler import PipelineScheduler
@@ -943,6 +946,8 @@ class TaskManager:
         已置终态时不覆盖。开发入口的 debug traceback 可落盘；production 只保留
         稳定错误码与不可逆摘要。状态/广播仅在本次抢到终态时执行。
         """
+        effective_pii = task.pii if task.pii is not None else self._pipeline.config.pii
+        private = effective_pii.enable is True
         if self._production_runtime:
             error_summary = stable_failure_summary(
                 "TASK_PROCESSING_FAILED", exc,
@@ -952,6 +957,18 @@ class TaskManager:
                 task_id,
                 error_summary,
             )
+        elif private:
+            if type(exc) in (PrivateProcessingFailure, PrivateValidationFailure):
+                error_summary = str(exc)
+            elif (type(exc) is ValueError and len(exc.args) == 1
+                  and type(exc.args[0]) is str
+                  and exc.args[0] in PRIVATE_REUSE_CONFLICTS):
+                error_summary = exc.args[0]
+            else:
+                code = ("TASK_FILE_NOT_FOUND" if type(exc) is FileNotFoundError
+                        else "TASK_PROCESSING_FAILED")
+                error_summary = stable_failure_summary(code, exc)
+            logger.error("任务 %s 处理失败: %s", task_id, error_summary)
         else:
             # 开发入口保留类型 + 截断消息和完整 traceback，便于本地诊断。
             error_summary = f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -965,6 +982,7 @@ class TaskManager:
             write_debug
             and self._pipeline.config.debug
             and not self._production_runtime
+            and not private
         ):
             full_tb = traceback.format_exc()
             try:

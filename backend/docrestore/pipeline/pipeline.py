@@ -2381,10 +2381,21 @@ def _engine_provides_geometry(ocr: OCRConfig) -> bool:
     )
 
 
+_PRIVATE_PROCESSING_REASONS = frozenset({
+    "image_delivery_failed", "ocr_failed", "pipeline_failed",
+    "pii_layout_mapping_ambiguous", "pii_layout_review_cancelled",
+    "pii_layout_review_invalid", "pii_layout_review_protected",
+    "pii_layout_review_required", "pii_layout_review_resource_failed",
+    "pii_reply_mapping_ambiguous",
+})
+
+
 class PrivateProcessingFailure(RuntimeError):
     """仅发布可枚举原因，避免异常消息携带 OCR 原文。"""
 
     def __init__(self, reason: str) -> None:
+        if reason not in _PRIVATE_PROCESSING_REASONS:
+            reason = "pipeline_failed"
         self.reason = reason
         super().__init__(f"脱敏文档处理失败（{reason}）；请查看质量报告")
 
@@ -2840,7 +2851,7 @@ class Pipeline:
                 if not leaf_dirs:
                     if pdf_failures:
                         return pdf_failures  # 全部 PDF 渲染失败 → task FAILED
-                    msg = f"未找到图片文件: {image_dir}"
+                    msg = "未找到图片文件" + ("" if private else f": {image_dir}")
                     raise FileNotFoundError(msg)
 
                 # 任务级覆盖（排除清单 + 用户裁剪框，key 相对根 image_dir）：
@@ -2854,7 +2865,7 @@ class Pipeline:
                         leaf_dirs, overrides.exclude,
                     )
                     if not leaf_dirs:
-                        msg = f"图片已全部被排除: {image_dir}"
+                        msg = "图片已全部被排除" + ("" if private else f": {image_dir}")
                         raise FileNotFoundError(msg)
 
                 code_cfg = code if code is not None else self._config.code
@@ -2911,6 +2922,7 @@ class Pipeline:
             leaf_dirs,
             key=lambda p: (-_count_images(p), str(p)),
         )
+        private = (pii or self._config.pii).enable
         controller = RateController(self._config.llm)
         warmup_leaf, *rest = leaves_sorted
 
@@ -2922,7 +2934,7 @@ class Pipeline:
                 controller=controller,
                 overrides=overrides,
             ),
-            name=f"warmup-leaf-{warmup_leaf.name}",
+            name="warmup-leaf-1" if private else f"warmup-leaf-{warmup_leaf.name}",
         )
         # 仅云端流式文档精修才需冷启动校准段长 L*；code/PPT/关精修/未配 model 的
         # 多目录任务不走该路径，跳过 wait_cold_start 直接并发，免白等最长 60s（#44）。
@@ -2946,7 +2958,7 @@ class Pipeline:
                     controller=controller,
                     overrides=overrides,
                 ),
-                name=f"leaf-{leaf.name}",
+                name=f"leaf-{i + 2}" if private else f"leaf-{leaf.name}",
             )
             for i, leaf in enumerate(rest)
         ]
@@ -2960,7 +2972,6 @@ class Pipeline:
                 raise item
             if isinstance(item, BaseException):
                 rel = leaf.relative_to(image_dir)
-                private = (pii or self._config.pii).enable
                 if private:
                     logger.warning("脱敏分册处理失败（记为部分失败）")
                     error = "脱敏分册处理失败，请查看质量报告"
@@ -3014,9 +3025,10 @@ class Pipeline:
         rel = leaf.relative_to(image_dir)
         sub_output = output_dir / rel
 
-        logger.info(
-            "process_tree: [%d/%d] %s", index + 1, total, rel,
-        )
+        if (pii or self._config.pii).enable:
+            logger.info("process_tree: [%d/%d]", index + 1, total)
+        else:
+            logger.info("process_tree: [%d/%d] %s", index + 1, total, rel)
 
         wrapped_progress = self._wrap_progress(
             on_progress, str(rel), index, total,
@@ -3490,11 +3502,14 @@ class Pipeline:
         except OSError:
             if canvas_run is not None:
                 raise
-            logger.warning(
-                "质量报告写入失败 (path=%s)",
-                output_dir / ".quality_report.json",
-                exc_info=True,
-            )
+            if pii_cfg.enable:
+                logger.warning("质量报告写入失败")
+            else:
+                logger.warning(
+                    "质量报告写入失败 (path=%s)",
+                    output_dir / ".quality_report.json",
+                    exc_info=True,
+                )
         # #96：VL 退本地推理降级，所有模式（doc/ppt/code）统一在此挂任务级 warning，让
         # "请求 VL 实际跑本地"在文档结果侧也可见。原因码由生产者在本任务 ensure() 时刻
         # 同步捕获（degraded_sink），不读共享 live 标志，避免并发任务互相污染。
