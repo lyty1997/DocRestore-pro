@@ -1689,6 +1689,37 @@ async def test_legacy_cache_is_not_a_private_output(
 
 
 @pytest.mark.parametrize("ppt", [False, True])
+async def test_private_resume_ignores_file_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool,
+) -> None:
+    """正文和幻灯片续跑均不从缓存目录内的软链接读取或覆盖目录外文件。"""
+    source = "Synthetic source content."
+    out = tmp_path / "out"
+    page = _make_page(out, "page", source)
+    pipeline, llm, sent, engine = _review_pipeline([page], monkeypatch)
+    llm.enable_cache = True
+    pii = PIIConfig(enable=True, ner_backend="none")
+    options = PowerPointRestoreConfig(enable=ppt, rectify=False)
+    first = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii, ppt=options)
+    paths = list((out / ".llm_cache_private_v2").glob("*/*.json"))
+    assert len(paths) == 1
+    path = paths[0]
+    outside = tmp_path / "outside.json"
+    original = path.read_text("utf-8")
+    outside.write_text(original, encoding="utf-8")
+    path.unlink()
+    path.symlink_to(outside)
+
+    engine.ocr = AsyncMock(return_value=_make_page(out, "page", source))
+    resumed = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii, ppt=options)
+
+    assert len(sent) == 2
+    assert resumed.markdown == first.markdown
+    assert path.is_symlink()
+    assert outside.read_text("utf-8") == original
+
+
+@pytest.mark.parametrize("ppt", [False, True])
 async def test_detector_failure_in_model_reply_stops_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool,
 ) -> None:

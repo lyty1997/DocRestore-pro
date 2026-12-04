@@ -32,7 +32,11 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from pathlib import Path
+
+import pytest
 
 from docrestore.llm.cache import LLMCache
 from docrestore.models import Gap, RefinedResult
@@ -82,6 +86,155 @@ def _make_result(
         for i in range(gap_count)
     ]
     return RefinedResult(markdown=md, gaps=gaps, truncated=truncated)
+
+
+def _segment_path(cache: LLMCache, text: str) -> Path:
+    key = cache._make_key("seg", model="m", api_base="", text=text)
+    return cache._path("seg", key)
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_cache_write_does_not_follow_existing_temporary_link(
+    tmp_path: Path, *, private: bool,
+) -> None:
+    cache = LLMCache(tmp_path / "out" / ".cache" / "config", private=private)
+    path = _segment_path(cache, "source")
+    outside = tmp_path / "outside.txt"
+    sentinel = "synthetic outside data"
+    outside.write_text(sentinel, encoding="utf-8")
+    old_temporary = path.with_suffix(".json.tmp")
+    old_temporary.symlink_to(outside)
+
+    cache.put_segment(model="m", api_base="", text="source", result=_make_result())
+
+    assert outside.read_text("utf-8") == sentinel
+    assert old_temporary.is_symlink()
+    assert not path.is_symlink()
+    assert path.stat().st_mode & 0o077 == 0
+    assert cache.get_segment(model="m", api_base="", text="source") == _make_result()
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("kind", ["seg", "slide", "final"])
+def test_cache_does_not_read_or_replace_existing_result_link(
+    tmp_path: Path, *, private: bool, kind: str,
+) -> None:
+    cache = LLMCache(tmp_path / "out" / ".cache" / "config", private=private)
+    key = cache._make_key(kind, model="m", api_base="", text="source")
+    path = cache._path(kind, key)
+    outside = tmp_path / "outside.json"
+    contents = '{"markdown": "synthetic outside data", "gaps": []}'
+    outside.write_text(contents, encoding="utf-8")
+    path.symlink_to(outside)
+
+    if kind == "final":
+        assert cache.get_final(model="m", api_base="", markdown="source") is None
+        cache.put_final(
+            model="m", api_base="", markdown="source", result=_make_result(),
+        )
+    else:
+        slide = kind == "slide"
+        assert cache.get_segment(
+            model="m", api_base="", text="source", slide=slide,
+        ) is None
+        cache.put_segment(
+            model="m", api_base="", text="source", result=_make_result(), slide=slide,
+        )
+    assert path.is_symlink()
+    assert outside.read_text("utf-8") == contents
+
+
+def test_private_cache_rejects_hard_links_and_insecure_file_permissions(
+    tmp_path: Path,
+) -> None:
+    cache = LLMCache(tmp_path / "out" / ".cache" / "config", private=True)
+    path = _segment_path(cache, "source")
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"markdown": "external", "gaps": []}', encoding="utf-8")
+    outside.chmod(0o600)
+    os.link(outside, path)
+    assert cache.get_segment(model="m", api_base="", text="source") is None
+    path.unlink()
+
+    cache.put_segment(model="m", api_base="", text="source", result=_make_result())
+    path.chmod(0o644)
+    assert cache.get_segment(model="m", api_base="", text="source") is None
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "mkfifo") or not hasattr(os, "O_NONBLOCK"),
+    reason="平台不支持非阻塞 FIFO 测试",
+)
+def test_cache_rejects_fifo_without_waiting_for_a_writer(tmp_path: Path) -> None:
+    cache = LLMCache(tmp_path / ".cache" / "config", private=True)
+    os.mkfifo(_segment_path(cache, "source"), 0o600)
+    assert cache.get_segment(model="m", api_base="", text="source") is None
+
+
+def test_private_cache_errors_do_not_log_paths_or_exception_details(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    marker = "SYNTHETIC_PRIVATE_PATH_MARKER"
+    blocked = tmp_path / marker
+    blocked.write_text("file instead of directory", encoding="utf-8")
+    caplog.set_level(logging.WARNING)
+    cache = LLMCache(blocked / "child", private=True)
+    assert not cache.enabled
+    assert marker not in caplog.text
+
+    caplog.clear()
+    blocked.unlink()
+    cache = LLMCache(tmp_path / marker / "cache" / "config", private=True)
+    path = _segment_path(cache, "source")
+    path.write_text("invalid json", encoding="utf-8")
+    path.chmod(0o600)
+    assert cache.get_segment(model="m", api_base="", text="source") is None
+    assert marker not in caplog.text
+
+    caplog.clear()
+    path.write_bytes(b"\xff")
+    assert cache.get_segment(model="m", api_base="", text="source") is None
+    assert marker not in caplog.text
+
+
+def test_private_cache_write_failure_cleans_temporary_without_logging_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    marker = "SYNTHETIC_PRIVATE_EXCEPTION_MARKER"
+    cache = LLMCache(tmp_path / ".cache" / "config", private=True)
+    caplog.set_level(logging.WARNING)
+
+    def fail_replace(self: Path, target: Path) -> Path:
+        del self, target
+        raise OSError(marker)
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    cache.put_segment(model="m", api_base="", text="source", result=_make_result())
+    assert not list(cache._dir.iterdir())
+    assert marker not in caplog.text
+    assert "写入失败" in caplog.text
+
+
+def test_without_nofollow_private_cache_misses_and_normal_cache_checks_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private = LLMCache(tmp_path / "private" / "cache" / "config", private=True)
+    normal = LLMCache(tmp_path / "normal" / "cache" / "config")
+    for cache in (private, normal):
+        cache.put_segment(model="m", api_base="", text="source", result=_make_result())
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"markdown": "external"}', encoding="utf-8")
+
+    with monkeypatch.context() as patch:
+        patch.delattr(os, "O_NOFOLLOW", raising=False)
+        assert private.get_segment(model="m", api_base="", text="source") is None
+        assert normal.get_segment(
+            model="m", api_base="", text="source",
+        ) == _make_result()
+        path = _segment_path(normal, "source")
+        path.unlink()
+        path.symlink_to(outside)
+        assert normal.get_segment(model="m", api_base="", text="source") is None
 
 
 class TestSegmentCache:

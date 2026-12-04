@@ -152,6 +152,7 @@ PPT 模式分支（_ppt_pipeline，见 ppt-mode.md）：
   实际合并决定供本机脱敏位置投影使用。
 - ⑤ 流式切段：`StreamSegmentExtractor` 按 `RateController` 运行时自适应段长 L* 从增长中的文本切段
 - ⑥ LLM 精修：逐段修复 markdown 结构，解析 Gap 标记，检测模型截断（`finish_reason == "length"` 或启发式行数比），命中 `LLMCache` 跳过；失败回退原文
+  缓存只读取已验证的普通文件，写入使用同目录独占临时文件；私有缓存进一步限制文件所有者、权限和硬链接。
 - LLM 入口对所有目标执行任务脱敏策略，策略缺失或不一致时拒发；当前本机传输尚不能证明不会重定向。
   详见 [出云准入](backend/pii-cloud-egress-gate.md#144-出云准入的显式策略与目标判定)。
 - ⑦ PII 实体检测（可选）：满 5 页后异步本地 NER 检测（`PIIGuard.detect_entities`，spaCy）取 `EntityLexicon`，供缺口补充 re-OCR 片段复用
