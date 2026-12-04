@@ -33,6 +33,7 @@ import asyncio
 import hashlib
 import io
 import json
+import logging
 import re
 import zipfile
 from collections.abc import Callable, Collection
@@ -57,6 +58,7 @@ from docrestore.output.doc_meta_sidecar import load_doc_meta
 from docrestore.output.layout_sidecar import DOC_LAYOUT_FILENAME, load_doc_layout
 from docrestore.output.ppt_layout import load_ppt_layout
 from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME, PageReferences
+from docrestore.pipeline import pipeline as pipeline_mod
 from docrestore.pipeline.config import (
     CustomWord,
     LLMConfig,
@@ -76,6 +78,7 @@ from docrestore.privacy import markup as markup_mod
 from docrestore.privacy.guard import PIIGuard
 from docrestore.privacy.ner import EntityOccurrence, NERUnavailableError
 from docrestore.privacy.patterns import RedactionSpan
+from docrestore.processing.cleaner import OCRCleaner
 from docrestore.processing.dedup import IncrementalMerger
 from docrestore.storage.base import StorageArea
 from docrestore.storage.local import LocalFileSystemStorage
@@ -1717,6 +1720,130 @@ async def test_private_resume_ignores_file_symlink(
     assert resumed.markdown == first.markdown
     assert path.is_symlink()
     assert outside.read_text("utf-8") == original
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize("private", [False, True])
+async def test_ocr_fallback_log_respects_private_source_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    *, ppt: bool, private: bool,
+) -> None:
+    """隐私任务仍报告 OCR 回退，但不能在日志中泄露来源文件名。"""
+    marker = "SYNTHETIC_PRIVATE_FILENAME"
+    out = tmp_path / "out"
+    page = _make_page(out, marker, "Synthetic document.")
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch, refine=False)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=private, ner_backend="none"),
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    assert result.markdown
+    assert "回退使用 raw_text" in caplog.text
+    assert (marker in caplog.text) is not private
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("failure", ["incomplete", "publish", "tombstone", "cleanup"])
+async def test_geometry_warning_respects_private_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    *, ppt: bool, private: bool, failure: str,
+) -> None:
+    """几何异常对隐私任务仅报告页序号，非隐私任务保留文件名和异常。"""
+    marker = "SYNTHETIC_PRIVATE_FILENAME"
+    error = "SYNTHETIC_PRIVATE_EXCEPTION"
+    out = tmp_path / "out"
+    page = _make_page(out, marker, "Synthetic document.")
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch, refine=False)
+    monkeypatch.setattr(pipeline_mod, "_engine_provides_geometry", lambda _: True)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError(error)
+
+    if failure == "incomplete":
+        page.geometry_sha256 = None
+    elif failure in {"publish", "tombstone"}:
+        monkeypatch.setattr(pipeline_mod, "publish_geometry_reference", fail)
+        if failure == "tombstone":
+            monkeypatch.setattr(
+                pipeline_mod, "publish_unavailable_geometry_reference", fail,
+            )
+    else:
+        monkeypatch.setattr(pipeline_mod, "remove_legacy_geometry_image", fail)
+
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=private, ner_backend="none"),
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    assert result.markdown
+    records = [
+        rec for rec in caplog.records if rec.name == pipeline_mod.__name__
+        and ("geometry" in rec.getMessage() or "清理旧 OCR" in rec.getMessage())
+    ]
+    assert records
+    geometry_log = "\n".join(caplog.handler.format(rec) for rec in records)
+    assert (marker in geometry_log) is not private
+    if failure != "incomplete":
+        assert (error in geometry_log) is not private
+    if failure == "tombstone":
+        assert len(records) == 2
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize("private", [False, True])
+async def test_quality_report_log_respects_private_output_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    *, ppt: bool, private: bool,
+) -> None:
+    marker = "SYNTHETIC_PRIVATE_OUTPUT_DIR"
+    out = tmp_path / marker
+    page = _make_page(out, "page", "Synthetic document.")
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch, refine=False)
+    caplog.set_level(logging.INFO)
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=private, ner_backend="none"),
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    assert result.markdown
+    assert "质量报告写入" in caplog.text
+    assert (marker in caplog.text) is not private
+
+
+@pytest.mark.parametrize("private", [False, True])
+async def test_code_input_geometry_errors_respect_private_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    *, private: bool,
+) -> None:
+    marker = "SYNTHETIC_PRIVATE_FILENAME"
+    error = "SYNTHETIC_PRIVATE_EXCEPTION"
+    out = tmp_path / "out"
+    page = _make_page(out, marker, "Synthetic document.")
+    pipeline = Pipeline(PipelineConfig())
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError(error)
+
+    monkeypatch.setattr(pipeline_mod, "publish_geometry_reference", fail)
+    monkeypatch.setattr(pipeline_mod, "publish_unavailable_geometry_reference", fail)
+    queue: asyncio.Queue[PageOCR | None] = asyncio.Queue()
+    await pipeline._publish_ocr_page(
+        page=page, original_image=page.image_path, ocr_input=page.image_path,
+        output_dir=out, engine_geometry_references=False,
+        input_geometry_references=True,
+        cleaner=OCRCleaner(), sidebar=None,
+        guard=PIIGuard(PIIConfig(enable=True, ner_backend="none")) if private else None,
+        quality=None, controller=RateController(), pages_ref=[], queue=queue,
+        report_fn=_report, started_at=0.0, current=1, total=1,
+    )
+    assert await queue.get() is page
+    records = [
+        rec for rec in caplog.records if rec.name == pipeline_mod.__name__
+        and "geometry" in rec.getMessage()
+    ]
+    assert len(records) == 2
+    geometry_log = "\n".join(caplog.handler.format(rec) for rec in records)
+    assert (marker in geometry_log) is not private
+    assert (error in geometry_log) is not private
 
 
 @pytest.mark.parametrize("ppt", [False, True])

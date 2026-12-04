@@ -258,10 +258,13 @@ class QualityReport:
             self.to_dict(), ensure_ascii=False, indent=2,
         )
         await asyncio.to_thread(_publish_report, path, content)
-        logger.info(
-            "质量报告写入: %s (共 %d 条 issue)",
-            path, len(self._issues),
-        )
+        if self.include_document_excerpts:
+            logger.info(
+                "质量报告写入: %s (共 %d 条 issue)",
+                path, len(self._issues),
+            )
+        else:
+            logger.info("质量报告写入（共 %d 条 issue）", len(self._issues))
 
 
 def _display_issue_values(value: Any) -> Any:

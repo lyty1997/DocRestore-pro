@@ -401,6 +401,19 @@ class TestCollapseDegenerateRuns:
 class TestClean:
     """clean() 集成测试"""
 
+    @pytest.mark.parametrize("private", [False, True])
+    async def test_missing_output_exception_respects_private_path(
+        self, tmp_path: Path, cleaner: OCRCleaner, *, private: bool,
+    ) -> None:
+        marker = "SYNTHETIC_PRIVATE_PATH"
+        page = PageOCR(
+            image_path=tmp_path / "page.jpg", image_size=(1, 1), raw_text="",
+            output_dir=tmp_path / marker,
+        )
+        with pytest.raises(FileNotFoundError) as error:
+            await cleaner.clean(page, private=private)
+        assert (marker in str(error.value)) is not private
+
     @pytest.mark.asyncio
     async def test_clean_with_fake_data(
         self, cleaner: OCRCleaner

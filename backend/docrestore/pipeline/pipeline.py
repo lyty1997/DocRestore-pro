@@ -4679,6 +4679,7 @@ class Pipeline:
         # 归并决定只属于本次任务，复用 OCR 对象时不能继承旧任务的页边界。
         page.source_join = None
         page.source_overlap_before = None
+        log_page = f"第 {current} 页" if guard is not None else original_image.name
         # bbox / image_size 属于实际 OCR 输入图；先保留它，再把 image_path 恢复
         # 为原图来源标识。代码 basic 也据此逐页发布权威 input geometry ref。
         page.ocr_input_path = ocr_input
@@ -4703,8 +4704,8 @@ class Pipeline:
             except (OSError, ValueError):
                 logger.warning(
                     "发布代码 OCR input geometry reference 失败: %s",
-                    original_image.name,
-                    exc_info=True,
+                    log_page,
+                    exc_info=guard is None,
                 )
                 page.geometry_image_path = None
                 page.coordinate_space = None
@@ -4719,8 +4720,8 @@ class Pipeline:
                 except (OSError, ValueError):
                     logger.warning(
                         "写入代码 OCR unavailable geometry tombstone 失败: %s",
-                        original_image.name,
-                        exc_info=True,
+                        log_page,
+                        exc_info=guard is None,
                     )
         elif engine_geometry_references:
             geometry_path = page.geometry_image_path
@@ -4751,7 +4752,7 @@ class Pipeline:
                     if any(value is not None for value in geometry_values):
                         logger.warning(
                             "OCR geometry 证据不完整，已丢弃本页 layout: %s",
-                            original_image.name,
+                            log_page,
                         )
                     page.geometry_image_path = None
                     page.coordinate_space = None
@@ -4766,8 +4767,8 @@ class Pipeline:
             except (OSError, ValueError):
                 logger.warning(
                     "发布 OCR geometry reference 失败，已丢弃本页 layout: %s",
-                    original_image.name,
-                    exc_info=True,
+                    log_page,
+                    exc_info=guard is None,
                 )
                 page.geometry_image_path = None
                 page.coordinate_space = None
@@ -4783,8 +4784,8 @@ class Pipeline:
                 except (OSError, ValueError):
                     logger.warning(
                         "写入 unavailable geometry tombstone 失败: %s",
-                        original_image.name,
-                        exc_info=True,
+                        log_page,
+                        exc_info=guard is None,
                     )
         if engine_geometry_references or input_geometry_references:
             try:
@@ -4796,15 +4797,15 @@ class Pipeline:
             except (OSError, ValueError):
                 logger.warning(
                     "清理旧 OCR 坐标图失败（新 ref 已禁止读取）: %s",
-                    original_image.name,
-                    exc_info=True,
+                    log_page,
+                    exc_info=guard is None,
                 )
         if ocr_input != original_image:
             page.image_path = original_image
         raw_before_clean = page.raw_text
         profiler = current_profiler()
         with profiler.stage("cleaner.page", stem=page.image_path.stem):
-            await cleaner.clean(page)
+            await cleaner.clean(page, private=guard is not None)
 
         if canvas_run is not None:
             from docrestore.pipeline.canvas_ocr import correct_canvas_page

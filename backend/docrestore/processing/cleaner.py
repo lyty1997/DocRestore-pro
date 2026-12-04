@@ -254,7 +254,34 @@ def _degenerate_match(
 class OCRCleaner:
     """OCR 输出清洗器"""
 
-    async def clean(self, page: PageOCR) -> PageOCR:
+    @staticmethod
+    async def _read_text(page: PageOCR, *, private: bool) -> str:
+        """读取本页结果，隐私任务不在回退警告中输出来源路径。"""
+        if page.output_dir is not None:
+            mmd_path = page.output_dir / OCR_RESULT_FILENAME
+            if mmd_path.exists():
+                async with aiofiles.open(
+                    mmd_path, encoding="utf-8"
+                ) as f:
+                    return await f.read()
+            elif page.raw_text:
+                # 防御性回退：目录存在但结果文件缺失（可能因取消中断）
+                if private:
+                    logger.warning("%s 不存在，回退使用 raw_text", OCR_RESULT_FILENAME)
+                else:
+                    logger.warning(
+                        "%s 不存在，回退使用 raw_text: %s",
+                        OCR_RESULT_FILENAME, mmd_path,
+                    )
+                return page.raw_text
+            else:
+                msg = "OCR 输出文件不存在"
+                if not private:
+                    msg += f": {mmd_path}"
+                raise FileNotFoundError(msg)
+        return page.raw_text
+
+    async def clean(self, page: PageOCR, *, private: bool = False) -> PageOCR:
         """读取 OCR 结果文件并清洗，填充 cleaned_text。
 
         步骤：collapse_degenerate_runs → remove_ui_noise → remove_repetitions
@@ -264,25 +291,7 @@ class OCRCleaner:
         也让段落级 remove_repetitions 的 SequenceMatcher 不必在 8000+ 字符的
         单行上做 O(n²) 比对。
         """
-        if page.output_dir is not None:
-            mmd_path = page.output_dir / OCR_RESULT_FILENAME
-            if mmd_path.exists():
-                async with aiofiles.open(
-                    mmd_path, encoding="utf-8"
-                ) as f:
-                    text = await f.read()
-            elif page.raw_text:
-                # 防御性回退：目录存在但结果文件缺失（可能因取消中断）
-                logger.warning(
-                    "%s 不存在，回退使用 raw_text: %s",
-                    OCR_RESULT_FILENAME, mmd_path,
-                )
-                text = page.raw_text
-            else:
-                msg = f"OCR 输出文件不存在: {mmd_path}"
-                raise FileNotFoundError(msg)
-        else:
-            text = page.raw_text
+        text = await self._read_text(page, private=private)
 
         text = self.collapse_degenerate_runs(text)
         # 用唯一占位符保留代码、链接等片段后，对整篇执行清洗。逐片清洗会让
