@@ -29,9 +29,12 @@ import io
 import ipaddress
 import json
 import logging
+import shutil
 import zipfile
-from contextlib import suppress
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
@@ -125,6 +128,10 @@ from docrestore.output.exporters import (
     get_exporter,
 )
 from docrestore.output.exporters.json_exporter import Detail
+from docrestore.output.doc_meta_sidecar import (
+    INCOMPLETE_ENTITY_NOTICE,
+    with_entity_check_notice,
+)
 from docrestore.output.renderer import published_images
 from docrestore.output.geometry_reference import (
     GeometryReferenceLookup,
@@ -405,11 +412,31 @@ def _document_asset(
     return None
 
 
+@contextmanager
+def _download_markdown(source: Path, *, incomplete: bool) -> Iterator[Path]:
+    """旧任务仅在导出时补可见说明，保留原稿和相对图片目录。"""
+    if incomplete:
+        with source.open("rb") as original:
+            notice = INCOMPLETE_ENTITY_NOTICE.encode()
+            if original.readline(len(notice) + 2).rstrip(b"\r\n") != notice:
+                with NamedTemporaryFile(
+                    dir=source.parent, prefix=".partial-", suffix=".md",
+                ) as f:
+                    original.seek(0)
+                    f.write(notice + b"\n\n")
+                    shutil.copyfileobj(original, f)
+                    f.flush()
+                    yield Path(f.name)
+                return
+    yield source
+
+
 def _build_result_zip_bytes(
     output_dir: Path,
     doc_dirs: list[str],
     *,
     export_formats: list[str] | None = None,
+    incomplete_dirs: Collection[str] = (),
 ) -> bytes:
     """打包任务结果为 zip 字节。
 
@@ -425,8 +452,12 @@ def _build_result_zip_bytes(
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for d in doc_dirs or [""]:
-            _add_doc_to_zip(zf, output_dir / d, d, output_root)
-            _add_exports_to_zip(zf, output_dir / d, d, formats, output_root)
+            doc_dir = output_dir / d
+            incomplete = d in incomplete_dirs
+            _add_doc_to_zip(zf, doc_dir, d, output_root, incomplete=incomplete)
+            _add_exports_to_zip(
+                zf, doc_dir, d, formats, output_root, incomplete=incomplete,
+            )
 
     return buf.getvalue()
 
@@ -457,7 +488,7 @@ def _parse_export_formats(raw: str | None) -> list[str]:
     return result
 
 
-def _ensure_export_product(doc_dir: Path, fmt: str) -> Path:
+def _ensure_export_product(doc_md: Path, fmt: str) -> Path:
     """生成（或命中缓存复用）单个 doc_dir 的导出产物，返回产物路径。
 
     缓存键为 ``document.md`` 内容哈希，命中即复用，避免每次下载重跑子进程。
@@ -470,7 +501,7 @@ def _ensure_export_product(doc_dir: Path, fmt: str) -> Path:
             f"不支持的导出格式: {fmt}", params={"format": fmt},
         )
 
-    doc_md = doc_dir / "document.md"
+    doc_dir = doc_md.parent
     content_hash = export_content_hash(doc_md)
     cache = export_cache_path(doc_dir, exporter.suffix, content_hash)
     if cache.is_file():
@@ -501,29 +532,29 @@ def _add_exports_to_zip(
     prefix: str,
     formats: list[str],
     output_root: Path,
+    *, incomplete: bool,
 ) -> None:
     """把选定格式的导出产物以 ``document.{ext}`` 写入 zip（doc_dir 无 md 则跳过）。
 
     ``json`` 格式对代码模式 doc_dir 不适用（``JsonExportNotAvailable``）：跳过该
     doc_dir 的 json、不失败整包（#5）；其余格式照常。
     """
-    if not formats or not _zip_safe_file(
-        doc_dir / "document.md",
-        output_root,
-    ):
+    doc_md = doc_dir / "document.md"
+    if not formats or not _zip_safe_file(doc_md, output_root):
         return
     for fmt in formats:
         try:
             if fmt == "json":
                 # 页锚点、版面与手动裁图均可独立于 document.md 更新。
                 payload = build_document_json(
-                    doc_dir / "document.md", doc_dir / "images",
+                    doc_md, doc_dir / "images", incomplete=incomplete,
                 )
                 name = (PurePosixPath(prefix) / "document.json").as_posix()
                 data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
                 zf.writestr(name, data)
                 continue
-            product = _ensure_export_product(doc_dir, fmt)
+            with _download_markdown(doc_md, incomplete=incomplete) as source:
+                product = _ensure_export_product(source, fmt)
         except JsonExportNotAvailable:
             logger.info(
                 "跳过 json 导出（该 doc_dir 不产结构化 JSON，如代码模式）: %s",
@@ -555,6 +586,7 @@ def _add_doc_to_zip(
     doc_dir: Path,
     prefix: str,
     output_root: Path,
+    *, incomplete: bool,
 ) -> None:
     """将单个文档目录写入 zip：
     - 文档模式：``document.md`` + ``images/``
@@ -563,7 +595,12 @@ def _add_doc_to_zip(
     doc_path = doc_dir / "document.md"
     if _zip_safe_file(doc_path, output_root):
         arcname = f"{prefix}/document.md" if prefix else "document.md"
-        zf.write(doc_path, arcname=arcname)
+        if incomplete:
+            zf.writestr(arcname, with_entity_check_notice(
+                doc_path.read_text(encoding="utf-8"), incomplete=True,
+            ))
+        else:
+            zf.write(doc_path, arcname=arcname)
 
     published = published_images(doc_dir, output_root)
     if published is not None:
@@ -1584,7 +1621,9 @@ async def get_result(
     return TaskResultResponse(
         task_id=task.task_id,
         output_path=str(task.result.output_path),
-        markdown=task.result.markdown,
+        markdown=with_entity_check_notice(
+            task.result.markdown, incomplete=task.result.entity_check_incomplete,
+        ),
         doc_title=task.result.doc_title,
         doc_dir=task.result.doc_dir,
         warnings=[
@@ -1623,7 +1662,9 @@ async def get_results(
         items.append(TaskResultResponse(
             task_id=task.task_id,
             output_path=str(r.output_path),
-            markdown=r.markdown if ready else "",
+            markdown=with_entity_check_notice(
+                r.markdown, incomplete=r.entity_check_incomplete,
+            ) if ready else "",
             doc_title=r.doc_title if ready else "",
             doc_dir=r.doc_dir,
             error=r.error if ready else _AUDIT_PENDING_MESSAGE,
@@ -1638,7 +1679,9 @@ async def get_results(
     )
 
 
-async def _build_result_json(doc_md: Path, detail: Detail) -> JSONResponse:
+async def _build_result_json(
+    doc_md: Path, detail: Detail, *, incomplete: bool,
+) -> JSONResponse:
     """从 ``document.md`` 构建机器可读结构化 JSON 响应（offload 线程池）。
 
     代码模式 / 缺 ``document.md`` → :class:`JsonExportNotAvailable` → 404。
@@ -1646,6 +1689,7 @@ async def _build_result_json(doc_md: Path, detail: Detail) -> JSONResponse:
     try:
         payload = await asyncio.to_thread(
             build_document_json, doc_md, doc_md.parent / "images", detail=detail,
+            incomplete=incomplete,
         )
     except JsonExportNotAvailable as exc:
         raise ApiBusinessError(
@@ -1660,6 +1704,7 @@ async def _build_stored_result_json(
     output_dir: str,
     document_path: Path,
     detail: Detail,
+    *, incomplete: bool,
 ) -> JSONResponse:
     """在任务短工作区内复用同步 JSON exporter。"""
     prefix = _output_prefix(manager, output_dir)
@@ -1697,7 +1742,9 @@ async def _build_stored_result_json(
             "该结果不产出结构化 JSON（代码模式或缺 document.md）",
         ) from exc
     async with manager.storage.local_workspace(prefix) as workspace:
-        return await _build_result_json(workspace / relative, detail)
+        return await _build_result_json(
+            workspace / relative, detail, incomplete=incomplete,
+        )
 
 
 @router.get("/tasks/{task_id}/result.json",
@@ -1722,7 +1769,7 @@ async def get_result_json(
         manager,
         task.output_dir,
         Path(task.result.output_path),
-        detail,
+        detail, incomplete=task.result.entity_check_incomplete,
     )
 
 
@@ -1756,7 +1803,7 @@ async def get_result_index_json(
         manager,
         task.output_dir,
         Path(result.output_path),
-        detail,
+        detail, incomplete=result.entity_check_incomplete,
     )
 
 
@@ -1808,7 +1855,7 @@ async def update_result_markdown(
     include_in_schema=False,
 )
 @router.get("/tasks/{task_id}/assets/{asset_path:path}")
-async def get_task_asset(task_id: str, asset_path: str) -> FileResponse:
+async def get_task_asset(task_id: str, asset_path: str) -> Response:
     """受限访问任务输出资源（AGE-13）。
 
     支持父任务和子任务。子任务的 output_dir 指向聚类组目录。
@@ -1842,6 +1889,12 @@ async def get_task_asset(task_id: str, asset_path: str) -> FileResponse:
                 APIErrorCode.ASSET_NOT_FOUND, 404, "资源不存在",
             )
         target = manager.storage.path_for_key(key)
+        if rel == PurePosixPath("document.md") and any(
+            r.doc_dir == directory and r.entity_check_incomplete for r in task.results
+        ):
+            markdown = (await manager.storage.get_bytes(key)).decode("utf-8")
+            return Response(with_entity_check_notice(markdown, incomplete=True),
+                            media_type="text/markdown")
         if rel.parts[0] == "images":
             root = manager.storage.path_for_key(prefix)
             published = await asyncio.to_thread(
@@ -2330,6 +2383,8 @@ async def download_task_result(
             workspace,
             doc_dirs,
             export_formats=export_formats,
+            incomplete_dirs={r.doc_dir for r in task.results
+                             if r.entity_check_incomplete},
         )
         if export_formats:
             await manager.storage.absorb(workspace, prefix)

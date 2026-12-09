@@ -434,14 +434,14 @@ async def detect_llm_segment_quality(
 
     residual_hits = _UI_NOISE_RESIDUAL_RE.findall(output_markdown)
     if residual_hits:
+        message = f"段 {segment_index} 输出仍含 UI 噪音 {len(residual_hits)} 处"
+        if report.include_document_excerpts:
+            message += f"（示例：{residual_hits[0]!r}）"
         await report.add(QualityIssue(
             stage="llm_segment",
             code="llm.seg_ui_noise_residual",
             severity="info",
-            message=(
-                f"段 {segment_index} 输出仍含 UI 噪音 "
-                f"{len(residual_hits)} 处（示例：{residual_hits[0]!r}）"
-            ),
+            message=message,
             segment_index=segment_index,
             metadata={"count": len(residual_hits)},
         ))

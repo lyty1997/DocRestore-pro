@@ -83,8 +83,9 @@ from docrestore.processing.markdown_polish import (
     strip_residual_ui_noise,
 )
 from docrestore.processing.record_preservation import (
-    preserves_distinct_record_fields,
+    preserves_plain_records,
     preserves_prose_paragraphs,
+    preserves_tables_and_images,
 )
 from docrestore.processing.table_dedup import dedup_html_tables, table_signature_counts
 from docrestore.llm.prompts import (
@@ -115,6 +116,7 @@ from docrestore.output.geometry_reference import (
 )
 from docrestore.output.markdown_refs import iter_page_markers, rendered_inline_text
 from docrestore.output.renderer import PageReferences, Renderer
+from docrestore.output.doc_meta_sidecar import with_entity_check_notice
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
     ContentCropConfig,
@@ -1879,10 +1881,11 @@ def _preserves_protected_records(
     source: str, output: str, *, prose: bool = True,
 ) -> bool:
     """脱敏后同形的表、章节和正文段落仍须各自保留。"""
-    return not (
-        table_signature_counts(source) - table_signature_counts(output)
-        or rendered_heading_counts(source) - rendered_heading_counts(output)
-    ) and (not prose or preserves_prose_paragraphs(source, output))
+    return source == output or (
+        preserves_tables_and_images(source, output)
+        and not (rendered_heading_counts(source) - rendered_heading_counts(output))
+        and (not prose or preserves_prose_paragraphs(source, output))
+    )
 
 
 def _mark_record_preservation_failure() -> None:
@@ -2386,7 +2389,7 @@ _PRIVATE_PROCESSING_REASONS = frozenset({
     "pii_layout_mapping_ambiguous", "pii_layout_review_cancelled",
     "pii_layout_review_invalid", "pii_layout_review_protected",
     "pii_layout_review_required", "pii_layout_review_resource_failed",
-    "pii_reply_mapping_ambiguous",
+    "pii_metadata_write_failed", "pii_reply_mapping_ambiguous",
 })
 
 
@@ -2880,6 +2883,7 @@ class Pipeline:
                     changed = _apply_pdf_missing_warnings([result], pdf_missing)
                     await self._rewrite_doc_meta_for_pdf(
                         changed, output_dir, code_enabled=code_cfg.enable,
+                        private=private,
                     )
                     return [result, *pdf_failures]
 
@@ -2890,7 +2894,7 @@ class Pipeline:
                 )
                 changed = _apply_pdf_missing_warnings(results, pdf_missing)
                 await self._rewrite_doc_meta_for_pdf(
-                    changed, output_dir, code_enabled=code_cfg.enable,
+                    changed, output_dir, code_enabled=code_cfg.enable, private=private,
                 )
                 return [*results, *pdf_failures]
 
@@ -3392,7 +3396,7 @@ class Pipeline:
                     else None
                 ),
             ),
-            name=f"ocr-producer-{image_dir.name}",
+            name="ocr-producer" if pii_cfg.enable else f"ocr-producer-{image_dir.name}",
         )
         try:
             if code_cfg.enable:
@@ -3493,6 +3497,25 @@ class Pipeline:
 
         if pii_cfg.enable and not code_cfg.enable:
             result.images = references.published_regions(pages_ref)
+            if result.entity_check_incomplete:
+                # 核验后再附交付说明，避免将它送入模型或当作来源正文。
+                result.output_path, result.markdown = await Renderer.write_markdown(
+                    with_entity_check_notice(result.markdown, incomplete=True),
+                    output_dir,
+                    page_names=set(references.source_names.values()),
+                )
+                await quality.add(QualityIssue(
+                    stage="privacy", code="privacy.entity_check_incomplete",
+                    severity="warn",
+                    message="实体脱敏检查未完成，部分遮盖稿已在正文标注",
+                ))
+
+        for page_number, missing in references.missing_crop_counts():
+            await quality.add(QualityIssue(
+                stage="render", severity="warn", code="render.source_image_missing",
+                message=f"第 {page_number} 页的 {missing} 个已引用源插图文件缺失",
+                metadata={"page_number": page_number, "count": missing},
+            ))
 
         # 写质量报告（只读操作，放在 finally 外，shutdown 异常时不写）
         try:
@@ -3523,7 +3546,7 @@ class Pipeline:
         # JSON 导出 #5：doc/ppt 落文档语义 sidecar（代码模式内部跳过，不产 JSON）。
         # 此刻 warnings 已含引擎降级项，从最终 result 取 gaps/脱敏/warnings 落盘。
         await self._write_doc_meta_sidecar(
-            output_dir, result, code_enabled=code_cfg.enable,
+            output_dir, result, code_enabled=code_cfg.enable, private=pii_cfg.enable,
         )
         return result
 
@@ -3858,12 +3881,6 @@ class Pipeline:
             write_ppt_layout,
         )
 
-        def _redact(text: str) -> str:
-            """文字区域脱敏：开 PII 时走出云闸口（结构化 + 实体），否则原文。"""
-            if guard is None:
-                return text
-            return text
-
         layout_pages = [
             (
                 page.image_path.name,
@@ -3872,7 +3889,7 @@ class Pipeline:
                     layout_region_from_ocr(
                         region,
                         image_ref=references.layout_image(page, region.image_ref),
-                        content=display_aliases(_redact(region.content)),
+                        content=display_aliases(region.content),
                     )
                     for region in (
                         [] if guard is not None and page.pii_layout_unavailable
@@ -3892,26 +3909,31 @@ class Pipeline:
             except OSError:
                 logger.warning(
                     "清理旧 PPT 版面 sidecar 失败（不返回错位 bbox）",
-                    exc_info=True,
+                    exc_info=guard is None,
                 )
             return
         try:
             await asyncio.to_thread(write_ppt_layout, output_dir, layout)
         except OSError:
+            if guard is not None:
+                for page in ordered_pages:
+                    if page.layout_regions:
+                        page.pii_layout_unavailable = True
             logger.warning(
                 "PPT 版面 sidecar 落盘失败（不阻断主流程，导出退竖排）",
-                exc_info=True,
+                exc_info=guard is None,
             )
 
     async def _write_doc_meta_sidecar(
         self, output_dir: Path, result: PipelineResult, *, code_enabled: bool,
+        private: bool = False,
     ) -> None:
         """落文档语义 sidecar ``.doc_meta.json``（JSON 导出 #5 的语义真相源）。
 
         代码模式（``code_enabled=True``）直接跳过——不产 JSON。从最终
         ``PipelineResult`` 取 ``gaps`` / ``redaction_records`` / ``warnings``
         （此刻已含 #96 引擎降级 warning），经 ``build_doc_meta`` PII 安全裁剪后落盘。
-        落盘失败仅告警，不阻断主流程（JSON 导出退空语义字段，见 json-export.md §10）。
+        隐私任务须交付检查告警。普通任务写入失败时沿用 JSON 的空语义字段回退。
 
         注（v1）：``redaction_records`` 当前管线恒空 → ``redaction_summary`` 诚实留空，
         待独立增量把 redactor 计数接入（见 json-export.md §7）。
@@ -3929,6 +3951,8 @@ class Pipeline:
         try:
             await asyncio.to_thread(write_doc_meta, output_dir, meta)
         except OSError:
+            if private:
+                raise PrivateProcessingFailure("pii_metadata_write_failed") from None
             logger.warning(
                 "文档语义 sidecar .doc_meta.json 落盘失败"
                 "（不阻断主流程，JSON 导出退空语义字段）",
@@ -3941,6 +3965,7 @@ class Pipeline:
         output_dir: Path,
         *,
         code_enabled: bool,
+        private: bool = False,
     ) -> None:
         """PDF 缺页 warning 追加后重写受影响文档的 ``.doc_meta.json``（#5 审查 F2）。
 
@@ -3952,7 +3977,7 @@ class Pipeline:
         for r in changed:
             doc_dir = output_dir / r.doc_dir if r.doc_dir else output_dir
             await self._write_doc_meta_sidecar(
-                doc_dir, r, code_enabled=code_enabled,
+                doc_dir, r, code_enabled=code_enabled, private=private,
             )
 
     async def _write_doc_layout_sidecar(  # noqa: C901
@@ -4050,9 +4075,13 @@ class Pipeline:
         try:
             await asyncio.to_thread(_build_and_write)
         except OSError:
+            if guard is not None:
+                for page in pages_ref:
+                    if page.layout_regions:
+                        page.pii_layout_unavailable = True
             logger.warning(
                 "版面高亮 sidecar 落盘失败（不阻断主流程，前端不高亮）",
-                exc_info=True,
+                exc_info=guard is None,
             )
 
     async def _write_code_layout_sidecar(
@@ -5419,7 +5448,7 @@ class Pipeline:
             doc = replace(doc, markdown=_protect_reply_source(doc.markdown))
         if (not local_document and not (
             _preserves_protected_records(source_markdown, doc.markdown)
-            if pii_cfg.enable else preserves_distinct_record_fields(
+            if pii_cfg.enable else preserves_plain_records(
                 source_markdown, doc.markdown,
             )
         )):
@@ -5564,7 +5593,7 @@ class Pipeline:
         # 补缺口和程序化清洗也可能改变跨页块，发布前仍以完整来源为准。
         if not (
             _preserves_protected_records(source_markdown, doc.markdown)
-            if pii_cfg.enable or local_document else preserves_distinct_record_fields(
+            if pii_cfg.enable or local_document else preserves_plain_records(
                 source_markdown, doc.markdown,
             )
         ):
@@ -6449,8 +6478,7 @@ class Pipeline:
             overlap_before=ctx.overlap_before,
             overlap_after=ctx.overlap_after,
             retry_hint=(
-                f"上一轮输出仍含 {len(first_hits)} 处网页 UI 噪音"
-                f"（如 `{first_hits[0]}`）。请逐行删除所有 "
+                f"上一轮输出仍含 {len(first_hits)} 处网页 UI 噪音。请逐行删除所有 "
                 "`{语言} 复制代码` / 独立 `复制代码` /"
                 "以 `▶▼☐` 开头的视觉 UI 行；若留在代码块内，"
                 "剥离后保持代码块闭合。"
@@ -7066,7 +7094,7 @@ class Pipeline:
                         _preserves_protected_records(
                             doc.markdown, checked_cached.markdown,
                         )
-                        if guard is not None else preserves_distinct_record_fields(
+                        if guard is not None else preserves_plain_records(
                             doc.markdown, checked_cached.markdown,
                         )
                     ):
@@ -7203,7 +7231,7 @@ class Pipeline:
             return doc, False
         if not (
             _preserves_protected_records(doc.markdown, merged_markdown)
-            if guard is not None else preserves_distinct_record_fields(
+            if guard is not None else preserves_plain_records(
                 doc.markdown, merged_markdown,
             )
         ):

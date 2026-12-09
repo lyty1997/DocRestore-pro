@@ -138,6 +138,48 @@ async def test_document_egress_checks_actual_messages_and_prediction(
         assert technical in text
 
 
+@pytest.mark.parametrize("target", ["", "http://127.0.0.1:11434/v1", "https://model.invalid/v1"])
+async def test_document_all_targets_check_retry_gap_and_prediction(
+    monkeypatch: pytest.MonkeyPatch, target: str,
+) -> None:
+    """使用真实提示构造器，逐字段检查传输实际收到的分段、重试、整篇和补缺请求。"""
+    words = [f"SyntheticMarker{i}" for i in range(7)]
+    cfg = PIIConfig(enable=True, ner_backend="none", custom_sensitive_words=[
+        CustomWord(word=word, code=f"Public{i}") for i, word in enumerate(words)
+    ])
+    refiner = LocalLLMRefiner(LLMConfig(
+        provider="local", model="mock", api_base=target, enable_prediction=True,
+    ))
+    send = AsyncMock(return_value=_make_response())
+    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    ctx = RefineContext(segment_index=1, total_segments=2,
+                        overlap_before=words[1], overlap_after=words[2])
+    with egress_scope(CloudEgressPolicy(
+        guard=PIIGuard(cfg), pii_enabled=True, document_mode=True,
+    )):
+        await refiner.refine(words[0], ctx)
+        await refiner.refine(words[0], RefineContext(
+            segment_index=1, total_segments=2, overlap_before=words[1],
+            overlap_after=words[2], retry_hint=words[3],
+        ))
+        await refiner.final_refine(words[0], retry_hint=words[3])
+        await refiner.fill_gap(
+            Gap(after_image="page-000001.img", context_before=words[4],
+                context_after=words[5]), words[0], words[6], "page-000002.img",
+        )
+    assert send.await_count == 4
+    expected_fields = ((0, 1, 2), (0, 1, 2, 3), (0, 3), (0, 4, 5, 6))
+    for call, expected in zip(send.await_args_list, expected_fields, strict=True):
+        fields = [msg["content"] for msg in call.kwargs["messages"]]
+        assert all(word not in field for word in words for field in fields)
+        assert all(f"Public{i}" in "\n".join(fields) for i in expected)
+        if "prediction" in call.kwargs:
+            assert call.kwargs["prediction"]["content"] == "Public0"
+    assert ["prediction" in call.kwargs for call in send.await_args_list] == [
+        True, True, True, False,
+    ]
+
+
 async def test_document_egress_failure_stops_actual_transport(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

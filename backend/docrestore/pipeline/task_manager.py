@@ -41,6 +41,7 @@ from docrestore.llm.credentials import refill_api_key_from_env
 from docrestore.models import PipelineResult, TaskProgress
 from docrestore.output.exporters import clear_export_caches
 from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME
+from docrestore.output.doc_meta_sidecar import with_entity_check_notice
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
     LLMConfig,
@@ -1292,6 +1293,9 @@ class TaskManager:
         # 同步更新带 marker 的 sidecar，避免"已渲染文档有旧 sidecar、编辑后却没
         # 刷新"→ 水合读到旧内容。前端编辑器经 markdownRoundtrip 往返保留 page
         # anchor，故两份通常都含 marker；不含时也只是退化为无锚点，不串内容。
+        markdown = with_entity_check_notice(
+            markdown, incomplete=result.entity_check_incomplete,
+        )
         payload = markdown.encode("utf-8")
         await self._storage.put(output_key, payload)
         await self._storage.put(anchored_key, payload)

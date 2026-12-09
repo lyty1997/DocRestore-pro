@@ -82,7 +82,7 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _TABLE_PARSER = MarkdownIt("commonmark").enable("table")
 
 
-class _HTMLTableRecords(HTMLParser):
+class HTMLTableRecords(HTMLParser):
     """按表格、行和单元格提取内容，保留合并单元格的跨度。"""
 
     def __init__(self) -> None:
@@ -119,6 +119,10 @@ class _HTMLTableRecords(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self.cell is not None:
             self.cell.handle_data(data)
+
+    def signature(self) -> str:
+        """按单元格、行及跨度比较表格内容。"""
+        return _record_signature(self.rows)
 
 
 def _record_signature(rows: list[list[tuple[str, str, str]]]) -> str:
@@ -161,11 +165,11 @@ def table_signature_counts(markdown: str) -> Counter[str]:
     """统计实际渲染的 HTML 和 Markdown 表格，允许两种形式互转。"""
     counts: Counter[str] = Counter()
     for match in rendered_tables(markdown):
-        parser = _HTMLTableRecords()
+        parser = HTMLTableRecords()
         parser.feed(match.group(0))
         parser.close()
         if parser.rows:
-            counts[_record_signature(parser.rows)] += 1
+            counts[parser.signature()] += 1
 
     rows: list[list[tuple[str, str, str]]] | None = None
     row: list[tuple[str, str, str]] | None = None

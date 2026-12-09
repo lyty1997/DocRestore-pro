@@ -281,6 +281,11 @@ class PipelineResult:
     # 只展示 error 文本 + 保留 doc_dir 供 resume 跳过。
     error: str = ""
 
+    @property
+    def entity_check_incomplete(self) -> bool:
+        """读取任务已记录的实体检查状态，兼容持久化的旧结果。"""
+        return any(w.code == "pii_entity_check_incomplete" for w in self.warnings)
+
 
 @dataclass
 class TaskProgress:

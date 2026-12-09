@@ -184,10 +184,8 @@ def _stage_delivery(
         raise ValueError("脱敏成稿缺少交付插图清单")
     sources = [work / name for name in (
         *sorted(assets), PUBLISHED_IMAGES_FILENAME, ANCHORED_DOCUMENT_FILENAME,
-        "document.md",
+        "document.md", DOC_META_FILENAME,
     )]
-    if (work / DOC_META_FILENAME).is_file():
-        sources.append(work / DOC_META_FILENAME)
     delivery = work / "delivery"
     if (delivery / DOC_LAYOUT_FILENAME).is_file():
         sources.extend((delivery / GEOMETRY_REFERENCE_DIRNAME).iterdir())
@@ -239,8 +237,6 @@ async def publish_private_document(
             raise ValueError("脱敏文档导出目录无效")
         if export_cache.exists():
             shutil.rmtree(export_cache)
-        if not (work / DOC_META_FILENAME).is_file():
-            (output / DOC_META_FILENAME).unlink(missing_ok=True)
         for temporary, relative in files:
             target = output / relative
             if target.parent.is_symlink():

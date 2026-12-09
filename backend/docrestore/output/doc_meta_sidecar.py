@@ -48,6 +48,20 @@ from docrestore.output.sidecar_common import (
 
 #: sidecar 文件名：dot 前缀=内部文件，不进下载 zip / asset 白名单。
 DOC_META_FILENAME = ".doc_meta.json"
+INCOMPLETE_ENTITY_NOTICE = (
+    "脱敏检查未完成。本稿仅作了部分遮盖，仍可能含有人名、机构名等敏感内容。"
+)
+
+
+def with_entity_check_notice(markdown: str, *, incomplete: bool) -> str:
+    """未完成的交付稿在可见首段保留一次说明，兼容旧稿和人工编辑。"""
+    notice = INCOMPLETE_ENTITY_NOTICE
+    if (not incomplete or markdown == notice
+            or markdown.startswith((notice + "\n", notice + "\r\n"))):
+        return markdown
+    return notice + "\n\n" + markdown
+
+
 #: schema 版本：读到不匹配版本即视为无数据（fail-safe）。
 _META_VERSION = 1
 
