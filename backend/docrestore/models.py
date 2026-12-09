@@ -114,11 +114,19 @@ class PageOCR:
     pii_layout_unavailable: bool = False
     #: 原页或版面确认、正文尚未应用的编辑；坐标只对清洗原页有效。
     pii_source_edits: tuple[RedactionSpan, ...] = ()
+    #: 本地成稿前尚不能唯一映射的版面候选，逐一核对整篇实际脱敏结果。
+    pii_layout_ambiguous_edits: tuple[RedactionSpan, ...] = ()
+    #: 显式本机复核使用的原始照片快照摘要，不包含路径或正文。
+    pii_review_input_sha256: str | None = None
+    #: 本次复核预期页数，防止 OCR 中途中断时发布不完整的复核清单。
+    pii_review_input_count: int | None = None
     #: 版面首次检查前的区域和随后跨页继承的编辑，仅供生产者完成定位投影。
     pii_layout_source_regions: tuple[LayoutRegion, ...] = ()
     pii_layout_pending_edits: tuple[RedactionSpan, ...] = ()
     #: 来源页使用独占缓存目录时，归并与发布都使用这个唯一的插图引用前缀。
     asset_directory_key: str | None = None
+    #: 与上一来源页实际采纳的重叠物理行数；None 表示没有可用的归并决定。
+    source_overlap_before: int | None = None
 
     @property
     def artifact_stem(self) -> str:

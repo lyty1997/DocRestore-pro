@@ -41,7 +41,7 @@ from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequen
 from dataclasses import dataclass, replace
 from difflib import Match, SequenceMatcher
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 from urllib.parse import unquote
 
 if TYPE_CHECKING:
@@ -81,6 +81,10 @@ from docrestore.processing.heading_dedup import (
 from docrestore.processing.markdown_polish import (
     strip_code_block_line_numbers,
     strip_residual_ui_noise,
+)
+from docrestore.processing.record_preservation import (
+    preserves_distinct_record_fields,
+    preserves_prose_paragraphs,
 )
 from docrestore.processing.table_dedup import dedup_html_tables, table_signature_counts
 from docrestore.llm.prompts import (
@@ -144,7 +148,24 @@ from docrestore.pipeline.private_canvas import (
 from docrestore.privacy.aliases import CodeRequestAliases, alias_scope, display_aliases
 from docrestore.privacy.document import DocumentRedaction
 from docrestore.privacy.guard import PIIGuard
-from docrestore.privacy.markup import MarkdownPageContext, markdown_blocks
+from docrestore.privacy.layout_review import (
+    LayoutReviewCancelledError,
+    LayoutReviewError,
+    LayoutReviewProtectedError,
+    LayoutReviewResourceError,
+    LayoutReviewSession,
+    ReviewItem,
+    active_layout_review,
+    candidate_id,
+    source_digest,
+)
+from docrestore.privacy.markup import (
+    MarkdownPageContext,
+    STRUCTURE_SPAN_RE,
+    markdown_blocks,
+    multiline_content_ranges,
+)
+from docrestore.privacy.ner import EntityOccurrence
 from docrestore.privacy.patterns import RedactionSpan, apply_redaction_spans
 from docrestore.privacy.redactor import EntityLexicon
 from docrestore.processing.cleaner import OCRCleaner
@@ -153,6 +174,7 @@ from docrestore.source_formats import scan_images as scan_images
 from docrestore.processing.dedup import (
     IncrementalMerger,
     PageDeduplicator,
+    retain_field_context,
     rewrite_image_refs_to_ocr_dir,
 )
 
@@ -208,6 +230,7 @@ class _DocumentPageBuffer:
         self.references = references
         self.context = MarkdownPageContext()
         self.pending: PageOCR | None = None
+        self.field_context: list[str] = []
 
     def advance(self, page: PageOCR | None) -> PageOCR | None:
         ready = self.pending
@@ -216,10 +239,17 @@ class _DocumentPageBuffer:
             return None
         overlap = 0
         if page is not None:
-            overlap = self.dedup.source_overlap(ready, page)
+            overlap = self.dedup.source_overlap(
+                ready, page, context_before=self.field_context,
+            )
             page.source_join = "\n" if overlap else "\n\n"
+            page.source_overlap_before = overlap
         window = self.context.window(ready.text, page.text if page else None, overlap)
         source, blocks, start, end = window
+        self.field_context = retain_field_context(
+            self.field_context, source[start:end],
+            separate_next=page is not None and not overlap,
+        )
         kept = end - start
         pending_edits: list[RedactionSpan] = []
         for edit in ready.pii_source_edits:
@@ -417,12 +447,170 @@ def _project_doc_layout_text(
     return redaction.project(source, start, start + len(content))
 
 
+def _unique_layout_context_offset(
+    source: str, content: str, relative_start: int, relative_end: int,
+) -> int | None:
+    """在同一版面块中找唯一的实体附近原文，避免依赖少数字符的巧合。"""
+    for radius in (64, 32, 16, 8, 4):
+        start = max(0, relative_start - radius)
+        end = min(len(content), relative_end + radius)
+        surrounding = content[start:relative_start] + content[relative_end:end]
+        if sum(char.isalnum() for char in surrounding) < 8:
+            continue
+        context_start = _unique_text_offset(source, content[start:end])
+        if context_start is not None:
+            return context_start + relative_start - start
+    return None
+
+
+def _has_unmapped_layout_variant(
+    source: str, value: str, checked: DocumentRedaction,
+    *, ignored: Sequence[RedactionSpan] = (),
+) -> bool:
+    """等价展示若不在逐字匹配或已遮盖范围内，不能凭空跳过版面证据。"""
+    remaining = list(source)
+    for match in re.finditer(r"(?=" + re.escape(value) + r")", source):
+        remaining[match.start():match.start() + len(value)] = ["\ufffc"] * len(value)
+    for edit in ignored:
+        remaining[edit.start:edit.end] = ["\ufffc"] * (edit.end - edit.start)
+    pending = "".join(remaining)
+    opaque, _ = apply_redaction_spans(pending, [
+        replace(edit, placeholder="\ufffc") for edit in checked.applied_spans
+    ])
+    # 格式化代号可能通过隐藏节点或 Markdown 语法变得不可见，不能依赖其分隔文字。
+    def stable_placeholder(value: str) -> bool:
+        return (any(char.isalnum() for char in value)
+                and all(char.isalnum() or char in "[]（）() " for char in value))
+
+    actual, _ = apply_redaction_spans(pending, [
+        replace(
+            edit, placeholder="\ufffc" if stable_placeholder(edit.placeholder) else "",
+        )
+        for edit in checked.applied_spans
+    ])
+    normalized = _normalize_reply_text(html.unescape(value))
+    return any(
+        _contains_reply_value(text, normalized)
+        for remaining_text in (opaque, actual)
+        for text in (
+            _reply_visible_text(remaining_text),
+            _normalize_reply_text(unquote(html.unescape(remaining_text))),
+        )
+    )
+
+
+def _normalized_source_map(source: str) -> tuple[str, list[int], list[int]]:
+    """归一化可编辑文本，并保留每个结果字符对应的原始起止位置。"""
+    chars: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    for index, char in enumerate(source):
+        for normalized in unicodedata.normalize("NFKC", char).casefold():
+            if unicodedata.category(normalized) == "Cf":
+                continue
+            if normalized.isspace():
+                if not chars:
+                    continue
+                if chars[-1] == " ":
+                    ends[-1] = index + 1
+                    continue
+                normalized = " "
+            chars.append(normalized)
+            starts.append(index)
+            ends.append(index + 1)
+    if chars and chars[-1] == " ":
+        chars.pop()
+        starts.pop()
+        ends.pop()
+    return "".join(chars), starts, ends
+
+
+def _layout_protected_ranges(
+    source: str, extra: Sequence[tuple[int, int]] = (),
+) -> tuple[tuple[int, int], ...]:
+    """复用实体脱敏的块和结构跨度，补充渲染器已确认的图片范围。"""
+    return (
+        *extra,
+        *markdown_blocks(source).literal_ranges,
+        *(match.span() for match in STRUCTURE_SPAN_RE.finditer(source)),
+    )
+
+
+def _normalized_layout_variants(
+    source: str, value: str, checked: DocumentRedaction,
+) -> tuple[tuple[int, int], ...]:
+    """只接受能逐字符映射回连续原文的等价名称。"""
+    masked = list(source)
+    protected = _layout_protected_ranges(source)
+    for start, end in ((span.start, span.end) for span in checked.applied_spans):
+        masked[start:end] = ["\ufffc"] * (end - start)
+    normalized, starts, ends = _normalized_source_map("".join(masked))
+    target = _normalize_reply_text(html.unescape(value))
+    if not target or "\ufffc" in target:
+        return ()
+    result: list[tuple[int, int]] = []
+    for match in re.finditer(_reply_value_pattern(target), normalized):
+        start, end = starts[match.start()], ends[match.end() - 1]
+        raw = source[start:end]
+        if raw == value:
+            continue
+        if ("\n" in raw or "\r" in raw or _normalize_reply_text(raw) != target
+                or any(left < end and start < right
+                       and not left <= start < end <= right
+                       for left, right in protected)
+                or any(left < end and start < right for left, right in result)):
+            return ()
+        result.append((start, end))
+    return tuple(result)
+
+
+def _defer_normalized_layout_variants(
+    source: str, value: str, edit: RedactionSpan, checked: DocumentRedaction,
+    *, field_resolved: bool = False,
+) -> tuple[RedactionSpan, ...]:
+    """等价变体可定位且没有其他未映射形式时，逐次交给本机复核。"""
+    variants = _normalized_layout_variants(source, value, checked)
+    if not variants:
+        raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
+    candidates = tuple(replace(edit, start=start, end=end) for start, end in variants)
+    if _has_unmapped_layout_variant(source, value, checked, ignored=candidates):
+        raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
+    exact = tuple(
+        replace(edit, start=match.start(), end=match.start() + len(value))
+        for match in re.finditer(r"(?=" + re.escape(value) + r")", source)
+    )
+    if not field_resolved:
+        return (*candidates, *exact)
+    return tuple(
+        replace(item, method="ner")
+        for item in (*candidates, *exact)
+        if not any(
+            span.start <= item.start and item.end <= span.end
+            for span in checked.applied_spans
+        )
+    )
+
+
+def _layout_context_target(
+    source: str, edit: RedactionSpan, offsets: Sequence[tuple[int, int, str]],
+) -> int | None:
+    for left, right, content in offsets:
+        if left <= edit.start and edit.end <= right:
+            region_start = _unique_text_offset(source, content)
+            if region_start is not None:
+                return region_start + edit.start - left
+            return _unique_layout_context_offset(
+                source, content, edit.start - left, edit.end - left,
+            )
+    return None
+
+
 def _layout_entity_target(
     source: str, value: str, edit: RedactionSpan,
     offsets: Sequence[tuple[int, int, str]], checked: DocumentRedaction,
     lexical: DocumentRedaction,
 ) -> int | None:
-    """用唯一正文块或唯一出现位置定位版面实体。"""
+    """用唯一正文块、块内上下文或唯一出现位置定位版面实体。"""
     def covered(spans: Sequence[RedactionSpan], start: int, end: int) -> bool:
         return any(span.start <= start and end <= span.end for span in spans)
 
@@ -433,13 +621,7 @@ def _layout_entity_target(
         covered(checked.applied_spans, pos, pos + len(value)) for pos in positions
     ):
         return None
-    target = None
-    for left, right, content in offsets:
-        if left <= edit.start and edit.end <= right:
-            region_start = _unique_text_offset(source, content)
-            if region_start is not None:
-                target = region_start + edit.start - left
-            break
+    target = _layout_context_target(source, edit, offsets)
     if target is None and len(positions) == 1:
         target = positions[0]
     if target is None or not covered(
@@ -451,15 +633,128 @@ def _layout_entity_target(
     return target
 
 
+def _map_multiline_layout_evidence(
+    source: str, value: str, edit: RedactionSpan, checked: DocumentRedaction,
+    *, reliable: bool,
+) -> list[RedactionSpan]:
+    target = _normalize_reply_text(html.unescape(value))
+    normalized, starts, ends = _normalized_source_map(source)
+    if not target:
+        raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
+    mapped: list[RedactionSpan] = []
+    for match in re.finditer(_reply_value_pattern(target), normalized):
+        start, end = starts[match.start()], ends[match.end() - 1]
+        if (_normalize_reply_text(source[start:end]) != target
+                or any(span.start < end and start < span.end for span in mapped)):
+            raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
+        mapped.append(replace(edit, start=start, end=end,
+                              method="field" if reliable else "ner"))
+    if not mapped or _has_unmapped_layout_variant(
+        source, value, checked, ignored=mapped,
+    ):
+        raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
+    return mapped
+
+
+def _overlapping_model_evidence(
+    parent: RedactionSpan, evidence: Sequence[RedactionSpan],
+) -> list[RedactionSpan]:
+    """合并传递相交的模型范围，保留每种实体类别。"""
+    cluster = [parent]
+    left, right = parent.start, parent.end
+    while True:
+        added = [
+            hit for hit in evidence
+            if hit.method == "ner" and hit not in cluster
+            and hit.start < right and left < hit.end
+        ]
+        if not added:
+            return cluster
+        cluster.extend(added)
+        left = min(left, *(hit.start for hit in added))
+        right = max(right, *(hit.end for hit in added))
+
+
+def _defer_fragmented_layout_entities(
+    source: str, layout_source: str, layout_entities: Sequence[RedactionSpan],
+    layout_check: DocumentRedaction, checked: DocumentRedaction,
+) -> tuple[list[RedactionSpan], set[int]]:
+    """把跨行模型证据映射为整体，不能扩散其中单独的数字或单字。"""
+    deferred: list[RedactionSpan] = []
+    handled: set[int] = set()
+    for index, edit in enumerate(layout_entities):
+        fragment = layout_source[edit.start:edit.end]
+        if index in handled or edit.method != "ner" or not fragment.isdecimal():
+            continue
+        parents = [
+            hit for hit in layout_check.entity_evidence
+            if hit.method == "ner" and hit.kind == edit.kind
+            and hit.start <= edit.start < edit.end <= hit.end
+            and ("\n" in layout_source[hit.start:hit.end]
+                 or "\r" in layout_source[hit.start:hit.end])
+        ]
+        if not parents:
+            continue
+        parent = parents[0]
+        cluster = _overlapping_model_evidence(parent, layout_check.entity_evidence)
+        left = min(hit.start for hit in cluster)
+        right = max(hit.end for hit in cluster)
+        kinds = {hit.kind for hit in cluster}
+        group = [
+            i for i, hit in enumerate(layout_entities)
+            if hit.start < right and left < hit.end
+        ]
+        if any(
+            layout_entities[i].method != "ner" or layout_entities[i].kind not in kinds
+            or layout_entities[i].start < left or layout_entities[i].end > right
+            for i in group
+        ):
+            raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
+        value = layout_source[left:right]
+        reliable = any(
+            hit.method != "ner" and hit.start < right and left < hit.end
+            for hit in layout_check.entity_evidence
+        )
+        for kind in sorted(kinds):
+            exemplar = next(hit for hit in cluster if hit.kind == kind)
+            deferred.extend(_map_multiline_layout_evidence(
+                source, value, exemplar, checked, reliable=reliable,
+            ))
+        handled.update(group)
+    return deferred, handled
+
+
+def _is_fragmented_model_punctuation(
+    source: str, edit: RedactionSpan, evidence: Sequence[RedactionSpan],
+) -> bool:
+    """跨行模型命中的纯标点不是新的实体，可靠字段证据仍须保留。"""
+    fragment = source[edit.start:edit.end]
+    if (edit.method != "ner" or not fragment
+            or any(not unicodedata.category(char).startswith("P") for char in fragment)
+            or any(hit.method != "ner" and hit.start < edit.end and edit.start < hit.end
+                   for hit in evidence)):
+        return False
+    return any(
+        hit.method == "ner" and hit.kind == edit.kind
+        and hit.start <= edit.start < edit.end <= hit.end
+        and ("\n" in source[hit.start:hit.end] or "\r" in source[hit.start:hit.end])
+        for hit in evidence
+    )
+
+
 def _layout_entity_edits(
     page: PageOCR, guard: PIIGuard, checked: DocumentRedaction,
     layout_source: str, layout_check: DocumentRedaction,
-) -> tuple[RedactionSpan, ...]:
+    *, defer_ambiguous: bool = False,
+) -> tuple[tuple[RedactionSpan, ...], tuple[RedactionSpan, ...]]:
     """将版面确认而正文漏检的实体映射到清洗原页。"""
     source = page.text
     layout_entities = tuple(
         edit for edit in layout_check.applied_spans
         if edit.kind in {"person_name", "org_name"}
+        and not (defer_ambiguous and _is_fragmented_model_punctuation(
+            layout_source, edit, layout_check.entity_evidence,
+        ))
     )
     names = {
         kind: tuple(sorted({layout_source[e.start:e.end] for e in layout_entities
@@ -475,16 +770,55 @@ def _layout_entity_edits(
         offsets.append((offset, offset + len(region.content), region.content))
         offset += len(region.content) + 1
     extra: list[RedactionSpan] = []
-    for edit in layout_entities:
+    ambiguous, handled = (
+        _defer_fragmented_layout_entities(
+            source, layout_source, layout_entities, layout_check, checked,
+        ) if defer_ambiguous else ([], set())
+    )
+    for index, edit in enumerate(layout_entities):
+        if index in handled:
+            continue
+        if edit.method == "ner" and any(
+            evidence.method != "ner"
+            and evidence.start < edit.end and edit.start < evidence.end
+            for evidence in layout_check.entity_evidence
+        ):
+            edit = replace(edit, method="field")
         value = layout_source[edit.start:edit.end]
-        target = _layout_entity_target(source, value, edit, offsets, checked, lexical)
+        if _has_unmapped_layout_variant(source, value, checked):
+            if not defer_ambiguous or active_layout_review() is None:
+                raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
+            target = _layout_context_target(source, edit, offsets)
+            field_resolved = edit.method != "ner" and target is not None and any(
+                span.start <= target and target + len(value) <= span.end
+                for span in checked.applied_spans
+            )
+            ambiguous.extend(
+                _defer_normalized_layout_variants(
+                    source, value, edit, checked, field_resolved=field_resolved,
+                ),
+            )
+            continue
+        try:
+            target = _layout_entity_target(
+                source, value, edit, offsets, checked, lexical,
+            )
+        except PrivateProcessingFailure as exc:
+            if not defer_ambiguous or exc.reason != "pii_layout_mapping_ambiguous":
+                raise
+            ambiguous.extend(
+                replace(edit, start=match.start(), end=match.start() + len(value))
+                for match in re.finditer(r"(?=" + re.escape(value) + r")", source)
+            )
+            continue
         if target is not None:
             extra.append(replace(edit, start=target, end=target + len(value)))
-    return tuple(extra)
+    return tuple(extra), tuple(ambiguous)
 
 
 def _check_slide_source(
     page: PageOCR, guard: PIIGuard, *, detect_source: bool = True,
+    defer_ambiguous: bool = False,
 ) -> PageOCR:
     """检查幻灯片全文和版面全文，把实际编辑投影到可对齐区域。"""
     source = page.text
@@ -498,7 +832,11 @@ def _check_slide_source(
     layout_source = "\n".join(r.content for r in page.layout_regions)
     layout_check = guard.check_source_text(layout_source)
     incomplete = incomplete or layout_check.status == "incomplete"
-    extra = _layout_entity_edits(page, guard, checked, layout_source, layout_check)
+    extra, ambiguous = _layout_entity_edits(
+        page, guard, checked, layout_source, layout_check,
+        defer_ambiguous=defer_ambiguous,
+    )
+    page = replace(page, pii_layout_ambiguous_edits=ambiguous)
     if extra:
         applied: list[RedactionSpan] = []
         text, _ = apply_redaction_spans(
@@ -534,29 +872,55 @@ def _check_slide_source(
                    pii_source_edits=source_edits)
 
 
+def _adjacent_overlap_bounds(
+    current: PageOCR, other: PageOCR, offset: int, length: int, *, forward: bool,
+) -> tuple[int, int] | None:
+    """确认当前位置位于实际重叠内，并返回另一页的对应范围。"""
+    overlap = (other if forward else current).source_overlap_before or 0
+    if overlap <= 0:
+        return None
+    current_lines = current.text.splitlines(keepends=True)
+    other_lines = other.text.splitlines(keepends=True)
+    if overlap > min(len(current_lines), len(other_lines)):
+        return None
+    if forward:
+        if offset < len(current.text) - len("".join(current_lines[-overlap:])):
+            return None
+        return 0, len("".join(other_lines[:overlap]))
+    if offset + length > len("".join(current_lines[:overlap])):
+        return None
+    return len(other.text) - len("".join(other_lines[-overlap:])), len(other.text)
+
+
 def _local_edit_ranges(
     page: PageOCR, edit: RedactionSpan, index: int, pages: Sequence[PageOCR],
-    ranges: Mapping[str, tuple[int, int] | None], dedup: PageDeduplicator,
+    ranges: Mapping[str, tuple[int, int] | None],
 ) -> list[tuple[int, int]]:
-    """允许查找本页，以及实际重拍重叠后接管该文字的邻页。"""
+    """仅沿已采纳的重叠链寻找接管该文字的来源页。"""
     page_range = ranges.get(page.image_path.name)
     result = [page_range] if page_range is not None else []
-    if index > 0:
-        previous = pages[index - 1]
-        overlap = dedup.source_overlap(previous, page)
-        prefix_end = len("".join(page.text.splitlines(keepends=True)[:overlap]))
-        previous_range = ranges.get(previous.image_path.name)
-        if overlap and edit.end <= prefix_end and previous_range is not None:
-            result.append(previous_range)
-    if index + 1 < len(pages):
-        following = pages[index + 1]
-        overlap = dedup.source_overlap(page, following)
-        tail = (
-            "".join(page.text.splitlines(keepends=True)[-overlap:]) if overlap else ""
-        )
-        following_range = ranges.get(following.image_path.name)
-        if overlap and edit.start >= len(page.text) - len(tail) and following_range:
-            result.append(following_range)
+    value = page.text[edit.start:edit.end]
+    if not value:
+        return result
+    for step in (-1, 1):
+        current = page
+        current_index = index
+        offset = edit.start
+        while 0 <= current_index + step < len(pages):
+            other = pages[current_index + step]
+            bounds = _adjacent_overlap_bounds(
+                current, other, offset, len(value), forward=step > 0,
+            )
+            if bounds is None:
+                break
+            other_range = ranges.get(other.image_path.name)
+            if other_range is not None and other_range not in result:
+                result.append(other_range)
+            # 只有可唯一定位的来源值才能继续向下一页传递。
+            next_offset = _unique_text_offset(other.text, value, *bounds)
+            if next_offset is None:
+                break
+            current, current_index, offset = other, current_index + step, next_offset
     return result
 
 
@@ -585,33 +949,525 @@ def _local_edit_target(
     return targets[0]
 
 
-def _project_local_layout_edits(
+def _covered_by_local_spans(
+    source: str, redaction: DocumentRedaction, start: int, end: int,
+) -> bool:
+    if any(span.start <= start and end <= span.end for span in redaction.applied_spans):
+        return True
+    if "\n" not in source[start:end] and "\r" not in source[start:end]:
+        return False
+    pieces = tuple(multiline_content_ranges(source, start, end))
+    return bool(pieces) and all(
+        any(span.start <= left and right <= span.end
+            for span in redaction.applied_spans)
+        for left, right in pieces
+    )
+
+
+def _covered_or_reviewed_local_edit(
+    source: str, redaction: DocumentRedaction, edit: RedactionSpan,
+    start: int, end: int,
+) -> bool:
+    """可靠字段必须遮盖；纯模型命中可服从绑定完整正文的精确复核。"""
+    return (_covered_by_local_spans(source, redaction, start, end)
+            or _reviewed_local_edit(redaction, edit, start, end))
+
+
+def _reviewed_local_edit(
+    redaction: DocumentRedaction, edit: RedactionSpan, start: int, end: int,
+) -> bool:
+    return edit.method == "ner" and any(
+        hit.start == start and hit.end == end and hit.kind == edit.kind
+        for hit in redaction.reviewed_spans
+    )
+
+
+def _overlaps_protected(
+    start: int, end: int, protected_ranges: tuple[tuple[int, int], ...],
+) -> bool:
+    return any(left < end and start < right for left, right in protected_ranges)
+
+
+def _check_ambiguous_local_edit(
+    source: str, redaction: DocumentRedaction, edit: RedactionSpan, value: str,
+    candidates: Sequence[tuple[int, int]],
+    protected_ranges: tuple[tuple[int, int], ...],
+) -> None:
+    """所有可能正文位置都须已有独立遮盖或该位置的精确复核。"""
+    positions = {
+        left + match.start()
+        for left, right in candidates
+        for match in re.finditer(
+            r"(?=" + re.escape(value) + r")", source[left:right],
+        )
+    }
+    if not positions or any(
+        _overlaps_protected(pos, pos + len(value), protected_ranges)
+        and not _reviewed_local_edit(redaction, edit, pos, pos + len(value))
+        or not _covered_or_reviewed_local_edit(
+            source, redaction, edit, pos, pos + len(value),
+        )
+        for pos in positions
+    ):
+        raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
+
+
+def _review_input_digest(pages: Sequence[PageOCR]) -> str:
+    """校验原照片仍是本轮 OCR 的来源，并按页序绑定。"""
+    if not pages:
+        raise PrivateProcessingFailure("pii_layout_review_invalid")
+    input_hashes: list[str] = []
+    for page in pages:
+        if (page.pii_review_input_sha256 is None
+                or page.pii_review_input_count != len(pages)):
+            raise PrivateProcessingFailure("pii_layout_review_invalid")
+        try:
+            with page.image_path.open("rb") as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        except OSError:
+            raise PrivateProcessingFailure("pii_layout_review_invalid") from None
+        if actual != page.pii_review_input_sha256:
+            raise PrivateProcessingFailure("pii_layout_review_invalid")
+        input_hashes.append(actual)
+    return hashlib.sha256("\n".join(input_hashes).encode("ascii")).hexdigest()
+
+
+def _review_edit_positions(
+    source: str, page: PageOCR, edit: RedactionSpan, known: bool,
+    candidates: Sequence[tuple[int, int]],
+    protected_ranges: tuple[tuple[int, int], ...],
+) -> set[int]:
+    if edit.kind not in {"person_name", "org_name"}:
+        return set()
+    value = page.text[edit.start:edit.end]
+    if not value or value not in source:
+        return set()
+    if known:
+        try:
+            target = _local_edit_target(source, page, edit, candidates)
+        except PrivateProcessingFailure:
+            pass
+        else:
+            if edit.method == "ner":
+                return {target}
+            if not _overlaps_protected(target, target + len(value), protected_ranges):
+                return set()
+    positions = {
+        left + match.start()
+        for left, right in candidates
+        for match in re.finditer(r"(?=" + re.escape(value) + r")", source[left:right])
+    }
+    if not positions:
+        raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
+    return positions
+
+
+def _review_candidate(
+    source: str, redaction: DocumentRedaction, edit: RedactionSpan, pos: int,
+    protected_ranges: tuple[tuple[int, int], ...],
+) -> RedactionSpan | None:
+    end = pos + edit.end - edit.start
+    if _covered_or_reviewed_local_edit(source, redaction, edit, pos, end):
+        if (_overlaps_protected(pos, end, protected_ranges)
+                and not _reviewed_local_edit(redaction, edit, pos, end)):
+            raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
+        return None
+    overlapping = any(
+        span.method != "ner" and span.kind in {"person_name", "org_name"}
+        and span.start < end and pos < span.end
+        for span in redaction.entity_evidence
+    )
+    return replace(edit, start=pos, end=end,
+                   method="field" if overlapping else edit.method)
+
+
+def _collect_review_edits(
     source: str, redaction: DocumentRedaction, pages: Sequence[PageOCR],
-    dedup: PageDeduplicator, protected_ranges: tuple[tuple[int, int], ...],
-) -> DocumentRedaction:
-    """本地归并后，将清洗原页的版面证据映射回同一份成稿原文。"""
+    protected_ranges: tuple[tuple[int, int], ...],
+) -> tuple[list[RedactionSpan], dict[str, tuple[int, int] | None]]:
     ranges = _document_page_ranges(source, {page.image_path.name for page in pages})
-    extra: list[RedactionSpan] = []
+    pending: dict[tuple[int, int, str], RedactionSpan] = {}
+    for edit in redaction.entity_evidence:
+        if edit.method != "ner" or edit.kind not in {"person_name", "org_name"}:
+            continue
+        candidate = _review_candidate(
+            source, redaction, edit, edit.start, protected_ranges,
+        )
+        if candidate is not None:
+            pending[candidate.start, candidate.end, candidate.kind] = candidate
     for index, page in enumerate(pages):
-        for edit in page.pii_source_edits:
+        entries = [
+            *((edit, False) for edit in page.pii_layout_ambiguous_edits),
+            *((edit, True) for edit in page.pii_source_edits),
+        ]
+        for edit, known in entries:
+            candidates = _local_edit_ranges(page, edit, index, pages, ranges)
+            for pos in _review_edit_positions(
+                source, page, edit, known, candidates, protected_ranges,
+            ):
+                candidate = _review_candidate(
+                    source, redaction, edit, pos, protected_ranges,
+                )
+                if candidate is None:
+                    continue
+                key = (candidate.start, candidate.end, edit.kind)
+                old = pending.get(key)
+                if old is None or (old.method == "ner" and candidate.method != "ner"):
+                    pending[key] = candidate
+    ordered = sorted(
+        pending.values(), key=lambda item: (item.start, item.end, item.kind),
+    )
+    return ordered, ranges
+
+
+def _review_overlap_groups(edits: Sequence[RedactionSpan]) -> list[int | None]:
+    """按原文相交及传递相交分组，互不相交的候选不指定组号。"""
+    groups: list[int | None] = [None] * len(edits)
+    start = 0
+    group = 0
+    while start < len(edits):
+        end = start + 1
+        last = edits[start].end
+        while end < len(edits) and edits[end].start < last:
+            last = max(last, edits[end].end)
+            end += 1
+        if end - start > 1:
+            group += 1
+            groups[start:end] = [group] * (end - start)
+        start = end
+    return groups
+
+
+def _review_preview(
+    source: str, redaction: DocumentRedaction, pii_cfg: PIIConfig,
+) -> tuple[PIIGuard, DocumentRedaction, DocumentRedaction, DocumentRedaction]:
+    guard = PIIGuard(pii_cfg.model_copy(update={
+        "enable": True, "redact_credential": True, "redact_phone": True,
+        "redact_email": True, "redact_id_card": True, "redact_bank_card": True,
+        "redact_host": True, "redact_internal_url": True,
+    }))
+    preview_checked = guard.check_source_fields(source)
+    preview_spans: list[RedactionSpan] = []
+    preview_text, _ = apply_redaction_spans(
+        source, [*redaction.applied_spans, *preview_checked.applied_spans],
+        applied_spans=preview_spans,
+    )
+    preview_redaction = replace(
+        redaction, text=preview_text, applied_spans=tuple(preview_spans),
+    )
+    context_spans: list[RedactionSpan] = []
+    context_text, _ = apply_redaction_spans(
+        source,
+        [*preview_spans, *(hit for hit in redaction.entity_evidence
+                           if hit.method == "ner")],
+        applied_spans=context_spans,
+    )
+    context_redaction = replace(
+        redaction, text=context_text, applied_spans=tuple(context_spans),
+    )
+    return guard, preview_checked, preview_redaction, context_redaction
+
+
+def _review_context_fragment(
+    source: str, start: int, end: int, redaction: DocumentRedaction,
+) -> str | None:
+    """裁到焦点两侧的模型范围仍以代号显示，不能露出被截开的实体。"""
+    if redaction.status in {"incomplete", "review_required"}:
+        return None
+    if start >= end:
+        return ""
+    parts: list[str] = []
+    cursor = start
+    for edit in redaction.applied_spans:
+        if edit.end <= start:
+            continue
+        if edit.start >= end:
+            break
+        left, right = max(start, edit.start), min(end, edit.end)
+        parts.extend((source[cursor:left], edit.placeholder))
+        cursor = right
+    parts.append(source[cursor:end])
+    return "".join(parts)
+
+
+def _review_item(
+    source: str, digest: str, edit: RedactionSpan, pages: Sequence[PageOCR],
+    ranges: Mapping[str, tuple[int, int] | None], guard: PIIGuard,
+    preview_checked: DocumentRedaction, preview_redaction: DocumentRedaction,
+    context_redaction: DocumentRedaction,
+    overlap_group: int | None, protected_ranges: tuple[tuple[int, int], ...],
+) -> ReviewItem:
+    page_info = next((
+        (number, bounds) for number, page in enumerate(pages, 1)
+        if (bounds := ranges.get(page.image_path.name)) is not None
+        and bounds[0] <= edit.start < edit.end <= bounds[1]
+    ), None)
+    if page_info is None:
+        raise PrivateProcessingFailure("pii_layout_review_invalid")
+    page_number, bounds = page_info
+    page_start = bounds[0]
+    if source.startswith("\r\n", page_start):
+        page_start += 2
+    elif source.startswith("\n", page_start):
+        page_start += 1
+    line_start = max(page_start, source.rfind("\n", page_start, edit.start) + 1)
+    line_end = source.find("\n", edit.end, bounds[1])
+    if line_end < 0:
+        line_end = bounds[1]
+    parts = (
+        _review_context_fragment(source, line_start, edit.start, context_redaction),
+        preview_redaction.project(source, edit.start, edit.end),
+        _review_context_fragment(source, edit.end, line_end, context_redaction),
+    )
+    if all(part is not None for part in parts):
+        before, focus, after = (part or "" for part in parts)
+        context = guard.redact_structured(f"{before}⟦{focus}⟧{after}")
+    else:
+        context = "本行无法安全展示，请核对原照片"
+    if edit.kind not in {"person_name", "org_name"}:
+        raise PrivateProcessingFailure("pii_layout_review_invalid")
+    kind: Literal["person_name", "org_name"] = (
+        "person_name" if edit.kind == "person_name" else "org_name"
+    )
+    return ReviewItem(
+        id=candidate_id(digest, edit.start, edit.end, kind),
+        page=page_number, line=source.count("\n", page_start, edit.start) + 1,
+        column=edit.start - line_start + 1, kind=kind,
+        overlap_group=overlap_group,
+        protected=_overlaps_protected(edit.start, edit.end, protected_ranges),
+        context=context, requires_mask=(
+            edit.method != "ner" or any(
+                span.kind in {"person_name", "org_name"}
+                and span.start < edit.end and edit.start < span.end
+                for span in preview_checked.entity_evidence
+            )
+        ),
+    )
+
+
+def _local_checked_spans(
+    spans: Sequence[RedactionSpan], left: int, right: int,
+) -> tuple[RedactionSpan, ...]:
+    return tuple(
+        replace(
+            span, start=max(left, span.start) - left, end=min(right, span.end) - left,
+        )
+        for span in spans if span.start < right and left < span.end
+    )
+
+
+def _known_local_field_covered(
+    source: str, redaction: DocumentRedaction, page: PageOCR, edit: RedactionSpan,
+    candidates: Sequence[tuple[int, int]], *, known: bool,
+) -> bool:
+    if not known or edit.method == "ner":
+        return False
+    try:
+        target = _local_edit_target(source, page, edit, candidates)
+    except PrivateProcessingFailure:
+        return False
+    return _covered_by_local_spans(
+        source, redaction, target, target + edit.end - edit.start,
+    )
+
+
+def _check_local_layout_variants(
+    source: str, redaction: DocumentRedaction, pages: Sequence[PageOCR],
+    pending: Sequence[RedactionSpan] = (),
+) -> None:
+    """只在原页和实际重拍接管范围检查未遮盖、未复核的等价表示。"""
+    ranges = _document_page_ranges(source, {page.image_path.name for page in pages})
+    for index, page in enumerate(pages):
+        entries = [
+            *((edit, True) for edit in page.pii_source_edits),
+            *((edit, False) for edit in page.pii_layout_ambiguous_edits),
+        ]
+        for edit, known in entries:
             if edit.kind not in {"person_name", "org_name"}:
                 continue
             value = page.text[edit.start:edit.end]
-            if not value or value not in source:
+            if not value:
                 continue
-            candidates = _local_edit_ranges(page, edit, index, pages, ranges, dedup)
-            target = _local_edit_target(source, page, edit, candidates)
-            if any(left < target + len(value) and target < right
-                   for left, right in protected_ranges):
-                raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
-            extra.append(replace(edit, start=target, end=target + len(value)))
-    if not extra:
+            candidates = _local_edit_ranges(page, edit, index, pages, ranges)
+            field_covered = _known_local_field_covered(
+                source, redaction, page, edit, candidates, known=known,
+            )
+            reviewed = tuple(
+                RedactionSpan(hit.start, hit.end, hit.kind, "")
+                for hit in redaction.reviewed_spans
+                if (edit.method == "ner" or field_covered) and hit.kind == edit.kind
+            )
+            eligible = tuple(
+                span for span in pending if span.kind == edit.kind
+                and (edit.method == "ner" or span.method != "ner" or field_covered)
+            )
+            for left, right in candidates:
+                checked = replace(
+                    redaction, applied_spans=_local_checked_spans(
+                        redaction.applied_spans, left, right,
+                    ),
+                )
+                ignored = _local_checked_spans((*eligible, *reviewed), left, right)
+                if _has_unmapped_layout_variant(
+                    source[left:right], value, checked, ignored=ignored,
+                ):
+                    raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
+
+
+def _resolve_local_review(
+    session: LayoutReviewSession, source: str, pii_cfg: PIIConfig,
+    inputs_sha256: str, items: Sequence[ReviewItem],
+) -> dict[str, str] | None:
+    try:
+        return session.resolve(source, pii_cfg, inputs_sha256, items)
+    except LayoutReviewCancelledError:
+        raise PrivateProcessingFailure("pii_layout_review_cancelled") from None
+    except LayoutReviewProtectedError:
+        raise PrivateProcessingFailure("pii_layout_review_protected") from None
+    except LayoutReviewResourceError:
+        raise PrivateProcessingFailure("pii_layout_review_resource_failed") from None
+    except LayoutReviewError:
+        raise PrivateProcessingFailure("pii_layout_review_invalid") from None
+
+
+def _group_technical_review_items(
+    source: str, edits: Sequence[RedactionSpan], items: Sequence[ReviewItem],
+) -> list[ReviewItem]:
+    """只把原文字面和类别完全一致、可逐处放行的候选归为技术组。"""
+    required_groups = {
+        item.overlap_group for item in items
+        if item.requires_mask and item.overlap_group is not None
+    }
+    buckets: dict[tuple[str, str], list[int]] = {}
+    for index, (edit, item) in enumerate(zip(edits, items, strict=True)):
+        if item.requires_mask or item.overlap_group in required_groups:
+            continue
+        value = source[edit.start:edit.end]
+        buckets.setdefault((item.kind, value), []).append(index)
+    result = list(items)
+    group = 0
+    for indexes in buckets.values():
+        group += 1
+        for index in indexes:
+            result[index] = result[index].model_copy(update={"technical_group": group})
+    return result
+
+
+def _review_local_layout_edits(
+    source: str, redaction: DocumentRedaction, pages: Sequence[PageOCR],
+    protected_ranges: tuple[tuple[int, int], ...],
+    pii_cfg: PIIConfig,
+) -> DocumentRedaction:
+    """仅显式开启本机复核时，按实际成稿位置收集并应用逐项决定。"""
+    session = active_layout_review()
+    if session is None:
         return redaction
+    if redaction.status in {"incomplete", "review_required"}:
+        raise PrivateProcessingFailure("pii_layout_review_invalid")
+    inputs_sha256 = _review_input_digest(pages)
+    ordered, ranges = _collect_review_edits(
+        source, redaction, pages, protected_ranges,
+    )
+    _check_local_layout_variants(source, redaction, pages, ordered)
+    guard, preview_checked, preview_redaction, context_redaction = _review_preview(
+        source, redaction, pii_cfg,
+    )
+    digest = source_digest(source)
+    items = [
+        _review_item(
+            source, digest, edit, pages, ranges, guard, preview_checked,
+            preview_redaction, context_redaction, overlap_group, protected_ranges,
+        )
+        for edit, overlap_group in zip(
+            ordered, _review_overlap_groups(ordered), strict=True,
+        )
+    ]
+    items = _group_technical_review_items(source, ordered, items)
+    decisions = _resolve_local_review(session, source, pii_cfg, inputs_sha256, items)
+    if decisions is None:
+        raise PrivateProcessingFailure("pii_layout_review_required")
+    if session.mode == "interactive" and _review_input_digest(pages) != inputs_sha256:
+        raise PrivateProcessingFailure("pii_layout_review_invalid")
+    extra = []
+    reviewed = list(redaction.reviewed_spans)
+    for item, edit in zip(items, ordered, strict=True):
+        if decisions[item.id] == "sensitive":
+            extra.append(replace(edit, method="manual_review"))
+        else:
+            reviewed.append(EntityOccurrence(edit.start, edit.end, item.kind))
     applied: list[RedactionSpan] = []
     text, _ = apply_redaction_spans(
         source, [*redaction.applied_spans, *extra], applied_spans=applied,
     )
-    return replace(redaction, text=text, applied_spans=tuple(applied))
+    return replace(redaction, text=text, applied_spans=tuple(applied),
+                   reviewed_spans=tuple(reviewed))
+
+
+def _project_known_local_edit(
+    source: str, redaction: DocumentRedaction, page: PageOCR, edit: RedactionSpan,
+    candidates: Sequence[tuple[int, int]],
+    protected_ranges: tuple[tuple[int, int], ...],
+) -> RedactionSpan | None:
+    if edit.kind not in {"person_name", "org_name"}:
+        return None
+    value = page.text[edit.start:edit.end]
+    if not value or value not in source:
+        return None
+    try:
+        target = _local_edit_target(source, page, edit, candidates)
+    except PrivateProcessingFailure:
+        if active_layout_review() is None:
+            raise
+        _check_ambiguous_local_edit(
+            source, redaction, edit, value, candidates, protected_ranges,
+        )
+        return None
+    if _overlaps_protected(target, target + len(value), protected_ranges):
+        if _reviewed_local_edit(redaction, edit, target, target + len(value)):
+            return None
+        raise PrivateProcessingFailure("pii_layout_mapping_ambiguous")
+    if _covered_or_reviewed_local_edit(
+        source, redaction, edit, target, target + len(value),
+    ):
+        return None
+    return replace(edit, start=target, end=target + len(value))
+
+
+def _project_local_layout_edits(
+    source: str, redaction: DocumentRedaction, pages: Sequence[PageOCR],
+    protected_ranges: tuple[tuple[int, int], ...],
+    pii_cfg: PIIConfig,
+) -> DocumentRedaction:
+    """本地归并后，将清洗原页的版面证据映射回同一份成稿原文。"""
+    redaction = _review_local_layout_edits(
+        source, redaction, pages, protected_ranges, pii_cfg,
+    )
+    ranges = _document_page_ranges(source, {page.image_path.name for page in pages})
+    extra: list[RedactionSpan] = []
+    for index, page in enumerate(pages):
+        for edit in page.pii_layout_ambiguous_edits:
+            value = page.text[edit.start:edit.end]
+            if not value or value not in source:
+                continue
+            candidates = _local_edit_ranges(page, edit, index, pages, ranges)
+            _check_ambiguous_local_edit(
+                source, redaction, edit, value, candidates, protected_ranges,
+            )
+        for edit in page.pii_source_edits:
+            candidates = _local_edit_ranges(page, edit, index, pages, ranges)
+            projected = _project_known_local_edit(
+                source, redaction, page, edit, candidates, protected_ranges,
+            )
+            if projected is not None:
+                extra.append(projected)
+    if extra:
+        applied: list[RedactionSpan] = []
+        text, _ = apply_redaction_spans(
+            source, [*redaction.applied_spans, *extra], applied_spans=applied,
+        )
+        redaction = replace(redaction, text=text, applied_spans=tuple(applied))
+    _check_local_layout_variants(source, redaction, pages)
+    return redaction
 
 
 #: C/C++ 预处理指令，``#`` 开头但不是注释，遇到要停止 header 收集
@@ -872,13 +1728,15 @@ def _normalize_reply_text(text: str) -> str:
     ).split())
 
 
-def _contains_reply_value(text: str, value: str) -> bool:
-    """拉丁名字按词边界核验，避免将技术词中的相同片段当成已知实体。"""
-    if not value:
-        return False
+def _reply_value_pattern(value: str) -> str:
     left = r"(?<![a-z0-9_])" if value[0].isascii() and value[0].isalnum() else ""
     right = r"(?![a-z0-9_])" if value[-1].isascii() and value[-1].isalnum() else ""
-    return re.search(left + re.escape(value) + right, text) is not None
+    return left + re.escape(value) + right
+
+
+def _contains_reply_value(text: str, value: str) -> bool:
+    """拉丁名字按词边界核验，避免将技术词中的相同片段当成已知实体。"""
+    return bool(value and re.search(_reply_value_pattern(value), text))
 
 
 def _project_reply_affected_layouts(pages: Sequence[PageOCR]) -> None:
@@ -1017,12 +1875,14 @@ async def _final_refine_checked(
         )
 
 
-def _preserves_protected_records(source: str, output: str) -> bool:
-    """不能从脱敏后相同占位符推断两张表或两个章节有相同来源。"""
+def _preserves_protected_records(
+    source: str, output: str, *, prose: bool = True,
+) -> bool:
+    """脱敏后同形的表、章节和正文段落仍须各自保留。"""
     return not (
         table_signature_counts(source) - table_signature_counts(output)
         or rendered_heading_counts(source) - rendered_heading_counts(output)
-    )
+    ) and (not prose or preserves_prose_paragraphs(source, output))
 
 
 def _mark_record_preservation_failure() -> None:
@@ -1521,10 +2381,21 @@ def _engine_provides_geometry(ocr: OCRConfig) -> bool:
     )
 
 
+_PRIVATE_PROCESSING_REASONS = frozenset({
+    "image_delivery_failed", "ocr_failed", "pipeline_failed",
+    "pii_layout_mapping_ambiguous", "pii_layout_review_cancelled",
+    "pii_layout_review_invalid", "pii_layout_review_protected",
+    "pii_layout_review_required", "pii_layout_review_resource_failed",
+    "pii_reply_mapping_ambiguous",
+})
+
+
 class PrivateProcessingFailure(RuntimeError):
     """仅发布可枚举原因，避免异常消息携带 OCR 原文。"""
 
     def __init__(self, reason: str) -> None:
+        if reason not in _PRIVATE_PROCESSING_REASONS:
+            reason = "pipeline_failed"
         self.reason = reason
         super().__init__(f"脱敏文档处理失败（{reason}）；请查看质量报告")
 
@@ -1980,7 +2851,7 @@ class Pipeline:
                 if not leaf_dirs:
                     if pdf_failures:
                         return pdf_failures  # 全部 PDF 渲染失败 → task FAILED
-                    msg = f"未找到图片文件: {image_dir}"
+                    msg = "未找到图片文件" + ("" if private else f": {image_dir}")
                     raise FileNotFoundError(msg)
 
                 # 任务级覆盖（排除清单 + 用户裁剪框，key 相对根 image_dir）：
@@ -1994,7 +2865,7 @@ class Pipeline:
                         leaf_dirs, overrides.exclude,
                     )
                     if not leaf_dirs:
-                        msg = f"图片已全部被排除: {image_dir}"
+                        msg = "图片已全部被排除" + ("" if private else f": {image_dir}")
                         raise FileNotFoundError(msg)
 
                 code_cfg = code if code is not None else self._config.code
@@ -2051,6 +2922,7 @@ class Pipeline:
             leaf_dirs,
             key=lambda p: (-_count_images(p), str(p)),
         )
+        private = (pii or self._config.pii).enable
         controller = RateController(self._config.llm)
         warmup_leaf, *rest = leaves_sorted
 
@@ -2062,7 +2934,7 @@ class Pipeline:
                 controller=controller,
                 overrides=overrides,
             ),
-            name=f"warmup-leaf-{warmup_leaf.name}",
+            name="warmup-leaf-1" if private else f"warmup-leaf-{warmup_leaf.name}",
         )
         # 仅云端流式文档精修才需冷启动校准段长 L*；code/PPT/关精修/未配 model 的
         # 多目录任务不走该路径，跳过 wait_cold_start 直接并发，免白等最长 60s（#44）。
@@ -2086,7 +2958,7 @@ class Pipeline:
                     controller=controller,
                     overrides=overrides,
                 ),
-                name=f"leaf-{leaf.name}",
+                name=f"leaf-{i + 2}" if private else f"leaf-{leaf.name}",
             )
             for i, leaf in enumerate(rest)
         ]
@@ -2100,7 +2972,6 @@ class Pipeline:
                 raise item
             if isinstance(item, BaseException):
                 rel = leaf.relative_to(image_dir)
-                private = (pii or self._config.pii).enable
                 if private:
                     logger.warning("脱敏分册处理失败（记为部分失败）")
                     error = "脱敏分册处理失败，请查看质量报告"
@@ -2154,9 +3025,10 @@ class Pipeline:
         rel = leaf.relative_to(image_dir)
         sub_output = output_dir / rel
 
-        logger.info(
-            "process_tree: [%d/%d] %s", index + 1, total, rel,
-        )
+        if (pii or self._config.pii).enable:
+            logger.info("process_tree: [%d/%d]", index + 1, total)
+        else:
+            logger.info("process_tree: [%d/%d] %s", index + 1, total, rel)
 
         wrapped_progress = self._wrap_progress(
             on_progress, str(rel), index, total,
@@ -2290,9 +3162,7 @@ class Pipeline:
 
                     validate_canvas_request(ocr_effective or self._config.ocr)
                 document_refiner = self._get_refiner(llm) if document_mode else None
-                local_document = (
-                    document_mode and pii_cfg.enable and document_refiner is None
-                )
+                local_document = document_mode and document_refiner is None
                 if pii_cfg.enable:
                     await asyncio.to_thread(_clear_unchecked_document_dumps, output_dir)
                 refs_config = None if local_document else pii_cfg
@@ -2316,6 +3186,12 @@ class Pipeline:
                             llm_cache_root=output_dir,
                         )
                         if private_content:
+                            review = active_layout_review()
+                            if (review is not None and review.mode == "interactive"
+                                    and not review.applied):
+                                raise PrivateProcessingFailure(
+                                    "pii_layout_review_invalid",
+                                )
                             await publish_private_document(
                                 work, output_dir, screen_document=screen_document,
                             )
@@ -2510,6 +3386,11 @@ class Pipeline:
                     canvas_run if self._config.canvas_ocr.auto_correct
                     and canvas_audit_supported else None
                 ),
+                review_source_hashes=(
+                    canvas_run.source_hashes
+                    if canvas_run is not None and active_layout_review() is not None
+                    else None
+                ),
             ),
             name=f"ocr-producer-{image_dir.name}",
         )
@@ -2548,6 +3429,9 @@ class Pipeline:
             )
             if (pii_cfg.enable and producer_failed
                     and not isinstance(exc, asyncio.CancelledError)):
+                producer_error = ocr_task.exception()
+                if isinstance(producer_error, PrivateProcessingFailure):
+                    raise producer_error from None
                 raise PrivateProcessingFailure("ocr_failed") from None
             raise
         finally:
@@ -2618,11 +3502,14 @@ class Pipeline:
         except OSError:
             if canvas_run is not None:
                 raise
-            logger.warning(
-                "质量报告写入失败 (path=%s)",
-                output_dir / ".quality_report.json",
-                exc_info=True,
-            )
+            if pii_cfg.enable:
+                logger.warning("质量报告写入失败")
+            else:
+                logger.warning(
+                    "质量报告写入失败 (path=%s)",
+                    output_dir / ".quality_report.json",
+                    exc_info=True,
+                )
         # #96：VL 退本地推理降级，所有模式（doc/ppt/code）统一在此挂任务级 warning，让
         # "请求 VL 实际跑本地"在文档结果侧也可见。原因码由生产者在本任务 ensure() 时刻
         # 同步捕获（degraded_sink），不读共享 live 标志，避免并发任务互相污染。
@@ -3801,8 +4688,13 @@ class Pipeline:
         local_document: bool = False,
         references: PageReferences | None = None,
         canvas_run: CanvasRun | None = None,
+        review_source_hashes: Mapping[Path, str] | None = None,
     ) -> None:
         """清洗单页 OCR 结果，入队并上报进度。"""
+        # 归并决定只属于本次任务，复用 OCR 对象时不能继承旧任务的页边界。
+        page.source_join = None
+        page.source_overlap_before = None
+        log_page = f"第 {current} 页" if guard is not None else original_image.name
         # bbox / image_size 属于实际 OCR 输入图；先保留它，再把 image_path 恢复
         # 为原图来源标识。代码 basic 也据此逐页发布权威 input geometry ref。
         page.ocr_input_path = ocr_input
@@ -3827,8 +4719,8 @@ class Pipeline:
             except (OSError, ValueError):
                 logger.warning(
                     "发布代码 OCR input geometry reference 失败: %s",
-                    original_image.name,
-                    exc_info=True,
+                    log_page,
+                    exc_info=guard is None,
                 )
                 page.geometry_image_path = None
                 page.coordinate_space = None
@@ -3843,8 +4735,8 @@ class Pipeline:
                 except (OSError, ValueError):
                     logger.warning(
                         "写入代码 OCR unavailable geometry tombstone 失败: %s",
-                        original_image.name,
-                        exc_info=True,
+                        log_page,
+                        exc_info=guard is None,
                     )
         elif engine_geometry_references:
             geometry_path = page.geometry_image_path
@@ -3875,7 +4767,7 @@ class Pipeline:
                     if any(value is not None for value in geometry_values):
                         logger.warning(
                             "OCR geometry 证据不完整，已丢弃本页 layout: %s",
-                            original_image.name,
+                            log_page,
                         )
                     page.geometry_image_path = None
                     page.coordinate_space = None
@@ -3890,8 +4782,8 @@ class Pipeline:
             except (OSError, ValueError):
                 logger.warning(
                     "发布 OCR geometry reference 失败，已丢弃本页 layout: %s",
-                    original_image.name,
-                    exc_info=True,
+                    log_page,
+                    exc_info=guard is None,
                 )
                 page.geometry_image_path = None
                 page.coordinate_space = None
@@ -3907,8 +4799,8 @@ class Pipeline:
                 except (OSError, ValueError):
                     logger.warning(
                         "写入 unavailable geometry tombstone 失败: %s",
-                        original_image.name,
-                        exc_info=True,
+                        log_page,
+                        exc_info=guard is None,
                     )
         if engine_geometry_references or input_geometry_references:
             try:
@@ -3920,15 +4812,15 @@ class Pipeline:
             except (OSError, ValueError):
                 logger.warning(
                     "清理旧 OCR 坐标图失败（新 ref 已禁止读取）: %s",
-                    original_image.name,
-                    exc_info=True,
+                    log_page,
+                    exc_info=guard is None,
                 )
         if ocr_input != original_image:
             page.image_path = original_image
         raw_before_clean = page.raw_text
         profiler = current_profiler()
         with profiler.stage("cleaner.page", stem=page.image_path.stem):
-            await cleaner.clean(page)
+            await cleaner.clean(page, private=guard is not None)
 
         if canvas_run is not None:
             from docrestore.pipeline.canvas_ocr import correct_canvas_page
@@ -3984,14 +4876,22 @@ class Pipeline:
                 and (page_buffer or local_document)):
             checked_layout = await asyncio.to_thread(
                 _check_slide_source, page, guard, detect_source=not local_document,
+                defer_ambiguous=local_document,
             )
             page.pii_source_edits = checked_layout.pii_source_edits
+            page.pii_layout_ambiguous_edits = checked_layout.pii_layout_ambiguous_edits
             page.pii_check_incomplete = checked_layout.pii_check_incomplete
             page.pii_layout_unavailable = checked_layout.pii_layout_unavailable
             if page_buffer is not None:
                 page.pii_layout_source_regions = tuple(page.layout_regions)
                 page.layout_regions = checked_layout.layout_regions
                 page.pii_layout_checked = True
+        if active_layout_review() is not None:
+            if (review_source_hashes is None
+                    or original_image not in review_source_hashes):
+                raise PrivateProcessingFailure("pii_layout_review_invalid")
+            page.pii_review_input_sha256 = review_source_hashes[original_image]
+            page.pii_review_input_count = len(review_source_hashes)
         if page_buffer is not None:
             ready = await asyncio.to_thread(page_buffer.advance, page)
         else:
@@ -4045,6 +4945,7 @@ class Pipeline:
         references: PageReferences | None = None,
         prepared_inputs: Mapping[Path, Path] | None = None,
         canvas_run: CanvasRun | None = None,
+        review_source_hashes: Mapping[Path, str] | None = None,
         clean_screen_navigation: bool = True,
     ) -> None:
         """OCR 生产者：OCR → 清洗 → 可选 regex-only PII → 入队。
@@ -4133,13 +5034,14 @@ class Pipeline:
                         started_at=started_at,
                         current=idx + 1,
                         total=total,
-                        defer_page_check=local_document or bool(
+                        defer_page_check=(local_document and pii_cfg.enable) or bool(
                             guard and ppt and ppt.enable
                         ),
                         page_buffer=page_buffer,
                         local_document=local_document,
                         references=references,
                         canvas_run=canvas_run,
+                        review_source_hashes=review_source_hashes,
                     )
             if page_buffer is not None:
                 last = await asyncio.to_thread(page_buffer.advance, None)
@@ -4175,11 +5077,13 @@ class Pipeline:
             enabled=refiner is not None and llm_cfg.enable_cache,
             private=pii_cfg.enable,
         )
-        if pii_cfg.enable and refiner is None:
+        if refiner is None:
             local_incomplete = False
             with profiler.stage("stream.consume"):
                 while (page := await page_queue.get()) is not None:
-                    local_incomplete = local_incomplete or page.pii_check_incomplete
+                    local_incomplete = local_incomplete or (
+                        pii_cfg.enable and page.pii_check_incomplete
+                    )
                     _, directory = references.register(page)
                     merger.add_page(page, ocr_dirname=directory)
             await self._save_debug(
@@ -4231,7 +5135,7 @@ class Pipeline:
                     page.pii_layout_checked = checked_page.pii_layout_checked
                     page.pii_layout_unavailable = checked_page.pii_layout_unavailable
                     page.pii_checked_sha256 = references.source_check_digest(page.text)
-                if page.pii_check_incomplete:
+                if guard is not None and page.pii_check_incomplete:
                     pii_incomplete = True
                     if pii_cfg.block_cloud_on_detect_failure:
                         refiner = None
@@ -4513,8 +5417,12 @@ class Pipeline:
             doc = self._reassemble(refined_results, base, source_joins=source_joins)
         if pii_cfg.enable and not local_document:
             doc = replace(doc, markdown=_protect_reply_source(doc.markdown))
-        if (pii_cfg.enable and not local_document
-                and not _preserves_protected_records(source_markdown, doc.markdown)):
+        if (not local_document and not (
+            _preserves_protected_records(source_markdown, doc.markdown)
+            if pii_cfg.enable else preserves_distinct_record_fields(
+                source_markdown, doc.markdown,
+            )
+        )):
             _mark_record_preservation_failure()
             cache.discard_used_segments()
             doc = replace(doc, markdown=source_markdown, gaps=[])
@@ -4554,8 +5462,20 @@ class Pipeline:
         # 程序化 HTML 表格去重：LLM 对长表（200+ 字符 HTML）跨段去重不稳定，
         # 实测 U-Boot 两轮都有 4-8 对完全相同的 23 行表残留。这里 0 LLM 成本
         # 兜底删重复，比让 LLM 重做更可靠。
-        new_md, removed = ((doc.markdown, []) if pii_cfg.enable
+        new_md, removed = ((doc.markdown, []) if pii_cfg.enable or local_document
                            else dedup_html_tables(doc.markdown))
+        if (removed and table_signature_counts(source_markdown)
+                - table_signature_counts(new_md)):
+            # 最终稿不能因为相似度而丢失归并后来源中仍存在的表格记录。
+            logger.info("相似表格未通过来源记录核验，保留 %d 个候选", len(removed))
+            if quality is not None:
+                await quality.add(QualityIssue(
+                    stage="llm_final_refine",
+                    code="llm.final_duplicate_table_unverified",
+                    severity="warn", message="无法确认相似表格为重复，已保留",
+                    metadata={"count": len(removed)},
+                ))
+            new_md, removed = doc.markdown, []
         if removed:
             doc = MergedDocument(
                 markdown=new_md,
@@ -4576,8 +5496,19 @@ class Pipeline:
         # 程序化 H2 章节去重：signal 4 LLM retry 还是有 1-3 个残留（实测
         # 4/6 doc）。双轨判定：near_identical (ratio≥0.98 + 末尾匹配) 或
         # truncated_prefix (短的是长的截断版)。同名但内容差异大的章节不动。
-        new_md, removed_h2 = ((doc.markdown, []) if pii_cfg.enable
+        new_md, removed_h2 = ((doc.markdown, []) if pii_cfg.enable or local_document
                               else dedup_h2_sections(doc.markdown))
+        if (removed_h2 and rendered_heading_counts(source_markdown, level=2)
+                - rendered_heading_counts(new_md, level=2)):
+            # 同名章节即便内容相近，也不能删除仍在来源中出现的章节。
+            logger.info("同名章节未通过来源记录核验，保留 %d 个候选", len(removed_h2))
+            if quality is not None:
+                await quality.add(QualityIssue(
+                    stage="llm_final_refine", code="llm.final_duplicate_h2_unverified",
+                    severity="warn", message="无法确认同名章节为重复，已保留",
+                    metadata={"count": len(removed_h2)},
+                ))
+            new_md, removed_h2 = doc.markdown, []
         if removed_h2:
             doc = MergedDocument(
                 markdown=new_md,
@@ -4631,8 +5562,11 @@ class Pipeline:
         if pii_cfg.enable and not local_document:
             doc = replace(doc, markdown=_protect_reply_source(doc.markdown))
         # 补缺口和程序化清洗也可能改变跨页块，发布前仍以完整来源为准。
-        if pii_cfg.enable and not _preserves_protected_records(
-            source_markdown, doc.markdown,
+        if not (
+            _preserves_protected_records(source_markdown, doc.markdown)
+            if pii_cfg.enable or local_document else preserves_distinct_record_fields(
+                source_markdown, doc.markdown,
+            )
         ):
             _mark_record_preservation_failure()
             cache.discard_used_segments()
@@ -4670,11 +5604,36 @@ class Pipeline:
                     protected_ranges=image_ranges,
                     page_names=page_names,
                 )
-                redaction = await asyncio.to_thread(
-                    _project_local_layout_edits, source, redaction, pages_ref,
-                    PageDeduplicator(self._config.dedup),
-                    (*image_ranges, *markdown_blocks(source).literal_ranges),
-                )
+                if active_layout_review() is not None:
+                    # 本机复核须能撤销纯模型误检；可靠字段与结构化规则独立保留。
+                    model_check = redaction
+                    field_guard = PIIGuard(
+                        pii_cfg.model_copy(update={"ner_backend": "none"}),
+                        reference_ranges=(
+                            references.request_ranges if references else None
+                        ),
+                    )
+                    fields = await asyncio.to_thread(
+                        field_guard.redact_document, source,
+                        protected_ranges=image_ranges,
+                        page_names=page_names,
+                    )
+                    redaction = replace(
+                        fields, status=model_check.status,
+                        entity_evidence=model_check.entity_evidence,
+                        reviewed_spans=model_check.reviewed_spans,
+                    )
+                try:
+                    redaction = await asyncio.to_thread(
+                        _project_local_layout_edits, source, redaction, pages_ref,
+                        _layout_protected_ranges(source, image_ranges),
+                        pii_cfg,
+                    )
+                except asyncio.CancelledError:
+                    review = active_layout_review()
+                    if review is not None:
+                        review.cancel()
+                    raise
                 checked_document = (source, redaction)
                 redacted_md = redaction.text
                 pii_incomplete = pii_incomplete or redaction.status == "incomplete"
@@ -4698,7 +5657,7 @@ class Pipeline:
             message_key="progress.render",
         )
         with profiler.stage("render.write"):
-            if local_document:
+            if local_document and pii_cfg.enable:
                 doc_path, final_md = await renderer.write_markdown(
                     doc.markdown, output_dir, page_names=page_names,
                 )
@@ -4918,9 +5877,13 @@ class Pipeline:
                 )
                 if not cache_incomplete:
                     if guard is not None and not _preserves_protected_records(
-                        body, checked_cached.markdown,
+                        body, checked_cached.markdown, prose=slide_mode,
                     ):
                         _mark_record_preservation_failure()
+                        cache.discard_segment(
+                            model=llm_cfg.model, api_base=llm_cfg.api_base,
+                            text=text, slide=slide_mode,
+                        )
                         return RefinedResult(markdown=body), False
                     if checked_cached != cached:
                         cache.put_segment(
@@ -5035,7 +5998,7 @@ class Pipeline:
         if policy is not None and policy.block_cloud:
             return RefinedResult(markdown=body), False
         if guard is not None and not _preserves_protected_records(
-            body, result.markdown,
+            body, result.markdown, prose=slide_mode,
         ):
             _mark_record_preservation_failure()
             return RefinedResult(markdown=body), False
@@ -6099,10 +7062,19 @@ class Pipeline:
                 if cache_incomplete:
                     cached = None
                 else:
-                    if guard is not None and not _preserves_protected_records(
-                        doc.markdown, checked_cached.markdown,
+                    if not (
+                        _preserves_protected_records(
+                            doc.markdown, checked_cached.markdown,
+                        )
+                        if guard is not None else preserves_distinct_record_fields(
+                            doc.markdown, checked_cached.markdown,
+                        )
                     ):
                         _mark_record_preservation_failure()
+                        cache.discard_final(
+                            model=llm_cfg.model, api_base=llm_cfg.api_base,
+                            markdown=doc.markdown,
+                        )
                         return doc, False
                     if checked_cached != cached:
                         cache.put_final(
@@ -6219,7 +7191,7 @@ class Pipeline:
                 return replace(doc, markdown=_protect_reply_source(doc.markdown)), False
             r = checked_result
             if guard is not None and not _preserves_protected_records(
-                chunks[i], r.markdown,
+                chunks[i], r.markdown, prose=len(chunks) == 1,
             ):
                 _mark_record_preservation_failure()
                 return doc, False
@@ -6229,8 +7201,11 @@ class Pipeline:
         merged_markdown = _stitch_final_chunks(merged_parts)
         if policy is not None and policy.block_cloud:
             return doc, False
-        if guard is not None and not _preserves_protected_records(
-            doc.markdown, merged_markdown,
+        if not (
+            _preserves_protected_records(doc.markdown, merged_markdown)
+            if guard is not None else preserves_distinct_record_fields(
+                doc.markdown, merged_markdown,
+            )
         ):
             _mark_record_preservation_failure()
             return doc, False

@@ -45,8 +45,10 @@ import hashlib
 import json
 import logging
 import os
+import stat
 from dataclasses import asdict
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from docrestore.models import Gap, RefinedResult
 from docrestore.privacy.aliases import active_aliases
@@ -89,11 +91,15 @@ class LLMCache:
                 else:
                     self._dir.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
-                logger.warning(
-                    "LLM cache 目录创建失败，降级为无缓存: %s (%s)",
-                    self._dir, exc,
-                )
+                self._warn("目录创建失败，降级为无缓存", self._dir, exc)
                 self._enabled = False
+
+    def _warn(self, reason: str, path: Path, exc: Exception | None = None) -> None:
+        """私有任务的缓存日志不包含目录名或异常可能回显的用户内容。"""
+        if self._private:
+            logger.warning("LLM 脱敏缓存%s", reason)
+        else:
+            logger.warning("LLM 缓存%s: %s (%s)", reason, path, exc)
 
     @property
     def enabled(self) -> bool:
@@ -136,6 +142,28 @@ class LLMCache:
             except OSError:
                 logger.warning("无法失效未通过完整文档核验的段缓存")
         self._used_segment_paths.clear()
+
+    def discard_segment(
+        self, *, model: str, api_base: str, text: str, slide: bool = False,
+    ) -> None:
+        """失效本次复核未通过的文档段或幻灯片缓存。"""
+        self._discard(_KIND_SLIDE if slide else _KIND_SEGMENT,
+                      model=model, api_base=api_base, text=text)
+
+    def discard_final(self, *, model: str, api_base: str, markdown: str) -> None:
+        """失效本次复核未通过的整篇精修缓存。"""
+        self._discard(_KIND_FINAL, model=model, api_base=api_base, text=markdown)
+
+    def _discard(self, kind: str, *, model: str, api_base: str, text: str) -> None:
+        if not self._enabled:
+            return
+        path = self._path(kind, self._make_key(kind, model=model, api_base=api_base,
+                                               text=text))
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("无法失效未通过来源核验的精修缓存")
+        self._used_segment_paths.discard(path)
 
     def get_final(
         self, *, model: str, api_base: str, markdown: str,
@@ -216,6 +244,44 @@ class LLMCache:
         # 32 字符足够防冲突（2^128），同时文件名不过长
         return h.hexdigest()[:32]
 
+    def _read(self, path: Path) -> str | None:
+        """只从安全打开并验证身份的普通文件读取缓存。"""
+        nofollow = getattr(os, "O_NOFOLLOW", None)
+        if self._private and nofollow is None:
+            self._warn("无法安全读取，忽略缓存", path)
+            return None
+        try:
+            # 不具备 O_NOFOLLOW 的平台保留非隐私缓存，但仍先后核对文件身份。
+            previous = path.lstat() if nofollow is None else None
+            if previous is not None and not stat.S_ISREG(previous.st_mode):
+                self._warn("不是普通文件，忽略缓存", path)
+                return None
+            flags = os.O_RDONLY | (nofollow or 0) | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path, flags)
+            try:
+                file = os.fdopen(fd, encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with file:
+                state = os.fstat(file.fileno())
+                if (not stat.S_ISREG(state.st_mode)
+                        or (previous is not None and (
+                            state.st_dev, state.st_ino,
+                        ) != (previous.st_dev, previous.st_ino))
+                        or (self._private and (
+                            state.st_uid != os.getuid() or state.st_mode & 0o077
+                            or state.st_nlink != 1
+                        ))):
+                    self._warn("文件身份或权限无效，忽略缓存", path)
+                    return None
+                return file.read()
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError) as exc:
+            self._warn("读取失败（忽略）", path, exc)
+            return None
+
     def _get(
         self,
         kind: str,
@@ -230,13 +296,13 @@ class LLMCache:
             kind, model=model, api_base=api_base, text=text,
         )
         path = self._path(kind, key)
-        if not path.exists():
+        raw = self._read(path)
+        if raw is None:
             return None
         try:
-            raw = path.read_text(encoding="utf-8")
             data = json.loads(raw)
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("LLM 缓存读取失败（忽略）: %s (%s)", path, exc)
+        except json.JSONDecodeError as exc:
+            self._warn("读取失败（忽略）", path, exc)
             return None
 
         try:
@@ -259,7 +325,7 @@ class LLMCache:
                 self._used_segment_paths.add(path)
             return result
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
-            logger.warning("LLM 缓存格式不合法（忽略）: %s (%s)", path, exc)
+            self._warn("格式不合法（忽略）", path, exc)
             return None
 
     def _put(
@@ -291,20 +357,24 @@ class LLMCache:
             "truncated": result.truncated,
             "input_len": len(text),
         }
-        # 原子写：tmp → rename，避免中途崩溃留半截文件被下次读到
-        tmp = path.with_suffix(".json.tmp")
+        # 独占创建同目录临时文件，不能跟随旧文件或符号链接。
+        tmp: Path | None = None
         try:
-            tmp.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            if self._private:
-                tmp.chmod(0o600)
+            if path.is_symlink():
+                self._warn("目标为符号链接，跳过写入", path)
+                return
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self._dir,
+                prefix=f".{path.name}.", suffix=".tmp", delete=False,
+            ) as file:
+                tmp = Path(file.name)
+                json.dump(payload, file, ensure_ascii=False, indent=2)
             tmp.replace(path)
             if kind == _KIND_SEGMENT:
                 self._used_segment_paths.add(path)
         except OSError as exc:
-            logger.warning("LLM 缓存写入失败（忽略）: %s (%s)", path, exc)
-            # 清理可能残留的 tmp
-            with contextlib.suppress(OSError):
-                tmp.unlink(missing_ok=True)
+            self._warn("写入失败（忽略）", path, exc)
+        finally:
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)

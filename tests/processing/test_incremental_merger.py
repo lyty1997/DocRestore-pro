@@ -6,6 +6,13 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """IncrementalMerger 单元测试。
 
 核心不变量：对相同输入，`IncrementalMerger` 逐页 `add_page` 后 `get_markdown()`
@@ -143,3 +150,67 @@ class TestConsistencyWithBatch:
         md = incr.get_markdown()
         assert "x_OCR/images/0.jpg" in md
         assert "(images/0.jpg)" not in md
+
+    @pytest.mark.parametrize("middle", ["共同甲\n共同乙", ""])
+    def test_no_overlap_across_a_fully_removed_or_empty_page(
+        self, middle: str, dedup_config: DedupConfig, tmp_path: Path,
+    ) -> None:
+        """第三页只能与第二页比较，不能借累计成稿匹配第一页。"""
+        first = "独立记录首行\n共同甲\n共同乙"
+        third = f"{first}\n第三页独有"
+        pages = [
+            _make_page("one.jpg", first, tmp_path),
+            _make_page("two.jpg", middle, tmp_path),
+            _make_page("three.jpg", third, tmp_path),
+        ]
+        merger = IncrementalMerger(dedup_config)
+        for page in pages:
+            merger.add_page(page)
+        result = merger.get_markdown()
+        assert result == PageDeduplicator(dedup_config).merge_all_pages(pages).markdown
+        assert result.count("独立记录首行") == 2
+        assert result.count("共同甲") == 2
+        assert "第三页独有" in result
+        assert [result.index(f"<!-- page: {name}.jpg -->")
+                for name in ("one", "two", "three")] == sorted(
+                    result.index(f"<!-- page: {name}.jpg -->")
+                    for name in ("one", "two", "three")
+                )
+
+    def test_adjacent_overlap_survives_a_fully_removed_middle_page(
+        self, dedup_config: DedupConfig, tmp_path: Path,
+    ) -> None:
+        """第二页整页重拍后，第三页仍可与它匹配相同的相邻重拍内容。"""
+        pages = [
+            _make_page("one.jpg", "第一页独有\n共同甲\n共同乙", tmp_path),
+            _make_page("two.jpg", "共同甲\n共同乙", tmp_path),
+            _make_page("three.jpg", "共同甲\n共同乙\n第三页独有", tmp_path),
+        ]
+        merger = IncrementalMerger(dedup_config)
+        for page in pages:
+            merger.add_page(page)
+        result = merger.get_markdown()
+        assert result == PageDeduplicator(dedup_config).merge_all_pages(pages).markdown
+        assert result.count("共同甲") == 1
+        assert result.count("共同乙") == 1
+        assert "第一页独有" in result
+        assert "第三页独有" in result
+
+    def test_previous_record_field_still_protects_a_fully_repeated_page(
+        self, dedup_config: DedupConfig, tmp_path: Path,
+    ) -> None:
+        """前面的已保留上下文与后页字段冲突时，不应删除公共模板。"""
+        pages = [
+            _make_page("one.jpg", "姓名: 甲\n共同甲\n共同乙", tmp_path),
+            _make_page("two.jpg", "共同甲\n共同乙", tmp_path),
+            _make_page("three.jpg", "共同甲\n共同乙\n姓名: 乙", tmp_path),
+        ]
+        merger = IncrementalMerger(dedup_config)
+        for page in pages:
+            merger.add_page(page)
+        result = merger.get_markdown()
+        assert result == PageDeduplicator(dedup_config).merge_all_pages(pages).markdown
+        assert [page.source_overlap_before for page in pages] == [0, 2, 0]
+        assert result.count("共同甲") == 2
+        assert "姓名: 甲" in result
+        assert "姓名: 乙" in result

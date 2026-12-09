@@ -62,6 +62,16 @@ PRIVATE_OUTPUT_CONFLICT = "脱敏任务不能复用含原始证据或未确认�
 PRIVATE_LEGACY_CACHE_CONFLICT = (
     "脱敏任务不能复用含旧版未验证 LLM 缓存的目录；旧缓存未删除，请换目录"
 )
+PRIVATE_LEGACY_DEBUG_CONFLICT = (
+    "脱敏任务不能复用含旧版失败调试文件的目录；原文件未删除，请换目录"
+)
+PRIVATE_LEGACY_PROFILE_CONFLICT = (
+    "脱敏任务不能复用含旧版性能剖析文件的目录；原文件未删除，请换目录"
+)
+PRIVATE_REUSE_CONFLICTS = frozenset({
+    PRIVATE_OUTPUT_CONFLICT, PRIVATE_LEGACY_CACHE_CONFLICT,
+    PRIVATE_LEGACY_DEBUG_CONFLICT, PRIVATE_LEGACY_PROFILE_CONFLICT,
+})
 
 
 def quality_report_allows_private_reuse(report: object) -> bool:
@@ -94,6 +104,9 @@ def validate_private_output_tree(output_dir: Path) -> None:
 
     for parent, directories, files in os.walk(output_dir, onerror=raise_walk_error):
         root = Path(parent)
+        legacy_debug = root / "debug" / "error.txt"
+        if legacy_debug.is_symlink() or legacy_debug.exists():
+            raise ValueError(PRIVATE_LEGACY_DEBUG_CONFLICT)
         legacy_cache = root / ".llm_cache"
         if legacy_cache.is_symlink() or ".llm_cache" in files or (
             ".llm_cache" in directories and any(legacy_cache.iterdir())
@@ -101,9 +114,7 @@ def validate_private_output_tree(output_dir: Path) -> None:
             # 旧缓存没有按当前策略检查全部回复，不能作为脱敏交付的一部分。
             raise ValueError(PRIVATE_LEGACY_CACHE_CONFLICT)
         if "profile.json" in files or "profile.json" in directories:
-            raise ValueError(
-                "脱敏任务不能复用含旧版性能剖析文件的目录；原文件未删除，请换目录",
-            )
+            raise ValueError(PRIVATE_LEGACY_PROFILE_CONFLICT)
         if (".ppvl_runs" in directories or ".ppvl_runs" in files
                 or ".quality_report.json" in directories
                 or any((root / name).is_symlink() for name in directories)):
@@ -258,10 +269,13 @@ class QualityReport:
             self.to_dict(), ensure_ascii=False, indent=2,
         )
         await asyncio.to_thread(_publish_report, path, content)
-        logger.info(
-            "质量报告写入: %s (共 %d 条 issue)",
-            path, len(self._issues),
-        )
+        if self.include_document_excerpts:
+            logger.info(
+                "质量报告写入: %s (共 %d 条 issue)",
+                path, len(self._issues),
+            )
+        else:
+            logger.info("质量报告写入（共 %d 条 issue）", len(self._issues))
 
 
 def _display_issue_values(value: Any) -> Any:

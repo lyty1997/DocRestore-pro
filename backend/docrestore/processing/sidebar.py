@@ -18,6 +18,9 @@ _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _CONTROL = re.compile(r"^(?:(?:q\s*)?搜索|首页|目录|search|home|contents)$", re.I)
 _OUTLINE = re.compile(r"^(?:大纲|outline)\s*[:：]\s*[二≡☰=]+$", re.I)
 _PAIRED_OUTLINE = re.compile(r"^(?:大纲|outline)\s*(?:[:：]?\s*[二≡☰=]+)?$", re.I)
+_PACKED_OUTLINE = re.compile(
+    r"^(?:大纲|outline)\s*(?:🔍\s*✏\ufe0f?|✏\ufe0f?\s*🔍)\s*$", re.I,
+)
 _ELLIPSIS = re.compile(r"(?:\.{2,}|…)$")
 _LABELS = {"text", "paragraph_title", "doc_title", "algorithm", "table", "content"}
 
@@ -25,21 +28,58 @@ _LABELS = {"text", "paragraph_title", "doc_title", "algorithm", "table", "conten
 LineKey = str | tuple[str, ...]
 
 
-def _table_rows(content: str) -> list[list[tuple[str, int, int]]]:
-    """只接受简单单元格；含图、链接或合并单元格时保留原表。"""
+def _table_rows(
+    content: str, *, allow_spans: bool = False,
+) -> list[list[tuple[str, int, int]]]:
+    """只接受简单表结构；合并单元格仅供界面控件的严格识别。"""
     if "<!" in content or "<?" in content:
         return []
     tags = re.findall(r"</?([\w:-]+)\b", content.casefold())
     if set(tags) - {"table", "tbody", "tr", "td"} or tags.count("table") != 2:
         return []
     rows = parse_one_table(content)
-    if not all(row and all(cell[1:] == (1, 1) for cell in row) for row in rows):
+    if not all(row and all(allow_spans or cell[1:] == (1, 1) for cell in row)
+               for row in rows):
         return []
     return rows
 
 
+def _merged_control_entries(content: str) -> list[str]:
+    """控件表须只有三种独立按钮和短图标，禁止把数据表当作侧栏。"""
+    rows = _table_rows(content, allow_spans=True)
+    cells = [cell for row in rows for cell in row]
+    if not 3 <= len(rows) <= 6 or not any(cell[1:] != (1, 1) for cell in cells):
+        return []
+    labels: list[str] = []
+    control_rows: set[int] = set()
+    icons = 0
+    control = re.compile(
+        r"^\W*(?:q\s*)?(搜索|首页|目录|search|home|contents)\W*$", re.I,
+    )
+    icon = re.compile(r"^\W*[a-z]?\W*$", re.I)
+    for index, row in enumerate(rows):
+        for value, _, _ in row:
+            value = value.strip()
+            match = control.fullmatch(value)
+            if match:
+                labels.append(match.group(1).casefold())
+                control_rows.add(index)
+            elif value and len(value) <= 8 and icon.fullmatch(value):
+                icons += 1
+            elif value:
+                return []
+    if (len(labels) != 3 or len(control_rows) != 3 or icons < 2 or set(labels) not in (
+        {"搜索", "首页", "目录"}, {"search", "home", "contents"},
+    )):
+        return []
+    return labels
+
+
 def _table_entries(content: str) -> list[str]:
     """单列表或有搜索、首页、目录及对应图标证据的双列界面表。"""
+    merged_controls = _merged_control_entries(content)
+    if merged_controls:
+        return merged_controls
     rows = _table_rows(content)
     if rows and all(len(row) == 1 for row in rows):
         return [row[0][0] for row in rows]
@@ -76,8 +116,8 @@ def _key(line: str) -> LineKey:
     if TABLE_RE.fullmatch(text) and _table_entries(text):
         # 所有单元格均参与身份，避免两列表共享首列但值不同被当成同一张表。
         return tuple(
-            "".join(f"{len(cell[0])}:{cell[0]}" for cell in row)
-            for row in _table_rows(text)
+            "".join(f"{len(cell[0])}:{cell[0]}:{cell[1]}:{cell[2]}" for cell in row)
+            for row in _table_rows(text, allow_spans=True)
         )
     return text
 
@@ -138,10 +178,17 @@ def _matches_known(lines: list[str], shared: set[str]) -> bool:
 
 def _menu_indices(
     group: list[int], entries: dict[int, list[str]], known: set[tuple[str, ...]], *,
-    right: bool, paired_outline: set[int],
+    regions: list[LayoutRegion], right: bool, paired_outline: set[int],
 ) -> set[int]:
     lines = [s for i in group for s in entries[i]]
     if _menu(lines, right=right):
+        merged = {i for i in group if _merged_control_entries(regions[i].content)}
+        if merged:
+            other = [s for i in group if i not in merged for s in entries[i]]
+            if (len(set(_labels(other))) < 4
+                    or (sum(bool(_ELLIPSIS.search(s)) for s in other) < 2
+                        and not any(_TREE.match(s) for s in other))):
+                return set()
         return set(group)
     if group and set(group).issubset(paired_outline):
         return set(group)
@@ -158,6 +205,9 @@ def _column_groups(
     anchors = {
         (regions[i].bbox[0], regions[i].bbox[2]) for i in indices
         if any(_CONTROL.fullmatch(label) or _PAIRED_OUTLINE.fullmatch(label)
+               or (regions[i].label == "algorithm"
+                   and len(set(_labels(entries[i]))) >= 8
+                   and _PACKED_OUTLINE.fullmatch(label))
                for label in _labels(entries[i]))
     }
     emitted: set[tuple[int, ...]] = set()
@@ -225,7 +275,10 @@ def _paired_heading(
     for position, index in enumerate(group):
         if page.layout_regions[index].bbox[1] - top > 0.1 * page.image_size[1]:
             break
-        if any(_PAIRED_OUTLINE.fullmatch(value) for value in _labels(entries[index])):
+        if any(_PAIRED_OUTLINE.fullmatch(value)
+               or (page.layout_regions[index].label == "algorithm"
+                   and _PACKED_OUTLINE.fullmatch(value))
+               for value in _labels(entries[index])):
             return position
     return None
 
@@ -235,11 +288,17 @@ def _paired_outline_lines(
 ) -> bool:
     """同页确认左侧 UI 后，识别右侧连续的窄长大纲行。"""
     w, h = page.image_size
-    if len(group) < 8 or _paired_heading(page, group, entries) is None:
+    packed = (
+        len(group) == 1 and page.layout_regions[group[0]].label == "algorithm"
+        and len(set(_labels(entries[group[0]]))) >= 8
+        and bool(_PACKED_OUTLINE.fullmatch(_labels(entries[group[0]])[0]))
+    )
+    if (not packed and len(group) < 8) or _paired_heading(page, group, entries) is None:
         return False
     boxes = [page.layout_regions[i].bbox for i in group]
     return (
-        all(page.layout_regions[i].label in {"text", "paragraph_title"} for i in group)
+        (packed or all(page.layout_regions[i].label in {"text", "paragraph_title"}
+                       for i in group))
         and all(x0 >= 0.72 * w and x1 - x0 <= 0.22 * w
                 for x0, _, x1, _ in boxes)
         and max(box[2] for box in boxes) >= 0.87 * w
@@ -302,7 +361,8 @@ def _rail(
                 page, group, entries, paired_outline, eligible=right and paired_ui,
             )
             candidates = _menu_indices(
-                group, entries, known, right=right, paired_outline=paired,
+                group, entries, known, regions=regions, right=right,
+                paired_outline=paired,
             )
             if not candidates:
                 continue
@@ -316,7 +376,8 @@ def _rail(
                 limit = max(xs[i][1] for i in outline_heads) + 0.04 * w
                 group = [i for i in group if xs[i][1] <= limit]
                 candidates = _menu_indices(
-                    group, entries, known, right=right, paired_outline=paired_outline,
+                    group, entries, known, regions=regions, right=right,
+                    paired_outline=paired_outline,
                 )
                 if not candidates:
                     continue
@@ -328,7 +389,8 @@ def _rail(
                     page, group, entries, paired_outline, eligible=right and paired_ui,
                 )
                 candidates = _menu_indices(
-                    group, entries, known, right=right, paired_outline=paired,
+                    group, entries, known, regions=regions, right=right,
+                    paired_outline=paired,
                 )
             if not candidates:
                 continue

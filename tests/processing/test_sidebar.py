@@ -110,6 +110,110 @@ def test_body_table_with_second_column_and_menu_like_labels_is_preserved() -> No
     assert page.text == page.raw_text
 
 
+def _packed_right_outline() -> PageOCR:
+    """合成左侧菜单、独立正文与被标成算法的右侧界面大纲。"""
+    page = _page(_NAV, body="正文和代码保留。")
+    page.layout_regions[-1].bbox = (320, 240, 730, 735)
+    page.layout_regions.append(LayoutRegion(
+        (780, 150, 970, 890), "algorithm",
+        "大纲 🔍 ✏️\n" + "\n".join(f"导航章节 {i}" for i in range(10)),
+    ))
+    page.raw_text = "\n\n".join(r.content for r in page.layout_regions)
+    return page
+
+
+def test_packed_algorithm_outline_requires_paired_controls() -> None:
+    page = _packed_right_outline()
+    outline = page.layout_regions[-1].content
+    selected, _ = SidebarFilter().clean(page)
+    assert len(page.layout_regions) - 1 in selected
+    assert outline not in page.text
+    assert "正文和代码保留。" in page.text
+
+
+@pytest.mark.parametrize(
+    "case", ["no_controls", "code", "unknown_icons", "repeated_label"],
+)
+def test_packed_algorithm_outline_keeps_ambiguous_content(case: str) -> None:
+    page = _packed_right_outline()
+    outline = page.layout_regions[-1]
+    if case == "no_controls":
+        page.layout_regions = page.layout_regions[-2:]
+    elif case == "code":
+        outline.content += "\nkey = 42;"
+    elif case == "repeated_label":
+        outline.content = "大纲 🔍 ✏️\n" + "\n".join(["相同标签"] * 10)
+    else:
+        outline.content = outline.content.replace("🔍 ✏️", "⚠️")
+    page.raw_text = "\n\n".join(r.content for r in page.layout_regions)
+    SidebarFilter().clean(page)
+    assert outline.content in page.text
+
+
+def _merged_control_navigation() -> PageOCR:
+    """合成控件表与分块识别的侧栏，正文和数据表位于独立主栏。"""
+    controls = (
+        "<table><tr><td>Q 搜索</td><td>⌘+J</td><td>+</td></tr>"
+        "<tr><td colspan='3'>▣ 首页</td></tr>"
+        "<tr><td colspan='2'>▣ 目录</td><td>☰</td></tr></table>"
+    )
+    menu = "\n".join(f"目录项目 {number}..." for number in range(6))
+    rows = "".join(f"<tr><td>配置项 {number}</td></tr>" for number in range(8))
+    data = "<table><tr><td>通道</td><td>3.3 V</td></tr></table>"
+    body = "实际正文的两个记录必须保留。"
+    regions = [
+        LayoutRegion((10, 120, 240, 230), "table", controls),
+        LayoutRegion((60, 245, 190, 270), "paragraph_title", "目录标题"),
+        LayoutRegion((40, 280, 90, 300), "paragraph_title", "分类"),
+        LayoutRegion((50, 320, 230, 640), "text", menu),
+        LayoutRegion((40, 650, 80, 680), "paragraph_title", "配置"),
+        LayoutRegion((1, 680, 230, 990), "table", f"<table>{rows}</table>"),
+        LayoutRegion((310, 180, 710, 920), "text", body),
+        LayoutRegion((310, 930, 710, 980), "table", data),
+    ]
+    text = "\n\n".join(region.content for region in regions)
+    return PageOCR(Path("sample.png"), (1000, 1000), text, layout_regions=regions)
+
+
+def test_merged_ui_controls_seed_navigation_without_removing_body() -> None:
+    page = _merged_control_navigation()
+    original = page.raw_text
+    expected_body = page.layout_regions[-2].content
+    expected_table = page.layout_regions[-1].content
+    indices, removed = SidebarFilter().clean(page)
+    assert indices == list(range(6))
+    assert removed > 0
+    assert page.text == f"{expected_body}\n\n{expected_table}"
+    assert page.raw_text == original
+
+
+def test_merged_table_with_data_is_not_a_navigation_control() -> None:
+    page = _merged_control_navigation()
+    region = page.layout_regions[0]
+    region.content = region.content.replace("<td>+</td>", "<td>3.3 V</td>")
+    page.raw_text = "\n\n".join(item.content for item in page.layout_regions)
+    assert SidebarFilter().clean(page) == ([], 0)
+    assert page.text == page.raw_text
+
+
+def test_merged_controls_also_in_main_content_are_preserved() -> None:
+    page = _merged_control_navigation()
+    table = page.layout_regions[0].content
+    page.layout_regions.append(LayoutRegion((310, 10, 710, 100), "table", table))
+    page.raw_text += "\n\n" + table
+    SidebarFilter().clean(page)
+    assert page.text.count(table) == 2
+
+
+def test_merged_control_with_changed_span_is_not_removed() -> None:
+    page = _merged_control_navigation()
+    original = page.layout_regions[0].content
+    changed = original.replace("colspan='3'", "colspan='2'", 1)
+    page.raw_text = page.raw_text.replace(original, changed, 1)
+    SidebarFilter().clean(page)
+    assert changed in page.text
+
+
 def _two_column_navigation() -> PageOCR:
     """合成含空图标列及单元格换行的完整界面菜单表。"""
     labels = ["首页", "搜索", "目录", "条目甲", "条目乙\n条目丙", "条目丁"]
