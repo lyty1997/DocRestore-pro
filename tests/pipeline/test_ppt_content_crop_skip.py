@@ -92,8 +92,9 @@ def _fast_cold_start(monkeypatch: pytest.MonkeyPatch) -> None:
     async def skip_quality_dump(
         self: QualityReport,
         path: Path,
+        *, incomplete_code: bool = False,
     ) -> None:
-        del self, path
+        del self, path, incomplete_code
 
     monkeypatch.setattr(QualityReport, "dump_to_file", skip_quality_dump)
 

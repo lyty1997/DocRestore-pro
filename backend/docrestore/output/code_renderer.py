@@ -6,6 +6,13 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """代码源文件渲染器（AGE-8 Phase 2.4）
 
 把 ``code_file_grouping.SourceFile`` 写到磁盘：
@@ -24,7 +31,7 @@ import asyncio
 import json
 import logging
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -43,6 +50,8 @@ logger = logging.getLogger(__name__)
 _UNKNOWN_DIR = "_unknown"
 _INDEX_FILENAME = "files-index.json"
 _COMPAT_DOCUMENT_FILENAME = "document.md"
+#: 不含源码或路径的模式标记，供未交付索引的代码部分稿使用。
+CODE_MODE_MARKER_FILENAME = ".code_mode"
 
 
 @dataclass
@@ -66,6 +75,7 @@ async def render_code_files(
     files_subdir: str = "files",
     enable_diagnostics: bool = False,
     diagnostic_runner: CodeDiagnosticRunner | None = None,
+    private: bool = False,
 ) -> CodeRenderResult:
     """把 list[SourceFile] 写出到 output_dir，附带索引与兼容 markdown。
 
@@ -131,6 +141,13 @@ async def render_code_files(
             for src, rel_path, target in safe_sources
         ]
         diagnostics = await asyncio.to_thread(runner.run_targets, targets)
+        if private:
+            diagnostics = [
+                replace(item, summary="", tool="", items=[
+                    replace(detail, message="", source="", code="")
+                    for detail in item.items
+                ]) for item in diagnostics
+            ]
     diagnostics_by_path = {item.path: item for item in diagnostics}
 
     for src, rel_path, _target in safe_sources:

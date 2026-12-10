@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
 import re
@@ -20,6 +21,7 @@ from tempfile import TemporaryDirectory, gettempdir
 
 from pydantic import BaseModel, FiniteFloat
 
+from docrestore.output.code_renderer import CODE_MODE_MARKER_FILENAME
 from docrestore.output.doc_meta_sidecar import DOC_META_FILENAME
 from docrestore.output.geometry_reference import (
     GEOMETRY_REFERENCE_DIRNAME,
@@ -39,18 +41,34 @@ from docrestore.output.renderer import (
     published_images,
 )
 from docrestore.pipeline.canvas_ocr import CanvasRun, _candidate
-from docrestore.pipeline.quality_report import PRIVATE_OUTPUT_CONFLICT
+from docrestore.pipeline.quality_report import (
+    PRIVATE_OUTPUT_CONFLICT, protect_incomplete_code_report,
+)
+from docrestore.utils.workspace_writers import workspace_may_have_writer
 
 _Row = tuple[FiniteFloat, FiniteFloat, FiniteFloat]
 
 
 def validate_private_photo_leaf(output: Path) -> None:
     """拒绝会由 ZIP、插图或代码导出器解释为本次交付的异类历史产物。"""
-    legacy = ("files", "files-index.json", ".ocr_pages")
+    legacy = ("files", "files-index.json", ".ocr_pages", CODE_MODE_MARKER_FILENAME)
     if (any((output / name).exists() for name in legacy)
             or ((output / "document.md").exists()
                 and not (output / PUBLISHED_IMAGES_FILENAME).is_file())
             or any(output.glob("*_OCR/result.mmd"))):
+        raise ValueError(PRIVATE_OUTPUT_CONFLICT)
+
+
+def validate_private_code_leaf(output: Path) -> None:
+    """旧代码产物无法证明已通过当前隐私检查，保留原文件并拒绝复用。"""
+    if not output.exists():
+        return
+    for item in output.iterdir():
+        if item.name == ".quality_report.json":
+            continue
+        if (item.name == GEOMETRY_REFERENCE_DIRNAME and not item.is_symlink()
+                and item.is_dir() and not any(item.iterdir())):
+            continue
         raise ValueError(PRIVATE_OUTPUT_CONFLICT)
 
 
@@ -176,18 +194,19 @@ def _private_geometry_sources(work: Path) -> list[Path]:
 
 
 def _stage_delivery(
-    work: Path, stage: Path, *, screen_document: bool,
+    work: Path, stage: Path, *, screen_document: bool, code_enabled: bool,
+    code_incomplete: bool,
 ) -> list[tuple[Path, Path]]:
     """在目标文件系统备好全部已核验字节，暂存文件名不会被当成任务产物。"""
+    if code_enabled:
+        return _stage_code_delivery(work, stage, incomplete=code_incomplete)
     assets = published_images(work, work)
     if assets is None:
         raise ValueError("脱敏成稿缺少交付插图清单")
     sources = [work / name for name in (
         *sorted(assets), PUBLISHED_IMAGES_FILENAME, ANCHORED_DOCUMENT_FILENAME,
-        "document.md",
+        "document.md", DOC_META_FILENAME,
     )]
-    if (work / DOC_META_FILENAME).is_file():
-        sources.append(work / DOC_META_FILENAME)
     delivery = work / "delivery"
     if (delivery / DOC_LAYOUT_FILENAME).is_file():
         sources.extend((delivery / GEOMETRY_REFERENCE_DIRNAME).iterdir())
@@ -212,8 +231,82 @@ def _stage_delivery(
     return files
 
 
+def _private_code_index(index_path: Path) -> set[str]:
+    """读取并核验每个源码的相对路径。"""
+    index = json.loads(index_path.read_bytes())
+    if not isinstance(index, list):
+        raise ValueError("脱敏代码索引无效")
+    expected: set[str] = set()
+    for entry in index:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            raise ValueError("脱敏代码索引无效")
+        relative = Path(entry["path"])
+        if (relative.is_absolute() or not relative.parts or ".." in relative.parts
+                or relative.as_posix() in expected):
+            raise ValueError("脱敏代码索引路径无效")
+        expected.add(relative.as_posix())
+    return expected
+
+
+def _private_code_sources(work: Path, *, incomplete: bool) -> list[Path]:
+    """核对源码目录和索引，收集可以交付的文件。"""
+    files_root = work / "files"
+    index_path = work / "files-index.json"
+    if files_root.is_symlink() or not files_root.is_dir() or index_path.is_symlink():
+        raise ValueError("脱敏代码交付目录无效")
+    expected = _private_code_index(index_path)
+    sources = [work / name for name in ("document.md", DOC_META_FILENAME)]
+    if not incomplete:
+        sources.append(index_path)
+    actual: set[str] = set()
+    for path in files_root.rglob("*"):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise ValueError("脱敏代码交付含无效文件")
+        if path.is_file():
+            actual.add(path.relative_to(files_root).as_posix())
+            if not incomplete:
+                sources.append(path)
+    if actual != expected:
+        raise ValueError("脱敏代码文件与索引不一致")
+    if not incomplete and (work / ".code_layout.json").exists():
+        sources.append(work / ".code_layout.json")
+        sources.extend(_private_geometry_sources(work))
+    sources.append(work / ".quality_report.json")
+    return sources
+
+
+def _stage_code_delivery(
+    work: Path, stage: Path, *, incomplete: bool,
+) -> list[tuple[Path, Path]]:
+    """仅交付索引登记的源码、兼容正文、状态和已验证的定位底图。"""
+    files = []
+    for index_number, source in enumerate(
+        _private_code_sources(work, incomplete=incomplete),
+    ):
+        if source.is_symlink() or not source.is_file():
+            raise ValueError("脱敏代码交付文件不完整")
+        temporary = stage / str(index_number)
+        if incomplete and source.name == ".quality_report.json":
+            report = json.loads(source.read_bytes())
+            if not isinstance(report, dict):
+                raise ValueError("未完成的代码质量报告无效")
+            temporary.write_text(json.dumps(
+                protect_incomplete_code_report(report), ensure_ascii=False, indent=2,
+            ), encoding="utf-8")
+        else:
+            with source.open("rb") as src, temporary.open("xb") as dest:
+                shutil.copyfileobj(src, dest)
+        temporary.chmod(0o600)
+        files.append((temporary, source.relative_to(work)))
+    marker = stage / str(len(files))
+    marker.touch(mode=0o600, exist_ok=False)
+    files.insert(0, (marker, Path(CODE_MODE_MARKER_FILENAME)))
+    return files
+
+
 async def publish_private_document(
     work: Path, output: Path, *, screen_document: bool = True,
+    code_enabled: bool = False, code_incomplete: bool = False,
 ) -> None:
     """大文件复制在线程中完成。取消时等待它退出，成功后最后提交质量摘要。"""
     from docrestore.output.exporters.base import EXPORT_CACHE_DIRNAME
@@ -222,6 +315,7 @@ async def publish_private_document(
         stage = asyncio.create_task(
             asyncio.to_thread(
                 _stage_delivery, work, Path(directory), screen_document=screen_document,
+                code_enabled=code_enabled, code_incomplete=code_incomplete,
             ),
         )
         try:
@@ -239,8 +333,6 @@ async def publish_private_document(
             raise ValueError("脱敏文档导出目录无效")
         if export_cache.exists():
             shutil.rmtree(export_cache)
-        if not (work / DOC_META_FILENAME).is_file():
-            (output / DOC_META_FILENAME).unlink(missing_ok=True)
         for temporary, relative in files:
             target = output / relative
             if target.parent.is_symlink():
@@ -268,7 +360,7 @@ def _private_directory_lock(path: Path, *, wait: bool) -> Iterator[None]:
 
 @contextmanager
 def document_work_directory(output: Path, *, private_canvas: bool) -> Iterator[Path]:
-    """在任务可访问目录外暂存原始证据，成功、异常和协程取消均离开作用域清理。"""
+    """在交付树外持有目录租约，退出和遗留回收都须先确认没有写者。"""
     if not private_canvas:
         yield output
         return
@@ -284,11 +376,17 @@ def document_work_directory(output: Path, *, private_canvas: bool) -> Iterator[P
                     continue
                 try:
                     with _private_directory_lock(child, wait=False):
-                        shutil.rmtree(child)
+                        _remove_idle_workspace(child)
                 except (BlockingIOError, FileNotFoundError):
                     continue
             path = base / f"run-{uuid.uuid4().hex}"
             path.mkdir(mode=0o700)
             run.enter_context(_private_directory_lock(path, wait=False))
-            run.callback(shutil.rmtree, path)
+            run.callback(_remove_idle_workspace, path)
         yield path
+
+
+def _remove_idle_workspace(path: Path) -> None:
+    """仅在持有此目录的独占锁时调用，未知写者保留原目录及登记。"""
+    if not workspace_may_have_writer(path):
+        shutil.rmtree(path)

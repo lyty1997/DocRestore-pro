@@ -37,6 +37,9 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from docrestore.llm.base import BaseLLMRefiner
+from docrestore.llm.egress_gate import (
+    egress_checked_code_request, require_checked_code_source,
+)
 from docrestore.llm.json_extract import extract_json
 from docrestore.llm.code_refine import (
     CodeRefineResult,
@@ -259,6 +262,9 @@ class DiagnosticCodeRepairer:
         被跳过/早停的窗口范围一律收进 unresolved 透出（不埋雷，让缺修复可见）。
         ``progress_cb(window_index, window_total)`` 每窗口上报，避免前端长时间静止。
         """
+        require_checked_code_source(
+            source.merged_text, metadata_checked=self._redact is not None,
+        )
         # 超大病态文件熔断：连 N 窗口都不值得发，直接回退原文 + warning，失败行透出。
         local_text = (
             self._request_aliases.restore(source.merged_text)
@@ -419,7 +425,8 @@ class DiagnosticCodeRepairer:
         kwargs = self._base._build_kwargs(messages)
         kwargs["max_tokens"] = 4096
         try:
-            response = await self._base._call_llm(kwargs)
+            with egress_checked_code_request(kwargs):
+                response = await self._base._call_llm(kwargs)
         except Exception as exc:  # noqa: BLE001
             if self._production_runtime:
                 logger.warning(
@@ -472,6 +479,9 @@ class CodeConsistencyAuditor:
         context_provider: CodeContextProvider | None = None,
     ) -> CodeRefineResult:
         """审计全文件一致性，只应用授权范围内的 scoped patches。"""
+        require_checked_code_source(
+            source.merged_text, metadata_checked=self._redact is not None,
+        )
         # 超大文件与 repair 用同一熔断闸口：repair 已回退原文，audit 若不一并跳过会在
         # 该巨型文件上仍发 1 次 LLM + 跑全量 g++、甚至改写它（#94 review 缺口）。
         local_text = (
@@ -605,7 +615,8 @@ class CodeConsistencyAuditor:
         kwargs = self._base._build_kwargs(messages)
         kwargs["max_tokens"] = 4096
         try:
-            response = await self._base._call_llm(kwargs)
+            with egress_checked_code_request(kwargs):
+                response = await self._base._call_llm(kwargs)
         except Exception as exc:  # noqa: BLE001
             if self._production_runtime:
                 logger.warning(
@@ -672,10 +683,12 @@ def build_repair_contexts(
         ]
         related = [redact(snippet) for snippet in related]
         diag_dicts = [_redact_diag_dict(d, redact) for d in diag_dicts]
+    language = (redact(source.language) if redact and source.language
+                else source.language)
     return [
         CodeRepairContext(
             file_path=file_path,
-            language=source.language,
+            language=language,
             edit_range=edit_range,
             local_lines=_numbered_lines(lines, edit_range),
             enclosing_symbols=_enclosing_symbols(lines, edit_range.start_line),
@@ -723,7 +736,8 @@ def build_consistency_audit_context(
         diag_dicts = [_redact_diag_dict(d, redact) for d in diag_dicts]
     return CodeConsistencyAuditContext(
         file_path=file_path,
-        language=source.language,
+        language=(redact(source.language) if redact and source.language
+                  else source.language),
         editable_ranges=editable_ranges,
         read_only_excerpts=_read_only_excerpts(
             lines, editable_ranges, excerpt_radius,
@@ -731,7 +745,8 @@ def build_consistency_audit_context(
         file_outline=_file_outline(lines),
         symbol_table=_symbol_table(lines),
         diagnostics=diag_dicts,
-        previous_repairs=list(previous_result.flags),
+        previous_repairs=([redact(flag) for flag in previous_result.flags]
+                          if redact else list(previous_result.flags)),
         repeated_ocr_confusions=_find_repeated_ocr_confusions(lines),
         unresolved_items=[
             _redact_unresolved_item(item, redact)
@@ -1075,12 +1090,9 @@ def _redact_path_candidate(
 
     candidate 来自 OCR 的 IDE 路径串，可能含用户名等 PII；返回新 dict，不改原对象。
     """
-    out = dict(candidate)
-    for key in ("path", "filename"):
-        value = out.get(key)
-        if isinstance(value, str):
-            out[key] = redact(value)
-    return out
+    return {
+        key: _redact_prompt_value(value, redact) for key, value in candidate.items()
+    }
 
 
 def _redact_diag_dict(
@@ -1094,25 +1106,20 @@ def _redact_diag_dict(
     其余字段（枚举 / 计数 / 行号）无 PII。返回新 dict（含新 items 列表），不改原
     对象（原对象还要写本地 files-index.json，保留原文）。
     """
-    out = dict(diagnostic)
-    for key in ("path", "summary"):
-        value = out.get(key)
-        if isinstance(value, str):
-            out[key] = redact(value)
-    items = out.get("items")
-    if isinstance(items, list):
-        redacted_items: list[object] = []
-        for item in items:
-            if isinstance(item, dict):
-                new_item = dict(item)
-                message = new_item.get("message")
-                if isinstance(message, str):
-                    new_item["message"] = redact(message)
-                redacted_items.append(new_item)
-            else:
-                redacted_items.append(item)
-        out["items"] = redacted_items
-    return out
+    return {
+        key: _redact_prompt_value(value, redact) for key, value in diagnostic.items()
+    }
+
+
+def _redact_prompt_value(value: object, redact: RedactText) -> object:
+    """检查嵌套诊断与路径候选的每个字符串值。"""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [_redact_prompt_value(item, redact) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_prompt_value(item, redact) for key, item in value.items()}
+    return value
 
 
 def _redact_unresolved_item(

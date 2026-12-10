@@ -31,6 +31,7 @@ import logging
 import os
 import re
 import shutil
+from collections import Counter
 from collections.abc import Collection, Iterable, Set
 from dataclasses import replace
 from heapq import merge
@@ -87,6 +88,7 @@ class PageReferences:
         self._crop_sources: dict[str, dict[str, str]] = {}
         self._images: dict[tuple[str, str], str] = {}
         self._published: set[str] = set()
+        self._missing_crops: Counter[str] = Counter()
         for name in page_names:
             self.page_key(name)
 
@@ -208,10 +210,17 @@ class PageReferences:
             self._published.add(public)
         else:
             logger.warning("图片源缺失，引用 %s 无法交付", public)
-            if self.private:
+            self._missing_crops[key] += 1
+            if self.private or (output / public).exists():
                 public = ""
         self._images[key, raw] = public
         return public
+
+    def missing_crop_counts(self) -> list[tuple[int, int]]:
+        """报告已登记来源缺失的不同裁图数，只暴露本次页序。"""
+        return [(page, missing) for page, name in enumerate(self._request_names, 1)
+                if (key := self._directory_keys.get(name)) is not None
+                and (missing := self._missing_crops[key])]
 
     def copy_requested(self, key: str, request: str, output: Path) -> str:
         """按请求目标取回已登记来源；模型提供的其他编号没有对应文件。"""

@@ -63,12 +63,14 @@ from docrestore.output.exporters.html_table import (
     parse_one_table,
 )
 from docrestore.output.markdown_refs import rendered_image_matches, rendered_tables
+from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE
 from docrestore.output.ppt_layout import (
     PptLayout,
     PptLayoutPage,
     load_ppt_layout,
     region_box_emu,
 )
+from docrestore.privacy.sanitization import stable_failure_summary
 
 logger = logging.getLogger(__name__)
 
@@ -371,7 +373,8 @@ def _add_image_block(
 
     path = _resolve_image(doc_dir, src)
     if path is None:
-        logger.warning("PPT 导出跳过无法解析/缺失的图片: %s", src)
+        logger.warning("PPT 导出跳过缺失或无法解析的图片（%s）",
+                       stable_failure_summary("PPTX_IMAGE_MISSING", src))
         return 0
     if max_h <= 0:
         return 0
@@ -379,7 +382,8 @@ def _add_image_block(
         with Image.open(path) as img:
             px_w, px_h = img.size
     except (OSError, ValueError) as exc:
-        logger.warning("PPT 导出跳过损坏/不可读图片: %s: %s", path, exc)
+        logger.warning("PPT 导出跳过无法读取的图片（%s）",
+                       stable_failure_summary("PPTX_IMAGE_UNREADABLE", exc))
         return 0
     if px_w <= 0 or px_h <= 0:
         return 0
@@ -543,13 +547,15 @@ def _add_positioned_image(
 
     path = _resolve_image(doc_dir, image_ref)
     if path is None:
-        logger.warning("PPT 定位图无法解析/缺失，已跳过: %s", image_ref)
+        logger.warning("PPT 定位图缺失或无法解析，已跳过（%s）",
+                       stable_failure_summary("PPTX_IMAGE_MISSING", image_ref))
         return False
     try:
         with Image.open(path) as img:
             px_w, px_h = img.size
     except (OSError, ValueError) as exc:
-        logger.warning("PPT 定位图损坏/不可读，已跳过: %s: %s", path, exc)
+        logger.warning("PPT 定位图无法读取，已跳过（%s）",
+                       stable_failure_summary("PPTX_IMAGE_UNREADABLE", exc))
         return False
     if px_w <= 0 or px_h <= 0:
         return False
@@ -590,14 +596,27 @@ def _render_positioned_page(
     return rendered
 
 
-def _build_block_flow(markdown: str, doc_dir: Path) -> Any:
-    """竖排块流（现状 / fallback）：切页 → 每页一 slide 块级竖排，返回 Presentation。"""
-    from pptx import Presentation  # noqa: PLC0415 — 惰性导入，缺依赖不阻塞启动
+def _new_presentation(width: int, height: int, markdown: str) -> tuple[Any, str]:
+    """未完成的遮盖稿增加说明页，原有每页正文和定位索引一一对应。"""
+    from pptx import Presentation  # noqa: PLC0415
     from pptx.util import Emu  # noqa: PLC0415
 
     prs = Presentation()
-    prs.slide_width = Emu(_SLIDE_W)  # Emu 是 Length 子类，满足类型
-    prs.slide_height = Emu(_SLIDE_H)
+    prs.slide_width = Emu(width)
+    prs.slide_height = Emu(height)
+    first, _, body = markdown.partition("\n")
+    if first.rstrip("\r") == INCOMPLETE_ENTITY_NOTICE:
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        _add_text_block(
+            slide, [INCOMPLETE_ENTITY_NOTICE], _TITLE_TOP, width - 2 * _MARGIN,
+        )
+        markdown = body.lstrip("\r\n")
+    return prs, markdown
+
+
+def _build_block_flow(markdown: str, doc_dir: Path) -> Any:
+    """按实际分页竖排，保留未完成检查的交付说明。"""
+    prs, markdown = _new_presentation(_SLIDE_W, _SLIDE_H, markdown)
     blank = prs.slide_layouts[6]  # 默认模板的 Blank 版式
     pages = _split_pages(markdown)
     for page in pages:
@@ -613,13 +632,8 @@ def _build_positioned(markdown: str, doc_dir: Path, layout: PptLayout) -> Any:
     """版面定位渲染：画布按 sidecar 尺寸，逐页按 bbox 摆区域；某页无可用区域 →
     该页退竖排（按 document.md 对应页），返回 Presentation。任一异常向上抛，由
     调用方退整篇竖排。"""
-    from pptx import Presentation  # noqa: PLC0415
-    from pptx.util import Emu  # noqa: PLC0415
-
-    prs = Presentation()
     cw, ch = layout.slide_size_emu
-    prs.slide_width = Emu(cw)
-    prs.slide_height = Emu(ch)
+    prs, markdown = _new_presentation(cw, ch, markdown)
     blank = prs.slide_layouts[6]
     block_pages = _split_pages(markdown)  # 供空页回退
     for i, page in enumerate(layout.pages):
@@ -642,8 +656,9 @@ def _build_presentation(
     if layout is not None:
         try:
             return _build_positioned(markdown, doc_dir, layout)
-        except Exception:  # noqa: BLE001 — 定位 best-effort，任一异常退整篇竖排
-            logger.warning("PPT 版面定位渲染失败，退回竖排块流", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 — 任一定位异常退整篇竖排
+            logger.warning("PPT 版面定位渲染失败，退回竖排（%s）",
+                           stable_failure_summary("PPTX_LAYOUT_FALLBACK", exc))
     return _build_block_flow(markdown, doc_dir)
 
 
@@ -680,4 +695,5 @@ class PptxExporter:
             prs = _build_presentation(markdown, doc_dir, layout)
             prs.save(str(out_path))
         except Exception as exc:  # noqa: BLE001 — python-pptx 异常统一 fail-closed
-            raise ExportFailed(self.tool, self.suffix, str(exc)[:500]) from exc
+            reason = stable_failure_summary("PPTX_EXPORT_FAILED", exc)
+            raise ExportFailed(self.tool, self.suffix, reason) from None

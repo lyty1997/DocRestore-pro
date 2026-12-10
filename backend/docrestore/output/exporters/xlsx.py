@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -33,6 +40,7 @@ import re
 from pathlib import Path
 from typing import TypeAlias
 
+from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE
 from docrestore.output.exporters.base import (
     ExportFailed,
     ExportToolUnavailable,
@@ -97,6 +105,10 @@ class XlsxExporter:
             if default_sheet is not None:
                 workbook.remove(default_sheet)
             if tables:
+                if markdown.partition("\n")[0].rstrip("\r") == INCOMPLETE_ENTITY_NOTICE:
+                    notice = workbook.create_sheet("脱敏提示")
+                    notice["A1"] = INCOMPLETE_ENTITY_NOTICE
+                    notice.column_dimensions["A"].width = 90
                 for idx, rows in enumerate(tables, 1):
                     sheet = workbook.create_sheet(f"Table {idx}")
                     _fill_table_sheet(sheet, rows)

@@ -30,6 +30,9 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from docrestore.llm.base import BaseLLMRefiner
+from docrestore.llm.egress_gate import (
+    egress_checked_code_request, require_checked_code_source,
+)
 from docrestore.llm.json_extract import extract_json
 from docrestore.llm.prompts import (
     build_code_refine_prompt,
@@ -126,6 +129,7 @@ class CodeLLMRefiner:
     async def refine(self, source: SourceFile) -> CodeRefineResult:
         """对单个 SourceFile 跑 LLM 修正（行为按 self._mode 切换）"""
         merged = source.merged_text
+        require_checked_code_source(merged, metadata_checked=self._redact is not None)
         if not merged.strip():
             return CodeRefineResult(
                 refined_text=merged,
@@ -174,16 +178,18 @@ class CodeLLMRefiner:
 
         # #36：file_path 拼进云端 prompt 前脱敏（merged 已在 _redact_code_pii 脱过）
         file_path = self._redact(source.path) if self._redact else source.path
+        language = (self._redact(source.language) if self._redact and source.language
+                    else source.language)
         if self._mode == "rewrite":
             messages = build_code_rewrite_prompt(
                 file_path=file_path,
-                language=source.language,
+                language=language,
                 merged_code=merged,
             )
         else:
             messages = build_code_refine_prompt(
                 file_path=file_path,
-                language=source.language,
+                language=language,
                 merged_code=merged,
             )
         kwargs = self._base._build_kwargs(messages)
@@ -194,7 +200,8 @@ class CodeLLMRefiner:
         kwargs["max_tokens"] = self._estimate_max_tokens(merged)
 
         try:
-            response = await self._base._call_llm(kwargs)
+            with egress_checked_code_request(kwargs):
+                response = await self._base._call_llm(kwargs)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "CodeLLMRefiner 调用失败，回退原文: %s",

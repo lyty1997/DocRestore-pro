@@ -205,22 +205,25 @@ class PIIGuard:
         self, text: str, blocks: MarkdownBlocks | None = None,
         *, lexicon: EntityLexicon | None = None,
         protected_ranges: tuple[tuple[int, int], ...] = (),
+        markdown: bool = True,
     ) -> DocumentRedaction:
         """对当前来源文字及其上下文执行模型检查并保留原文坐标。"""
         references = self._reference_ranges(text) if self._reference_ranges else ()
         protected = tuple(sorted((*references, *protected_ranges)))
         return check_source_text(
             text, self._cfg, self._redactor, blocks, protected, lexicon,
+            markdown=markdown,
         )
 
     def check_source_fields(
         self, text: str, blocks: MarkdownBlocks | None = None,
-        *, lexicon: EntityLexicon | None = None,
+        *, lexicon: EntityLexicon | None = None, markdown: bool = True,
     ) -> DocumentRedaction:
         """只使用输入已有的字段和规则证据，可在本地 NER 就绪前执行。"""
         protected = self._reference_ranges(text) if self._reference_ranges else ()
         return check_source_fields(
             text, self._cfg, self._redactor, blocks, protected, lexicon,
+            markdown=markdown,
         )
 
     def redact_entities_only(

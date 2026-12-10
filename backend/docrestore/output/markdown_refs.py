@@ -137,7 +137,7 @@ class _HTMLImages(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         src = dict(attrs).get("src")
-        if tag == "img" and src and src.startswith("images/"):
+        if tag == "img" and src and local_image_reference(src):
             self.images.append((self.getpos()[0] - 1, unquote(src)))
 
 
@@ -152,7 +152,7 @@ def rendered_images(text: str) -> Iterator[tuple[int, str]]:
         for token in block.children or [block]:
             if token.type == "image":
                 src = token.attrGet("src")
-                if isinstance(src, str) and src.startswith("images/"):
+                if isinstance(src, str) and local_image_reference(src):
                     yield row, unquote(src)
             elif token.type in {"html_inline", "html_block"}:
                 html = _HTMLImages()
@@ -162,6 +162,13 @@ def rendered_images(text: str) -> Iterator[tuple[int, str]]:
                     yield row + offset, src
             if token.type in {"softbreak", "hardbreak"}:
                 row += 1
+
+
+def local_image_reference(src: str, *, include_ocr: bool = False) -> bool:
+    """判断是否指向成稿插图或待绑定的单页 OCR 裁图。"""
+    return src.startswith("images/") or (
+        include_ocr and re.fullmatch(r"[^/\\]+_OCR/images/[^/\\]+", src) is not None
+    )
 
 
 def rendered_image_matches(

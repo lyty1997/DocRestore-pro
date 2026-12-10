@@ -2234,6 +2234,135 @@ async def test_plain_final_refinement_cannot_drop_conflicting_field(
     assert not list((out / ".llm_cache").glob("final_*.json"))
 
 
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("damage", ["swap", "drop_image", "drop_value"])
+async def test_model_cannot_reassign_source_records_or_lose_figures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool, damage: str,
+) -> None:
+    """从模型实际收到的正文制造缺失，下载稿与 ZIP 中的记录及原图须恢复。"""
+    from docrestore.output.markdown_refs import rendered_images
+
+    out = tmp_path / "out"
+    values = ("Station Alder", "Station Cedar")
+    tables = tuple(f"<table><tr><td>{value}</td></tr></table>" for value in values)
+    records = [f"## Entry\n\n{table}\n\n{value}"
+               for table, value in zip(tables, values, strict=True)]
+    figure = "![curve](images/7.png)"
+    page = _make_page(out, "frame", "\n\n".join((records[0], figure, records[1])))
+    assert page.output_dir is not None
+    crop = page.output_dir / "images/7.png"
+    with Image.new("RGB", (4, 6), "navy") as picture:
+        picture.save(crop)
+
+    def damage_reply(body: str) -> str:
+        if damage == "swap":
+            switched = body.replace(tables[0], "TABLE_SLOT")
+            switched = switched.replace(tables[1], tables[0])
+            return switched.replace("TABLE_SLOT", tables[1])
+        if damage == "drop_image":
+            return re.sub(r"!\[curve\]\([^)]+\)", "", body)
+        return body.replace("\n\n" + values[1], "")
+
+    pipeline, llm, sent, _ = _review_pipeline(
+        [page], monkeypatch, transform=damage_reply,
+    )
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=PIIConfig(
+        enable=private, ner_backend="none",
+    ))
+    assert any(damage_reply(prediction) != prediction for _, prediction in sent)
+    assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
+    payload = routes._build_result_zip_bytes(out, [])
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        body = archive.read("document.md").decode()
+        _, first, second = body.split("## Entry")
+        for section, table, value in zip((first, second), tables, values, strict=True):
+            assert table in section
+            assert value in section.split("</table>", 1)[1]
+        (_, reference), = rendered_images(first)
+        assert archive.read(reference) == crop.read_bytes()
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+async def test_private_metadata_failure_withholds_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    *, ppt: bool,
+) -> None:
+    from docrestore.pipeline.quality_report import document_delivery_ready
+
+    out = tmp_path / "out"
+    page = _make_page(out, "frame", "Public source text.")
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=False)
+    marker = "synthetic private path"
+    monkeypatch.setattr("docrestore.output.doc_meta_sidecar.write_doc_meta",
+                        MagicMock(side_effect=OSError(marker)))
+    with pytest.raises(RuntimeError, match="pii_metadata_write_failed"):
+        await pipeline.process_many(
+            tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+            ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+        )
+    assert not sent
+    assert not (out / "document.md").exists()
+    assert not document_delivery_ready(out, private=True, registered=True)
+    report = (out / ".quality_report.json").read_text()
+    assert "pii_metadata_write_failed" in report
+    assert marker not in report
+    assert marker not in caplog.text
+
+
+async def test_missing_source_crop_is_reported_once_without_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api_client: AsyncClient,
+) -> None:
+    out = tmp_path / "out"
+    figure = "![plot](images/27.png)"
+    page = _make_page(out, "SensitiveSourceName", f"## Results\n\n{figure}\n\n{figure}")
+    pii = PIIConfig(enable=True, ner_backend="none")
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch, refine=False)
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+    manager = routes._get_manager()
+    monkeypatch.setattr(manager, "_storage", LocalFileSystemStorage({
+        StorageArea.OUTPUTS: out.parent, StorageArea.UPLOADS: tmp_path / "uploads",
+    }))
+    task = Task("missing-figure", TaskStatus.COMPLETED, str(tmp_path),
+                str(out), pii=pii)
+    task.results = [result]
+    monkeypatch.setitem(manager._tasks, task.task_id, task)
+    response = await api_client.get(f"/api/v1/tasks/{task.task_id}/quality")
+    assert response.status_code == 200
+    assert page.image_path.stem not in response.text
+    saved = json.loads((out / ".quality_report.json").read_text())
+    for report in (saved, response.json()):
+        issue, = [item for item in report["issues"]
+                  if item["code"] == "render.source_image_missing"]
+        assert issue["metadata"] == {"page_number": 1, "count": 1}
+
+
+@pytest.mark.parametrize("ppt", [False, True])
+async def test_private_layout_write_failure_reports_page_and_keeps_checked_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    *, ppt: bool,
+) -> None:
+    out = tmp_path / "out"
+    text = "Public description."
+    page = _make_page(out, "frame", text)
+    page.layout_regions = [LayoutRegion((0, 10, 100, 30), "text", text)]
+    pipeline, llm, _, _ = _review_pipeline([page], monkeypatch, refine=False)
+    module = "ppt_layout.write_ppt_layout" if ppt else "layout_sidecar.write_doc_layout"
+    marker = "PrivateFixturePath"
+    monkeypatch.setattr("docrestore.output." + module,
+                        MagicMock(side_effect=OSError(marker)))
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    assert text in result.markdown
+    meta = load_doc_meta(out)
+    assert meta is not None
+    for warnings in (result.warnings, meta.warnings):
+        assert any(w.code == "pii_layout_unavailable" and w.params == {"count": 1}
+                   for w in warnings)
+    assert marker not in caplog.text
+
+
 async def test_plain_final_refinement_discards_incomplete_existing_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3020,7 +3149,11 @@ async def test_entity_failure_is_visible_and_raw_debug_is_not_published(
     ppt: bool, unavailable: bool, block: bool,
 ) -> None:
     """检测失败、查无命中与显式放行分别核对传输、产物状态和旧调试稿。"""
+    from pptx import Presentation
+
     name = "Aster Brooks"
+    email = "aster@example.test"
+    notice = "脱敏检查未完成。"
 
     class Detector:
         def detect(self, text: str) -> tuple[list[str], list[str]]:
@@ -3038,7 +3171,7 @@ async def test_entity_failure_is_visible_and_raw_debug_is_not_published(
     monkeypatch.setattr(guard_mod, "get_detector", lambda _models: Detector())
     monkeypatch.setattr(document_mod, "get_detector", lambda _models: Detector())
     out = tmp_path / "out"
-    page = _make_page(out, "page", f"The colleague {name} arrived.")
+    page = _make_page(out, "page", f"The colleague {name} arrived. Contact {email}.")
     debug = out / "debug"
     debug.mkdir()
     stale = [debug / "old_cleaned.md", debug / "merged_raw.md"]
@@ -3060,6 +3193,7 @@ async def test_entity_failure_is_visible_and_raw_debug_is_not_published(
         ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
     )
     assert bool(sent) is not (unavailable and block)
+    assert all(notice not in field for request in sent for field in request)
     if unavailable and block:
         cache_read.assert_not_called()
     assert any(
@@ -3070,6 +3204,10 @@ async def test_entity_failure_is_visible_and_raw_debug_is_not_published(
     assert any(
         w.code == "pii_entity_check_incomplete" for w in meta.warnings
     ) is unavailable
+    for path in (result.output_path, out / ".document.anchored.md"):
+        body = path.read_text(encoding="utf-8")
+        assert body.startswith(notice) is unavailable
+        assert email not in body
     assert all(not path.exists() for path in stale)
     assert all(name not in path.read_text("utf-8") for path in debug.glob("*.md"))
     manager = routes._get_manager()
@@ -3088,6 +3226,75 @@ async def test_entity_failure_is_visible_and_raw_debug_is_not_published(
             warning["code"] == "pii_entity_check_incomplete"
             for warning in item["warnings"]
         ) is unavailable
+        assert item["markdown"].startswith(notice) is unavailable
+
+    url = f"/api/v1/tasks/{task.task_id}"
+    asset = await api_client.get(url + "/assets/document.md")
+    assert asset.status_code == 200
+    assert asset.text.startswith(notice) is unavailable
+    response = await api_client.get(url + "/download?formats=json,pptx")
+    assert response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert archive.read("document.md").decode().startswith(notice) is unavailable
+        structured = json.loads(archive.read("document.json"))
+        assert structured["document"]["markdown"].startswith(notice) is unavailable
+        slides = Presentation(io.BytesIO(archive.read("document.pptx"))).slides
+        front = "\n".join(shape.text for shape in slides[0].shapes
+                          if shape.has_text_frame)
+        assert (notice in front) is unavailable
+
+
+async def test_legacy_partial_draft_survives_edit_and_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api_client: AsyncClient,
+) -> None:
+    """旧任务只有持久化告警时，导出临时加注；用户编辑后持久保留说明。"""
+    from pptx import Presentation
+
+    from docrestore.models import PipelineResult, PipelineWarning
+
+    notice = "脱敏检查未完成。"
+    legacy = "Public legacy paragraph."
+    out = tmp_path / "out"
+    out.mkdir()
+    for file in ("document.md", ".document.anchored.md"):
+        (out / file).write_text(legacy, encoding="utf-8")
+    task = Task("legacy-partial", TaskStatus.COMPLETED, str(tmp_path), str(out),
+                pii=PIIConfig(enable=True))
+    result = PipelineResult(out / "document.md", legacy, warnings=[
+        PipelineWarning("pii_entity_check_incomplete"),
+    ])
+    task.results = [result]
+    manager = routes._get_manager()
+    monkeypatch.setattr(manager, "_storage", LocalFileSystemStorage({
+        StorageArea.OUTPUTS: out.parent, StorageArea.UPLOADS: tmp_path / "uploads",
+    }))
+    monkeypatch.setitem(manager._tasks, task.task_id, task)
+    url = f"/api/v1/tasks/{task.task_id}"
+    asset = await api_client.get(url + "/assets/document.md")
+    assert asset.status_code == 200
+    assert asset.text.startswith(notice)
+    structured = await api_client.get(url + "/result.json")
+    assert structured.status_code == 200
+    assert structured.json()["document"]["markdown"].startswith(notice)
+    response = await api_client.get(url + "/download?formats=pptx,json")
+    assert response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert archive.read("document.md").decode().startswith(notice)
+        structured_doc = json.loads(archive.read("document.json"))["document"]
+        assert structured_doc["title"] == "document"
+        assert structured_doc["markdown"].startswith(notice)
+        slides = Presentation(io.BytesIO(archive.read("document.pptx"))).slides
+        assert any(notice in shape.text for shape in slides[0].shapes
+                   if shape.has_text_frame)
+    assert (out / "document.md").read_text() == legacy
+    assert not list(out.glob(".partial-*"))
+    for _ in range(2):
+        saved = await api_client.put(
+            url + "/results/0", json={"markdown": result.markdown},
+        )
+        assert saved.status_code == 200
+    assert result.markdown.count(notice) == 1
+    assert (out / "document.md").read_text() == result.markdown
 
 
 async def test_late_slide_field_shared_by_request_layout_and_cache(
@@ -3184,7 +3391,7 @@ async def test_layout_entity_encoded_in_source_never_leaks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
     ppt: bool, refine: bool, form: str,
 ) -> None:
-    """版面姓名以等价写法出现在正文时，不可误判为正文不存在。"""
+    """版面姓名有等价写法时，不外发并只交付标记未完成的正文。"""
     person = "Avery Vale"
     variants = {
         "html": person.replace(" ", "&#32;"),
@@ -3197,13 +3404,14 @@ async def test_layout_entity_encoded_in_source_never_leaks(
     page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", f"Author: {person}")]
     pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=refine)
 
-    with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
-        await pipeline.process_many(
-            tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
-            ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
-        )
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
     assert not sent
-    assert not (out / "document.md").exists()
+    assert result.entity_check_incomplete
+    assert result.output_path.read_text("utf-8").startswith("脱敏检查未完成。")
+    assert any(w.code == "pii_layout_unavailable" for w in result.warnings)
     assert person not in (out / ".quality_report.json").read_text("utf-8")
 
 
@@ -3249,7 +3457,7 @@ async def test_ambiguous_layout_signature_never_publishes_raw_body(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool, refine: bool,
     block: bool,
 ) -> None:
-    """无法确定版面署名对应哪一处正文时，拒绝输出而非静默丢弃证据。"""
+    """无法确定署名位置时禁止发送，并明确标记部分遮盖稿。"""
     person = "Avery Vale"
     source = f"First {person}.\n\nSecond {person}."
     out = tmp_path / "out"
@@ -3260,16 +3468,16 @@ async def test_ambiguous_layout_signature_never_publishes_raw_body(
         enable=True, ner_backend="none", block_cloud_on_detect_failure=block,
     )
 
-    with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
-        await pipeline.process_many(
-            tmp_path, out, llm=llm, pii=pii,
-            ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
-        )
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=pii,
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
 
     assert not sent
-    assert not (out / "document.md").exists()
+    assert result.entity_check_incomplete
+    assert result.output_path.read_text("utf-8").startswith("脱敏检查未完成。")
+    assert any(w.code == "pii_layout_unavailable" for w in result.warnings)
     report = (out / ".quality_report.json").read_text("utf-8")
-    assert "pii_layout_mapping_ambiguous" in report
     assert person not in report
 
 
@@ -3346,13 +3554,15 @@ async def test_partly_redacted_duplicate_still_requires_mapping(
     page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", f"Speaker: {person}")]
     pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch)
 
-    with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
-        await pipeline.process_many(
-            tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
-            ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
-        )
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
     assert not sent
-    assert not (out / "document.md").exists()
+    assert result.entity_check_incomplete
+    delivered = result.output_path.read_text("utf-8")
+    assert delivered.startswith("脱敏检查未完成。")
+    assert "Author: [人名]" in delivered
 
 
 @pytest.mark.parametrize("refine", [False, True])
@@ -3370,12 +3580,22 @@ async def test_layout_evidence_cannot_rewrite_cross_page_code(
         LayoutRegion((0, 0, 100, 20), "text", f"Author: {person}"),
     ]
     pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch, refine=refine)
-    with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
-        await pipeline.process_many(
+    if refine:
+        with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
+            await pipeline.process_many(
+                tmp_path, out, llm=llm,
+                pii=PIIConfig(enable=True, ner_backend="none"),
+            )
+        assert not (out / "document.md").exists()
+    else:
+        result = await pipeline.process_many(
             tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
         )
+        delivered = result.output_path.read_text("utf-8")
+        assert result.entity_check_incomplete
+        assert delivered.startswith("脱敏检查未完成。")
+        assert re.search(r"```text\s+" + re.escape(person) + r"\n```", delivered)
     assert all(person not in content for pair in sent for content in pair)
-    assert not (out / "document.md").exists()
 
 
 @pytest.mark.parametrize("refine", [False, True])
@@ -3443,7 +3663,7 @@ async def test_layout_partial_context_locates_only_its_occurrence(
 async def test_local_ambiguous_layout_requires_all_occurrences_checked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, all_checked: bool,
 ) -> None:
-    """同形版面无法定位时，只能交付整篇检查已独立遮盖所有候选的结果。"""
+    """无法证明所有候选已检查时，只能交付带提示的部分遮盖稿。"""
     person = "Avery Vale"
     repeated = f"Recorded by {person} for the committee."
     source = (
@@ -3471,15 +3691,16 @@ async def test_local_ambiguous_layout_requires_all_occurrences_checked(
     page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", repeated)]
     pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=False)
     pii = PIIConfig(enable=True, redact_org_name=False)
-    if not all_checked:
-        with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
-            await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
-        assert not (out / "document.md").exists()
-    else:
-        result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
-        delivered = result.output_path.read_text("utf-8")
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+    delivered = result.output_path.read_text("utf-8")
+    if all_checked:
         assert delivered.count(pii.person_name_placeholder) == 2
         assert person not in delivered
+        assert not result.entity_check_incomplete
+    else:
+        assert delivered.startswith("脱敏检查未完成。")
+        assert result.entity_check_incomplete
+        assert person in delivered
     assert not sent
 
 

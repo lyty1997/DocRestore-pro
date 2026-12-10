@@ -30,12 +30,14 @@
 2. ``block_cloud`` 为真 → 抛 ``CloudEgressBlockedError``（在熔断/限流之前，
    不占 semaphore、不计熔断；由各精修路径既有 ``except`` 回退为「该步退原文」）。
 3. 文档及 PPT 检查实际消息、动态系统提示与 ``prediction.content``；只跳过固定系统
-   模板，并校验已检查来源的边界。代码模式保留实体词表的既有替换行为。
+   模板，并校验已检查来源的边界。代码模式绑定已检查来源与本次请求。
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -65,7 +67,7 @@ class CloudEgressPolicy:
     task-local，每个 ``process_tree`` 子目录是独立 ``asyncio`` task，互不串味。
 
     - ``block_cloud``：fail-closed 是否拒发（实体检测失败 + 配置要求阻断）。
-    - ``lexicon``：代码模式使用的实体词表（人名/机构）。
+    - ``lexicon``：兼容旧调用方的实体词表；新版代码流水线不做全局同词替换。
     - ``guard``：请求级 ``PIIGuard``（未开 PII 时为 None，闸口不脱敏）。
     - ``pii_enabled``：调用方显式声明的任务脱敏状态，缺失或与 guard 不一致时拒发。
     """
@@ -75,6 +77,9 @@ class CloudEgressPolicy:
     guard: PIIGuard | None = None
     pii_enabled: bool | None = None
     document_mode: bool | None = None
+    #: 代码流水线的请求须由已检查的来源和字段构造，并绑定本次实际载荷。
+    code_mode_scoped: bool = False
+    checked_code_sources: set[bytes] = field(default_factory=set, repr=False)
     entity_check_incomplete: bool = False
     redaction_projection_failed: bool = False
     record_preservation_failed: bool = False
@@ -91,6 +96,70 @@ _egress_policy: ContextVar[CloudEgressPolicy | None] = ContextVar(
 _checked_sources: ContextVar[tuple[str, ...]] = ContextVar(
     "docrestore_checked_egress_sources", default=(),
 )
+_checked_code_request: ContextVar[bytes | None] = ContextVar(
+    "docrestore_checked_code_request", default=None,
+)
+
+
+def _code_request_digest(kwargs: dict[str, object]) -> bytes:
+    """只接受本仓代码模板及已知参数；未支持的载荷字段不能被忽略。"""
+    from docrestore.llm import prompts
+
+    allowed = {"model", "messages", "num_retries", "timeout", "base_url", "api_key",
+               "max_tokens"}
+    messages = kwargs.get("messages")
+    if kwargs.keys() - allowed or not isinstance(messages, list) or len(messages) != 2:
+        raise CloudEgressBlockedError("代码请求包含未检查的字段")
+    system, user = messages
+    if (not isinstance(system, dict) or not isinstance(user, dict)
+            or set(system) != {"role", "content"} or set(user) != {"role", "content"}
+            or system.get("role") != "system" or user.get("role") != "user"
+            or not isinstance(system.get("content"), str)
+            or not isinstance(user.get("content"), str)
+            or system["content"] not in (
+                prompts.CODE_REFINE_SYSTEM_PROMPT, prompts.CODE_REWRITE_SYSTEM_PROMPT,
+                prompts.CODE_REPAIR_SYSTEM_PROMPT,
+                prompts.CODE_CONSISTENCY_AUDIT_SYSTEM_PROMPT,
+            )):
+        raise CloudEgressBlockedError("代码请求模板无法验证")
+    encoded = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).digest()
+
+
+@contextlib.contextmanager
+def egress_checked_code_request(kwargs: dict[str, object]) -> Iterator[None]:
+    """绑定已检查字段构造的当前请求，防止其他请求复用其检查状态。"""
+    policy = _egress_policy.get()
+    if policy is None or not policy.code_mode_scoped:
+        yield
+        return
+    token = _checked_code_request.set(_code_request_digest(kwargs))
+    try:
+        yield
+    finally:
+        _checked_code_request.reset(token)
+
+
+def _enforce_checked_code_request(kwargs: dict[str, object]) -> None:
+    if _checked_code_request.get() != _code_request_digest(kwargs):
+        raise CloudEgressBlockedError("代码请求尚未绑定本次检查结果")
+
+
+def register_checked_code_source(text: str) -> None:
+    """仅登记实际完成源码检查的字节，不保留原文。"""
+    policy = _egress_policy.get()
+    if policy is not None and policy.code_mode_scoped:
+        policy.checked_code_sources.add(hashlib.sha256(text.encode("utf-8")).digest())
+
+
+def require_checked_code_source(text: str, *, metadata_checked: bool) -> None:
+    """请求构造器不得把未检查的源码或新增元数据声明为已检查。"""
+    policy = _egress_policy.get()
+    if policy is None or not policy.code_mode_scoped:
+        return
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    if not metadata_checked or digest not in policy.checked_code_sources:
+        raise CloudEgressBlockedError("代码来源或请求字段尚未检查")
 
 
 @contextlib.contextmanager
@@ -170,6 +239,9 @@ def enforce_egress(kwargs: dict[str, object], provider: str) -> None:
         return
     if policy.document_mode:
         _check_document_egress(kwargs, guard, policy)
+        return
+    if policy.code_mode_scoped:
+        _enforce_checked_code_request(kwargs)
         return
     if lexicon is None:
         return

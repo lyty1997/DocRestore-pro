@@ -283,6 +283,31 @@ def _positioned_doc(doc_dir: Path) -> Path:
 
 
 @pptx_required
+def test_partial_positioned_presentation_keeps_notice_and_private_image_diagnostics(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from pptx import Presentation
+
+    from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE
+
+    doc = _positioned_doc(tmp_path)
+    doc.write_text(INCOMPLETE_ENTITY_NOTICE + "\n\n" + doc.read_text())
+    layout = tmp_path / ".ppt_layout.json"
+    missing = "SyntheticPrivateFigure"
+    layout.write_text(layout.read_text().replace(_POS_IMG, f"images/{missing}.png"))
+    out = tmp_path / "partial.pptx"
+    PptxExporter().export(doc, tmp_path / "images", out)
+    slides = Presentation(str(out)).slides
+    assert len(slides) == 2
+    assert any(s.has_text_frame and INCOMPLETE_ENTITY_NOTICE in s.text
+               for s in slides[0].shapes)
+    assert any(s.has_text_frame and _POS_TITLE in s.text for s in slides[1].shapes)
+    assert any(s.has_table for s in slides[1].shapes)
+    assert "PPTX_IMAGE_MISSING" in caplog.text
+    assert missing not in caplog.text
+
+
+@pptx_required
 class TestPptxPositioned:
     """sidecar 在 → 按 bbox 定位渲染；非法/空页 → fail-safe 退竖排。"""
 

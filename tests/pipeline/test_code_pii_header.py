@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import pytest
+import re
 
 from docrestore.pipeline.config import PIIConfig
 from docrestore.pipeline.pipeline import (
@@ -33,7 +34,8 @@ from docrestore.pipeline.pipeline import (
     _split_leading_comment,
 )
 from docrestore.privacy import guard as guard_mod
-from docrestore.privacy.ner import NERUnavailableError
+from docrestore.privacy import document as document_mod
+from docrestore.privacy.ner import EntityOccurrence, NERUnavailableError
 from docrestore.privacy.redactor import EntityLexicon
 from docrestore.processing.code_assembly import CodeColumn
 from docrestore.processing.code_file_grouping import PageColumn, SourceFile
@@ -51,7 +53,7 @@ class TestSplitLeadingComment:
             "#include <foo.h>\n"
             "namespace acme {}\n"
         )
-        header, body = _split_leading_comment(text)
+        header, _, body = _split_leading_comment(text)
         assert "Copyright" in header
         assert "alice@acme.com" in header
         assert "#include" in body
@@ -64,7 +66,7 @@ class TestSplitLeadingComment:
             "# alice@acme.com\n"
             "import os\n"
         )
-        header, body = _split_leading_comment(text)
+        header, _, body = _split_leading_comment(text)
         assert "alice@acme.com" in header
         assert "import os" in body
         assert header + body == text
@@ -75,14 +77,14 @@ class TestSplitLeadingComment:
             "/* alice@acme.com */\n"
             "int main() { return 0; }\n"
         )
-        header, body = _split_leading_comment(text)
+        header, _, body = _split_leading_comment(text)
         assert "Copyright" in header
         assert "int main" in body
         assert header + body == text
 
     def test_no_leading_comment(self) -> None:
         text = "import os\nprint('hi')\n"
-        header, body = _split_leading_comment(text)
+        header, _, body = _split_leading_comment(text)
         assert header == ""
         assert body == text
 
@@ -94,20 +96,49 @@ class TestSplitLeadingComment:
             "// Author: alice@acme.com\n"
             "int x = 1;\n"
         )
-        header, body = _split_leading_comment(text)
+        header, _, body = _split_leading_comment(text)
         assert "Copyright" in header
         assert "alice@acme.com" in header
         assert "int x" in body
         assert header + body == text
 
     def test_empty_input(self) -> None:
-        assert _split_leading_comment("") == ("", "")
+        assert _split_leading_comment("") == ("", "", "")
 
     def test_only_comment_no_body(self) -> None:
         text = "// solo header\n// no body following"
-        header, body = _split_leading_comment(text)
+        header, _, body = _split_leading_comment(text)
         assert header == text
         assert body == ""
+
+
+@pytest.mark.parametrize("header", [
+    "    // Author: Cedar Ridge\r\n",
+    "\t# Author: Cedar Ridge\r\n",
+    "    /* Author: Cedar Ridge */",
+    "/**\r\n * Author: Cedar Ridge\r\n */\r\n",
+    "/*\r\n    Author: Cedar Ridge\r\n*/\r\n",
+    "// Metadata\r    // Author: Cedar Ridge\r",
+    "/* Header */\t// Author: Cedar Ridge\r\n",
+])
+def test_comment_fields_with_no_model_hit_keep_source_boundaries(
+    header: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """模型无命中时仍检查注释字段，保留同一行和正文中的代码。"""
+    from docrestore.pipeline.pipeline import _project_code
+    from docrestore.privacy.guard import PIIGuard
+
+    _patch_detector(monkeypatch, _FakeDetector())
+    body = ' *dst = "Cedar Ridge";\r\n' if header.endswith("*/") else (
+        ' const char* author = "Cedar Ridge";\r\n'
+    )
+    original, visible, rest = _split_leading_comment(header + body)
+    assert (original, rest) == (header, body)
+    assert len(visible) == len(header)
+    cfg = PIIConfig(enable=True)
+    assert _project_code(header + body, PIIGuard(cfg), None) == (
+        header.replace("Cedar Ridge", cfg.person_name_placeholder) + body
+    )
 
 
 def _build_source(merged_text: str, path: str = "x/foo.cc") -> SourceFile:
@@ -167,12 +198,26 @@ class _FakeDetector:
             raise self._raises
         return list(self._persons), list(self._orgs)
 
+    def detect_occurrences(
+        self, text: str, **_options: bool,
+    ) -> tuple[EntityOccurrence, ...]:
+        """按当前待检文本返回可追溯的位置。"""
+        persons, orgs = self.detect(text)
+        return tuple([
+            EntityOccurrence(match.start(), match.end(), "person_name")
+            for value in persons for match in re.finditer(re.escape(value), text)
+        ] + [
+            EntityOccurrence(match.start(), match.end(), "org_name")
+            for value in orgs for match in re.finditer(re.escape(value), text)
+        ])
+
 
 def _patch_detector(
     monkeypatch: pytest.MonkeyPatch, detector: _FakeDetector,
 ) -> None:
     """把 guard.get_detector 替换为返回指定 fake detector（拦截本地 NER 检测）。"""
     monkeypatch.setattr(guard_mod, "get_detector", lambda models: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda models: detector)
 
 
 class TestRedactCodePii:
@@ -279,10 +324,11 @@ class TestRedactCodePii:
         sent = captured[0]
         assert "zhangsan@acme.com" not in sent
         assert "13800138000" not in sent
-        # 已替换为请求级 PIIConfig 占位符（派生自配置，非硬编码字面量）
-        assert pii_cfg.email_placeholder in sent
-        # 人名未被结构化 regex 触及，仍在送检文本里（实体检测据此工作）
-        assert "张三" in sent
+        # 用等长空白屏蔽已确认范围，保留其余模型命中的原文坐标。
+        original_header = _split_leading_comment(src.pages[0].column.code_text)[0]
+        assert len(sent) == len(original_header)
+        assert "zhangsan@acme.com" not in src.merged_text
+        assert "张三" not in src.merged_text
 
     @pytest.mark.asyncio
     async def test_disabled_short_circuit(
@@ -366,9 +412,10 @@ class TestRedactCodePiiFailClosed:
         pipe = Pipeline.__new__(Pipeline)
         block, lexicon = await pipe._redact_code_pii([src], pii_cfg)
         assert block is False
-        # #67：检测出的 lexicon 须回传，供出云闸口对 code 诊断施实体兜底（堵 N2）
+        # 就绪状态不再包含传播到其他位置的实体词。
         assert lexicon is not None
-        assert "someone" in lexicon.org_names
+        assert not lexicon.person_names
+        assert not lexicon.org_names
 
     @pytest.mark.asyncio
     async def test_backend_none_returns_false(

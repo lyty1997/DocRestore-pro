@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,16 +23,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import zipfile
 from pathlib import Path
 
 import pytest
+from httpx import AsyncClient
 
 from docrestore.api import routes
 from docrestore.api.errors import APIErrorCode, ApiBusinessError
 from docrestore.api.routes import _build_result_zip_bytes, _parse_export_formats
 from docrestore.output.exporters import EXPORT_CACHE_DIRNAME
+from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE
 from docrestore.output.exporters.base import ExportFailed, ExportToolUnavailable
 
 #: 输入 markdown 的关键标题行（断言从此派生，不写死数据集关键词）
@@ -44,6 +54,62 @@ def _make_doc(out: Path) -> None:
 
 def _names(data: bytes) -> set[str]:
     return set(zipfile.ZipFile(io.BytesIO(data)).namelist())
+
+
+@pytest.mark.parametrize("old_cache", [False, True])
+async def test_incomplete_xlsx_opens_with_notice_and_keeps_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api_client: AsyncClient,
+    *, old_cache: bool,
+) -> None:
+    """从 ZIP 打开真实工作簿，旧稿、去掉提示的编辑稿及旧缓存都须提示。"""
+    import openpyxl
+
+    from docrestore.models import PipelineResult, PipelineWarning
+    from docrestore.pipeline.config import PIIConfig
+    from docrestore.pipeline.task_manager import Task, TaskStatus
+    from docrestore.storage.base import StorageArea
+    from docrestore.storage.local import LocalFileSystemStorage
+
+    cell = "sample 47"
+    body = f"<table><tr><td>{cell}</td><td>18</td></tr></table>\n"
+    out = tmp_path / "out"
+    out.mkdir()
+    source = out / "document.md"
+    source.write_text(body, encoding="utf-8")
+    manager = routes._get_manager()
+    monkeypatch.setattr(manager, "_storage", LocalFileSystemStorage({
+        StorageArea.OUTPUTS: tmp_path, StorageArea.UPLOADS: tmp_path / "uploads",
+    }))
+    task = Task("xlsx", TaskStatus.COMPLETED, str(tmp_path), str(out),
+                pii=PIIConfig(enable=True))
+    monkeypatch.setitem(manager._tasks, task.task_id, task)
+    if old_cache:
+        legacy = openpyxl.Workbook()
+        legacy.active["A1"] = cell
+        digest = hashlib.sha256((INCOMPLETE_ENTITY_NOTICE + "\n\n" + body).encode())
+        cache = out / EXPORT_CACHE_DIRNAME
+        cache.mkdir()
+        legacy.save(cache / f"{digest.hexdigest()[:16]}.xlsx")
+        legacy.close()
+    for incomplete in (True, False):
+        task.results = [PipelineResult(source, body, warnings=(
+            [PipelineWarning("pii_entity_check_incomplete")] if incomplete else []
+        ))]
+        response = await api_client.get(
+            f"/api/v1/tasks/{task.task_id}/download?formats=xlsx",
+        )
+        assert response.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            wb = openpyxl.load_workbook(io.BytesIO(archive.read("document.xlsx")))
+        try:
+            if incomplete:
+                assert wb.active["A1"].value == INCOMPLETE_ENTITY_NOTICE
+                assert wb.active.sheet_state == "visible"
+            else:
+                assert wb.sheetnames == ["Table 1"]
+            assert list(wb["Table 1"].values) == [(cell, 18)]
+        finally:
+            wb.close()
 
 
 class _FakeOkExporter:

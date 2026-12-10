@@ -51,10 +51,13 @@ from pydantic import (
 from docrestore.models import LayoutRegion, PageOCR, Region, TextLine
 from docrestore.ocr.base import (
     OCRLifecycleObserver,
+    OCRWorkerRecoveredTimeout,
     OCR_DEBUG_COORDS_FILENAME,
     OCR_RESULT_FILENAME,
     ProgressFn,
     WorkerBackedOCREngine,
+    finish_private_ocr_write,
+    private_ocr_writes_active,
 )
 from docrestore.ocr.column_filter import ColumnFilter
 from docrestore.ocr.region_color import (
@@ -1243,12 +1246,15 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 use_doc_unwarping=self._config.paddle_use_doc_unwarping,
             )
         except RuntimeError as e:
-            if "响应超时" in str(e):
+            private = private_ocr_writes_active()
+            if ("响应超时" in str(e)
+                    and (not private or isinstance(e, OCRWorkerRecoveredTimeout))):
                 logger.warning(
                     "OCR 超时，重启 worker 并重试: %s",
                     self._log_value(image_path.name),
                 )
-                await self._restart_worker()
+                if not private:
+                    await self._restart_worker()
                 resp = await self._send_ocr_cmd(
                     image_path,
                     output_dir,
@@ -1599,7 +1605,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             if not cv2.imwrite(str(cropped_path), cropped):
                 raise OSError("侧栏裁剪图写入失败")
 
-        await asyncio.to_thread(_crop_to_file)
+        await finish_private_ocr_write(asyncio.to_thread(_crop_to_file))
 
         logger.info(
             "裁剪图片: %s → %s",

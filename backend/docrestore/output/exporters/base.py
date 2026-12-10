@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -114,7 +121,9 @@ def export_content_hash(doc_md: Path) -> str:
 
 
 def export_cache_path(doc_dir: Path, suffix: str, content_hash: str) -> Path:
-    """导出产物缓存路径：``{doc_dir}/.exports/{content_hash}.{suffix}``。"""
+    """按格式和内容复用缓存；旧 XLSX 未保留脱敏提示，必须重新生成。"""
+    if suffix == "xlsx":
+        content_hash = f"v2-{content_hash}"
     return doc_dir / EXPORT_CACHE_DIRNAME / f"{content_hash}.{suffix}"
 
 

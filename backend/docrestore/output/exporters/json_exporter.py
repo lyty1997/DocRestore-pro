@@ -22,7 +22,13 @@ from pathlib import Path
 from typing import Literal
 
 from docrestore.output.block_geo_match import match_block
-from docrestore.output.doc_meta_sidecar import load_doc_meta
+from docrestore.output.code_renderer import CODE_MODE_MARKER_FILENAME
+from docrestore.output.doc_meta_sidecar import (
+    DocMeta,
+    WarningEntry,
+    load_doc_meta,
+    with_entity_check_notice,
+)
 from docrestore.output.doc_meta_sidecar import to_dict as _doc_meta_to_dict
 from docrestore.output.layout_sidecar import DOC_LAYOUT_FILENAME
 from docrestore.output.layout_sidecar import from_dict as parse_doc_layout
@@ -41,7 +47,9 @@ SCHEMA_VERSION = 1
 _FORMAT = "docrestore.document"
 
 #: 代码模式产物标识（存在任一即判 code，JSON 不适用）
-_CODE_MARKERS: tuple[str, ...] = ("files-index.json", ".code_layout.json")
+_CODE_MARKERS: tuple[str, ...] = (
+    "files-index.json", ".code_layout.json", CODE_MODE_MARKER_FILENAME,
+)
 
 #: 输出粒度：full=超集；content=省 layout + 块级 geometry（轻量体）
 Detail = Literal["full", "content"]
@@ -543,6 +551,7 @@ def _block_to_dict(
 
 def build_document_json(
     doc_md: Path, assets_dir: Path, *, detail: Detail = "full",
+    incomplete: bool = False,
 ) -> dict[str, object]:
     """从最终产物构建机器可读 JSON payload（内容 ⊕ 几何 ⊕ 语义 三层重组）。
 
@@ -556,12 +565,20 @@ def build_document_json(
     if not doc_md.is_file():
         raise JsonExportNotAvailable("缺少 document.md")
 
-    markdown = doc_md.read_text(encoding="utf-8")
+    meta = load_doc_meta(doc_dir) or DocMeta()
+    if any(w.code == "pii_entity_check_incomplete" for w in meta.warnings):
+        incomplete = True
+    elif incomplete:
+        meta.warnings.append(WarningEntry("pii_entity_check_incomplete"))
+    markdown = with_entity_check_notice(
+        doc_md.read_text(encoding="utf-8"), incomplete=incomplete,
+    )
     # 块解析优先用带页锚点的预览版（定精确源页），缺失退剥除版 document.md
     anchored = doc_dir / ANCHORED_DOCUMENT_FILENAME
     block_source = (
         anchored.read_text(encoding="utf-8") if anchored.is_file() else markdown
     )
+    block_source = with_entity_check_notice(block_source, incomplete=incomplete)
     published = published_images(doc_dir, doc_dir)
     references = PageReferences(private=published is not None)
     if references.private:
@@ -581,8 +598,7 @@ def build_document_json(
 
     refs = _image_refs(markdown)
     assets, referenced = _asset_records(doc_dir, refs, published)
-    meta = load_doc_meta(doc_dir)
-    meta_dict = _doc_meta_to_dict(meta) if meta is not None else {}
+    meta_dict = _doc_meta_to_dict(meta)
 
     result: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
