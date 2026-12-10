@@ -184,13 +184,18 @@ async def test_private_code_repair_compiles_local_source(
     assert published.count(f"return {display};") == (1 if worse else 2)
 
 
-@pytest.mark.parametrize("has_header", [False, True])
-async def test_code_refine_without_header_and_ner_failure(
+@pytest.mark.parametrize(("has_header", "ner_available"), [
+    (False, False), (True, False), (False, True),
+])
+async def test_code_refine_entity_gate_and_partial_delivery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, has_header: bool,
+    ner_available: bool,
 ) -> None:
-    """无代码头时允许精修；有头且 NER 失败仍不能外发。"""
+    """请求字段或路径未完成实体检查时，禁止外发且只交付带提示的部分稿。"""
+    from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE
+    from docrestore.privacy import document as document_mod
     from docrestore.privacy import guard as guard_mod
-    from docrestore.privacy.ner import NERUnavailableError
+    from docrestore.privacy.ner import EntityOccurrence, NERUnavailableError
 
     body = [
         "#include <stdint.h>", "namespace media {", "int answer() {",
@@ -204,10 +209,24 @@ async def test_code_refine_without_header_and_ner_failure(
     ))
     pipe.set_ocr_engine(CodeFixtureOCREngine(line_dir))
 
-    def unavailable(_: object) -> object:
-        raise NERUnavailableError("synthetic")
+    class Detector:
+        def detect(self, text: str) -> tuple[list[str], list[str]]:
+            del text
+            return [], []
 
-    monkeypatch.setattr(guard_mod, "get_detector", unavailable)
+        def detect_occurrences(
+            self, text: str, **_options: bool,
+        ) -> tuple[EntityOccurrence, ...]:
+            del text
+            return ()
+
+    def detector(_: object) -> Detector:
+        if not ner_available:
+            raise NERUnavailableError("synthetic")
+        return Detector()
+
+    monkeypatch.setattr(guard_mod, "get_detector", detector)
+    monkeypatch.setattr(document_mod, "get_detector", detector)
     corrected = "\n".join(body).replace("return 42", "return 43")
     response = SimpleNamespace(choices=[SimpleNamespace(
         message=SimpleNamespace(content=json.dumps({
@@ -219,16 +238,22 @@ async def test_code_refine_without_header_and_ner_failure(
     send = AsyncMock(return_value=response)
     monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
     out = tmp_path / "out"
-    await pipe.process_many(
+    result = await pipe.process_many(
         images, out, llm=llm, pii=PIIConfig(enable=True),
         code=CodeRestoreConfig(enable=True),
     )
-    files = json.loads((out / "files-index.json").read_text("utf-8"))
-    published = (out / "files" / files[0]["path"]).read_text("utf-8")
-    if has_header:
+    if not ner_available:
         send.assert_not_awaited()
-        assert "return 42" in published
+        assert result.entity_check_incomplete
+        assert not (out / "files-index.json").exists()
+        assert not (out / "files").exists()
+        markdown = result.output_path.read_text("utf-8")
+        assert markdown.startswith(INCOMPLETE_ENTITY_NOTICE)
+        assert "return 42" in markdown
     else:
+        assert not result.entity_check_incomplete
+        files = json.loads((out / "files-index.json").read_text("utf-8"))
+        published = (out / "files" / files[0]["path"]).read_text("utf-8")
         send.assert_awaited_once()
         assert "return 43" in published
 
