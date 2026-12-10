@@ -213,8 +213,10 @@ def render_pdf_to_dir(
     out_dir: Path,
     *,
     cfg: PdfRenderConfig,
-    name_prefix: str,          # = f"{safe_stem}_"，保 basename 全局唯一
-) -> int:                      # 返回成功渲染页数
+    name_prefix: str = "",
+    page_word: str = "page",
+    cancelled: Event | None = None,
+) -> PdfRenderResult:          # rendered 和 expected 分别为成功和预期页数
     """把单个 PDF 逐页渲染成零填充命名的 RGB PNG，落 out_dir。幂等 + 坏页鲁棒。"""
 ```
 
@@ -226,7 +228,11 @@ def render_pdf_to_dir(
 4. `for i in range(min(n, cfg.max_pages))`：`page.render(scale=cfg.dpi/72.0).to_pil()`
    → `convert("RGB")` → 超 `max_long_side` 按比例降采样 → 存
    `out_dir/f"{name_prefix}page_{i+1:0{width}d}.png"`。
-5. 写 `.render_done.json` sentinel。
+5. 把成功页数与预期页数写入 `.render_done.json`。取消时跳过此步。
+
+任务取消会通知渲染线程停止。普通任务可以立即返回，私有任务等待已经开始的本机渲染
+结束。渲染线程在页间检查取消，先在同目录临时文件中写完整 PNG，再检查取消并发布。
+编码期间收到取消会丢弃临时页，再次运行可重新渲染整份 PDF。
 
 | 失败类型 | 处理 |
 |---|---|

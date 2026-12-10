@@ -126,7 +126,9 @@ class LocalEntityDetector(Protocol):
         """检测文本，返回 ``(person_names, org_names)``（按出现顺序去重）。"""
         ...
 
-    def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+    def detect_occurrences(
+        self, text: str, *, markdown: bool = True,
+    ) -> tuple[EntityOccurrence, ...]:
         """检测具体出现位置，返回原文偏移。"""
         ...
 
@@ -311,12 +313,14 @@ class SpacyEntityDetector:
             return [], []
         return _collect_entities(self._nlps, text)
 
-    def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+    def detect_occurrences(
+        self, text: str, *, markdown: bool = True,
+    ) -> tuple[EntityOccurrence, ...]:
         """按有界窗口检测并映射到原文，异常由调用方标记检查未完成。"""
         self._ensure_loaded()
         if not self._nlps:
             raise NERUnavailableError("本地 NER 不可用：未加载模型")
-        masked = mask_structure(text, preserve_lines=True)
+        masked = mask_structure(text, preserve_lines=True) if markdown else text
         found = {
             hit for nlp in self._nlps for hit in _window_occurrences(nlp, text, masked)
         }

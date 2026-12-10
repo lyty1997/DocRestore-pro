@@ -112,6 +112,8 @@ class PageOCR:
     pii_layout_checked: bool = False
     #: 版面文字无法完整映射到已检查来源时，该页导出退回正文流。
     pii_layout_unavailable: bool = False
+    #: 已发现敏感版面证据但无法映射；不同于用户显式允许的模型缺失。
+    pii_layout_mapping_incomplete: bool = False
     #: 原页或版面确认、正文尚未应用的编辑；坐标只对清洗原页有效。
     pii_source_edits: tuple[RedactionSpan, ...] = ()
     #: 本地成稿前尚不能唯一映射的版面候选，逐一核对整篇实际脱敏结果。

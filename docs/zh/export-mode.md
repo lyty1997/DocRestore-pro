@@ -147,6 +147,8 @@ class Exporter(Protocol):
 ### 5.3 导出缓存（`.exports/`）
 
 - 每个 `doc_dir` 下建 `.exports/` 子目录；产物名 = `{sha256(document.md 内容)[:16]}.{ext}`。
+- XLSX 的缓存文件名另加 `v2-` 前缀。带有脱敏未完成提示的表格工作簿以说明页开篇，
+  下载历史任务时也会重新生成旧版工作簿。
 - 缓存键只取 `document.md` 内容哈希（images 变化必然引起 markdown 内引用或 mtime 变化，
   且导出仅嵌入被引用图；保守起见哈希可叠加 `images/` 列表+mtime，phase-1 先只哈希 md，
   附 §10 回归用例守护）。
@@ -288,6 +290,8 @@ xlsx/pptx 同样是 `document.md` 的纯函数，与 docx/PDF 同架构、零 pi
 
 - `xlsx.py` 用 `html.parser` 解析每个 `<table>` → 单元格矩阵 + 合并区（occupancy 算法处理跨行跨列）。
 - openpyxl：**每表一 sheet**（`Table 1/2/...`）；纯数字单元格转数值（`"100"`→100）；合并区 `merge_cells`。
+- 部分遮盖稿的工作簿打开时先显示“脱敏提示”，数据表仍从 A1 开始。工作表顺序见
+  [openpyxl 工作簿文档](https://openpyxl.readthedocs.io/en/stable/tutorial.html#create-a-workbook)。
 - **无表退化**：文档无 `<table>` 时，落单 sheet `Document`，每非空 markdown 行一行（产物非空，便于派生断言）。
 - 依赖 `openpyxl`（纯 Python，无系统库）：**懒导入** fail-closed（`ExportToolUnavailable("openpyxl")`），
   与 weasyprint 同范式（注册表启动导入 `xlsx.py`，顶层不 import openpyxl）。

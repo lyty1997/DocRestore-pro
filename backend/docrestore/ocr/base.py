@@ -29,7 +29,9 @@ import json
 import logging
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import NoReturn, Protocol
 
@@ -46,11 +48,17 @@ from docrestore.supervisor.base import (
     SupervisedProcess,
 )
 from docrestore.supervisor.posix import default_supervisor
+from docrestore.utils.async_lifecycle import finish_before_cancel
+from docrestore.utils.workspace_writers import record_workspace_writer
 
 logger = logging.getLogger(__name__)
 
 # 模型加载/初始化进度回调
 ProgressFn = Callable[[str], None]
+
+
+class OCRWorkerRecoveredTimeout(RuntimeError):
+    """私有 OCR 命令超时，旧 worker 已终止且新 worker 已就绪。"""
 
 # OCR 引擎与 Pipeline 共享的契约文件名
 # 说明：worker 脚本运行在独立 conda 环境里无法 import 本模块，因此
@@ -58,6 +66,43 @@ ProgressFn = Callable[[str], None]
 OCR_RESULT_FILENAME = "result.mmd"
 OCR_RAW_RESULT_FILENAME = "result_ori.mmd"
 OCR_DEBUG_COORDS_FILENAME = "debug_coords.jsonl"
+
+_PRIVATE_OCR_WRITES: ContextVar[bool | Path] = ContextVar(
+    "private_ocr_writes", default=False,
+)
+_FILE_COMMANDS = frozenset({"ocr", "ocr_batch"})
+
+
+@contextmanager
+def private_ocr_write_scope(
+    enabled: bool, *, workspace: Path | None = None,
+) -> Iterator[None]:
+    """仅为当前 OCR 任务声明私有工作区，避免跨并发任务改变引擎状态。"""
+    scope = workspace if enabled and workspace is not None else enabled
+    token = _PRIVATE_OCR_WRITES.set(scope)
+    try:
+        yield
+    finally:
+        _PRIVATE_OCR_WRITES.reset(token)
+
+
+def private_ocr_writes_active() -> bool:
+    """当前 OCR 调用是否向需要安全收尾的私有工作区写入。"""
+    return bool(_PRIVATE_OCR_WRITES.get())
+
+
+def private_ocr_workspace() -> Path | None:
+    """返回当前私有 OCR 工作区；未启用或未指定目录时返回 None。"""
+    scope = _PRIVATE_OCR_WRITES.get()
+    return scope if isinstance(scope, Path) else None
+
+
+async def finish_private_ocr_write(operation: Awaitable[None]) -> None:
+    """私有任务等待阻塞写入结束，其余任务保持原有取消行为。"""
+    if private_ocr_writes_active():
+        await finish_before_cancel(operation)
+    else:
+        await operation
 
 
 async def _drain_stream_to_logger(
@@ -875,6 +920,59 @@ class WorkerBackedOCREngine(ABC):
     async def _send_command(
         self, cmd: dict[str, object]
     ) -> dict[str, object]:
+        """私有 OCR 命令已发出后，等待可能仍在写盘的 worker 收尾。"""
+        if private_ocr_writes_active() and cmd.get("cmd") in _FILE_COMMANDS:
+            return await finish_before_cancel(
+                self._private_write_command(cmd), propagate=(ProcessTerminationError,),
+            )
+        return await self._send_command_unprotected(cmd)
+
+    async def _private_write_command(
+        self, cmd: dict[str, object],
+    ) -> dict[str, object]:
+        """登记当前写者，文件系统拒绝登记时不要向 worker 发送命令。"""
+        process = self._process
+        scope = _PRIVATE_OCR_WRITES.get()
+        directory = scope if isinstance(scope, Path) else None
+        with record_workspace_writer(directory, process):
+            return await self._send_private_command_with_recovery(cmd, process)
+
+    async def _send_private_command_with_recovery(
+        self, cmd: dict[str, object], process: SupervisedProcess | None,
+    ) -> dict[str, object]:
+        """未收到完整响应不能证明 worker 停止写入，先终止并重建 worker。"""
+        timeout = self._get_timeout()
+        try:
+            return await asyncio.wait_for(
+                self._send_command_unprotected(cmd), timeout=timeout,
+            )
+        except TimeoutError:
+            if process is None:
+                raise
+            if self._process is process:
+                await self._restart_worker()
+            elif not self.is_ready:
+                raise
+            message = f"{self.engine_name} worker 响应超时({timeout}s)"
+            raise OCRWorkerRecoveredTimeout(message) from None
+        except ProcessTerminationError:
+            # 终止未确认必须保留原始受管进程证据，不再悄悄尝试启动新 worker。
+            raise
+        except Exception as exc:
+            recovered = False
+            if process is not None and self._process is process:
+                await self._restart_worker()
+                recovered = True
+            elif process is not None and self.is_ready:
+                recovered = True
+            if (recovered and isinstance(exc, RuntimeError)
+                    and "响应超时" in str(exc)):
+                raise OCRWorkerRecoveredTimeout(str(exc)) from None
+            raise
+
+    async def _send_command_unprotected(
+        self, cmd: dict[str, object],
+    ) -> dict[str, object]:
         """向 worker stdin 写 JSON，从 stdout 读 seq 匹配的 JSON 响应。
 
         协议：
@@ -908,11 +1006,12 @@ class WorkerBackedOCREngine(ABC):
             raise
 
         read_timeout = self._get_timeout()
+        require_seq = private_ocr_writes_active() and cmd.get("cmd") in _FILE_COMMANDS
         while True:
             resp = await self._read_command_response(stdout, read_timeout, seq)
 
             resp_seq = resp.get("seq")
-            if isinstance(resp_seq, int):
+            if type(resp_seq) is int:
                 if resp_seq == seq:
                     return resp
                 if resp_seq < seq:
@@ -926,7 +1025,10 @@ class WorkerBackedOCREngine(ABC):
                     f"期望 seq={seq}，协议错乱"
                 )
                 raise RuntimeError(msg)
-            # seq 缺失：老 worker / 协议不兼容 → 按当前响应返回（向后兼容）
+            if require_seq:
+                # 无法归属本次写入的帧不能撤销写者登记。整条私有命令有响应时限。
+                continue
+            # 其他命令仍支持没有 seq 的旧 worker。
             logger.debug(
                 "响应未携带 seq（期望 %d），按当前响应返回", seq,
             )

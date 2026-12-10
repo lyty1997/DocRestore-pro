@@ -40,8 +40,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
+import uuid
+from concurrent.futures import CancelledError
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, NamedTuple
 
 from PIL import Image
@@ -166,6 +170,28 @@ def _to_rgb_bounded(image: Image.Image, max_long_side: int) -> Image.Image:
     return rgb
 
 
+def _save_pdf_page(image: Image.Image, target: Path, cancelled: Event | None) -> None:
+    """可取消渲染先在同目录编码整页，确认仍需此页后原子发布。"""
+    if cancelled is None:
+        image.save(target)
+        return
+    temporary = target.with_name(f".render-{uuid.uuid4().hex}.tmp")
+    try:
+        mode = target.lstat().st_mode & 0o666
+    except FileNotFoundError:
+        mode = 0o666
+    # 临时页遵从 umask，重渲染已有受限页也不能扩大其读取权限。
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            image.save(stream, format="PNG")
+        if cancelled.is_set():
+            raise CancelledError
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 class PdfRenderResult(NamedTuple):
     """单 PDF 渲染结果（#96）：``expected - rendered`` 即坏页跳过的缺页数。"""
 
@@ -180,6 +206,7 @@ def render_pdf_to_dir(
     cfg: PdfRenderConfig,
     name_prefix: str = "",
     page_word: str = "page",
+    cancelled: Event | None = None,
 ) -> PdfRenderResult:
     """把单个 PDF 逐页渲染成 RGB PNG 落 ``out_dir``，返回成功/预期页数（#96）。
 
@@ -194,8 +221,14 @@ def render_pdf_to_dir(
     """
     import pypdfium2 as pdfium
 
+    def check_cancelled() -> None:
+        if cancelled is not None and cancelled.is_set():
+            raise CancelledError
+
+    check_cancelled()
     out_dir.mkdir(parents=True, exist_ok=True)
     digest = _file_sha256(pdf_path)
+    check_cancelled()
 
     cached = _read_sentinel(out_dir, digest)
     if cached is not None:
@@ -219,11 +252,13 @@ def render_pdf_to_dir(
         width = max(cfg.zero_pad, len(str(limit)))
         scale = cfg.dpi / 72.0
         for i in range(limit):
+            check_cancelled()
             try:
                 raw = doc[i].render(scale=scale).to_pil()
                 image = _to_rgb_bounded(raw, cfg.max_long_side)
+                check_cancelled()
                 dst = out_dir / f"{name_prefix}{page_word}_{i + 1:0{width}d}.png"
-                image.save(dst)
+                _save_pdf_page(image, dst, cancelled)
                 rendered += 1
             except (pdfium.PdfiumError, OSError, ValueError, RuntimeError) as exc:
                 # RecursionError/NotImplementedError 是 RuntimeError 子类、属编程 bug，
@@ -249,6 +284,7 @@ def render_pdf_to_dir(
     finally:
         doc.close()
 
+    check_cancelled()
     _write_sentinel(
         out_dir, digest, source_pages=source_pages, rendered=rendered,
         expected_pages=limit, width=width, cfg=cfg, name_prefix=name_prefix,

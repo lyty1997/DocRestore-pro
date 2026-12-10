@@ -3391,7 +3391,7 @@ async def test_layout_entity_encoded_in_source_never_leaks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
     ppt: bool, refine: bool, form: str,
 ) -> None:
-    """版面姓名以等价写法出现在正文时，不可误判为正文不存在。"""
+    """版面姓名有等价写法时，不外发并只交付标记未完成的正文。"""
     person = "Avery Vale"
     variants = {
         "html": person.replace(" ", "&#32;"),
@@ -3404,13 +3404,14 @@ async def test_layout_entity_encoded_in_source_never_leaks(
     page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", f"Author: {person}")]
     pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=refine)
 
-    with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
-        await pipeline.process_many(
-            tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
-            ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
-        )
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
     assert not sent
-    assert not (out / "document.md").exists()
+    assert result.entity_check_incomplete
+    assert result.output_path.read_text("utf-8").startswith("脱敏检查未完成。")
+    assert any(w.code == "pii_layout_unavailable" for w in result.warnings)
     assert person not in (out / ".quality_report.json").read_text("utf-8")
 
 
@@ -3456,7 +3457,7 @@ async def test_ambiguous_layout_signature_never_publishes_raw_body(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ppt: bool, refine: bool,
     block: bool,
 ) -> None:
-    """无法确定版面署名对应哪一处正文时，拒绝输出而非静默丢弃证据。"""
+    """无法确定署名位置时禁止发送，并明确标记部分遮盖稿。"""
     person = "Avery Vale"
     source = f"First {person}.\n\nSecond {person}."
     out = tmp_path / "out"
@@ -3467,16 +3468,16 @@ async def test_ambiguous_layout_signature_never_publishes_raw_body(
         enable=True, ner_backend="none", block_cloud_on_detect_failure=block,
     )
 
-    with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
-        await pipeline.process_many(
-            tmp_path, out, llm=llm, pii=pii,
-            ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
-        )
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=pii,
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
 
     assert not sent
-    assert not (out / "document.md").exists()
+    assert result.entity_check_incomplete
+    assert result.output_path.read_text("utf-8").startswith("脱敏检查未完成。")
+    assert any(w.code == "pii_layout_unavailable" for w in result.warnings)
     report = (out / ".quality_report.json").read_text("utf-8")
-    assert "pii_layout_mapping_ambiguous" in report
     assert person not in report
 
 
@@ -3553,13 +3554,15 @@ async def test_partly_redacted_duplicate_still_requires_mapping(
     page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", f"Speaker: {person}")]
     pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch)
 
-    with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
-        await pipeline.process_many(
-            tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
-            ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
-        )
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
     assert not sent
-    assert not (out / "document.md").exists()
+    assert result.entity_check_incomplete
+    delivered = result.output_path.read_text("utf-8")
+    assert delivered.startswith("脱敏检查未完成。")
+    assert "Author: [人名]" in delivered
 
 
 @pytest.mark.parametrize("refine", [False, True])
@@ -3577,12 +3580,22 @@ async def test_layout_evidence_cannot_rewrite_cross_page_code(
         LayoutRegion((0, 0, 100, 20), "text", f"Author: {person}"),
     ]
     pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch, refine=refine)
-    with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
-        await pipeline.process_many(
+    if refine:
+        with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
+            await pipeline.process_many(
+                tmp_path, out, llm=llm,
+                pii=PIIConfig(enable=True, ner_backend="none"),
+            )
+        assert not (out / "document.md").exists()
+    else:
+        result = await pipeline.process_many(
             tmp_path, out, llm=llm, pii=PIIConfig(enable=True, ner_backend="none"),
         )
+        delivered = result.output_path.read_text("utf-8")
+        assert result.entity_check_incomplete
+        assert delivered.startswith("脱敏检查未完成。")
+        assert re.search(r"```text\s+" + re.escape(person) + r"\n```", delivered)
     assert all(person not in content for pair in sent for content in pair)
-    assert not (out / "document.md").exists()
 
 
 @pytest.mark.parametrize("refine", [False, True])
@@ -3650,7 +3663,7 @@ async def test_layout_partial_context_locates_only_its_occurrence(
 async def test_local_ambiguous_layout_requires_all_occurrences_checked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, all_checked: bool,
 ) -> None:
-    """同形版面无法定位时，只能交付整篇检查已独立遮盖所有候选的结果。"""
+    """无法证明所有候选已检查时，只能交付带提示的部分遮盖稿。"""
     person = "Avery Vale"
     repeated = f"Recorded by {person} for the committee."
     source = (
@@ -3678,15 +3691,16 @@ async def test_local_ambiguous_layout_requires_all_occurrences_checked(
     page.layout_regions = [LayoutRegion((0, 0, 100, 20), "text", repeated)]
     pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=False)
     pii = PIIConfig(enable=True, redact_org_name=False)
-    if not all_checked:
-        with pytest.raises(RuntimeError, match="pii_layout_mapping_ambiguous"):
-            await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
-        assert not (out / "document.md").exists()
-    else:
-        result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
-        delivered = result.output_path.read_text("utf-8")
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+    delivered = result.output_path.read_text("utf-8")
+    if all_checked:
         assert delivered.count(pii.person_name_placeholder) == 2
         assert person not in delivered
+        assert not result.entity_check_incomplete
+    else:
+        assert delivered.startswith("脱敏检查未完成。")
+        assert result.entity_check_incomplete
+        assert person in delivered
     assert not sent
 
 

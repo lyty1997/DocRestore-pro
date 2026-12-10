@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Literal
 
 from docrestore.output.block_geo_match import match_block
+from docrestore.output.code_renderer import CODE_MODE_MARKER_FILENAME
 from docrestore.output.doc_meta_sidecar import (
     DocMeta,
     WarningEntry,
@@ -46,7 +47,9 @@ SCHEMA_VERSION = 1
 _FORMAT = "docrestore.document"
 
 #: 代码模式产物标识（存在任一即判 code，JSON 不适用）
-_CODE_MARKERS: tuple[str, ...] = ("files-index.json", ".code_layout.json")
+_CODE_MARKERS: tuple[str, ...] = (
+    "files-index.json", ".code_layout.json", CODE_MODE_MARKER_FILENAME,
+)
 
 #: 输出粒度：full=超集；content=省 layout + 块级 geometry（轻量体）
 Detail = Literal["full", "content"]

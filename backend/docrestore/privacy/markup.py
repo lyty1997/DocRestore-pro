@@ -532,7 +532,10 @@ def mask_source_ranges(text: str, ranges: Sequence[tuple[int, int]]) -> str:
         return text
     parts: list[str] = []
     cursor = 0
-    for start, end in ranges:
+    for start, end in sorted(ranges):
+        if end <= cursor:
+            continue
+        start = max(start, cursor)
         parts.extend((text[cursor:start], re.sub(r"[^\r\n]", " ", text[start:end])))
         cursor = end
     parts.append(text[cursor:])

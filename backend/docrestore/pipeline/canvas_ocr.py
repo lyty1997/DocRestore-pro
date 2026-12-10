@@ -20,10 +20,15 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from docrestore.ocr.base import private_ocr_workspace
 from docrestore.pipeline.config import CanvasOCRConfig, OCRConfig
 from docrestore.source_formats import is_page_filename, scan_images
 from docrestore.supervisor.base import StdioSpec, SupervisedProcess
 from docrestore.supervisor.posix import default_supervisor
+from docrestore.utils.async_lifecycle import finish_before_cancel
+from docrestore.utils.workspace_writers import (
+    pending_workspace_writer, record_workspace_writer,
+)
 
 if TYPE_CHECKING:
     from docrestore.models import PageOCR
@@ -452,21 +457,30 @@ async def _command(  # noqa: C901 — 在同一处协调进程身份、超时和
     env["DOCRESTORE_CANVAS_DIAGNOSTIC"] = str(diagnostic)
     descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     supervisor = default_supervisor()
-    with os.fdopen(descriptor, "wb") as stream:
+    workspace = private_ocr_workspace()
+    with os.fdopen(descriptor, "wb") as stream, pending_workspace_writer(
+        workspace,
+    ) as transfer:
         process = await supervisor.spawn(
             command, env=env,
             stdio=StdioSpec(stdin=True, merged_log_fd=stream.fileno()),
             isolate_group=True, die_with_parent=True,
         )
         try:
-            if process.stdin is not None:
-                process.stdin.close()
-            if progress is None:
-                status = await asyncio.wait_for(process.wait(), timeout=limit_seconds)
-            else:
-                status = await _wait_for_canvas_progress(
-                    process, limit_seconds, progress,
-                )
+            with record_workspace_writer(workspace, process):
+                transfer()
+                if process.stdin is not None:
+                    process.stdin.close()
+                if progress is None:
+                    status = await asyncio.wait_for(
+                        process.wait(), timeout=limit_seconds,
+                    )
+                else:
+                    status = await _wait_for_canvas_progress(
+                        process, limit_seconds, progress,
+                    )
+                # watchdog 在目标与其组内后代均退出后才返回退出码。
+                supervisor.untrack(process)
         except BaseException:
             cleanup = asyncio.create_task(
                 supervisor.terminate_tree(process, grace_seconds=5),
@@ -477,10 +491,9 @@ async def _command(  # noqa: C901 — 在同一处协调进程身份、超时和
                 except asyncio.CancelledError:
                     continue
             await cleanup
+            # 即使身份登记失败，已确认终止后也不必保留未知写者标记。
+            transfer()
             raise
-        else:
-            # watchdog 只有在目标与其组内后代都退出后才返回退出码。
-            supervisor.untrack(process)
     if status:
         stage = "preprocess"
         if any(arg.endswith("/audit.py") for arg in command):
@@ -515,7 +528,11 @@ async def prepare_canvas(
     run = root / uuid.uuid4().hex
     run.mkdir(mode=0o700)
     source, preocr, review = run / "source", run / "preocr", run / "review"
-    hashes = await asyncio.to_thread(_snapshot, images, source)
+    snapshot = asyncio.to_thread(_snapshot, images, source)
+    hashes = (
+        await finish_before_cancel(snapshot)
+        if private_ocr_workspace() is not None else await snapshot
+    )
     from docrestore.pipeline.page_cache import page_cache_roots
 
     siblings = await asyncio.to_thread(scan_images, images[0].parent)

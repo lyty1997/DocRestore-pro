@@ -340,12 +340,14 @@ def _entity_detection_body(text: str, blocks: MarkdownBlocks, enabled: bool) -> 
 
 
 def _detect_body_occurrences(
-    body: str, cfg: PIIConfig, enabled: bool,
+    body: str, cfg: PIIConfig, enabled: bool, *, markdown: bool,
 ) -> tuple[DocumentCheck, tuple[EntityOccurrence, ...]]:
     if not enabled or cfg.ner_backend == "none":
         return "disabled", ()
     try:
-        detected = get_detector(cfg.ner_models).detect_occurrences(body)
+        detector = get_detector(cfg.ner_models)
+        detected = (detector.detect_occurrences(body) if markdown
+                    else detector.detect_occurrences(body, markdown=False))
         if any(not 0 <= hit.start < hit.end <= len(body) for hit in detected):
             raise ValueError("实体检测返回越界位置")
         return "complete", detected
@@ -368,6 +370,7 @@ def _check_document_body(
     text: str, cfg: PIIConfig, redactor: PIIRedactor, for_review: bool,
     protected_ranges: tuple[tuple[int, int], ...],
     *, blocks: MarkdownBlocks | None = None, detect_model: bool = True,
+    markdown: bool = True,
     source_digest: str = "", lexicon: EntityLexicon | None = None,
 ) -> DocumentRedaction:
     """结构化规则、字段与实体识别共用连续正文的坐标。"""
@@ -377,10 +380,12 @@ def _check_document_body(
     if cfg.redact_org_name:
         enabled["org_name"] = cfg.org_name_placeholder
 
-    if blocks is None:
+    if not markdown:
+        blocks = MarkdownBlocks(table_rows=(), literal_ranges=())
+    elif blocks is None:
         blocks = markdown_blocks(text) if enabled else structured_blocks(text)
-    body = _entity_detection_body(text, blocks, bool(enabled))
-    masked = mask_structure(body, preserve_lines=True) if enabled else text
+    body = _entity_detection_body(text, blocks, bool(enabled) and markdown)
+    masked = mask_structure(body, preserve_lines=True) if enabled and markdown else text
     placeholders = generated_ranges(text) if enabled else ()
     fields, delimiters = _field_occurrences(
         text, masked, enabled, blocks.table_rows, placeholders,
@@ -391,7 +396,7 @@ def _check_document_body(
         hit for hit in fields if contains_source_range(editable, hit.start, hit.end)
     ]
     status, detected = _detect_body_occurrences(
-        body, cfg, bool(detect_model and enabled),
+        body, cfg, bool(detect_model and enabled), markdown=markdown,
     )
 
     candidates = _unconfirmed_occurrences(
@@ -448,13 +453,14 @@ def _check_document_body(
 def check_source_fields(
     text: str, cfg: PIIConfig, redactor: PIIRedactor, blocks: MarkdownBlocks | None,
     protected_ranges: tuple[tuple[int, int], ...], lexicon: EntityLexicon | None = None,
+    *, markdown: bool = True,
 ) -> DocumentRedaction:
     """页或连续页窗口中有直接证据的字段，与自定义词、结构化规则共用原文坐标。"""
     if not cfg.enable:
         return DocumentRedaction(text, "disabled")
     return _check_document_body(
         text, cfg, redactor, False, protected_ranges, blocks=blocks,
-        detect_model=False, lexicon=lexicon,
+        detect_model=False, lexicon=lexicon, markdown=markdown,
     )
 
 
@@ -463,12 +469,14 @@ def check_source_text(
     blocks: MarkdownBlocks | None,
     protected_ranges: tuple[tuple[int, int], ...],
     lexicon: EntityLexicon | None = None,
+    *, markdown: bool = True,
 ) -> DocumentRedaction:
     """在原文坐标上完整检查规则与模型，不传播实体值到其他位置。"""
     if not cfg.enable:
         return DocumentRedaction(text, "disabled")
     return _check_document_body(
         text, cfg, redactor, False, protected_ranges, blocks=blocks, lexicon=lexicon,
+        markdown=markdown,
     )
 
 

@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,7 +29,10 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import CancelledError
 from pathlib import Path
+from threading import Event
+from typing import Any
 
 import pypdfium2 as pdfium
 import pytest
@@ -82,6 +92,38 @@ def test_sentinel_records_digest(tmp_path: Path) -> None:
     assert data["source_pages"] == 2
     assert data["expected_pages"] == 2  # 完整渲染：expected == rendered
     assert len(data["pdf_sha256"]) == 64
+
+
+def test_cancel_during_pdf_page_leaves_no_finished_render_and_can_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """取消正在编码的页后不再渲染后页，也不能把部分结果当成本次完成。"""
+    pdf = tmp_path / "src.pdf"
+    labels = ["A", "B", "C"]
+    make_pdf(pdf, labels)
+    out = tmp_path / "out"
+    stop = Event()
+    saved = 0
+    save = Image.Image.save
+
+    def cancel_in_save(image: Image.Image, *args: Any, **kwargs: Any) -> None:
+        nonlocal saved
+        saved += 1
+        stop.set()
+        save(image, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Image.Image, "save", cancel_in_save)
+        with pytest.raises(CancelledError):
+            render_pdf_to_dir(pdf, out, cfg=PdfRenderConfig(), cancelled=stop)
+    assert saved == 1
+    assert not list(out.glob("*.png"))
+    assert not (out / ".render_done.json").exists()
+    previous = out / "page_0001.png"
+    previous.touch(mode=0o600)
+    retried = render_pdf_to_dir(pdf, out, cfg=PdfRenderConfig(), cancelled=Event())
+    assert retried.rendered == len(labels)
+    assert previous.stat().st_mode & 0o777 == 0o600
 
 
 def test_idempotent_short_circuit(tmp_path: Path) -> None:

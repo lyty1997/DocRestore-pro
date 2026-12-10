@@ -71,6 +71,8 @@ from docrestore.storage.base import (
     make_key,
 )
 from docrestore.storage.local import LocalFileSystemStorage, default_roots
+from docrestore.supervisor.base import ProcessTerminationError
+from docrestore.utils.async_lifecycle import finish_before_cancel
 
 from docrestore.persistence.database import TaskListItem, TaskListResult
 
@@ -90,7 +92,7 @@ _MAX_SHUTDOWN_DRAIN_ROUNDS = 5
 
 # 取消属于用户主动状态转换，不包含第三方异常、路径或正文，可保持现有 UX；
 # 其它 production task.error 一律转稳定码 + 不可逆摘要。
-_PUBLIC_TASK_ERRORS = frozenset({"任务取消", "用户取消"})
+_PUBLIC_TASK_ERRORS = frozenset({"任务取消", "用户取消", ProcessTerminationError.code})
 
 
 class TaskStatus(Enum):
@@ -949,7 +951,10 @@ class TaskManager:
         """
         effective_pii = task.pii if task.pii is not None else self._pipeline.config.pii
         private = effective_pii.enable is True
-        if self._production_runtime:
+        if isinstance(exc, ProcessTerminationError):
+            error_summary = ProcessTerminationError.code
+            logger.error("任务 %s 的 OCR 进程终止未确认", task_id)
+        elif self._production_runtime:
             error_summary = stable_failure_summary(
                 "TASK_PROCESSING_FAILED", exc,
             )
@@ -1406,9 +1411,15 @@ class TaskManager:
             return f"任务状态为 {task.status.value}，无法取消"
 
         # 取消 asyncio.Task
-        bg = self._running_tasks.pop(task_id, None)
+        bg = self._running_tasks.get(task_id)
         if bg is not None:
-            bg.cancel()
+            if not bg.cancelling():
+                bg.cancel()
+            if (task.pii or self._pipeline.config.pii).enable is True:
+                # 私有任务确认写者状态后才可发布取消终态；并发取消等待同一任务。
+                with suppress(asyncio.CancelledError):
+                    await finish_before_cancel(bg)
+            self._running_tasks.pop(task_id, None)
 
         # 串行化置终态：若 run_task 已抢先到终态则不覆盖（单一真相源，issue #12）
         if await self._finalize(
@@ -1429,21 +1440,14 @@ class TaskManager:
                     message_key="progress.cancelled",
                 ),
             )
-            if bg is not None:
-                # cancel_task 返回前必须等 run_task 的失败产物 absorb / debug 收尾完成；
-                # 否则终态已可见时 delete/resume 会与旧工作区并发。
-                with suppress(asyncio.CancelledError):
-                    await bg
-            return ""
-        # 已是终态：COMPLETED 说明 run_task 抢先完成、取消失败；FAILED 说明
-        # run_task 的取消/异常 handler 已先置失败，取消实际已生效
-        current = self.get_task(task_id)
+        # 普通任务可能先发布取消终态，返回前仍需等旧工作区收尾。
         if bg is not None:
             with suppress(asyncio.CancelledError):
                 await bg
+        current = self.get_task(task_id)
         if current is not None and current.status is TaskStatus.COMPLETED:
             return f"任务状态为 {current.status.value}，无法取消"
-        return ""
+        return task.error if task.error == ProcessTerminationError.code else ""
 
     async def delete_task(  # noqa: C901
         self, task_id: str,

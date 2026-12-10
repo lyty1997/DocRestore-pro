@@ -263,10 +263,15 @@ class QualityReport:
             "issues": issues,
         }
 
-    async def dump_to_file(self, path: Path) -> None:
+    async def dump_to_file(
+        self, path: Path, *, incomplete_code: bool = False,
+    ) -> None:
         """写入 JSON 文件（异步）。父目录不存在则创建。"""
+        report = self.to_dict()
+        if incomplete_code:
+            report = protect_incomplete_code_report(report)
         content = json.dumps(
-            self.to_dict(), ensure_ascii=False, indent=2,
+            report, ensure_ascii=False, indent=2,
         )
         await asyncio.to_thread(_publish_report, path, content)
         if self.include_document_excerpts:
@@ -290,6 +295,94 @@ def _display_issue_values(value: Any) -> Any:
             for k, v in value.items()
         }
     return value
+
+
+_SAFE_CODE_REPORT_ISSUES = {
+    "code.render.path_safety_fallback": (
+        "code_render", "warn", "代码文件路径处理失败或降级，来源已隐藏",
+    ),
+    "cleaner.near_empty": ("cleaner", "warn", "清洗后文本近乎为空，请核对来源"),
+    "cleaner.high_garbage_ratio": ("cleaner", "warn", "清洗阶段移除比例过高"),
+    "cleaner.repeat_review": ("cleaner", "warn", "OCR 结果仍含超长重复，请核对来源"),
+    "render.source_image_missing": ("render", "warn", "已引用的源插图文件缺失"),
+}
+
+
+def protect_incomplete_code_report(report: dict[str, object]) -> dict[str, object]:
+    """未完成检查的代码报告只交付已知问题类型和数值，不信任自由文本。"""
+    original = report.get("issues")
+    if not isinstance(original, list):
+        raise ValueError("未完成的代码质量报告无效")
+    safe_issues = [_protected_code_issue(entry) for entry in original]
+    if not any(
+        item["code"] == "privacy.entity_check_incomplete" for item in safe_issues
+    ):
+        safe_issues.append(_protected_code_issue({
+            "code": "privacy.entity_check_incomplete",
+        }))
+    by_stage = Counter(str(item["stage"]) for item in safe_issues)
+    by_severity = Counter(str(item["severity"]) for item in safe_issues)
+    by_code = Counter(str(item["code"]) for item in safe_issues)
+    return {
+        "include_document_excerpts": False,
+        "summary": {"total": len(safe_issues), "by_stage": dict(by_stage),
+                    "by_severity": dict(by_severity), "by_code": dict(by_code)},
+        "issues": safe_issues,
+    }
+
+
+def _protected_code_issue(entry: object) -> dict[str, object]:
+    """只保留已知静态说明和数值；未知条目显式降为隐藏详情。"""
+    numeric_keys = {
+        "line_count", "line_no_range", "source_page_count", "source_column_count",
+        "failing_lines", "syntax_errors", "semantic_errors", "duration_ms",
+        "count", "page_number", "raw_chars", "cleaned_chars",
+    }
+    item = entry if isinstance(entry, dict) else {}
+    code = item.get("code")
+    risk = _CODE_FLAG_RISKS.get(code) if isinstance(code, str) else None
+    if risk is not None:
+        stage, code, severity = risk.stage, risk.code, risk.severity
+        message = risk.message.format(path="（来源已隐藏）")
+    elif isinstance(code, str) and code in _SAFE_CODE_REPORT_ISSUES:
+        stage, severity, message = _SAFE_CODE_REPORT_ISSUES[code]
+    elif code == "privacy.entity_check_incomplete":
+        stage, severity = "privacy", "warn"
+        message = "实体脱敏检查未完成，报告已隐藏未核查的来源和诊断细节"
+    else:
+        stage, code, severity = "quality", "quality.detail_hidden", "warn"
+        message = "实体脱敏检查未完成，此质量问题的详细来源已隐藏"
+    metadata: dict[str, object] = {}
+    values = item.get("metadata")
+    if isinstance(values, dict):
+        for key in numeric_keys:
+            value = values.get(key)
+            if type(value) is int:
+                metadata[key] = value
+            elif isinstance(value, list) and all(type(v) is int for v in value):
+                metadata[key] = value
+    segment_index = item.get("segment_index")
+    return {
+        "stage": stage, "code": code, "severity": severity, "message": message,
+        "page": "", "segment_index": (
+            segment_index if type(segment_index) is int else 0
+        ),
+        "metadata": metadata, "timestamp": "",
+    }
+
+
+def report_has_issue(
+    report: dict[str, object], code: str, *, prefix: bool = False,
+) -> bool:
+    """检查质量报告的稳定代码；不依赖来源字段或显示文字。"""
+    issues = report.get("issues")
+    if not isinstance(issues, list):
+        return False
+    return any(
+        isinstance(item, dict) and isinstance(item.get("code"), str)
+        and (item["code"].startswith(code) if prefix else item["code"] == code)
+        for item in issues
+    )
 
 
 # --- 具体检测器：无状态函数，直接调用写入 report ---
@@ -503,6 +596,12 @@ async def detect_code_mode_quality(
         await _record_source_flag_issues(report, src, flags)
 
     for raw_path, reason in skipped_paths or []:
+        if not report.include_document_excerpts:
+            await report.add(QualityIssue(
+                stage="code_render", code="code.render.path_safety_fallback",
+                severity="warn", message="代码文件路径处理失败或降级",
+            ))
+            continue
         await report.add(QualityIssue(
             stage="code_render",
             code="code.render.path_safety_fallback",

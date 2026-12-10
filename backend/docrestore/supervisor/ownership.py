@@ -239,6 +239,15 @@ def _current_boot_id() -> str:
     return value
 
 
+def current_pid_scope() -> str | None:
+    """返回数字 PID 所属的内核和命名空间，无法核实时禁止据此回收。"""
+    try:
+        namespace = Path("/proc/self/ns/pid").stat().st_ino
+        return f"{_current_boot_id().replace('-', '')}.{namespace}"
+    except (OSError, UnicodeError, RuntimeOwnershipError):
+        return None
+
+
 def _group_members(leader: ProcessIdentity) -> tuple[ProcessIdentity, ...]:
     """按内核 pgid/sid/uid 收集组成员，不读取或匹配 cmdline。"""
     try:
@@ -654,6 +663,7 @@ __all__ = [
     "RuntimeOwnershipError",
     "RuntimeOwnershipRecord",
     "RuntimeProcessOwnershipRegistry",
+    "current_pid_scope",
     "live_process_group_members",
     "managed_process_group_has_live_identity",
     "read_process_identity",

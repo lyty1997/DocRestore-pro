@@ -128,6 +128,7 @@ from docrestore.output.exporters import (
     get_exporter,
 )
 from docrestore.output.exporters.json_exporter import Detail
+from docrestore.output.code_renderer import CODE_MODE_MARKER_FILENAME
 from docrestore.output.doc_meta_sidecar import (
     INCOMPLETE_ENTITY_NOTICE,
     with_entity_check_notice,
@@ -143,7 +144,9 @@ from docrestore.pipeline.task_manager import OutputDirectoryBusyError
 from docrestore.pipeline.quality_report import (
     PRIVATE_OUTPUT_CONFLICT,
     document_delivery_ready,
+    protect_incomplete_code_report,
     quality_report_allows_private_reuse,
+    report_has_issue,
     validate_private_output_tree,
 )
 from docrestore.privacy.ner import probe_availability
@@ -437,6 +440,8 @@ def _build_result_zip_bytes(
     *,
     export_formats: list[str] | None = None,
     incomplete_dirs: Collection[str] = (),
+    code_mode: bool = False,
+    private: bool = False,
 ) -> bytes:
     """打包任务结果为 zip 字节。
 
@@ -454,7 +459,10 @@ def _build_result_zip_bytes(
         for d in doc_dirs or [""]:
             doc_dir = output_dir / d
             incomplete = d in incomplete_dirs
-            _add_doc_to_zip(zf, doc_dir, d, output_root, incomplete=incomplete)
+            _add_doc_to_zip(
+                zf, doc_dir, d, output_root, incomplete=incomplete,
+                code_mode=code_mode, private=private,
+            )
             _add_exports_to_zip(
                 zf, doc_dir, d, formats, output_root, incomplete=incomplete,
             )
@@ -586,7 +594,7 @@ def _add_doc_to_zip(
     doc_dir: Path,
     prefix: str,
     output_root: Path,
-    *, incomplete: bool,
+    *, incomplete: bool, code_mode: bool, private: bool,
 ) -> None:
     """将单个文档目录写入 zip：
     - 文档模式：``document.md`` + ``images/``
@@ -620,7 +628,32 @@ def _add_doc_to_zip(
         p = doc_dir / extra_file
         if _zip_safe_file(p, output_root):
             arcname = f"{prefix}/{extra_file}" if prefix else extra_file
+            if extra_file == ".quality_report.json" and _zip_protected_code_report(
+                zf, p, arcname, incomplete=incomplete, code_mode=code_mode,
+                private=private,
+            ):
+                continue
             zf.write(p, arcname=arcname)
+
+
+def _zip_protected_code_report(
+    zf: zipfile.ZipFile, path: Path, arcname: str, *,
+    incomplete: bool, code_mode: bool, private: bool,
+) -> bool:
+    """旧代码部分稿的报告在读取时按本轮契约保护。"""
+    marker = (path.parent / CODE_MODE_MARKER_FILENAME).is_file()
+    if not (incomplete or code_mode or private):
+        return False
+    report = _decode_quality_report(path.read_bytes())
+    is_code = code_mode or marker or report_has_issue(report, "code.", prefix=True)
+    unchecked = incomplete or report_has_issue(
+        report, "privacy.entity_check_incomplete",
+    )
+    if not (is_code and unchecked):
+        return False
+    protected = protect_incomplete_code_report(report)
+    zf.writestr(arcname, json.dumps(protected, ensure_ascii=False, indent=2))
+    return True
 
 
 def _zip_safe_file(path: Path, output_root: Path) -> bool:
@@ -2385,6 +2418,11 @@ async def download_task_result(
             export_formats=export_formats,
             incomplete_dirs={r.doc_dir for r in task.results
                              if r.entity_check_incomplete},
+            code_mode=(
+                (task.pii or manager.pipeline.config.pii).enable
+                and (task.code or manager.pipeline.config.code).enable
+            ),
+            private=(task.pii or manager.pipeline.config.pii).enable,
         )
         if export_formats:
             await manager.storage.absorb(workspace, prefix)
@@ -2489,7 +2527,8 @@ def _quality_report_key_is_safe(
 
 
 async def _task_quality_reports(
-    manager: TaskManager, prefix: str, *, private: bool,
+    manager: TaskManager, prefix: str, *, private: bool, code_mode: bool,
+    incomplete_dirs: Collection[str],
 ) -> list[dict[str, object]]:
     """同一输出树的报告必须全部可用于本次任务后才能向调用者发布。"""
     reports: list[dict[str, object]] = []
@@ -2503,6 +2542,14 @@ async def _task_quality_reports(
         if private and not quality_report_allows_private_reuse(report):
             raise _private_output_conflict()
         if report is not None:
+            parent = PurePosixPath(key).relative_to(prefix).parent.as_posix()
+            directory = "" if parent == "." else parent
+            unchecked = (directory in incomplete_dirs or report_has_issue(
+                report, "privacy.entity_check_incomplete",
+            ))
+            is_code = code_mode or report_has_issue(report, "code.", prefix=True)
+            if private and unchecked and is_code:
+                report = protect_incomplete_code_report(report)
             reports.append(report)
     return reports
 
@@ -2526,6 +2573,8 @@ async def get_task_quality_report(task_id: str) -> dict[str, object]:
         return {"summary": {"total": 0}, "issues": []}
     reports = await _task_quality_reports(
         manager, prefix, private=(task.pii or manager.pipeline.config.pii).enable,
+        code_mode=(task.code or manager.pipeline.config.code).enable,
+        incomplete_dirs={r.doc_dir for r in task.results if r.entity_check_incomplete},
     )
     if not reports:
         return {"summary": {"total": 0}, "issues": []}
