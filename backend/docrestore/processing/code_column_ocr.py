@@ -58,8 +58,8 @@ async def rerun_column_ocr(
 ) -> IDELayout:
     """对 layout 的每个代码 column 裁剪增强后重跑 OCR，并回映射 bbox。
 
-    返回新的 IDELayout：anchors/above/below/sidebar 沿用首轮 OCR，columns
-    使用二次 OCR 的回映射结果；某个 crop 无行级输出时回退该栏原 columns。
+    二次结果只用于与首轮的文字及回映位置对照；来源不足以证明哪一轮更准确，
+    因此始终保留首轮 columns。空结果、缺少裁图或差异均逐栏标记待复核。
     """
     if not config.enabled or not layout.anchors:
         return layout
@@ -76,15 +76,13 @@ async def rerun_column_ocr(
         crop_dir,
         config,
     )
-    if not crops:
-        return layout
-
-    # 默认沿用首轮 columns，再按 crop 的原始 column_index 覆盖。退化框被跳过的栏、
-    # crop 无行级输出的栏，以及越界 crop，都保持原 columns，避免长度错位崩溃。
-    remapped_columns: list[list[TextLine]] = list(layout.columns)
     flags = list(layout.flags)
+    cropped_indices = {crop.column_index for crop in crops}
+    for index in range(min(len(layout.anchors), len(layout.columns))):
+        if index not in cropped_indices:
+            flags.append(f"code.column_ocr.unavailable=col{index}")
     for crop in crops:
-        if not 0 <= crop.column_index < len(remapped_columns):
+        if not 0 <= crop.column_index < len(layout.columns):
             # 锚点多于 columns 时可能出现越界 crop，跳过。
             continue
         crop_ocr = await ocr_engine.ocr(crop.path, crop_dir)
@@ -96,18 +94,44 @@ async def rerun_column_ocr(
             for line in crop_ocr.text_lines
         ]
         remapped.sort(key=lambda line: (line.bbox[1], line.bbox[0]))
-        remapped_columns[crop.column_index] = remapped
-        flags.append(f"code.column_ocr.applied=col{crop.column_index}")
+        if not _same_observations(layout.columns[crop.column_index], remapped):
+            flags.append(f"code.column_ocr.difference=col{crop.column_index}")
 
     return IDELayout(
         anchors=layout.anchors,
-        columns=remapped_columns,
+        columns=layout.columns,
         above_code=layout.above_code,
         below_code=layout.below_code,
         sidebar=layout.sidebar,
         other=layout.other,
         flags=flags,
     )
+
+
+def _same_observations(first: list[TextLine], second: list[TextLine]) -> bool:
+    """同序逐项比较原文及位置；只用于发现分歧，不作为准确性证明。"""
+    if len(first) != len(second):
+        return False
+    ordered_first = sorted(first, key=lambda line: (line.bbox[1], line.bbox[0]))
+    ordered_second = sorted(second, key=lambda line: (line.bbox[1], line.bbox[0]))
+    return all(
+        left.text == right.text and _boxes_overlap(left.bbox, right.bbox)
+        for left, right in zip(ordered_first, ordered_second, strict=True)
+    )
+
+
+def _boxes_overlap(
+    first: tuple[int, int, int, int], second: tuple[int, int, int, int],
+) -> bool:
+    """两个轴的交叠至少覆盖较长边的一半，退化框不作为位置证据。"""
+    for start, end in ((0, 2), (1, 3)):
+        first_width = first[end] - first[start]
+        second_width = second[end] - second[start]
+        intersection = min(first[end], second[end]) - max(first[start], second[start])
+        if (min(first_width, second_width) <= 0
+                or intersection * 2 < max(first_width, second_width)):
+            return False
+    return True
 
 
 def create_column_crops(

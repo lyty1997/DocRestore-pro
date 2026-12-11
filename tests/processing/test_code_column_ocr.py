@@ -21,6 +21,11 @@ from PIL import Image
 
 from docrestore.models import PageOCR, TextLine
 from docrestore.ocr.base import ProgressFn
+from docrestore.pipeline.quality_report import (
+    QualityReport, detect_code_mode_quality, protect_incomplete_code_report,
+)
+from docrestore.processing.code_assembly import assemble_columns
+from docrestore.processing import code_column_ocr
 from docrestore.processing.code_column_ocr import (
     ColumnOCRConfig,
     compute_column_crop_boxes,
@@ -28,7 +33,9 @@ from docrestore.processing.code_column_ocr import (
     remap_crop_text_line,
     rerun_column_ocr,
 )
+from docrestore.processing.code_file_grouping import PageColumn, group_into_files
 from docrestore.processing.ide_layout import IDELayout, LineNumberAnchor
+from docrestore.processing.ide_meta_extract import IDEMeta
 
 
 def _anchor(
@@ -112,6 +119,16 @@ class FakeColumnOCREngine:
         return True
 
 
+class _CandidateEngine(FakeColumnOCREngine):
+    def __init__(self, lines: list[TextLine]) -> None:
+        self.lines = lines
+
+    async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR:
+        del output_dir
+        return PageOCR(image_path=image_path, image_size=(200, 150), raw_text="",
+                       text_lines=self.lines)
+
+
 def test_compute_column_crop_boxes_clamps_and_splits_columns() -> None:
     boxes = compute_column_crop_boxes(_layout(), (400, 200), padding_px=8)
     # 返回 (column_index, bbox)，column_index 为锚点/栏的原始索引。
@@ -147,7 +164,7 @@ def test_remap_crop_text_line_to_original_coordinates() -> None:
 
 
 @pytest.mark.asyncio
-async def test_rerun_column_ocr_remaps_dual_column_lines(
+async def test_rerun_column_ocr_reports_dual_column_differences(
     tmp_path: Path,
 ) -> None:
     image_path = tmp_path / "page.jpg"
@@ -165,11 +182,10 @@ async def test_rerun_column_ocr_remaps_dual_column_lines(
         tmp_path / "out",
         ColumnOCRConfig(enabled=True, scale=2),
     )
-    assert refined.columns[0][0].text == "LEFT_FIXED();"
-    assert refined.columns[1][0].text == "RIGHT_FIXED();"
-    assert refined.columns[0][0].bbox[0] >= 0
+    assert refined.columns == _layout().columns
     assert refined.above_code[0].text == "tab"
-    assert "code.column_ocr.applied=col0" in refined.flags
+    assert "code.column_ocr.difference=col0" in refined.flags
+    assert "code.column_ocr.difference=col1" in refined.flags
 
 
 @pytest.mark.asyncio
@@ -252,7 +268,93 @@ async def test_rerun_column_ocr_survives_crop_column_count_mismatch(
         ColumnOCRConfig(enabled=True, scale=2),
     )
     assert len(refined.columns) == 3
-    assert refined.columns[0][0].text == "LEFT_FIXED();"
-    assert refined.columns[1][0].text == "RIGHT_FIXED();"
+    assert refined.columns[:2] == base.columns
     # 多出的第三栏没有对应裁剪框，回退首轮 columns 不丢失。
     assert refined.columns[2] == extra_column
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["missing", "changed", "empty", "shifted", "wide", "same"],
+)
+async def test_secondary_ocr_preserves_first_pass_and_reports_unverified_changes(
+    tmp_path: Path, case: str,
+) -> None:
+    """同一来源栏经组装和归类后，二次 OCR 不得凭非空替换首轮。"""
+    image_path = tmp_path / "page.png"
+    Image.new("RGB", (300, 180), "white").save(image_path)
+    first = [
+        item
+        for number in range(1, 4)
+        for item in (
+            TextLine((30, 10 + 25 * number, 45, 25 + 25 * number), str(number), 0.99),
+            TextLine((70, 10 + 25 * number, 170, 25 + 25 * number),
+                     f"value_{number}();", 0.99),
+        )
+    ]
+    layout = IDELayout([_anchor(30, 45)], [first], [], [], [])
+    page = PageOCR(image_path=image_path, image_size=(300, 180), raw_text="",
+                   text_lines=first)
+    # padding=0、scale=1：裁图起点为 (30, 20)。
+    candidate = [TextLine((x1 - 30, y1 - 20, x2 - 30, y2 - 20), line.text, line.score)
+                 for line in first for x1, y1, x2, y2 in [line.bbox]]
+    if case == "missing":
+        candidate = candidate[:-2]
+    elif case == "changed":
+        line = candidate[-1]
+        candidate[-1] = TextLine(line.bbox, line.text.replace("3", "8"), line.score)
+    elif case == "empty":
+        candidate = []
+    elif case == "shifted":
+        line = candidate[-1]
+        x1, y1, x2, y2 = line.bbox
+        candidate[-1] = TextLine((x1, y1 + 30, x2, y2 + 30), line.text, line.score)
+    elif case == "wide":
+        line = candidate[0]
+        x1, y1, _x2, y2 = line.bbox
+        candidate[0] = TextLine((x1, y1, x1 + 60, y2), line.text, line.score)
+
+    observed = await rerun_column_ocr(
+        page, layout, _CandidateEngine(candidate), tmp_path / "out",
+        ColumnOCRConfig(enabled=True, scale=1, padding_px=0),
+    )
+    column, = assemble_columns(observed)
+    meta = IDEMeta(column_index=0, filename="example.cpp", path="example.cpp")
+    source, = group_into_files([PageColumn("page", 0, meta, column)])
+    assert source.merged_text == assemble_columns(layout)[0].code_text
+    report = QualityReport()
+    await detect_code_mode_quality(report, [source])
+    codes = {issue.code for issue in report.issues}
+    expected = (
+        "code.column_ocr.empty" if case == "empty" else "code.column_ocr.difference"
+    )
+    assert (expected in codes) is (case != "same")
+    if case != "same":
+        protected = protect_incomplete_code_report(report.to_dict())
+        issues = protected["issues"]
+        assert isinstance(issues, list)
+        issue, = [item for item in issues if item["code"] == expected]
+        assert issue["metadata"]["count"] == 1
+        assert "source_pages" not in issue["metadata"]
+        assert "affected_columns" not in issue["metadata"]
+        assert "example.cpp" not in str(issue)
+
+
+@pytest.mark.asyncio
+async def test_unavailable_crop_is_reported_for_the_affected_column(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """裁图未创建时也不能静默宣称完成二次对照。"""
+    image_path = tmp_path / "page.png"
+    Image.new("RGB", (400, 200), "white").save(image_path)
+    layout = _layout()
+    page = PageOCR(image_path=image_path, image_size=(400, 200), raw_text="",
+                   text_lines=[line for column in layout.columns for line in column])
+    monkeypatch.setattr(code_column_ocr, "create_column_crops", lambda *args: [])
+    observed = await rerun_column_ocr(
+        page, layout, FakeColumnOCREngine(), tmp_path / "out",
+        ColumnOCRConfig(enabled=True),
+    )
+    assert observed.columns == layout.columns
+    columns = assemble_columns(observed)
+    assert all("code.column_ocr.unavailable" in column.flags for column in columns)

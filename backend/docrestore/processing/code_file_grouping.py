@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -165,11 +172,11 @@ def group_into_files(
     # 4. 同 dir 下 filename 极相似（OCR 字符噪声 / 截断）→ 小组并入大组
     files = _merge_near_duplicate_filenames(files)
 
-    # 4.1 组内行号重合状态标注（仅打 flag，不移动页 → 零功能回归）
-    _annotate_overlap_status(files, ledger_map, cfg)
-
-    # 4.2 跨桶救援：文件名 garbage 的小碎片，靠行号重合区内容一致性归位
+    # 4.1 跨桶救援：文件名 garbage 的小碎片，靠行号重合区内容一致性归位
     files = _cross_bucket_rescue(files, ledger_map, cfg)
+
+    # 对最终页组重新裁决，避免救援后仍沿用救援前的确认标记。
+    _annotate_overlap_status(files, ledger_map, cfg)
 
     # 5. path 去重：决策 #3 拆出来的多个 sub_group 可能 canonical_path 相同
     # （都是 status.h），加 :col<i> 后缀避免 AGE-47 写文件时覆盖
@@ -230,7 +237,12 @@ def _overlap_verdict(
         )
     )
     ratio = matches / len(shared)
-    if ratio >= cfg.overlap_confirm_ratio:
+    exactly_equal = all(
+        entries_a[line_no].text == entries_b[line_no].text
+        and entries_a[line_no].indent == entries_b[line_no].indent
+        for line_no in shared
+    )
+    if ratio >= cfg.overlap_confirm_ratio and exactly_equal:
         return "confirm", ratio, len(shared)
     if ratio <= cfg.overlap_conflict_ratio:
         return "conflict", ratio, len(shared)
@@ -259,14 +271,16 @@ def _annotate_overlap_status(
                 cfg,
             )[0]
             statuses.add(verdict)
+        if any(flag.startswith("code.merge.line_disagreement=") for flag in src.flags):
+            statuses.add("weak")
         if "conflict" in statuses:
             _add_flag(src, "code.group.overlap_conflict")
-        elif "confirm" in statuses:
-            _add_flag(src, "code.group.overlap_confirmed")
-        elif "weak" in statuses:
+        if "weak" in statuses:
             _add_flag(src, "code.group.overlap_weak")
-        else:
+        if "insufficient" in statuses:
             _add_flag(src, "code.group.gap_no_overlap")
+        if statuses == {"confirm"}:
+            _add_flag(src, "code.group.overlap_confirmed")
 
 
 def _trustable_line_nos(
@@ -289,11 +303,11 @@ def _orphan_matches_run(
 ) -> tuple[int, int, float]:
     """orphan 与 run 的最佳重合匹配，返回 ``(tier, n_shared, ratio)``。
 
-    tier 2 = 任一对页 ``confirm``（一致率 ≥ θ_high）；
-    tier 1 = ``weak``（θ_low < 一致率 < θ_high，即多数行一致非冲突）**且**
+    tier 2 = 任一对页可信共享行的相似度达到候选门槛；
+    tier 1 = ``weak``（存在差异但未达到冲突阈值）**且**
     orphan 填补了 run 缺失的行号（结构桥接，决策 2026-05-31）；
-    tier 0 = 不匹配。weak 必须叠加行号桥接才救援——两个不同文件极难同时满足
-    「同行号多数内容一致」与「连续填补行号缺口」，比单纯降阈值安全。
+    tier 0 = 无桥接的 weak 候选或不匹配（以共享行数区分）。weak 必须叠加行号桥接才救援，
+    避免仅凭相似代码合并文件；无桥接候选仍参与竞争判断。
     """
     fills_gap = bool(
         _trustable_line_nos(orphan, ledger_map)
@@ -313,10 +327,14 @@ def _orphan_matches_run(
             verdict, ratio, n_shared = _overlap_verdict(
                 orphan_entries, _entries_of(run_page, ledger_map), cfg,
             )
-            if verdict == "confirm":
+            if verdict == "confirm" or (
+                verdict == "weak" and ratio >= cfg.overlap_confirm_ratio
+            ):
                 tier = 2
             elif verdict == "weak" and fills_gap:
                 tier = 1
+            elif verdict == "weak":
+                tier = 0
             else:
                 continue
             best = max(best, (tier, n_shared, ratio))
@@ -330,7 +348,7 @@ def _cross_bucket_rescue(
 ) -> list[SourceFile]:
     """文件名 garbage 的小碎片，靠行号重合区内容一致性归并进对应 run。
 
-    confirm 或 weak+行号桥接 时救援；无命中标 ``code.group.orphan_unrescued``。
+    高相似候选或 weak+行号桥接时考虑救援；多个候选时保留孤页并告警。
     无 ledger 时跳过（无内容证据，向后兼容）。
     """
     if not ledger_map or len(files) < 2:
@@ -351,23 +369,24 @@ def _assign_orphans_to_runs(
     ledger_map: dict[tuple[str, int], LineLedger],
     cfg: GroupingConfig,
 ) -> dict[int, tuple[SourceFile, int]]:
-    """每个 orphan 选匹配最强的 run；无命中标 orphan_unrescued。
+    """每个 orphan 仅在候选唯一时救援；竞争归属保留并告警。
 
-    返回 ``{id(orphan): (目标 run, tier)}``，tier 2=confirm / 1=weak+桥接。
+    返回 ``{id(orphan): (目标 run, tier)}``，tier 2=高相似 / 1=weak+桥接。
     """
     assignment: dict[int, tuple[SourceFile, int]] = {}
     for orphan in orphans:
-        best_run: SourceFile | None = None
-        best_score: tuple[int, int, float] = (0, 0, 0.0)
+        candidates: list[tuple[SourceFile, tuple[int, int, float]]] = []
         for run in runs:
             score = _orphan_matches_run(orphan, run, ledger_map, cfg)
-            if score[0] > 0 and score > best_score:
-                best_score = score
-                best_run = run
-        if best_run is not None:
-            assignment[id(orphan)] = (best_run, best_score[0])
+            if score[1] > 0:
+                candidates.append((run, score))
+        if len(candidates) == 1 and candidates[0][1][0] > 0:
+            run, score = candidates[0]
+            assignment[id(orphan)] = (run, score[0])
         else:
             _add_flag(orphan, "code.group.orphan_unrescued")
+            if len(candidates) > 1:
+                _add_flag(orphan, "code.group.orphan_ambiguous")
     return assignment
 
 

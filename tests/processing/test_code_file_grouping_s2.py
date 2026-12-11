@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,6 +24,11 @@
 
 from __future__ import annotations
 
+import pytest
+
+from docrestore.pipeline.quality_report import (
+    QualityReport, detect_code_mode_quality, protect_incomplete_code_report,
+)
 from docrestore.processing.code_assembly import CodeColumn, CodeLine
 from docrestore.processing.code_file_grouping import (
     GroupingConfig,
@@ -207,6 +219,77 @@ def test_weak_overlap_without_gap_not_rescued() -> None:
     assert "code.group.orphan_unrescued" in orphan.flags
 
 
+def test_competing_rescue_candidates_keep_orphan_separate() -> None:
+    """短的完全同文与较长的近似同文竞争时，不能把孤页误并到任一文件。"""
+    pcs: list[PageColumn] = []
+    ledgers: dict[tuple[str, int], LineLedger] = {}
+    for index in range(4):
+        _page(pcs, ledgers, f"a{index}", 0, "a/first.cc", _seg(1, 10))
+        _page(pcs, ledgers, f"b{index}", 0, "b/second.cc", _seg(8, 10))
+    orphan_lines = _seg(1, 13)
+    orphan_lines[1] += " "
+    _page(pcs, ledgers, "orphan", 0, "x/fragment.cc", orphan_lines)
+
+    sources = group_into_files(pcs, ledgers, GroupingConfig())
+    assert len(sources) == 3
+    orphan = next(src for src in sources if src.filename == "fragment.cc")
+    assert [page.page_stem for page in orphan.pages] == ["orphan"]
+    assert "code.group.orphan_unrescued" in orphan.flags
+    assert "code.group.orphan_ambiguous" in orphan.flags
+    assert all("orphan" not in {page.page_stem for page in src.pages}
+               for src in sources if src is not orphan)
+
+
+def test_nonbridging_weak_candidate_still_blocks_competing_rescue() -> None:
+    """无需补行的近似候选不能被忽略，否则另一短匹配会错误接管。"""
+    pcs: list[PageColumn] = []
+    ledgers: dict[tuple[str, int], LineLedger] = {}
+    for index in range(4):
+        _page(pcs, ledgers, f"a{index}", 0, "a/first.cc", _seg(1, 13))
+        _page(pcs, ledgers, f"b{index}", 0, "b/second.cc", _seg(1, 10))
+    orphan_lines = _seg(1, 13)
+    orphan_lines[11] = "different alpha"
+    orphan_lines[12] = "different beta"
+    _page(pcs, ledgers, "orphan", 0, "x/fragment.cc", orphan_lines)
+
+    sources = group_into_files(pcs, ledgers, GroupingConfig())
+    assert len(sources) == 3
+    orphan = next(src for src in sources if src.filename == "fragment.cc")
+    assert "code.group.orphan_ambiguous" in orphan.flags
+
+
+def test_single_high_similarity_candidate_is_rescued_but_not_confirmed() -> None:
+    """唯一高相似候选保留既有救援能力，字符差异仍须报告而不能标确认。"""
+    pcs: list[PageColumn] = []
+    ledgers: dict[tuple[str, int], LineLedger] = {}
+    _run_pages(pcs, ledgers, "a/b/real.cc")
+    orphan_lines = _seg(20, 24)
+    orphan_lines[21] += " "
+    _page(pcs, ledgers, "orphan", 0, "x/fragment.cc", orphan_lines)
+    source, = group_into_files(pcs, ledgers, GroupingConfig())
+    assert "code.group.cross_bucket_rescued" in source.flags
+    assert "code.group.overlap_confirmed" not in source.flags
+    assert "code.group.overlap_weak" in source.flags
+
+
+async def test_ambiguous_orphan_is_warning_in_quality_report() -> None:
+    pcs: list[PageColumn] = []
+    ledgers: dict[tuple[str, int], LineLedger] = {}
+    for index in range(4):
+        _page(pcs, ledgers, f"a{index}", 0, "a/first.cc", _seg(1, 10))
+        _page(pcs, ledgers, f"b{index}", 0, "b/second.cc", _seg(8, 10))
+    _page(pcs, ledgers, "orphan", 0, "x/fragment.cc", _seg(1, 13))
+    sources = group_into_files(pcs, ledgers, GroupingConfig())
+    report = QualityReport(include_document_excerpts=False)
+    await detect_code_mode_quality(report, sources)
+    issue, = [item for item in report.issues
+              if item.code == "code.group.orphan_ambiguous"]
+    assert issue.severity == "warn"
+    protected = protect_incomplete_code_report(report.to_dict())
+    assert any(item["code"] == issue.code and item["severity"] == "warn"
+               for item in protected["issues"])  # type: ignore[attr-defined]
+
+
 def test_within_group_overlap_confirmed_flag() -> None:
     """多页同文件且重合内容一致 → 标 overlap_confirmed。"""
     pcs: list[PageColumn] = []
@@ -216,6 +299,65 @@ def test_within_group_overlap_confirmed_flag() -> None:
     sources = group_into_files(pcs, ledgers, GroupingConfig())
     assert len(sources) == 1
     assert "code.group.overlap_confirmed" in sources[0].flags
+
+
+@pytest.mark.asyncio
+async def test_similar_changed_values_are_not_confirmed_and_reach_quality() -> None:
+    """数值冲突不能因高相似度或同一文件名被标为确认。"""
+    pcs: list[PageColumn] = []
+    ledgers: dict[tuple[str, int], LineLedger] = {}
+    first = _seg(1, 3)
+    second = {n: value.replace(f"({n})", f"({n + 10})")
+              for n, value in first.items()}
+    _page(pcs, ledgers, "p0", 0, "a/b/foo.cc", first)
+    _page(pcs, ledgers, "p1", 0, "a/b/foo.cc", second)
+    src, = group_into_files(pcs, ledgers, GroupingConfig())
+    assert "code.group.overlap_confirmed" not in src.flags
+    assert "code.group.overlap_weak" in src.flags
+    assert len(src.pages) == 2
+    report = QualityReport()
+    await detect_code_mode_quality(report, [src])
+    issue, = [i for i in report.issues if i.code == "code.merge.line_disagreement"]
+    assert issue.severity == "warn"
+    assert issue.metadata["count"] == len(first)
+    assert [item["line_no"] for item in issue.metadata["locations"]] == list(first)
+    assert {obs["page"] for item in issue.metadata["locations"]
+            for obs in item["observations"]} == {"p0", "p1"}
+    assert all(
+        text not in str(report.to_dict())
+        for text in [*first.values(), *second.values()]
+    )
+
+    private = QualityReport(include_document_excerpts=False)
+    await detect_code_mode_quality(private, [src])
+    protected = protect_incomplete_code_report(private.to_dict())
+    private_issue, = [item for item in protected["issues"]  # type: ignore[attr-defined]
+                      if item["code"] == "code.merge.line_disagreement"]
+    assert private_issue["metadata"]["count"] == len(first)
+    assert "p0" not in str(protected)
+    assert "locations" not in private_issue["metadata"]
+
+
+def test_mixed_page_pairs_cannot_mark_whole_group_confirmed() -> None:
+    """一对相同不能掩盖同一组中另一对数值不同的重叠。"""
+    pcs: list[PageColumn] = []
+    ledgers: dict[tuple[str, int], LineLedger] = {}
+    _page(pcs, ledgers, "p0", 0, "a/b/foo.cc", _seg(1, 6))
+    _page(pcs, ledgers, "p1", 0, "a/b/foo.cc", _seg(4, 9))
+    changed = _seg(7, 12)
+    changed[8] = changed[8].replace("(8)", "(9)")
+    _page(pcs, ledgers, "p2", 0, "a/b/foo.cc", changed)
+    src, = group_into_files(pcs, ledgers)
+    assert "code.group.overlap_confirmed" not in src.flags
+    assert "code.group.overlap_weak" in src.flags
+
+
+def test_indentation_difference_cannot_confirm_overlap() -> None:
+    first = _entries(_seg(1, 3))
+    second = _entries(_seg(1, 3))
+    second[2].indent = 4
+    verdict, _ratio, _count = _overlap_verdict(first, second, GroupingConfig())
+    assert verdict == "weak"
 
 
 def test_backward_compatible_without_ledgers() -> None:

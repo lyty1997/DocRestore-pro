@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from docrestore.models import PageOCR
+from docrestore.models import LayoutRegion, PageOCR, TextLine
 from docrestore.processing.cleaner import OCRCleaner
 
 
@@ -74,6 +74,27 @@ class TestRemoveRepetitions:
                 first.replace("为", "不为"), first.replace("sensor_a", "sensor_b")]
         raw = "\n\n".join(rows)
         assert cleaner.remove_repetitions(raw) == raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["document", "code", "ppt"])
+async def test_clean_keeps_independent_identical_regions(
+    cleaner: OCRCleaner, mode: str,
+) -> None:
+    """同文可以属于不同区域，公共清洗不得只凭相等删除一处。"""
+    paragraph = "Repeated label with independently positioned content."
+    text = f"{paragraph}\n\n{paragraph}"
+    regions = [
+        LayoutRegion((10, 10, 80, 20), "text", paragraph),
+        LayoutRegion((10, 40, 80, 50), "text", paragraph),
+    ] if mode == "ppt" else []
+    lines = [TextLine((10, 10, 80, 20), paragraph, 0.99)] if mode == "code" else []
+    page = PageOCR(Path("synthetic.png"), (100, 100), text,
+                   layout_regions=regions, text_lines=lines)
+    await cleaner.clean(page)
+    assert page.text.count(paragraph) == 2
+    assert page.layout_regions == regions
+    assert page.text_lines == lines
 
 
 class TestRemoveGarbage:
@@ -434,10 +455,8 @@ class TestClean:
         assert result is page
         assert result.cleaned_text
         assert "\n\n\n" not in result.cleaned_text
-        assert (
-            result.cleaned_text.count("段落A内容比较长的一段话")
-            == 1
-        )
+        assert result.cleaned_text.count("段落A内容比较长的一段话") == 2
+        assert cleaner.count_repeated_paragraph_candidates(result.cleaned_text) == 1
 
     @pytest.mark.asyncio
     async def test_clean_with_sample_data(

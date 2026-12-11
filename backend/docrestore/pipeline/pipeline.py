@@ -250,6 +250,7 @@ class _DocumentPageBuffer:
 
     def __init__(
         self, guard: PIIGuard, dedup: PageDeduplicator, references: PageReferences,
+        *, defer_until_complete: bool = False, block_incomplete: bool = True,
     ) -> None:
         self.guard = guard
         self.dedup = dedup
@@ -257,19 +258,31 @@ class _DocumentPageBuffer:
         self.context = MarkdownPageContext()
         self.pending: PageOCR | None = None
         self.field_context: list[str] = []
+        self.deferred_pages: list[PageOCR] | None = [] if defer_until_complete else None
+        self.block_incomplete = block_incomplete
 
     def advance(self, page: PageOCR | None) -> PageOCR | None:
+        if self.deferred_pages is not None:
+            if page is not None:
+                self.deferred_pages.append(page)
+            return None
+        return self._advance_checked(page)
+
+    def _advance_checked(self, page: PageOCR | None) -> PageOCR | None:
         ready = self.pending
         self.pending = page
         if ready is None:
             return None
         overlap = 0
         if page is not None:
-            overlap = self.dedup.source_overlap(
-                ready, page, context_before=self.field_context,
-            )
-            page.source_join = "\n" if overlap else "\n\n"
-            page.source_overlap_before = overlap
+            if page.source_join is None:
+                overlap = self.dedup.source_overlap(
+                    ready, page, context_before=self.field_context,
+                )
+                page.source_join = "\n" if overlap else "\n\n"
+                page.source_overlap_before = overlap
+            else:
+                overlap = page.source_overlap_before or 0
         window = self.context.window(ready.text, page.text if page else None, overlap)
         source, blocks, start, end = window
         self.field_context = retain_field_context(
@@ -313,6 +326,98 @@ class _DocumentPageBuffer:
         ready.pii_check_incomplete = ready.pii_check_incomplete or incomplete
         ready.pii_checked_sha256 = self.references.source_check_digest(ready.text)
         return ready
+
+    def finish(self) -> list[PageOCR]:
+        """PDF 保留页全部就绪后关联隐私证据，再按原页顺序检查和发布。"""
+        pages = self.deferred_pages
+        if pages is None:
+            last = self.advance(None)
+            return [last] if last is not None else []
+        self.deferred_pages = None
+        _link_preserved_page_evidence(pages, self.dedup)
+        ready = [checked for page in pages
+                 if (checked := self.advance(page)) is not None]
+        last = self.advance(None)
+        if last is not None:
+            ready.append(last)
+        mapping_incomplete = any(page.pii_layout_mapping_incomplete for page in ready)
+        if mapping_incomplete or (
+            self.block_incomplete and any(page.pii_check_incomplete for page in ready)
+        ):
+            for page in ready:
+                page.pii_check_incomplete = True
+                page.pii_layout_mapping_incomplete |= mapping_incomplete
+        return ready
+
+
+def _copy_preserved_overlap_edits(
+    source: PageOCR, target: PageOCR, source_start: int, target_start: int,
+    length: int,
+) -> None:
+    """沿逐字一致的边界复制实体及待复核候选，不合并来源页。"""
+    for ambiguous, edits in (
+        (False, source.pii_source_edits), (True, source.pii_layout_ambiguous_edits),
+    ):
+        for edit in edits:
+            if edit.kind not in {"person_name", "org_name"}:
+                continue
+            if not (source_start <= edit.start < edit.end <= source_start + length):
+                continue
+            start = target_start + edit.start - source_start
+            inherited = replace(edit, start=start, end=start + edit.end - edit.start)
+            if ambiguous and inherited not in target.pii_layout_ambiguous_edits:
+                target.pii_layout_ambiguous_edits += (inherited,)
+            elif not ambiguous and inherited not in target.pii_source_edits:
+                target.pii_source_edits += (inherited,)
+                target.pii_layout_pending_edits += (inherited,)
+
+
+def _link_preserved_page_evidence(
+    pages: Sequence[PageOCR], dedup: PageDeduplicator,
+) -> None:
+    """自然页正文不去重；仅在可逐字定位的相邻重叠中双向关联实体。"""
+    pairs = list(zip(pages, pages[1:], strict=False))
+    for first, second in [*pairs, *reversed(pairs)]:
+        overlap = dedup.source_overlap(first, second)
+        if not overlap:
+            continue
+        left_lines = first.text.splitlines(keepends=True)
+        right_lines = second.text.splitlines(keepends=True)
+        left = "".join(left_lines[-overlap:]).removesuffix("\n").removesuffix("\r")
+        right = "".join(right_lines[:overlap]).removesuffix("\n").removesuffix("\r")
+        if left != right:
+            continue
+        first_start = len(first.text) - len("".join(left_lines[-overlap:]))
+        _copy_preserved_overlap_edits(first, second, first_start, 0, len(left))
+        _copy_preserved_overlap_edits(second, first, 0, first_start, len(left))
+    for first, second in pairs:
+        for source, target in ((first, second), (second, first)):
+            for edit in (*source.pii_source_edits, *source.pii_layout_ambiguous_edits):
+                if edit.kind not in {"person_name", "org_name"}:
+                    continue
+                value = source.text[edit.start:edit.end]
+                if not value:
+                    continue
+                unlinked = any(
+                    not any(span.start <= match.start()
+                            and match.start() + len(value) <= span.end
+                            for span in (*target.pii_source_edits,
+                                         *target.pii_layout_ambiguous_edits))
+                    for match in re.finditer(
+                        r"(?=" + re.escape(value) + r")", target.text,
+                    )
+                )
+                checked = DocumentRedaction(
+                    target.text, "complete", applied_spans=target.pii_source_edits,
+                )
+                if unlinked or _has_unmapped_layout_variant(
+                    target.text, value, checked,
+                ):
+                    target.pii_check_incomplete = True
+                    target.pii_layout_mapping_incomplete = True
+                    target.pii_layout_unavailable = True
+                    target.layout_regions = []
+                    target.pii_layout_source_regions = ()
 
 
 def _add_window_layout_edits(
@@ -412,6 +517,23 @@ def _layout_overlaps_edits(
     ) != -1 for edit in edits)
 
 
+def _uniform_layout_projection(
+    source: str, content: str, checked: DocumentRedaction,
+    start: int = 0, end: int | None = None,
+) -> tuple[int, str | None]:
+    """逐次比较脱敏结果，避免为大量同文位置保留列表。"""
+    count = 0
+    result: str | None = None
+    pattern = re.compile(r"(?=" + re.escape(content) + r")")
+    for match in pattern.finditer(source, start, len(source) if end is None else end):
+        projected = checked.project(source, match.start(), match.start() + len(content))
+        if projected is None or (count and projected != result):
+            return 0, None
+        result = projected
+        count += 1
+    return count, result
+
+
 def _project_pending_layout_edits(page: PageOCR) -> None:
     """把重叠页继承的实体编辑投影到定位块；不确定的块不交付。"""
     if not page.pii_layout_pending_edits or not page.layout_regions:
@@ -443,9 +565,7 @@ def _project_pending_layout_edits(page: PageOCR) -> None:
         if not overlaps:
             regions.append(region)
             continue
-        start = _unique_text_offset(source, original.content) if found else None
-        content = (checked.project(source, start, start + len(original.content))
-                   if start is not None else None)
+        _, content = _uniform_layout_projection(source, original.content, checked)
         if content is None:
             page.pii_layout_unavailable = True
         else:
@@ -465,12 +585,15 @@ def _project_doc_layout_text(
     source, redaction = checked_document
     if page_range is None or redaction.status == "incomplete":
         return None
-    if _unique_text_offset(cleaned_page, content) is None:
+    count = sum(1 for _ in re.finditer(
+        r"(?=" + re.escape(content) + r")", cleaned_page,
+    ))
+    found, projected = _uniform_layout_projection(
+        source, content, redaction, *page_range,
+    )
+    if not count or count != found:
         return None
-    start = _unique_text_offset(source, content, *page_range)
-    if start is None:
-        return None
-    return redaction.project(source, start, start + len(content))
+    return projected
 
 
 def _unique_layout_context_offset(
@@ -1481,8 +1604,6 @@ def _project_known_local_edit(
     except PrivateProcessingFailure as exc:
         if exc.reason != "pii_layout_mapping_ambiguous":
             raise
-        if active_layout_review() is None:
-            raise _LayoutMappingIncomplete from None
         _check_ambiguous_local_edit(
             source, redaction, edit, value, candidates, protected_ranges,
         )
@@ -3597,6 +3718,16 @@ class Pipeline:
         code_cfg = code if code is not None else self._config.code
         # PPT 模式同理（与 code 互斥，由 API 层校验）。
         ppt_cfg = ppt if ppt is not None else self._config.ppt
+        preserve_pdf_pages = (
+            not screen_document and not code_cfg.enable and not ppt_cfg.enable
+        )
+        if preserve_pdf_pages and len(images) > 1:
+            await quality.add(QualityIssue(
+                stage="merger", code="merger.pdf_source_pages_preserved",
+                severity="info",
+                message="PDF 渲染目录按自然分页保留；跨页重拍请核对来源",
+                metadata={"count": len(images)},
+            ))
 
         canvas_run = None
         canvas_audit_supported = False
@@ -3648,6 +3779,7 @@ class Pipeline:
                             else None),
                 content_crop=self._config.content_crop,
                 clean_screen_navigation=screen_document,
+                preserve_page_boundaries=preserve_pdf_pages,
                 overrides=overrides,
                 input_geometry_references=code_cfg.enable,
                 prepared_inputs=canvas_run.inputs if canvas_run else None,
@@ -5032,11 +5164,15 @@ class Pipeline:
         references: PageReferences | None = None,
         canvas_run: CanvasRun | None = None,
         review_source_hashes: Mapping[Path, str] | None = None,
+        preserve_page_boundaries: bool = False,
     ) -> None:
         """清洗单页 OCR 结果，入队并上报进度。"""
         # 归并决定只属于本次任务，复用 OCR 对象时不能继承旧任务的页边界。
         page.source_join = None
         page.source_overlap_before = None
+        if preserve_page_boundaries:
+            page.source_join = "\n\n"
+            page.source_overlap_before = 0
         # 私有处理上游可能已发现未完成检查；不能因重检而丢弃该失败证据。
         # 关闭隐私时则不能把旧任务的状态带入本次普通处理。
         if guard is None:
@@ -5207,6 +5343,14 @@ class Pipeline:
                 raw_text=raw_before_clean,
                 cleaned_text=page.text,
             )
+            repeated = cleaner.count_repeated_paragraph_candidates(page.text)
+            if repeated:
+                await quality.add(QualityIssue(
+                    stage="cleaner", code="cleaner.paragraph_repeat_review",
+                    severity="warn", page=page.image_path.name,
+                    message="相邻同文段落已保留，请核对是否来自独立区域",
+                    metadata={"count": repeated},
+                ))
             if cleaner.has_suspected_degenerate_run(page.text):
                 await quality.add(QualityIssue(
                     stage="cleaner", code="cleaner.repeat_review", severity="warn",
@@ -5284,7 +5428,7 @@ class Pipeline:
         pages_ref.append(page)
         await queue.put(page)
 
-    async def _ocr_producer(
+    async def _ocr_producer(  # noqa: C901 — 同一位置协调页检查、入队与取消收尾
         self,
         images: list[Path],
         output_dir: Path,
@@ -5307,6 +5451,7 @@ class Pipeline:
         canvas_run: CanvasRun | None = None,
         review_source_hashes: Mapping[Path, str] | None = None,
         clean_screen_navigation: bool = True,
+        preserve_page_boundaries: bool = False,
     ) -> None:
         """OCR 生产者：OCR → 清洗 → 可选 regex-only PII → 入队。
 
@@ -5330,6 +5475,8 @@ class Pipeline:
                 page_buffer = _DocumentPageBuffer(
                     guard, PageDeduplicator(self._config.dedup),
                     references or PageReferences(private=True),
+                    defer_until_complete=preserve_page_boundaries,
+                    block_incomplete=pii_cfg.block_cloud_on_detect_failure,
                 )
             ocr_cfg = ocr or self._config.ocr
             engine_geometry_references = _engine_provides_geometry(ocr_cfg)
@@ -5403,13 +5550,18 @@ class Pipeline:
                         references=references,
                         canvas_run=canvas_run,
                         review_source_hashes=review_source_hashes,
+                        preserve_page_boundaries=preserve_page_boundaries,
                     ))
             if page_buffer is not None:
-                last = await asyncio.to_thread(page_buffer.advance, None)
-                if last is not None:
+                for last in await asyncio.to_thread(page_buffer.finish):
                     await self._enqueue_clean_page(
                         last, output_dir, pages_ref, queue, False,
                     )
+            elif guard is not None and local_document and preserve_page_boundaries:
+                await asyncio.to_thread(
+                    _link_preserved_page_evidence, pages_ref,
+                    PageDeduplicator(self._config.dedup),
+                )
         finally:
             await queue.put(None)
 
@@ -5446,7 +5598,13 @@ class Pipeline:
                         pii_cfg.enable and page.pii_check_incomplete
                     )
                     _, directory = references.register(page)
-                    merger.add_page(page, ocr_dirname=directory)
+                    merger.add_page(
+                        page, ocr_dirname=directory, source_join=page.source_join,
+                    )
+                local_incomplete = local_incomplete or (
+                    pii_cfg.enable
+                    and any(page.pii_check_incomplete for page in pages_ref)
+                )
             await self._save_debug(
                 output_dir, "rate_controller.json",
                 json.dumps(controller.snapshot(), indent=2),

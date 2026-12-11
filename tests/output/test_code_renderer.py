@@ -90,6 +90,25 @@ def _make_source(
 
 class TestBasicRender:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("flag", "code"), [
+        ("code.column_ocr.difference", "code.column_ocr.difference"),
+        ("code.column_ocr.empty", "code.column_ocr.empty"),
+        ("code.column_ocr.unavailable", "code.column_ocr.unavailable"),
+        ("code.merge.line_disagreement=3", "code.merge.line_disagreement"),
+        ("code.group.overlap_weak", "code.group.overlap_weak"),
+        ("code.group.overlap_conflict", "code.group.overlap_conflict"),
+        ("code.group.orphan_ambiguous", "code.group.orphan_ambiguous"),
+    ])
+    async def test_unresolved_source_risks_are_warnings_in_index(
+        self, tmp_path: Path, flag: str, code: str,
+    ) -> None:
+        source = _make_source("src/foo.cc", flags=[flag])
+        result = await render_code_files([source], tmp_path)
+        entry = json.loads(result.index_path.read_text())[0]
+        assert entry["quality"]["severity"] == "warn"
+        assert code in entry["quality"]["risk_codes"]
+
+    @pytest.mark.asyncio
     async def test_writes_files_and_index(self, tmp_path: Path) -> None:
         sources = [
             _make_source("app/core/widget/foo.cc", "// foo\nint x;\n"),
