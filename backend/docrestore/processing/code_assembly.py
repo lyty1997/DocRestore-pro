@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -101,7 +108,13 @@ def assemble_columns(
     columns: list[CodeColumn] = []
     pairs = zip(layout.anchors, layout.columns, strict=True)
     for idx, (anchor, lines) in enumerate(pairs):
-        columns.append(_assemble_one_column(idx, anchor, lines, cfg))
+        column = _assemble_one_column(idx, anchor, lines, cfg)
+        suffix = f"=col{idx}"
+        column.flags.extend(
+            flag.removesuffix(suffix) for flag in layout.flags
+            if flag.startswith("code.column_ocr.") and flag.endswith(suffix)
+        )
+        columns.append(column)
     return columns
 
 

@@ -340,6 +340,13 @@ def _quality_summary(
 
 
 _WARN_RISK_CODES: frozenset[str] = frozenset({
+    "code.column_ocr.difference",
+    "code.column_ocr.empty",
+    "code.column_ocr.unavailable",
+    "code.merge.line_disagreement",
+    "code.group.overlap_weak",
+    "code.group.overlap_conflict",
+    "code.group.orphan_ambiguous",
     "code.refine.truncated",
     "code.grouping.large_gap_collapsed",
     "code.grouping.no_filename",
@@ -354,15 +361,19 @@ _WARN_RISK_CODES: frozenset[str] = frozenset({
     "code.audit.reject_readonly_patch",
 })
 
+_COUNTED_RISK_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("code.merge.line_disagreement=", "code.merge.line_disagreement"),
+    ("code.grouping.missing_line_nos=", "code.grouping.missing_line_nos"),
+    ("code.line_gap_count=", "code.assembly.line_gap_count"),
+    ("code.assembly.unpaired_codes=", "code.assembly.unpaired_codes"),
+)
+
 
 def _flag_to_risk_code(flag: str) -> str:
     """把内部 flag 归一为稳定风险 code；未知 flag 原样保留。"""
-    if flag.startswith("code.grouping.missing_line_nos="):
-        return "code.grouping.missing_line_nos"
-    if flag.startswith("code.line_gap_count="):
-        return "code.assembly.line_gap_count"
-    if flag.startswith("code.assembly.unpaired_codes="):
-        return "code.assembly.unpaired_codes"
+    for prefix, risk_code in _COUNTED_RISK_PREFIXES:
+        if flag.startswith(prefix):
+            return risk_code
     if flag.startswith("code.repair.truncated"):
         return "code.repair.truncated"
     if flag.startswith("code.repair.unresolved"):

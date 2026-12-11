@@ -63,7 +63,7 @@ class OCRCleaner:
     async def clean(self, page: PageOCR) -> PageOCR:
         """
         读取 page.output_dir/result.mmd，清洗后填充 cleaned_text。
-        步骤：折叠长循环 → 清除代码框按钮 → 相邻段去重 → 乱码与空行清洗
+        步骤：折叠长循环 → 清除代码框按钮 → 乱码与空行清洗
         返回同一个 PageOCR 对象（cleaned_text 已填充）
         """
 ```
@@ -73,6 +73,8 @@ class OCRCleaner:
 - 输出：同一个 `PageOCR`，`cleaned_text` 被填充
 - 异步接口：内部文件 IO 使用 `aiofiles` 读取 `result.mmd`
 - 基于 `result.mmd`（grounding 已在 OCR 引擎内部处理完毕）
+- 相邻同文段落无法单凭文字证明属于同一区域：清洗保留这些段落，质量报告按页提示候选数量。
+  PPT 同页独立区域与不同页的相同文字须分别保留；同一区域重复识别仍需来源证据后续处理。
 
 ### 3.2 IncrementalMerger / PageDeduplicator（processing/dedup.py）
 
@@ -86,6 +88,12 @@ class OCRCleaner:
 生产者在原文上确认的范围，不对脱敏后文本重新判重。生产者只在内存持有前面已发布来源的有限
 字段上下文，并与相邻页的重叠共同决策；实际重叠行数随页传递给本机位置投影。归并分隔与重叠
 决定只属于当前任务，复用 OCR 页时重新计算。
+
+PDF 渲染目录沿用现有来源标记作为自然分页判定，文档模式下逐页保留并记录零正文重叠；隐私
+关联独立比较相邻来源页，仅对逐字一致的重叠范围双向传递已确认的实体位置，不删除正文。
+精修前暂存整份 PDF 的清洗页并汇总检查结果，防止尾页的敏感证据在前页外发后才出现。出现同名或
+等价变体但无法可靠关联、也没有独立遮盖时，标记检查未完成并阻止外发。此目录若混有照片也先
+保留，质量报告提示潜在重拍需核对；来源证据不足时不能据此认定全部相邻页均为独立 PDF 页。
 
 ```python
 class IncrementalMerger:
@@ -184,7 +192,7 @@ class StreamSegmentExtractor:
 1. `ide_layout.py` 识别 IDE 截图中的代码区域、侧栏/面包屑等元信息区域。
 2. `code_assembly.py` 依赖行级 bbox 和行号锚点组装每张图的代码栏，保留来源页、列索引、bbox、行号范围和质量 flags。
 3. `ide_meta_extract.py` 提取 `filename/path/language/path_candidates/path_confidence`。
-4. `code_file_grouping.py` 将 `PageColumn` 聚合为 `SourceFile`，按路径/文件名跨页合并，行号重叠只保留首份；无法确认的 gap 以 flags 暴露给质量报告。**该步当前实现的碎片化缺陷与重构设计见 §3.6。**
+4. `code_file_grouping.py` 将 `PageColumn` 聚合为 `SourceFile`，同行号按文字多数选择，并记录分歧与来源；分歧不等于解决，质量报告标注待核对。跨桶救援和文件名归一仍可能误合独立文件，见 §3.6 的历史设计及后续验收。
 5. `llm/code_refine.py` 与 `llm/code_repair.py` 对 `SourceFile.merged_text` 做字符级精修和诊断驱动 scoped repair。
 6. `code_diagnostics.py` 在写出前或编辑态实时运行轻量诊断。标准库解析优先，外部工具缺失时降级为 `tool_unavailable`，不让任务失败。
 
@@ -261,7 +269,13 @@ stop
 
 **Stage 1 — 批量文件名/路径归一（方案 1）**：基于「正确名字在 157 页里压倒性高频，OCR 错读零星且低置信」。①按 `path_confidence` 加权统计全 batch 的 `(path/dir/filename)` 支持度，门槛（支持度 ≥ τ 或频次 ≥ k）以上进权威词表 V；②识别候选碎片（低置信 / 频次 1 / 带噪声 flag）；③在 V 中找唯一最近邻 snap 改写（filename 距离做扩展 normalize——去图标残段、合并重复下划线、容忍缺失扩展名点、视觉混淆归一；dir 距离容忍单字符目录段增删、漏字符、`_`↔`/` 互换），命中标 `code.meta.snapped_to_vocab` 保留原值，多邻/不够近则标 `code.meta.snap_ambiguous` 交 Stage 2 裁决。**完全 garbage 的名字（V 无近邻，如 `giesz.cc`）故意不改，留给 Stage 2 用行号独立判定。**
 
-**Stage 2 — 行号锚定的跨页归类（方案 4 主体）**：①**候选分桶**：按归一后 `(filename_key, ext)` 一级聚类缩小比较空间（行号在不同文件间会重复，不能只靠行号全局聚类，必须先用文件名 prior 圈候选）；②**行号重合链装配**（核心，下图）：桶内按起始行号排序，相邻页求行号区间交集，对重合区内双方 `anchor_trustable` 的行比内容一致率——三分支裁决；③**跨桶救援**（修 garbage 碎片关键）：对 `snap_ambiguous`/garbage 碎片绕开文件名，与已确认 run 按行号重合区匹配——**confirm**（一致率 ≥ θ_high）直接救援；**weak**（θ_low < 一致率 < θ_high，多数行一致非冲突）**且** orphan 填补了 run 缺失的行号（结构桥接）时也救援（标 `cross_bucket_rescued_weak`）。weak 必须叠加行号桥接：两个不同文件极难同时满足「同行号多数内容一致」与「连续填补行号缺口」，比单纯降 θ 安全（决策 2026-05-31，实测真实 OCR 同文件重合常落 weak 带 0.56/0.75）。`conflict` 或无重合的 garbage 碎片不救（标 `orphan_unrescued`，宁可漏救不可错并）；④保留 `_enforce_one_page_one_file`（同图同名硬约束）。
+**Stage 2 — 行号锚定的跨页归类**：按文件名和兼容目录分组，再比较可信共享行。整组的
+`overlap_confirmed` 要求共享行文字和缩进完全相同且没有其他同行分歧；相似度只用于选择救援
+候选。高相似的唯一候选可救援，中等相似还须填补目标组缺少的行号。多个目标均有可能时，包含
+无桥接的中等相似候选在内，不按短的完全匹配压过长的近似匹配：孤页独立保留并标
+`code.group.orphan_ambiguous`。单一候选仍不能证明文件身份，近名路径归并及不同文件同形代码
+的误合风险见[已知问题](../known-issues.md#多模式同文清洗与代码归并来源150部分修复)。
+同图不同栏仍由 `_enforce_one_page_one_file` 拆分。下图保留早期设想，当前确认与竞争规则以本段为准。
 
 ```plantuml
 @startuml
@@ -332,7 +346,7 @@ stop
 
 ```python
 def remove_repetitions(self, text: str) -> str:
-    """只在相邻段的词项和标点相同、排版足够接近时合并。"""
+    """显式工具：只在相邻段的词项和标点相同、排版足够接近时合并。"""
 
 def remove_garbage(self, text: str, threshold: int = 20) -> str:
     """移除连续非 CJK/ASCII 字符超过 threshold 的片段"""
@@ -340,6 +354,8 @@ def remove_garbage(self, text: str, threshold: int = 20) -> str:
 def normalize_whitespace(self, text: str) -> str:
     """压缩连续 3+ 空行为 2 个"""
 ```
+
+该显式工具不参与默认页清洗；文字一致只能产生复核线索，不能证明独立区域是重复识别。
 
 1–4 字符的短单元沿用 60 字符游程门槛。5–64 字符的长单元需包含路径段、指针类型、格式符
 或模板参数等语法证据，连续出现至少 16 次且游程总长至少 256 字符。折叠保留少量样本、

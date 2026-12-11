@@ -23,10 +23,14 @@ from docrestore.models import LayoutRegion
 from docrestore.pipeline.config import PIIConfig
 from docrestore.pipeline.pipeline import (
     _check_local_layout_variants,
+    _check_slide_source,
+    _collect_review_edits,
     _group_technical_review_items,
     _has_unmapped_layout_variant,
     _layout_entity_edits,
+    _link_preserved_page_evidence,
     _project_local_layout_edits,
+    _project_doc_layout_text,
     _review_overlap_groups,
 )
 from docrestore.privacy import document as document_mod
@@ -42,9 +46,74 @@ from docrestore.privacy.layout_review import (
 )
 from docrestore.privacy.ner import EntityOccurrence
 from docrestore.privacy.patterns import RedactionSpan
+from docrestore.processing.dedup import PageDeduplicator
+from docrestore.pipeline.config import DedupConfig
 from tests.pipeline.test_pii_early_window import _make_page, _review_pipeline
 
 pytestmark = pytest.mark.usefixtures("stub_canvas_stages")
+
+
+def test_duplicate_layout_text_with_different_redactions_is_not_published() -> None:
+    """同文位置的遮盖结果不同且无法绑定版面时，不能猜测区域对应哪一处。"""
+    name = "Avery Vale"
+    page = f"Author: {name}\n\nThe {name} protocol."
+    source = f"<!-- page: page.png -->\n{page}"
+    start = source.index(page)
+    guard = PIIGuard(PIIConfig(enable=True, ner_backend="none"))
+    redaction = guard.check_source_fields(source)
+    assert len(redaction.applied_spans) == 1
+    assert _project_doc_layout_text(
+        name, page, (start, len(source)), (source, redaction),
+    ) is None
+
+
+def test_pdf_review_candidates_include_ambiguous_overlapping_occurrence(
+    tmp_path: Path,
+) -> None:
+    """首张的未决版面证据映射到保留的后页，复核须覆盖每个来源位置。"""
+    person = "Avery Vale"
+    shared = f"Presenter {person}\nShared explanation"
+    first = _make_page(tmp_path / "out", "first", f"First {person}.\n{shared}")
+    second = _make_page(tmp_path / "out", "second", f"{shared}\nClosing text")
+    first.layout_regions = [
+        LayoutRegion((0, 0, 100, 20), "text", f"Author: {person}"),
+    ]
+    pii = PIIConfig(enable=True, ner_backend="none")
+    guard = PIIGuard(pii)
+    first = _check_slide_source(first, guard, detect_source=False, defer_ambiguous=True)
+    assert len(first.pii_layout_ambiguous_edits) == 2
+    first.source_overlap_before = second.source_overlap_before = 0
+    _link_preserved_page_evidence([first, second], PageDeduplicator(DedupConfig()))
+    source = "\n\n".join(
+        f"<!-- page: {page.image_path.name} -->\n{page.text}"
+        for page in (first, second)
+    )
+    redaction = guard.check_source_fields(source)
+    edits, _ = _collect_review_edits(source, redaction, [first, second], ())
+    assert len(edits) == 3
+    assert all(source[edit.start:edit.end] == person for edit in edits)
+    for page in (first, second):
+        page.pii_review_input_sha256 = hashlib.sha256(
+            page.image_path.read_bytes(),
+        ).hexdigest()
+        page.pii_review_input_count = 2
+    directory = tmp_path / "review"
+    directory.mkdir(mode=0o700)
+    path = directory / "candidates.json"
+    with layout_review_scope(LayoutReviewSession("plan", path)):
+        with pytest.raises(RuntimeError, match="pii_layout_review_required"):
+            _project_local_layout_edits(source, redaction, [first, second], (), pii)
+    manifest = json.loads(path.read_text("utf-8"))
+    assert [item["page"] for item in manifest["candidates"]] == [1, 1, 2]
+    for item in manifest["candidates"]:
+        item["decision"] = "sensitive"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with layout_review_scope(LayoutReviewSession("apply", path)):
+        delivered = _project_local_layout_edits(
+            source, redaction, [first, second], (), pii,
+        )
+    assert person not in delivered.text
+    assert delivered.text.count(pii.person_name_placeholder) == 3
 
 
 @pytest.mark.parametrize(("placeholder", "unmapped"), [

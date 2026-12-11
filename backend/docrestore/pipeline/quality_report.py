@@ -304,6 +304,9 @@ _SAFE_CODE_REPORT_ISSUES = {
     "cleaner.near_empty": ("cleaner", "warn", "清洗后文本近乎为空，请核对来源"),
     "cleaner.high_garbage_ratio": ("cleaner", "warn", "清洗阶段移除比例过高"),
     "cleaner.repeat_review": ("cleaner", "warn", "OCR 结果仍含超长重复，请核对来源"),
+    "cleaner.paragraph_repeat_review": (
+        "cleaner", "warn", "相邻同文段落已保留，请核对来源",
+    ),
     "render.source_image_missing": ("render", "warn", "已引用的源插图文件缺失"),
 }
 
@@ -668,6 +671,19 @@ async def _record_source_flag_issues(
         risk = risks_by_code[code]
         issue_metadata = dict(metadata)
         issue_metadata["matched_flags"] = matched_flags
+        if code == "code.merge.line_disagreement":
+            locations = _code_disagreement_locations(src)
+            issue_metadata["count"] = len(locations)
+            if report.include_document_excerpts:
+                issue_metadata["locations"] = locations
+        elif code.startswith("code.column_ocr."):
+            affected = [
+                {"page": page.page_stem, "column": page.column_index}
+                for page in src.pages if code in page.column.flags
+            ]
+            issue_metadata["count"] = len(affected)
+            if report.include_document_excerpts:
+                issue_metadata["affected_columns"] = affected
         await report.add(QualityIssue(
             stage=risk.stage,
             code=code,
@@ -675,6 +691,26 @@ async def _record_source_flag_issues(
             message=risk.message.format(path=src.path),
             metadata=issue_metadata,
         ))
+
+
+def _code_disagreement_locations(src: SourceFile) -> list[dict[str, object]]:
+    """输出有分歧的行号和来源框，不复制未经确认的代码候选。"""
+    observations: dict[int, list[tuple[str, dict[str, object]]]] = {}
+    for page in src.pages:
+        for line in page.column.lines:
+            position: dict[str, object] = {
+                "page": page.page_stem,
+                "column": page.column_index,
+                "bbox": list(line.bbox) if line.bbox is not None else None,
+            }
+            observations.setdefault(line.line_no, []).append((
+                " " * line.indent + line.text, position,
+            ))
+    return [
+        {"line_no": number, "observations": [position for _, position in rows]}
+        for number, rows in sorted(observations.items())
+        if len({text for text, _ in rows}) > 1
+    ]
 
 
 async def _record_code_diagnostic_issue(
@@ -714,6 +750,48 @@ class _CodeFlagRisk:
 
 
 _CODE_FLAG_RISKS: dict[str, _CodeFlagRisk] = {
+    "code.column_ocr.difference": _CodeFlagRisk(
+        code="code.column_ocr.difference",
+        stage="code_assembly",
+        severity="warn",
+        message="代码文件 {path} 的二次 OCR 与首轮不一致，组装使用首轮，请复核",
+    ),
+    "code.column_ocr.empty": _CodeFlagRisk(
+        code="code.column_ocr.empty",
+        stage="code_assembly",
+        severity="warn",
+        message="代码文件 {path} 的二次 OCR 无行级结果，组装使用首轮",
+    ),
+    "code.column_ocr.unavailable": _CodeFlagRisk(
+        code="code.column_ocr.unavailable",
+        stage="code_assembly",
+        severity="warn",
+        message="代码文件 {path} 的二次 OCR 裁图不可用，组装使用首轮",
+    ),
+    "code.merge.line_disagreement": _CodeFlagRisk(
+        code="code.merge.line_disagreement",
+        stage="code_grouping",
+        severity="warn",
+        message="代码文件 {path} 的同行号来源存在分歧，所选文本待复核",
+    ),
+    "code.group.overlap_weak": _CodeFlagRisk(
+        code="code.group.overlap_weak",
+        stage="code_grouping",
+        severity="warn",
+        message="代码文件 {path} 的部分跨页重叠尚未确认",
+    ),
+    "code.group.overlap_conflict": _CodeFlagRisk(
+        code="code.group.overlap_conflict",
+        stage="code_grouping",
+        severity="warn",
+        message="代码文件 {path} 的跨页来源存在冲突，需复核分组",
+    ),
+    "code.group.orphan_ambiguous": _CodeFlagRisk(
+        code="code.group.orphan_ambiguous",
+        stage="code_grouping",
+        severity="warn",
+        message="代码文件 {path} 存在多个可能的归属，已独立保留并待复核",
+    ),
     "code.refine.truncated": _CodeFlagRisk(
         code="code.refine.truncated",
         stage="code_refine",
@@ -891,6 +969,7 @@ _CODE_FLAG_RISKS: dict[str, _CodeFlagRisk] = {
 }
 
 _CODE_FLAG_PREFIX_RISKS: tuple[tuple[str, str], ...] = (
+    ("code.merge.line_disagreement=", "code.merge.line_disagreement"),
     ("code.grouping.missing_line_nos=", "code.grouping.missing_line_nos"),
     ("code.assembly.unpaired_codes=", "code.assembly.unpaired_codes"),
     ("code.line_gap_count=", "code.assembly.line_gap_count"),

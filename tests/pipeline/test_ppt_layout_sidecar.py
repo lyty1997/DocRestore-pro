@@ -29,8 +29,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from pathlib import Path
 from typing import cast
+
+import pytest
+from PIL import Image
 
 from docrestore.llm.base import LLMRefiner
 from docrestore.models import (
@@ -41,8 +46,11 @@ from docrestore.models import (
     RefinedResult,
 )
 from docrestore.output.ppt_layout import load_ppt_layout
-from docrestore.pipeline.config import LLMConfig, PIIConfig, PipelineConfig
+from docrestore.pipeline.config import (
+    LLMConfig, PIIConfig, PipelineConfig, PowerPointRestoreConfig,
+)
 from docrestore.pipeline.pipeline import Pipeline
+from tests.pipeline.test_code_crop_geometry import _BasicLineEngine
 
 _SLIDE_W = 12192000
 #: stub 精修给每页正文加的前缀，便于断言"document.md 被精修、sidecar 不受影响"
@@ -170,6 +178,57 @@ async def test_no_sidecar_when_no_layout_regions(tmp_path: Path) -> None:
     await pipeline._ppt_pipeline(queue, out, _report, llm=None, total=1)
 
     assert load_ppt_layout(out) is None
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("same_position", [False, True])
+async def test_ppt_cleaning_preserves_same_text_in_separate_regions_and_pages(
+    tmp_path: Path, *, private: bool, same_position: bool,
+) -> None:
+    """独立区域及同框候选均保留，跨页同文不去重并提示复核。"""
+    phrase = "Identical text from separate visual regions."
+
+    class Engine(_BasicLineEngine):
+        async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR:
+            del output_dir
+            return PageOCR(
+                image_path=image_path, image_size=(100, 100),
+                raw_text=f"{phrase}\n\n{phrase}",
+                layout_regions=[
+                    LayoutRegion((10, 10, 80, 20), "text", phrase),
+                    LayoutRegion(
+                        (10, 10, 80, 20) if same_position else (10, 40, 80, 50),
+                        "text", phrase,
+                    ),
+                ],
+                coordinate_space="input", geometry_image_path=image_path,
+                geometry_sha256=hashlib.sha256(image_path.read_bytes()).hexdigest(),
+            )
+
+    images = tmp_path / "images"
+    images.mkdir()
+    for name in ("slide1.png", "slide2.png"):
+        Image.new("RGB", (100, 100), "white").save(images / name)
+    output = tmp_path / "output"
+    pipeline = Pipeline(_cfg())
+    pipeline.set_ocr_engine(Engine())
+    await pipeline.process_many(
+        images, output,
+        ppt=PowerPointRestoreConfig(enable=True, rectify=False),
+        pii=PIIConfig(enable=private, redact_person_name=False, redact_org_name=False),
+    )
+    assert (output / "document.md").read_text("utf-8").count(phrase) == 4
+    layout = load_ppt_layout(output)
+    assert layout is not None
+    assert [[region.content for region in page.regions] for page in layout.pages] == [
+        [phrase, phrase], [phrase, phrase],
+    ]
+    report = json.loads((output / ".quality_report.json").read_text("utf-8"))
+    reviews = [item for item in report["issues"]
+               if item["code"] == "cleaner.paragraph_repeat_review"]
+    assert len(reviews) == 2
+    assert all(item["metadata"]["count"] == 1 for item in reviews)
+    assert phrase not in json.dumps(report)
 
 
 async def test_sidecar_text_redacted_when_pii_enabled(tmp_path: Path) -> None:

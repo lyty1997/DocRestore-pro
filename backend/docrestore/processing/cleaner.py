@@ -284,12 +284,11 @@ class OCRCleaner:
     async def clean(self, page: PageOCR, *, private: bool = False) -> PageOCR:
         """读取 OCR 结果文件并清洗，填充 cleaned_text。
 
-        步骤：collapse_degenerate_runs → remove_ui_noise → remove_repetitions
-        → remove_garbage → normalize_whitespace。返回同一个 PageOCR 对象。
+        步骤：collapse_degenerate_runs → remove_ui_noise → remove_garbage
+        → normalize_whitespace。返回同一个 PageOCR 对象。
 
-        折叠放最前：先把退化超长行收缩掉，既避免它撑爆下游 LLM 精修 / 吞尾页，
-        也让段落级 remove_repetitions 的 SequenceMatcher 不必在 8000+ 字符的
-        单行上做 O(n²) 比对。
+        折叠放最前：先把退化超长行收缩掉，避免它撑爆下游 LLM 精修 / 吞尾页。
+        相邻同文段落缺少区域证据时保留，由调用方报告复核线索。
         """
         text = await self._read_text(page, private=private)
 
@@ -309,7 +308,6 @@ class OCRCleaner:
                 protected.append(part)
         text = "".join(fragments)
         text = self.remove_ui_noise(text)
-        text = self.remove_repetitions(text)
         text = self.remove_garbage(text)
         text = self.normalize_whitespace(text)
         seen: set[int] = set()
@@ -442,6 +440,18 @@ class OCRCleaner:
             if similarity <= threshold:
                 result.append(para)
         return "\n\n".join(result)
+
+    def count_repeated_paragraph_candidates(self, text: str) -> int:
+        """只统计相邻同词段落，不能据此判断它们是否来自同一区域。"""
+        paragraphs = re.split(r"\n\s*\n", text)
+        previous: list[str] = []
+        count = 0
+        for paragraph in paragraphs:
+            words = paragraph.split()
+            if words and words == previous:
+                count += 1
+            previous = words
+        return count
 
     def remove_garbage(
         self, text: str, threshold: int = 20

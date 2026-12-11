@@ -1475,6 +1475,36 @@ async def test_refined_document_retains_checked_repeated_layout_regions(
     assert not any(w.code == "pii_layout_unavailable" for w in result.warnings)
 
 
+@pytest.mark.parametrize("sensitive", [False, True])
+async def test_local_document_retains_identical_layout_occurrences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, sensitive: bool,
+) -> None:
+    """本地成稿中同文区域逐次保留，重复署名均已遮盖时不应误报。"""
+    name = "Avery Vale"
+    paragraph = f"Author: {name}" if sensitive else "An identical paragraph."
+    out = tmp_path / "out"
+    page = _make_page(out, "page", f"{paragraph}\n\n{paragraph}")
+    page.layout_regions = [
+        LayoutRegion((0, i * 20, 200, (i + 1) * 20), "text", paragraph)
+        for i in range(2)
+    ]
+    pipeline, llm, sent, _ = _review_pipeline([page], monkeypatch, refine=False)
+    pii = PIIConfig(enable=True, ner_backend="none")
+    result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
+
+    expected = f"Author: {pii.person_name_placeholder}" if sensitive else paragraph
+    assert result.markdown.count(expected) == 2
+    assert not result.entity_check_incomplete
+    assert not sent
+    layout = load_doc_layout(out)
+    assert layout is not None
+    assert [block.text for block in layout.pages[0].blocks] == [expected, expected]
+    assert not any(w.code == "pii_layout_unavailable" for w in result.warnings)
+    if sensitive:
+        assert name not in result.markdown
+        assert name not in (out / DOC_LAYOUT_FILENAME).read_text("utf-8")
+
+
 @pytest.mark.parametrize("refine", [False, True])
 async def test_document_reports_unprojectable_layout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refine: bool,
