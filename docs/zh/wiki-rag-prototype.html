@@ -1,0 +1,868 @@
+<!doctype html>
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>潮滩观察时间窗 · DocRestore Wiki 交互原型</title>
+<style>
+:root {
+  --ink: #202f32; --muted: #606f71; --line: #e2e7e6; --tint: #e1efeb;
+  --green: #116558; --paper: #f5f7f6; --amber: #805419;
+  --serif: "Noto Serif CJK SC", "Songti SC", "SimSun", serif;
+  font: 14px/1.65 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: var(--ink); background: white; font-variant-numeric: tabular-nums;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body, h1, h2, h3, p, blockquote { margin: 0 }
+button, input { font: inherit; color: inherit }
+button { background: transparent; border: none; cursor: pointer; padding: 0; border-radius: 6px }
+button:hover { color: var(--green); background: var(--tint) }
+button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid #148473; outline-offset: 2px }
+button:disabled { color: var(--muted); background: var(--line); cursor: default }
+svg { vertical-align: -3px; width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round }
+small, .muted { color: var(--muted); font-size: 13px }
+.row { display: flex; align-items: center; gap: 9px }
+.split { justify-content: space-between }
+.action { padding: 8px 13px; border: 1px solid #d6dfdc; background: white; font-weight: 550; justify-content: center }
+.primary { border-color: var(--green); background: var(--green); color: white }
+.primary:hover { background: #074c40; color: white }
+.icon { padding: 7px; display: inline-grid; place-items: center }
+.close { display: none }
+#app {
+  height: 100vh; height: 100dvh; display: grid;
+  grid-template-columns: clamp(220px, 18vw, 265px) minmax(0, 1fr) clamp(305px, 24vw, 372px);
+  grid-template-rows: 53px minmax(0, 1fr); grid-template-areas: "nav top top" "nav main side";
+}
+nav { grid-area: nav; display: flex; flex-direction: column; padding: 0 15px; background: var(--paper); border-right: 1px solid var(--line); overflow: auto }
+.brand { min-height: 66px; padding: 0 7px; font: 690 18px system-ui; letter-spacing: -.55px }
+.brand svg { color: white; background: var(--green); border-radius: 8px; width: 29px; height: 29px; padding: 5px }
+.brand span { font: 600 11px system-ui; letter-spacing: .4px; color: var(--green); border: 1px solid #bed7cf; border-radius: 5px; padding: 2px 5px }
+#search { min-height: 37px; color: var(--muted); padding: 7px 9px; background: #e9edeb; text-align: left }
+#search:hover { background: var(--tint) }
+kbd { margin-left: auto; font: 12px system-ui; border: 1px solid #d3dcd9; background: var(--paper); border-radius: 5px; padding: 0 4px }
+#import { margin-top: 9px }
+details { margin: 24px 0 0 }
+summary { font-size: 13px; color: var(--muted); font-weight: 550; cursor: pointer; margin: 0 6px 6px }
+nav details button { display: flex; align-items: center; gap: 9px; padding: 7px 9px; text-align: left; width: 100%; margin-top: 2px }
+nav [aria-current="page"] { background: #dcece7; color: #115c51; font-weight: 630 }
+#outline button { border-radius: 0; color: #506568; margin-left: 10px; padding: 4px 12px; width: calc(100% - 10px); border-left: 1px solid #d1dbd9; font-size: 13px }
+#outline button:hover { color: var(--green); border-color: var(--green) }
+nav footer { margin-top: auto; padding: 30px 4px 18px }
+nav footer p { padding-top: 4px; font-size: 12px; color: var(--muted) }
+.status { width: 7px; height: 7px; border-radius: 50%; background: #328574; display: inline-block }
+header { grid-area: top; border-bottom: 1px solid var(--line); padding: 0 22px; color: var(--muted); font-size: 13px }
+header .crumb { min-width: 0; white-space: nowrap; overflow: hidden }
+#current { color: var(--ink); overflow: hidden; text-overflow: ellipsis }
+#focus, #show-side { flex-shrink: 0; padding: 5px 8px }
+#show-nav, #show-side { display: none }
+main { grid-area: main; overflow: auto; scroll-padding-top: 24px }
+article { width: min(85%, 745px); margin: 0 auto; padding: 50px 0 72px; font-size: 16px; line-height: 1.92; overflow-wrap: anywhere }
+article .label { color: var(--green); font-size: 13px; font-weight: 550 }
+article .label span { color: var(--muted); font-weight: normal; padding-left: 14px; margin-left: 4px; border-left: 1px solid var(--line) }
+h1 { font: bold clamp(30px, 2.55vw, 40px)/1.38 var(--serif); letter-spacing: .015em; margin: 12px 0 17px }
+h2 { font-size: 21px; font-weight: 650; line-height: 1.45; margin: 32px 0 12px }
+h3 { font-size: 15px; font-weight: 630 }
+article p { margin: 10px 0; text-wrap: pretty }
+article strong { color: var(--green) }
+article .ref, .ref { background: var(--tint); border-radius: 4px; font-size: 12px; font-weight: 600; color: var(--green); line-height: 1.6; padding: 0 6px; vertical-align: 3px }
+.ref[aria-pressed="true"], .ref:hover { background: var(--green); color: white }
+.link { color: var(--green); border-bottom: 1px solid #96beb6; border-radius: 0 }
+.table-scroll { overflow: auto; margin: 14px 0 8px; border: 1px solid var(--line); border-radius: 8px }
+table { border-collapse: collapse; font-size: 15px; white-space: nowrap; width: 100%; text-align: left }
+th, td { padding: 9px 15px; border-bottom: 1px solid var(--line) }
+th { background: var(--paper); color: #506568; font-size: 13px; font-weight: 600 }
+tr:last-child td { border: none }
+td .ref { vertical-align: 0 }
+.formula { padding: 15px; margin-top: 14px; text-align: center; font: 19px/1.6 Georgia, var(--serif); background: #f6f8f7; border-radius: 6px }
+blockquote { margin-top: 16px; border-left: 3px solid #7bb3a7; padding: 6px 16px; font-family: var(--serif); color: #3b5654 }
+article footer { border-top: 1px solid var(--line); margin-top: 38px; padding-top: 16px; color: var(--muted); font-size: 14px }
+article footer button { padding: 4px 7px }
+#back-row { width: min(85%, 745px); margin: -38px auto 54px }
+#back-row .action { color: var(--green) }
+.side-link small, #hits small { overflow-wrap: anywhere }
+.jump { background: #fff2bf; outline: 4px solid #fff2bf; border-radius: 2px }
+aside { grid-area: side; padding: 0 22px; border-left: 1px solid var(--line); overflow: auto; background: #fcfdfc }
+.tabs { display: flex; align-items: center; gap: 19px; border-bottom: 1px solid var(--line); margin-bottom: 24px }
+.tabs button { font-size: 14px; padding: 16px 0 13px; border-bottom: 2px solid transparent; color: var(--muted); border-radius: 0 }
+.tabs [aria-pressed="true"] { color: var(--green); font-weight: bold; border-color: var(--green) }
+.tabs button:hover { background: none; color: var(--green) }
+.tabs .close { margin-left: auto }
+aside section { padding-bottom: 26px }
+aside p { margin: 9px 0 16px }
+.sheet { border: 1px solid #e3e3db; background: #fffef9; margin: 19px 0 15px; padding: 18px 17px 21px; border-radius: 3px; box-shadow: 0 4px 9px #2f382710; font: 14px/2 var(--serif) }
+.sheet .folio { font: 12px/1.8 system-ui; padding-bottom: 6px; margin-bottom: 16px; color: var(--muted); border-bottom: 1px solid #d8dcd7 }
+.sheet b { font-size: 17px }
+.sheet p { margin: 10px 0 0 }
+mark { background: #fceab0; color: inherit; padding: 2px 0 }
+.chips { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin: 7px 0 14px }
+.chip { background: #e8f3ef; border: 1px solid transparent; padding: 2px 9px; color: #125c51; font-size: 13px; border-radius: 20px }
+nav .chips button { width: auto }
+.chip[aria-pressed=true], .chip:hover { color: white; background: var(--green) }
+.chip { overflow-wrap: anywhere; max-width: 100% }
+.chip.unknown { background: #fae9d9; color: #83401d }
+#finder select { font: inherit; color: var(--ink); background: white; border: 1px solid var(--line); border-radius: 6px; padding: 4px }
+#finder .split { flex-wrap: wrap }
+#count-hits { display: block; overflow-wrap: anywhere; margin-top: 10px }
+.checks { padding: 14px 16px; font-size: 14px; background: var(--paper); border-radius: 10px; margin: 20px 0 }
+.checks .row { flex-wrap: wrap; gap: 7px }
+.checks .action { padding: 5px 10px }
+.checks small { display: block; margin-top: 8px }
+[data-diff] { background: #ffded4; color: #7c2f14; border-bottom: 2px solid #bc6441; font-weight: 650 }
+[data-diff].checked { background: var(--tint); color: var(--green); border-bottom-color: var(--green) }
+[data-diff].here { outline: 2px solid currentColor; border-radius: 2px }
+[data-diff]:empty::before { content: "│"; font-weight: bold }
+.matching { background: #fff3cd; box-shadow: 0 0 0 5px #fff3cd; border-radius: 2px }
+#scan-lines { margin: 18px 0 6px; font: 15px/2.1 var(--serif) }
+#compare-summary { font-size: 15px; font-weight: 600; color: var(--ink); margin-bottom: 10px }
+#see-scan { display: none }
+aside hr { margin: 24px 0 18px; border: none; border-top: 1px solid var(--line) }
+aside .action { width: 100% }
+.side-link, #hits button { display: grid; gap: 4px; width: 100%; text-align: left; padding: 10px; margin: 8px 0; background: white; border: 1px solid var(--line) }
+.side-link:hover, #hits button:hover { border-color: #88b4ab; background: #f0f7f4 }
+aside .question { color: var(--green); padding: 9px 12px; text-align: left; background: var(--tint); margin: 12px 0 0; width: 100% }
+.question:hover { color: white; background: var(--green) }
+.answer { border-top: 1px solid var(--line); margin-top: 24px; padding-top: 20px; line-height: 1.95 }
+.answer .action { margin-top: 16px }
+.addition { background: #f0f7f4; border-left: 3px solid var(--green); padding: 10px 15px; margin: 18px 0 }
+.addition p { margin: 6px 0 }
+#review p { margin-top: 10px }
+#review ul { margin: 8px 0 10px; padding-left: 20px; color: var(--muted) }
+#app.focus { grid-template-columns: 1fr; grid-template-areas: "top" "main" }
+#app.focus nav, #app.focus aside { display: none }
+dialog { width: min(510px, 94vw); max-height: 90dvh; overflow: auto; border: 1px solid var(--line); padding: 22px; border-radius: 14px; color: inherit; box-shadow: 0 18px 80px #16292233 }
+dialog::backdrop { background: #17252852 }
+dialog h2 { margin: 0; font-size: 18px }
+dialog input[type=search] { margin: 16px 0 6px; border: 1px solid #cdd7d4; padding: 10px 12px; border-radius: 7px; width: 100% }
+dialog label { flex: 1; padding: 10px 6px; border: 1px solid var(--line); margin: 18px 0; border-radius: 6px; cursor: pointer; text-align: center }
+dialog label:has(:checked) { border-color: var(--green); background: var(--tint) }
+dialog input { accent-color: var(--green) }
+.preview { background: var(--paper); border-radius: 7px; padding: 15px; margin-bottom: 14px }
+.preview p { margin: 9px 0 }
+dialog footer { margin-top: 20px; justify-content: flex-end }
+dialog footer .action { padding-inline: 18px }
+#veil { display: none }
+@media (max-width: 1100px) {
+  #see-scan { display: inline-block }
+  #app { grid-template-columns: 220px minmax(0,1fr); grid-template-areas: "nav top" "nav main" }
+  aside { display: none; position: fixed; inset: 0 0 0 auto; z-index: 3; width: min(370px, 94vw); padding: 0 20px }
+  #show-side, .tabs .close, #app.side-open aside { display: block }
+  #app.side-open #veil, #app.nav-open #veil { display: block; position: fixed; inset: 0; z-index: 2; background: #14252340 }
+}
+@media (max-width: 760px) {
+  #app { grid-template-columns: 1fr; grid-template-areas: "top" "main" }
+  nav { display: none; position: fixed; inset: 0 auto 0 0; z-index: 3; width: min(285px, 92vw) }
+  #app.nav-open nav { display: flex }
+  #show-nav, nav .close { display: inline-grid }
+  nav .close { margin-left: auto }
+  .crumb .parent, #focus { display: none }
+  header { padding: 0 9px }
+  article { padding-top: 30px; width: calc(100% - 38px) }
+  article .label { font-size: 12px }
+  th, td { padding: 8px 10px }
+  table { font-size: 14px }
+  article h2 { font-size: 19px }
+  .formula { font-size: 16px }
+}
+</style>
+</head>
+<body>
+<svg aria-hidden="true" style="position:absolute;width:0;height:0">
+  <symbol id="book" viewBox="0 0 24 24"><path d="M12 6Q7 3 2 4v15q5-1 10 2 5-3 10-2V4q-5-1-10 2v15M6 8l2 1m8 0 2-1"/></symbol>
+  <symbol id="file" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4"/></symbol>
+  <symbol id="topic" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+  <symbol id="glass" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 6 6"/></symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+  <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
+  <symbol id="back" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></symbol>
+  <symbol id="menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+</svg>
+<div id="app">
+  <div id="veil"></div>
+  <nav aria-label="资料库">
+    <div class="row brand"><svg><use href="#book"/></svg>DocRestore <span>WIKI</span>
+      <button class="icon close" aria-label="收起资料库"><svg><use href="#close"/></svg></button>
+    </div>
+    <button id="search" class="row"><svg><use href="#glass"/></svg>搜索资料库<kbd>Ctrl K</kbd></button>
+    <button id="import" class="action row"><svg><use href="#plus"/></svg>导入资料</button>
+    <details open>
+      <summary>主题页</summary>
+      <button data-open="overview" aria-current="page"><svg><use href="#topic"/></svg>潮滩观察时间窗</button>
+    </details>
+    <details open id="sources">
+      <summary>湿地调查 · 来源</summary>
+      <button data-open="east"><svg><use href="#file"/></svg>东滩 · 现场记录</button>
+      <button data-open="west"><svg><use href="#file"/></svg>西滩 · 巡查补记</button>
+      <button data-open="north" hidden><svg><use href="#file"/></svg>北湾 · 路线记录</button>
+      <button data-open="note" hidden><svg><use href="#file"/></svg>手记 · 观察用具</button>
+    </details>
+    <details open>
+      <summary>摄影 · 来源</summary>
+      <button data-open="camera"><svg><use href="#file"/></svg>东滩 · 拍摄参数</button>
+      <button data-open="manual"><svg><use href="#file"/></svg>相机 · 快门手册</button>
+    </details>
+    <details open>
+      <summary>主题标签</summary>
+      <div class="chips"><button class="chip" data-browse="camera">##camera</button><button class="chip" data-browse="湿地">##湿地</button></div>
+    </details>
+    <details open><summary>文章大纲</summary><div id="outline"></div></details>
+    <footer>
+      <div class="row"><i class="status"></i>离线交互原型</div>
+      <p>合成资料 · 刷新复位 · 不连接模型</p>
+    </footer>
+  </nav>
+  <header class="row split">
+    <div class="row crumb">
+      <button id="show-nav" class="icon" aria-label="展开资料库"><svg><use href="#menu"/></svg></button>
+      <span class="parent" id="crumb-library">个人资料库　/　湿地调查　/</span><span id="current"></span>
+    </div>
+    <button id="focus" aria-pressed="false"><svg><use href="#expand"/></svg> <span>专注阅读</span></button>
+    <button id="show-side">出处与问答</button>
+  </header>
+  <main tabindex="-1">
+    <article id="overview">
+      <div class="row label"><svg><use href="#topic"/></svg>专题整理<span id="revision">修订 3　·　2 份来源</span></div>
+      <h1>潮滩观察时间窗</h1>
+      <p>4 月 18 日清晨，两组观察员分别在东滩和西滩做了记录。要对照两地的观察结果，可以先找出两组<strong>同时在场</strong>的时间。</p>
+      <h2>两处观察记录</h2>
+      <p>东滩的手写表格由 DocRestore 还原，西滩的记录来自 Markdown 补记。两份材料都采用当地时间，分别记下了到达和离开时刻。</p>
+      <div class="table-scroll">
+        <table aria-label="两处观察时间">
+          <thead><tr><th>观察点</th><th>记录时段</th><th>时长</th><th>出处</th></tr></thead>
+          <tbody>
+            <tr><td>东滩</td><td>06:20 – 07:05</td><td>45 分钟</td><td><button class="ref" data-ref="east" aria-label="查看东滩出处">1</button></td></tr>
+            <tr><td>西滩</td><td>06:40 – 07:20</td><td>40 分钟</td><td><button class="ref" data-ref="west" aria-label="查看西滩出处">2</button></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <small>点击出处编号，可在旁边核对原文。</small>
+      <h2>共同时间窗</h2>
+      <p>取较晚的开始时间和较早的结束时间，得到 <strong>06:40 至 07:05</strong>。这段时间两组都有记录。
+        <button data-ref="east" class="ref" aria-label="查看第一处引文">1</button>
+        <button data-ref="west" class="ref" aria-label="查看第二处引文">2</button>
+      </p>
+      <div class="formula"><i>Δt</i> = 07:05 − 06:40 = 25 min</div>
+      <section id="difference" hidden>
+        <h2>非重叠时段</h2>
+        <p><span id="new-text"></span>
+          <button data-ref="east" class="ref" aria-label="查看东滩依据">1</button>
+          <button data-ref="west" class="ref" aria-label="查看西滩依据">2</button>
+        </p>
+        <small>问答整理　·　人工确认发布　·　修订 4</small>
+      </section>
+      <h2>可以比较什么</h2>
+      <blockquote>两组都没有逐分钟计数，无法判断这 25 分钟里哪一处的鸟更多。</blockquote>
+      <footer>引用资料　<button class="link" data-open="east">东滩 · 现场记录</button>　<button class="link" data-open="west">西滩 · 巡查补记</button></footer>
+    </article>
+    <article id="east" hidden>
+      <div class="row label"><svg><use href="#file"/></svg>DocRestore 成稿<span>修订 2　·　第 3 页</span></div>
+      <h1>东滩 · 现场记录</h1>
+      <p>4 月 18 日，东滩木栈道。时间为当地时间。薄雾，能见度逐渐改善。</p>
+      <h2>观察时段</h2>
+      <p id="east-quote">东滩 06:20 开始记录。07:05 收队。</p>
+      <div class="table-scroll"><table aria-label="东滩现场记录">
+        <thead><tr><th>位置</th><th>开始</th><th>结束</th></tr></thead>
+        <tbody><tr><td>木栈道南侧</td><td>06:20</td><td>07:05</td></tr></tbody>
+      </table></div>
+      <h2>记录方式</h2><p id="east-method">只记录到场和离场时间，没有逐分钟计数。</p>
+    </article>
+    <article id="west" hidden>
+      <div class="row label"><svg><use href="#file"/></svg>Markdown 直入<span>修订 1　·　仅文本</span></div>
+      <h1>西滩 · 巡查补记</h1>
+      <p>4 月 18 日，西滩观察台。当地时间，晨间巡查。</p>
+      <h2>观察时段</h2>
+      <p id="west-quote">西滩 06:40 到达观察台，07:20 结束观察。</p>
+      <h2>现场备注</h2>
+      <ul><li>前十分钟有薄雾。</li><li id="west-method">看见两群鸟飞过，仅作描述性记录。</li></ul>
+    </article>
+    <article id="north" hidden>
+      <div class="row label"><svg><use href="#file"/></svg>DocRestore 成稿<span>修订 1　·　仅文本</span></div>
+      <h1>北湾 · 路线记录</h1>
+      <h2>巡查路线</h2><p>由旧码头出发，沿芦苇荡外侧到达北湾。去程经过两座木桥。</p>
+      <h2>待核对</h2><p>原页未随包提供，无法核对手绘路线。</p>
+    </article>
+    <article id="note" hidden>
+      <div class="row label"><svg><use href="#file"/></svg>直接输入<span>修订 1　·　仅文本</span></div>
+      <h1>手记 · 观察用具</h1>
+      <h2>出发前</h2><p>准备望远镜、防水笔记本、铅笔和备用电池。</p>
+    </article>
+    <article id="camera" hidden>
+      <div class="row label"><svg><use href="#file"/></svg>DocRestore 成稿<span>修订 1　·　第 1 页</span></div>
+      <h1>东滩 · 拍摄参数</h1>
+      <div class="chips" data-ui><button class="chip" data-browse="camera">##camera</button><button class="chip" data-browse="湿地">##湿地</button></div>
+      <p>清晨有薄雾，在栈道上记录鸟群起飞的瞬间。</p>
+      <section class="checks" data-ui aria-label="逐字校对">
+        <div id="compare-summary" aria-live="polite"></div>
+        <div class="row">
+          <button id="prev-change" class="action">上一处</button>
+          <button id="next-change" class="action">下一处</button>
+          <button id="see-scan" class="action">查看原件</button>
+          <button id="check-change" class="action primary">标记已核</button>
+        </div>
+        <small id="change-note"></small>
+      </section>
+      <h2>现场设置</h2>
+      <div id="output-lines">
+        <p>快门速度 1/175 秒。</p>
+        <p>感光度 ISO 40。</p>
+        <p>镜头焦距 300 mm。</p>
+        <p>对焦模式为连续自动对焦。</p>
+      </div>
+      <footer>此页包含刻意设置的差异。标记核对进度会保留正文原样，刷新后复位。</footer>
+    </article>
+    <article id="manual" hidden>
+      <div class="row label"><svg><use href="#file"/></svg>Markdown 直入<span>修订 1　·　仅文本</span></div>
+      <h1>相机 · 快门手册</h1>
+      <div class="chips" data-ui><button class="chip" data-browse="camera">##camera</button></div>
+      <h2>快门优先</h2>
+      <p>在快门优先模式下，转动主拨轮选择曝光时间。取景器会同步显示光圈值。</p>
+    </article>
+    <div id="back-row" hidden><button class="row action" data-open="overview"><svg><use href="#back"/></svg>返回主题页</button></div>
+  </main>
+  <aside aria-label="阅读工具">
+    <div class="tabs">
+      <button data-tab="proof">出处</button>
+      <button data-tab="links">双链</button>
+      <button data-tab="qa">问答</button>
+      <button class="close icon" aria-label="收起阅读工具"><svg><use href="#close"/></svg></button>
+    </div>
+    <section id="proof">
+      <div id="proof-east">
+        <h3>东滩 · 现场记录</h3>
+        <small>DocRestore　/　修订 2　/　第 3 页</small>
+        <div class="sheet">
+          <div class="row split folio"><span>湿地调查　·　合成页示意</span><span>03</span></div>
+          <b>东滩木栈道</b>
+          <p>4 月 18 日　晨　薄雾</p>
+          <p id="east-time-copy"></p>
+          <p id="east-method-copy"></p>
+        </div>
+        <p class="muted">第 3 页已核对。黄色区域为近似匹配。</p>
+        <button class="action primary row" data-open="east" data-anchor="east-quote">在原文中定位　↗</button>
+      </div>
+      <div id="proof-west" hidden>
+        <h3>西滩 · 巡查补记</h3>
+        <small>Markdown　/　修订 1　/　<span id="west-location"></span></small>
+        <div class="sheet">
+          <div class="row split folio"><span id="west-heading"></span><span>文本摘录</span></div>
+          <mark id="west-copy"></mark>
+        </div>
+        <p class="muted">原始输入为文本，可定位段落和行号，没有原页图。</p>
+        <button class="action primary row" data-open="west" data-anchor="west-quote">在原文中定位　↗</button>
+      </div>
+      <div id="proof-camera" hidden>
+        <h3>原件对照</h3>
+        <small>已核转录　/　合成页　/　第 1 页</small>
+        <div class="sheet">
+          <div class="row split folio"><span>东滩　·　拍摄手记</span><span>01</span></div>
+          <b>现场设置</b>
+          <div id="scan-lines">
+            <p>快门速度 1/125 秒。</p>
+            <p>感光度 ISO 400。</p>
+            <p>镜头焦距 300 mm。</p>
+            <p>对焦模式为自动对焦。</p>
+          </div>
+        </div>
+        <p id="line-hint" class="muted"></p>
+        <p class="muted">黄色标出对应行，方框标出转录差异，竖线表示缺口。此处用合成文字模拟原页。</p>
+        <button class="action" id="back-to-change">定位正文</button>
+      </div>
+      <div id="proof-text" hidden>
+        <h3>仅有文本证据</h3>
+        <p class="muted">此条目仅提供正文快照，可以按大纲定位段落。</p>
+      </div>
+      <div id="other-ref"><hr><small>本主题的另一处引用</small>
+        <button class="side-link" data-ref="west">西滩 · 巡查补记<small>Markdown　·　第 7 行</small></button>
+        <button class="side-link" data-ref="east">东滩 · 现场记录<small>DocRestore　·　第 3 页</small></button>
+      </div>
+    </section>
+    <section id="links" hidden>
+      <div id="outbound">
+        <h3>本页引用　2</h3>
+        <button class="side-link" data-open="east" data-anchor="east-quote">东滩 · 现场记录<small>观察时段　/　第 3 页</small></button>
+        <button class="side-link" data-open="west" data-anchor="west-quote">西滩 · 巡查补记<small>观察时段　/　第 7 行</small></button>
+        <hr>
+      </div>
+      <h3>引用本页</h3>
+      <button id="inbound" class="side-link" data-open="overview">潮滩观察时间窗<small>两处观察记录　/　共同时间窗</small></button>
+      <p class="muted" id="no-links">还没有页面引用这里。</p>
+    </section>
+    <section id="qa" hidden>
+      <h3>询问湿地调查</h3>
+      <p class="muted">以下预设问题演示回答和引文。点击编号可核对原文。</p>
+      <button class="question" data-answer="time">两组同时观察了多久？</button>
+      <button class="question" data-answer="solo">各自单独观察了多久？</button>
+      <button class="question" data-answer="count">哪个观察点的鸟更多？</button>
+      <div aria-live="polite">
+        <div class="answer" id="time" hidden>
+          <h3>共同观察了 25 分钟</h3>
+          <p>东滩从 06:20 到 07:05 <button class="ref" data-ref="east" aria-label="查看东滩出处">1</button>，西滩从 06:40 到 07:20 <button class="ref" data-ref="west" aria-label="查看西滩出处">2</button>。</p>
+          <p>交集从 06:40 开始，到 07:05 结束，相差 25 分钟。</p>
+          <small>据两份来源计算　·　演示回答</small>
+        </div>
+        <div class="answer" id="solo" hidden>
+          <h3>东滩 20 分钟，西滩 15 分钟</h3>
+          <p><span id="proposal">东滩比西滩早开始 20 分钟（06:20 至 06:40），西滩比东滩晚结束 15 分钟（07:05 至 07:20）。</span>
+            <button class="ref" data-ref="east" aria-label="查看东滩出处">1</button>
+            <button class="ref" data-ref="west" aria-label="查看西滩出处">2</button>
+          </p>
+          <small>据两份来源计算　·　演示回答</small>
+          <button class="action primary" id="draft">预览主题草稿</button>
+        </div>
+        <div class="answer" id="count" hidden>
+          <h3>不足以从资料库确定</h3>
+          <p>东滩没有逐分钟计数 <button class="ref" data-ref="east" aria-label="查看东滩出处">1</button>，西滩只记录了鸟群经过 <button class="ref" data-ref="west" aria-label="查看西滩出处">2</button>。比较数量还需要同一时段的计数表。</p>
+          <small>缺少可比的计数　·　演示回答</small>
+        </div>
+      </div>
+    </section>
+  </aside>
+</div>
+<dialog id="finder" aria-labelledby="search-label">
+  <div class="row split"><h2 id="search-label">搜索资料库</h2><button class="icon dismiss" aria-label="关闭搜索"><svg><use href="#close"/></svg></button></div>
+  <input id="query" type="search" maxlength="120" autocomplete="off" placeholder="输入标题、正文或 ##camera 快门" aria-label="搜索标题或正文">
+  <div class="row split">
+    <div id="tag-buttons" class="chips"></div>
+    <select id="library-scope" aria-label="限定主题库">
+      <option value="">全部主题库</option>
+      <option>相机手册</option><option>拍摄笔记</option><option>湿地调查</option>
+    </select>
+  </div>
+  <small id="count-hits" aria-live="polite"></small>
+  <div id="hits"></div>
+</dialog>
+<dialog id="review" aria-labelledby="review-label">
+  <div class="row split"><h2 id="review-label">核对主题草稿</h2><button class="icon dismiss" aria-label="关闭草稿"><svg><use href="#close"/></svg></button></div>
+  <p>潮滩观察时间窗　·　修订 3 → 4</p>
+  <div class="addition">
+    <h3>＋ 新增「非重叠时段」</h3>
+    <p id="suggestion"></p>
+  </div>
+  <h3>引用的原文</h3>
+  <ul>
+    <li>东滩 · 修订 2 · 第 3 页<br><span id="review-east"></span></li>
+    <li>西滩 · 修订 1 · 第 7 行<br><span id="review-west"></span></li>
+  </ul>
+  <small>仅修改本页的演示主题。两份来源保持原样。</small>
+  <footer class="row">
+    <button class="action dismiss">取消</button>
+    <button class="action primary" id="publish">采纳并发布</button>
+  </footer>
+</dialog>
+<dialog id="stage" aria-labelledby="stage-label">
+  <div class="row split"><h2 id="stage-label">录入湿地调查</h2><button class="icon dismiss" aria-label="关闭预览"><svg><use href="#close"/></svg></button></div>
+  <p class="muted">仅用下列合成样例演示。关闭预览不会录入。</p>
+  <div class="row">
+    <label><input type="radio" name="sample" value="north" checked> DocRestore 结果</label>
+    <label><input type="radio" name="sample" value="note"> 直接输入文本</label>
+  </div>
+  <div class="preview" aria-live="polite">
+    <h3 id="draft-title"></h3>
+    <p id="draft-body"></p>
+    <small id="draft-quality"></small>
+  </div>
+  <p id="decision"></p>
+  <footer class="row">
+    <button class="action dismiss">关闭</button>
+    <button class="action primary" id="confirm">确认录入</button>
+  </footer>
+</dialog>
+<script>
+"use strict";
+// 合成内容只在本页内切换状态。仅已录入的样例进入本页搜索。
+const byId = id => document.getElementById(id);
+const all = selector => Array.from(document.querySelectorAll(selector));
+const app = byId("app");
+const main = document.querySelector("main");
+const pages = all("article");
+const sources = all("nav [data-open]");
+const admitted = id => sources.some(button => button.dataset.open === id && !button.hidden);
+const title = page => page.querySelector("h1").textContent;
+const selected = () => document.querySelector('input[name="sample"]:checked').value;
+const small = matchMedia("(max-width: 1100px)");
+const narrow = matchMedia("(max-width: 760px)");
+const scrollPositions = new Map();
+let current = "overview";
+let lastReference = "east";
+let panelOpener = null;
+const tagLibraries = new Map([["camera", ["相机手册", "拍摄笔记"]], ["湿地", ["湿地调查"]]]);
+const memberships = id => {
+  if (id === "camera") return ["拍摄笔记", "湿地调查"];
+  if (id === "manual") return ["相机手册"];
+  return ["湿地调查"];
+};
+
+function focusView(enabled) {
+  app.classList.toggle("focus", enabled);
+  byId("focus").setAttribute("aria-pressed", String(enabled));
+  byId("focus").querySelector("span").textContent = enabled ? "退出专注" : "专注阅读";
+}
+function closePanels() {
+  app.classList.remove("nav-open", "side-open");
+  main.inert = false;
+  for (const area of all("header, nav, aside")) area.inert = false;
+  if (panelOpener) panelOpener.focus();
+  panelOpener = null;
+}
+function drawer(name) {
+  focusView(false);
+  if ((name === "side" && !small.matches) || (name === "nav" && !narrow.matches)) return;
+  panelOpener = document.activeElement;
+  app.classList.add(name + "-open");
+  main.inert = true;
+  document.querySelector("header").inert = true;
+  document.querySelector(name === "side" ? "nav" : "aside").inert = true;
+  document.querySelector(name === "side" ? "aside .close" : "nav .close").focus();
+}
+function tab(name) {
+  for (const button of all("[data-tab]")) {
+    const active = button.dataset.tab === name;
+    button.setAttribute("aria-pressed", String(active));
+    byId(button.dataset.tab).hidden = !active;
+  }
+  document.querySelector("aside").scrollTop = 0;
+}
+function reference(id, method = false) {
+  if (current === "overview") lastReference = id;
+  for (const kind of ["east", "west", "camera", "text"]) byId("proof-" + kind).hidden = kind !== id;
+  const target = method ? "method" : "quote";
+  for (const button of all(".ref")) {
+    const same = button.dataset.ref === id && Boolean(button.closest("#count")) === method;
+    button.setAttribute("aria-pressed", String(same));
+  }
+  // 不同主张回读各自的段落，不能用时段引用为计数方式作证。
+  for (const [name, dest] of [["quote", "east-time-copy"], ["method", "east-method-copy"]]) {
+    const value = document.createElement(name === target ? "mark" : "span");
+    value.textContent = byId("east-" + name).textContent;
+    byId(dest).replaceChildren(value);
+  }
+  byId("west-location").textContent = method ? "第 12 行" : "第 7 行";
+  byId("west-heading").textContent = method ? "现场备注" : "观察时段";
+  byId("west-copy").textContent = byId("west-" + target).textContent;
+  for (const item of ["east", "west"]) {
+    byId("proof-" + item).querySelector("[data-anchor]").dataset.anchor = item + "-" + target;
+  }
+  byId("other-ref").hidden = current !== "overview";
+  for (const button of all("#other-ref button")) button.hidden = button.dataset.ref === id;
+  tab("proof");
+}
+function go(id, anchor) {
+  if (!admitted(id)) return;
+  closePanels();
+  scrollPositions.set(current, main.scrollTop);
+  current = id;
+  const page = byId(id);
+  for (const el of pages) el.hidden = el !== page;
+  for (const el of sources) el.setAttribute("aria-current", el.dataset.open === id ? "page" : "false");
+  byId("current").textContent = title(page);
+  byId("crumb-library").textContent = "个人资料库　/　" + memberships(id)[0] + "　/";
+  document.title = title(page) + " · DocRestore Wiki 交互原型";
+  byId("back-row").hidden = id === "overview";
+  const outline = byId("outline");
+  outline.replaceChildren();
+  for (const heading of page.querySelectorAll("h2")) {
+    if (heading.closest("[hidden]")) continue;
+    const button = document.createElement("button");
+    button.textContent = heading.textContent;
+    button.onclick = () => {
+      closePanels();
+      heading.scrollIntoView();
+    };
+    outline.append(button);
+  }
+  const linked = id === "east" || id === "west";
+  byId("outbound").hidden = id !== "overview";
+  byId("inbound").hidden = !linked;
+  byId("no-links").hidden = linked;
+  const cameraPage = id === "camera" || id === "manual";
+  document.querySelector('[data-tab="qa"]').hidden = cameraPage;
+  byId("show-side").textContent = cameraPage ? "查看出处" : "出处与问答";
+  reference(id === "overview" ? lastReference : linked || id === "camera" ? id : "text");
+  for (const el of all(".jump")) el.classList.remove("jump");
+  main.scrollTop = scrollPositions.get(id) ?? 0;
+  if (anchor) {
+    byId(anchor).classList.add("jump");
+    byId(anchor).scrollIntoView({ block: "center" });
+  }
+}
+// 只对短小的合成行求编辑距离。字素切分避免拆开组合字符。
+function compareLine(before, after, segmenter) {
+  const split = value => Array.from(segmenter.segment(value), part => part.segment);
+  const a = split(before);
+  const b = split(after);
+  const cost = Array.from({ length: a.length + 1 }, () => Array(b.length + 1).fill(0));
+  for (let i = a.length; i >= 0; --i) {
+    for (let j = b.length; j >= 0; --j) {
+      if (i === a.length) cost[i][j] = b.length - j;
+      else if (j === b.length) cost[i][j] = a.length - i;
+      else if (a[i] === b[j]) cost[i][j] = cost[i + 1][j + 1];
+      else cost[i][j] = 1 + Math.min(cost[i + 1][j + 1], cost[i + 1][j], cost[i][j + 1]);
+    }
+  }
+  const spans = [];
+  let i = 0, j = 0;
+  while (i < a.length || j < b.length) {
+    const same = a[i] === b[j];
+    const takeBoth = same || cost[i + 1]?.[j + 1] === cost[i][j] - 1;
+    const takeA = takeBoth || cost[i + 1]?.[j] === cost[i][j] - 1;
+    const takeB = takeBoth || !takeA;
+    if (spans.at(-1)?.same !== same) spans.push({ same, left: "", right: "" });
+    if (takeA) spans.at(-1).left += a[i++];
+    if (takeB) spans.at(-1).right += b[j++];
+  }
+  return spans;
+}
+function prepareComparison() {
+  const summary = byId("compare-summary");
+  if (typeof Intl.Segmenter !== "function") {
+    summary.textContent = "浏览器无法按字素比较，请对照原件。";
+    for (const name of ["prev-change", "next-change", "check-change"]) byId(name).disabled = true;
+    byId("back-to-change").hidden = true;
+    return;
+  }
+  const segmenter = new Intl.Segmenter("zh", { granularity: "grapheme" });
+  const changes = [];
+  const lines = all("#scan-lines p");
+  const output = all("#output-lines p");
+  for (const [line, source] of lines.entries()) {
+    const body = output[line];
+    const spans = compareLine(source.textContent, body.textContent, segmenter);
+    source.replaceChildren();
+    body.replaceChildren();
+    for (const span of spans) {
+      if (span.same) {
+        source.append(span.left);
+        body.append(span.right);
+        continue;
+      }
+      const pair = [document.createElement("mark"), document.createElement("mark")];
+      const index = changes.length;
+      for (const [side, mark] of pair.entries()) {
+        mark.textContent = side === 0 ? span.left : span.right;
+        mark.dataset.diff = String(index);
+        if (!mark.textContent) mark.setAttribute("aria-label", "缺口");
+        [source, body][side].append(mark);
+      }
+      changes.push({ line, pair, checked: false, left: span.left, right: span.right });
+    }
+  }
+  let active = 0;
+  const toggle = byId("check-change");
+  function show(index) {
+    active = (index + changes.length) % changes.length;
+    const change = changes[active];
+    for (const [n, item] of changes.entries()) {
+      for (const mark of item.pair) {
+        mark.classList.toggle("here", n === active);
+        mark.classList.toggle("checked", item.checked);
+      }
+    }
+    lines.forEach((p, n) => p.classList.toggle("matching", change.line === n));
+    const count = changes.filter(item => item.checked).length;
+    const action = !change.left ? "正文增加" : !change.right ? "正文缺失" : "替换";
+    const caption = action + "　" + (change.left || "缺口") + " → " + (change.right || "缺口");
+    summary.textContent = "差异 " + (active + 1) + " / " + changes.length + "　·　" + caption;
+    byId("line-hint").textContent = "第 " + (change.line + 1) + " 行　·　" + caption;
+    byId("change-note").textContent = "已比对 " + lines.length + " 行　·　已核 " + count + " 处　·　待核 " + (changes.length - count) + " 处";
+    toggle.textContent = change.checked ? "撤回已核" : "标记已核";
+  }
+  function move(index) {
+    show(index);
+    tab("proof");
+    changes[active].pair[1].scrollIntoView({ block: "nearest" });
+  }
+  byId("prev-change").onclick = () => move(active - 1);
+  byId("next-change").onclick = () => move(active + 1);
+  toggle.onclick = () => {
+    changes[active].checked = !changes[active].checked;
+    show(active);
+  };
+  byId("back-to-change").onclick = () => {
+    closePanels();
+    changes[active].pair[1].scrollIntoView({ block: "center" });
+  };
+  show(0);
+}
+// 只解释当前搜索框中的标签。井号后有空白的 Markdown 标题按字面保留。
+function parseQuery(raw) {
+  const tags = new Set();
+  const normalized = raw.normalize("NFC");
+  const positions = [];
+  const tokens = /https?:\/\/\S+|```[\s\S]*?(?:```|$)|`[^`]*`|"[^"]*"|'[^']*'|“[^”]*”|‘[^’]*’|\\##|(?:^|(?<=[\s，。！？、：；（(\p{Script=Han}]))##(?![#\s])([^\s，。！？、：；（）(),;:!?.]*)/gu;
+  const words = normalized.replace(tokens, (part, name, start) => {
+    if (name === undefined) return part === "\\##" ? "##" : part;
+    tags.add(name.toLowerCase());
+    positions.push({ tag: name.toLowerCase(), start, end: start + part.length });
+    return " ";
+  }).trim().replace(/\s+/gu, " ");
+  return { tags, words, normalized, positions };
+}
+function find() {
+  const field = byId("query");
+  const { tags, words, normalized, positions } = parseQuery(field.value);
+  const query = words.toLowerCase();
+  const selectedLibrary = byId("library-scope").value;
+  const hits = byId("hits");
+  hits.replaceChildren();
+  const chips = byId("tag-buttons");
+  chips.replaceChildren();
+  const last = positions.at(-1);
+  const incomplete = last && last.end === normalized.length && !tagLibraries.has(last.tag);
+  const suggestions = [...tagLibraries.keys()].filter(tag => !incomplete || tag.startsWith(last.tag));
+  for (const tag of new Set([...tags, ...suggestions])) {
+    if (!tag) continue;
+    const button = document.createElement("button");
+    button.className = "chip";
+    button.classList.toggle("unknown", !tagLibraries.has(tag));
+    button.title = tagLibraries.get(tag)?.join("、") ?? "移除不可用的标签";
+    button.textContent = "##" + tag + (tags.has(tag) ? " ×" : "");
+    button.setAttribute("aria-pressed", String(tags.has(tag)));
+    button.onclick = () => {
+      // 只编辑用户点选的标签。未知标签必须保留，否则删除另一个标签会悄悄扩大范围。
+      if (tags.has(tag)) {
+        let value = normalized;
+        for (const pos of positions.slice().reverse()) {
+          if (pos.tag === tag) value = value.slice(0, pos.start) + value.slice(pos.end);
+        }
+        field.value = value.trimStart();
+      } else if (incomplete && tag.startsWith(last.tag)) {
+        field.value = normalized.slice(0, last.start) + "##" + tag + " ";
+      } else {
+        field.value = "##" + tag + " " + normalized;
+      }
+      find();
+      field.focus();
+    };
+    chips.append(button);
+  }
+  const status = byId("count-hits");
+  if ([...tags].some(tag => !tagLibraries.has(tag))) {
+    status.textContent = incomplete && suggestions.length ? "请选择主题标签。" : "标签不可用，请检查名称或移除该标签。";
+    return;
+  }
+  const allowed = new Set([...tags].flatMap(tag => tagLibraries.get(tag)));
+  if (tags.size && selectedLibrary && !allowed.has(selectedLibrary)) {
+    status.textContent = "所选库与标签没有交集，请调整范围。";
+    return;
+  }
+  const scope = selectedLibrary ? new Set([selectedLibrary]) : allowed;
+  for (const page of pages.filter(item => admitted(item.id))) {
+    if (scope.size && !memberships(page.id).some(lib => scope.has(lib))) continue;
+    const text = Array.from(page.children).filter(el => !el.hidden && !el.hasAttribute("data-ui")).map(el => el.textContent)
+      .join(" ").replace(/\s+/gu, " ").trim();
+    const index = text.toLowerCase().indexOf(query);
+    if (index < 0) continue;
+    const button = document.createElement("button");
+    button.className = "side-link";
+    button.textContent = title(page);
+    const snippet = document.createElement("small");
+    snippet.textContent = (index > 10 ? "…" : "") + text.slice(Math.max(0, index - 10), index + 35);
+    button.append(snippet);
+    button.onclick = () => {
+      byId("finder").close();
+      go(page.id);
+    };
+    hits.append(button);
+  }
+  status.textContent = hits.childElementCount + " 页匹配　·　" + ([...scope].join("、") || "全部已录入资料");
+}
+function search(tag = "") {
+  closePanels();
+  byId("library-scope").value = "";
+  byId("query").value = tag ? "##" + tag + " " : "";
+  find();
+  byId("finder").showModal();
+  byId("query").focus();
+}
+function preview() {
+  const id = selected();
+  const page = byId(id);
+  const saved = admitted(id);
+  byId("draft-title").textContent = title(page);
+  byId("draft-body").textContent = page.querySelector("p").textContent;
+  byId("draft-quality").textContent = id === "north" ? "仅成稿 · 未附原页，手绘路线待核对" : "纯文本 · 不经过 OCR";
+  byId("decision").textContent = saved ? "已录入演示库，可在左栏打开或搜索。" : "暂存预览 · 尚未录入，不可搜索。";
+  byId("confirm").disabled = saved;
+  byId("confirm").textContent = saved ? "已录入" : "确认录入";
+}
+byId("draft").onclick = () => {
+  byId("suggestion").textContent = byId("proposal").textContent;
+  for (const item of ["east", "west"]) {
+    byId("review-" + item).textContent = byId(item + "-quote").textContent;
+  }
+  byId("review").showModal();
+};
+byId("publish").onclick = () => {
+  byId("review").close();
+  byId("new-text").textContent = byId("proposal").textContent;
+  byId("difference").hidden = false;
+  byId("revision").textContent = "修订 4　·　2 份来源";
+  byId("draft").disabled = true;
+  byId("draft").textContent = "已采纳至修订 4";
+  go("overview");
+  byId("difference").scrollIntoView({ block: "center" });
+};
+byId("import").onclick = () => {
+  closePanels();
+  preview();
+  byId("stage").showModal();
+};
+byId("confirm").onclick = () => {
+  const id = selected();
+  sources.find(el => el.dataset.open === id).hidden = false;
+  byId("sources").open = true;
+  byId("stage").close();
+  go(id);
+};
+for (const el of all('input[name="sample"]')) el.onchange = preview;
+for (const el of all(".dismiss")) el.onclick = () => el.closest("dialog").close();
+for (const el of all("[data-open]")) el.onclick = () => go(el.dataset.open, el.dataset.anchor);
+for (const el of all("[data-tab]")) el.onclick = () => tab(el.dataset.tab);
+for (const el of all("[data-ref]")) el.onclick = () => {
+  reference(el.dataset.ref, Boolean(el.closest("#count")));
+  if (!app.classList.contains("side-open")) drawer("side");
+};
+for (const el of all("[data-answer]")) el.onclick = () => {
+  for (const item of all(".answer")) item.hidden = item.id !== el.dataset.answer;
+};
+for (const el of all(".close, #veil")) el.onclick = closePanels;
+byId("search").onclick = () => search();
+for (const el of all("[data-browse]")) el.onclick = () => search(el.dataset.browse);
+byId("library-scope").onchange = find;
+byId("see-scan").onclick = () => {
+  tab("proof");
+  drawer("side");
+};
+byId("query").oninput = find;
+byId("query").onkeydown = event => {
+  if (event.key === "Enter" && !event.isComposing) byId("hits").firstElementChild?.click();
+};
+byId("focus").onclick = () => focusView(!app.classList.contains("focus"));
+byId("show-side").onclick = () => drawer("side");
+byId("show-nav").onclick = () => drawer("nav");
+document.onkeydown = event => {
+  if (document.querySelector("dialog[open]")) return;
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    search();
+  }
+  if (event.key === "Escape") {
+    closePanels();
+    focusView(false);
+  }
+};
+for (const breakpoint of [small, narrow]) breakpoint.onchange = () => {
+  closePanels();
+  focusView(false);
+};
+prepareComparison();
+go("overview");
+</script>
+</body>
+</html>

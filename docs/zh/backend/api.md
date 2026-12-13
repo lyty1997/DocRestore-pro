@@ -38,6 +38,16 @@ API 层对外暴露 REST API 与 WebSocket：
 
 API 层只依赖 Pipeline 层（调度/任务管理/结果模型），不直接依赖 OCR/处理/LLM/输出等内部实现细节。
 
+[个人图书馆 API 设计](../wiki-rag.md#71-本地-api-草案)单独定义处理前策略、暂存、准入、
+逐字校对与主题库管理。搜索、问答和 MCP 共享 [`##` 标签范围](../wiki-rag.md#65-用主题标签限定搜索)。
+检索后按本轮 `scope_ref` 读取原文、证据和反链，每次复核有效授权。当前任务和上传 API 不提供
+这些端点，现有设备令牌不直接授予 Agent。
+[暂存和录入契约](../wiki-rag-admission.md#3-暂存期限和处置)从暂存成功发布起算 30 天默认期限，
+独立于现有上传会话。本人可在空浏览器中从[暂存列表](../wiki-rag-admission.md#31-重启后找回未决定项)
+续办。录入仅采用本人确认的实际保留清单。命中与证据分别续查，均须校验原范围。
+[范围与分页](../wiki-rag-retrieval.md#21-确定本轮能读什么)和[外部适配](../wiki-rag-integration.md)
+要求检索、发送和交付前分次复核。计划中的只读桥与工作台分开鉴权。
+
 ## 2. 文件清单
 
 | 文件 | 职责 |
@@ -503,7 +513,10 @@ class GPUListResponse(BaseModel):
 - `result.json` 镜像 `/result`（首个子文档）；`results/{result_index}/result.json` 按索引取（多文档）。
 - `?detail=full`（默认）返回超集；`?detail=content` 省 `layout` + 块级 `geometry`（DB/Agent 轻量体）。非法 `detail` → 422。
 - 响应 `application/json`，`build_document_json` 实时构建（offload 线程池），继承主 router 的 `require_auth` 鉴权（配合 API Token）。
-- 顶层稳定字段：`mode` / `document.{title,markdown,blocks[]}` / `pages` / `assets` / `warnings` / `gaps` / `redaction_summary`（+ `full` 时 `layout`）。块 `geometry` 带 `match.{method,score}`，图片 `image_ref` 精确、源页精确、页内 bbox 近似不命中给 `null`（诚实透出，见 json-export.md §6.1）。
+- 顶层稳定字段有 `mode`、`document.{title,markdown,blocks[]}`、`pages`、`assets`、`warnings`、
+  `gaps`、`redaction_summary`。`full` 有版面时另带 `layout`。块 `geometry` 的 `match.{method,score}`
+  表示匹配方式和分数。图片可按引用精确匹配，文字框为近似定位，缺页锚点时命中页也可能来自全局
+  匹配，见 [JSON 导出精度边界](../json-export.md#62-匹配实现)。
 
 #### PUT /api/v1/tasks/{task_id}/results/{result_index} — 人工精修保存
 
