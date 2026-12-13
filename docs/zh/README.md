@@ -27,6 +27,12 @@ DocRestore Pro modified this file after 2026-07-03.
 
 ## 项目概述
 
+**2026-12-13 排期**　暂搁 Android 开发，[电脑端 Wiki 资料库与引用式 RAG](wiki-rag.md)首版设计已定。
+[#171](https://github.com/lyty1997/DocRestore-pro/issues/171) 的[任务与验收总表](wiki-rag-verification.md)
+串起[暂存录入](wiki-rag-admission.md)、[阅读校对与主题](wiki-rag-reading.md)、
+[全文与图向量检索](wiki-rag-retrieval.md)、[Agent、输入、问答与草稿](wiki-rag-integration.md)。
+下述移动体验保留为长期方向。
+
 DocRestore 当前将连续拍摄的文档照片还原为格式化的 Markdown 文档（含插图）。目标产品已经调整为
 **移动优先的个人图书馆**：每次快门同时保存系统相册，并在同一局域网内后台送往用户已配对的本地
 服务端；结束拍摄后生成多页连续的高保真文档，由用户决定是否录入知识库。首版不提供公网发现、NAT
@@ -64,6 +70,8 @@ docs/zh/
 ├── README.md                    # 本文件（文档索引）
 ├── architecture.md              # 系统架构总览
 ├── personal-library-product.md  # 个人移动图书馆目标产品、领域边界与路线
+├── wiki-rag.md                  # 个人图书馆、主题检索、引用与 Agent 接入设计
+├── wiki-rag-admission.md        # 暂存期限、原件、录入事务与合成验收样例
 ├── mobile-connectivity.md       # 局域网连接与用户自托管远程接入边界
 ├── managed-local-llm-roadmap.md # 托管本地 LLM、模型生命周期与分期验收路线
 ├── managed-local-llm-design.md  # 托管本地 LLM L1 组件、事务、API 与恢复详细设计
@@ -123,6 +131,12 @@ docs/zh/
 
 ### 产品与路线
 
+- [电脑端 Wiki 资料库与引用式 RAG](wiki-rag.md) - [主题标签搜索](wiki-rag.md#65-用主题标签限定搜索)、
+  [逐字差异高亮](wiki-rag.md#逐字差异高亮)、
+  [图检索](wiki-rag.md#63-按主题检索与图扩展)、[本地向量选型](wiki-rag.md#64-本地-embedding-选型)、
+  引用问答与 Agent 接入，附[离线交互原型](wiki-rag-prototype.html)
+- [Wiki 暂存与录入详细设计](wiki-rag-admission.md) - [已确认决策](personal-library-product.md#163-电脑端-wiki-已确认决策)、
+  [录入事务](wiki-rag-admission.md#52-一次决定如何提交)与[合成验收样例](wiki-rag-admission.md#7-从输入复现验收样例)
 - [个人移动图书馆产品设计](personal-library-product.md) - 新产品定位、相册/同一局域网后台双路、暂存与
   显式入库、资料库与问答契约、场景 Profile、商业假设和 R0–R5 路线
 - [移动连接与用户自托管远程接入设计](mobile-connectivity.md) - 局域网发现/配对/mTLS、`local_only`
@@ -187,7 +201,7 @@ docs/zh/
 - [PPT 版面位置导出](ppt-layout-export.md) - Epic D Phase-2b · 关联 #74
 
 ### Pro 版规划
-- [个人移动图书馆产品设计](personal-library-product.md) - 2026-08-24 确认的产品方向与优先路线；目标能力
+- [个人移动图书馆产品设计](personal-library-product.md) - 个人资料库方向与移动路线；目标能力
   不等于当前实现
 - [移动连接与用户自托管远程接入设计](mobile-connectivity.md) - 首版局域网闭环和未来 BYOI 远程交付契约
 - [Android 工程基线与平台能力门](android-platform-baseline.md) - #54 工程版本、原生边界、平台 probe

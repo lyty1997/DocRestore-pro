@@ -54,9 +54,12 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 4. 取数与重组架构
 
-**单一构建函数** `build_document_json(doc_dir, *, detail) -> dict`，被 API 端点与导出器共用。三层在**构建时**重组（现算，不预烘 JSON 落盘，便于将来改进 join）：
+**单一构建函数** `build_document_json(doc_md, assets_dir, *, detail="full", incomplete=False)`
+由 API 端点与导出器共用。三层在构建时重组，调用方须传递已知的实体检查未完成状态。
 
-1. **内容层** ← `.document.anchored.md`（带 `<!-- page -->` marker 的预览版；缺失则退 `document.md`、页归属为空）：正则解析为块列表（heading / paragraph / code / html_table / image），走 marker 时每块记录**精确源页**；文本为**精修后内容质量**（块文本已剥除 marker）。
+1. **内容层**　`document.markdown` 取自 `document.md`。解析块时优先使用 `.document.anchored.md`，
+   缺失则使用 `document.md`，按实际存在的页标记记录所属页。块类型包括 heading、paragraph、code、
+   html_table 和 image。无页标记时没有直接页归属，仍可能有几何匹配结果。
 2. **几何层** ← 按模式选 `.layout.json`（doc）或 `.ppt_layout.json`（ppt）：逐页 bbox + label + raw文字/content + image_ref + image_size。
 3. **语义层** ← `.doc_meta.json`（§7）：gaps + redaction_summary + warnings。
 
@@ -91,7 +94,7 @@ SPDX-License-Identifier: Apache-2.0
         "html": "<table>...</table>",  // html_table 专有（表格内容在此，无 text 字段）
         "images": [{"alt": "", "path": "images/x_1.jpg"}],  // 段内图片引用（可选）
         "geometry": {                  // detail=content 时整体省略；见下"匹配语义"
-          "page": "IMG_0001.JPG",      // 源页始终精确（页锚点）
+          "page": "IMG_0001.JPG",      // 有可信锚点时为所指页，否则可能为匹配候选页
           "image_size": [3018, 2753],  // bbox 坐标空间
           "bbox": [240, 180, 1400, 260],
           "label": "paragraph_title",
@@ -123,7 +126,7 @@ SPDX-License-Identifier: Apache-2.0
 **匹配语义（`geometry.match.method`，闭集三值）**：
 
 - `image_ref`：图片块按图片相对路径**精确**命中（score=1.0）。
-- `text_fuzzy`：文字块与源页 OCR 区域**模糊**命中（带 score，页内 bbox 近似）。
+- `text_fuzzy`：文字块与 OCR 区域**模糊**命中（带 score，bbox 近似；缺锚点时页也可能为近似）。
 - `page_only`：**仅知源页、bbox 落空**——此时 `geometry` 非 null 但 `bbox`/`label` 为
   `null`、score=0.0（诚实：页锚点精确，页内定位未达阈值，绝不塞假 bbox）。
 
@@ -151,7 +154,7 @@ SPDX-License-Identifier: Apache-2.0
 | 元素 | v1 精度 | 依据 |
 |---|---|---|
 | 插图 / 图表 | ✅ **精确** | `image_ref` 精确串（`images/{stem}_N.ext` 与 `<img src>` 逐字一致，全链保真） |
-| 源页归属 `geometry.page` | ✅ **精确到页** | `.document.anchored.md` 的 `<!-- page: xxx -->` 锚点（`renderer.py:39` `ANCHORED_DOCUMENT_FILENAME`） |
+| 源页归属 `geometry.page` | 有可信锚点时定位到标记页 | 锚点来自 `.document.anchored.md` 或正文。无锚点且全局匹配命中时为候选页。跨页块单个页名不能覆盖全部来源 |
 | 页内文字块 `bbox` | ⚠️ **近似** | 模糊文字相似度（raw OCR ↔ 精修文，阈值 0.5），带 `score`，不命中 `null` |
 
 **未来增量（非本期）**：页内文字块的"几何级精确"可镜像代码模式 `build_refined_line_map`（`code_layout_sidecar.py:137`，difflib 跨精修对齐 + `line_provenance` 选胜出页）——需在合并阶段透传源区域血缘，pipeline 改动大，收益主要是消除模糊误命中，故拆为 #5 之后的独立增量。
@@ -164,12 +167,16 @@ SPDX-License-Identifier: Apache-2.0
 - `overlap_score(a,b)`：一者为另一者子串 → 1.0；否则最长公共子串 / 较短串长；
 - `match_block(candidates, cursor_text)`：候选里取重合度最高者，`< 0.5` → None（**不匹配优于错匹配**）。
 
-**分类型匹配**（构建时先用 `.document.anchored.md` 的页锚点给每个内容块定**精确页**，再据此收窄候选）：
-- 图片块（image）：按 `image_ref` **精确匹配**该页几何块，`method="image_ref"`、`score=1.0`；
-- 文字块（heading/paragraph/html_table）：候选**收窄到本页**几何块（页锚点已知），精修文 ↔ raw文字 `match_block` 求 bbox，`method="text_fuzzy"` + `score`（页内收窄大幅减少跨页误配）；
+**分类型匹配**（有页锚点时按该页收窄候选）：
+- 图片块（image）：按图片相对路径**精确匹配**候选中的图片引用，`method="image_ref"`、`score=1.0`；
+- 文字块（heading/paragraph/html_table）：有页锚点时**收窄到本页**，没有时在所有页匹配。
+  精修文与原始文字经 `match_block` 求 bbox，`method="text_fuzzy"` + `score`；
 - 页已知但无候选/低于阈值：`method="page_only"`、`bbox`/`label`=`null`、score=0.0（源页仍精确）；页与 bbox 都无 → `geometry=null`。
 
-**诚实红线（不埋雷）**：join 是启发式，`match.score`、`method` 与 `geometry:null` **如实透出**，消费端可按 `score` 阈值/`method` 自行取舍，绝不用假 bbox 冒充精确。`geometry.page` 始终精确（即便 `bbox` 落空也给出源页）。
+**引用精度**　[`_scoped_pages`](../../backend/docrestore/output/exporters/json_exporter.py) 在缺少页锚点时
+允许跨页匹配。用两个含相同段落的合成页交换顺序，未带锚点的段落会命中不同页，两次
+`text_fuzzy` 均为 1.0。固定锚点后指向同一页。v1 没有单独标记页的推断方式，因此下游
+[Wiki 引用](wiki-rag.md) 需要独立的页来源证据。空间匹配分数不证明页归属或识别内容正确。
 
 ## 7. 新增落盘：`.doc_meta.json`
 
