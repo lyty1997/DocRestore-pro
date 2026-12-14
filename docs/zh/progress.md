@@ -18,6 +18,16 @@ DocRestore Pro modified this file after 2026-07-03.
 本地完整门禁通过，Python 4,288 项通过、27 项跳过，前端和 Android 分别通过 366 和 19 项。
 反例、适用边界和测量方法见[补充验收](wiki-admission-acceptance.md#审查后的补充验收)。
 
+## 2026-12-14 · 设计访谈技能
+
+新增项目级 [grilling](../../.codex/skills/grilling/SKILL.md)，由[主题路由](../../codex-rules/topics.md)
+按需加载。访谈先查证再按依赖追问，收束到可验收的决定。已定方案的执行与审查沿用原有流程。
+
+本机 Codex 在仓库根目录和 `docs/zh` 各发现一个启用的同名技能，仓库外对照目录未发现。
+[对话演练](codex-prompt-design.md#设计访谈的适用范围与回归场景)核对了现状问答、
+长任务验收、排障与两类设计请求。相册分支按选择继续或停止。首轮未限定云备份反例的样本，
+补充约束后复测明确使用隔离的合成材料。演练未改变产品决定，也未执行设备同步。
+
 ## 2026-12-14 · #173 电脑端资料库暂存和准入
 
 [#173](https://github.com/lyty1997/DocRestore-pro/issues/173) 的 #187 至 #196 已在本地实现。
