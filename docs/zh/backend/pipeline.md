@@ -178,6 +178,8 @@ class TaskManager:
 **关键行为**：
 
 - **无父子任务**：每个 `Task` 对应一次 `Pipeline.process()`。
+- **隐私快照**　登记时复制请求或服务默认的有效 `PIIConfig`，本次执行、重试和重启后
+  的交付沿用同一份配置。旧任务库缺少快照时按启用隐私处理，禁止据当前默认值解除限制。
 - `run_task()` 状态流转：
   - PENDING → PROCESSING →（调用 `pipeline.process_tree(...)`）→ COMPLETED/FAILED
 - **Storage 工作区 owner**：`TaskManager` 把 `output_dir` 映射成 `outputs/...` prefix，
@@ -195,6 +197,11 @@ class TaskManager:
   新任务登记时 `output_claimed=0`，仅在撤销旧归属的同一事务置为 1。未取得归属就失败的
   任务不能读取、裁图、编辑或清理目录，删除只清记录。重启后仍遵守此限制。失败分册只有
   错误信息，加载时不从磁盘读取上轮残留的正文。批次中的成功分册不受影响。
+  纯内存管理器同样在核对成功后才取得归属。只读核对允许取消，仅给写事务和内存同步加
+  [取消保护](https://docs.python.org/3/library/asyncio-task.html#shielding-from-cancellation)。
+  归属事务仅接受待处理或处理中的登记。取消先到终态时保留原持有人。续跑和旧模式推断
+  在打开工作区前核对整棵树的归属，失去归属后只能换目录重试。批量预览和下载在读取
+  期间协调写入，一次核对历史记录，按各分册的规范路径独立判断。
   [兼容加列](https://www.sqlite.org/lang_altertable.html#alter_table_add_column)为历史记录
   保留 `output_claimed=1` 和 `output_superseded=0` 的默认值，仍需核对同目录和父子目录。
   再次加载和按 ID 取任务都保留失效状态。

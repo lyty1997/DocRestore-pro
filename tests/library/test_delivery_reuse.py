@@ -21,11 +21,180 @@ from docrestore.library.delivery import TaskInput, prepare_task
 from docrestore.library.store import Store
 from docrestore.models import PipelineResult
 from docrestore.persistence.database import TaskDatabase
+from docrestore.pipeline.config import PipelineConfig, PowerPointRestoreConfig
+from docrestore.pipeline.pipeline import Pipeline
 from docrestore.pipeline.task_manager import (
-    OutputDirectoryBusyError, TaskManager, TaskStatus,
+    OutputDirectoryBusyError, Task, TaskManager, TaskStatus,
 )
+from tests.pipeline.test_pdf_ingest import _build_pipeline
 
 from .task_support import fixture_task
+
+
+@pytest.mark.parametrize("initial", [True, False, None])
+async def test_default_privacy_survives_restart(
+    tmp_path: Path, store: Store, owner: Principal, initial: bool | None,
+) -> None:
+    fx = fixture_task(tmp_path)
+    db = TaskDatabase(str(tmp_path / "history.db"))
+    await db.initialize()
+    try:
+        if initial is None:
+            await db.insert_task(fx.task.task_id, "pending", fx.task.image_dir,
+                                 fx.task.output_dir)
+            await db.complete_task_with_results(fx.task.task_id, "completed", [
+                (str(fx.sample.result), "", ""),
+            ])
+        else:
+            manager = TaskManager(_build_pipeline(), db=db, storage=fx.manager.storage)
+            manager.pipeline.config.pii.enable = initial
+            manager.pipeline.config.pii.redact_person_name = False
+            manager.pipeline.config.pii.redact_org_name = False
+            task = manager.create_task(
+                fx.task.image_dir,
+                ppt=PowerPointRestoreConfig(enable=True, rectify=False),
+            )
+            manager.pipeline.config.pii.enable = not initial
+            await manager.run_task(task.task_id)
+            assert task.status is TaskStatus.COMPLETED
+            fx.manager, fx.task = manager, task
+            assert (await fx.prepare(store, owner)).decision.private_task == initial
+        config = PipelineConfig()
+        config.pii.enable = initial is False
+        fx.manager = TaskManager(Pipeline(config), db=db, storage=fx.manager.storage)
+        assert await fx.manager.load_persisted_tasks() == 1
+        item = await fx.prepare(store, owner)
+        private = initial is not False
+        assert item.decision.private_task == private
+        assert item.decision.policy.local_only == private
+        assert ("ORIGINAL_RESTRICTED" in item.units[0].missing) == private
+        assert bool(item.units[0].assets) != private
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("private", [False, True])
+async def test_cancel_during_owner_check_keeps_previous_claim(
+    tmp_path: Path, private: bool,
+) -> None:
+    fx = fixture_task(tmp_path)
+    db = TaskDatabase(str(tmp_path / "history.db"))
+    await db.initialize()
+    try:
+        old = fx.task
+        await db.insert_task(old.task_id, "completed", old.image_dir, old.output_dir,
+                             created_at=old.created_at.isoformat())
+        manager = TaskManager(fx.manager.pipeline, db=db, storage=fx.manager.storage)
+        manager.pipeline.config.pii.enable = private
+        new = manager.create_task(old.image_dir, old.output_dir)
+        checking, cancelled = asyncio.Event(), asyncio.Event()
+        owners, update = db.output_owners, db.update_status
+
+        async def wait_for_cancel() -> list[tuple[str, str, str]]:
+            checking.set()
+            await asyncio.wait_for(cancelled.wait(), 5)
+            return await owners()
+
+        async def record(task_id: str, status: str, error: str | None = None) -> None:
+            await update(task_id, status, error)
+            if status == "failed":
+                cancelled.set()
+
+        with (
+            patch.object(db, "output_owners", side_effect=wait_for_cancel),
+            patch.object(db, "update_status", side_effect=record),
+            patch.object(manager.pipeline, "process_tree") as run,
+        ):
+            bg = asyncio.create_task(manager.run_task(new.task_id))
+            manager.register_running_task(new.task_id, bg)
+            try:
+                await asyncio.wait_for(checking.wait(), 5)
+                assert await manager.cancel_task(new.task_id) == ""
+            finally:
+                cancelled.set()
+                await bg
+            run.assert_not_called()
+        stored = await db.get_task(new.task_id)
+        previous = await db.get_task(old.task_id)
+        assert stored is not None
+        assert stored.status == new.status.value == "failed"
+        assert not stored.output_claimed
+        assert not new.output_claimed
+        assert previous is not None
+        assert not previous.output_superseded
+        with pytest.raises(RuntimeError):
+            await db.claim_output(new.task_id, old.output_dir, (old.task_id,), ())
+    finally:
+        await db.close()
+
+
+async def test_result_batch_checks_owners_once(tmp_path: Path) -> None:
+    fx = fixture_task(tmp_path)
+    root = fx.sample.result.parent
+    fx.task.results.clear()
+    for i in range(6):
+        path = root / f"part{i}" / "document.md"
+        path.parent.mkdir()
+        path.write_text(path.parent.name)
+        fx.task.results.append(PipelineResult(
+            path, path.parent.name, doc_dir=path.parent.name,
+        ))
+    db = TaskDatabase(str(tmp_path / "history.db"))
+    await db.initialize()
+    try:
+        await db.insert_task(
+            new_id(), "completed", fx.task.image_dir, str(root / "part1"),
+        )
+        owners = db.output_owners
+
+        async def during_read() -> list[tuple[str, str, str]]:
+            with pytest.raises(OutputDirectoryBusyError):
+                fx.manager.create_task(fx.task.image_dir, str(root / "part0"))
+            return await owners()
+
+        with (
+            patch.object(fx.manager, "_db", db),
+            patch.object(db, "output_owners", side_effect=during_read) as query,
+            patch.object(routes, "_get_manager", return_value=fx.manager),
+        ):
+            reply = await routes.get_results(fx.task.task_id)
+            assert [i for i, item in enumerate(reply.results) if item.error] == [1]
+            assert query.await_count == 1
+            query.reset_mock()
+            await routes.download_task_result(fx.task.task_id)
+            assert query.await_count == 1
+        assert fx.manager.create_task(fx.task.image_dir, str(root / "part0"))
+    finally:
+        await db.close()
+
+
+async def test_batch_reader_yields_to_registered_writer(tmp_path: Path) -> None:
+    fx = fixture_task(tmp_path)
+    task = fx.manager.create_task(fx.task.image_dir, fx.task.output_dir)
+    prefix = fx.manager._output_prefix(fx.task.output_dir)
+    with patch.object(
+        fx.manager.pipeline, "process_tree", return_value=fx.task.results,
+    ):
+        async with fx.manager.hold_result_batch(fx.task, prefix, {prefix}) as ready:
+            assert not ready
+            await fx.manager.run_task(task.task_id)
+            assert task.status is TaskStatus.COMPLETED
+
+
+async def test_pending_in_memory_task_cannot_read_owner_report(tmp_path: Path) -> None:
+    fx = fixture_task(tmp_path)
+    report = fx.sample.result.parent / ".quality_report.json"
+    report.write_text('{"summary":{"total":1},"issues":[{"code":"previous"}]}')
+    new = fx.manager.create_task(fx.task.image_dir, fx.task.output_dir)
+    with patch.object(routes, "_get_manager", return_value=fx.manager):
+        with pytest.raises(ApiBusinessError) as denied:
+            await routes.get_task_quality_report(new.task_id)
+        assert denied.value.status_code == 409
+        assert await fx.manager.cancel_task(new.task_id) == ""
+        assert not new.output_claimed
+        assert await fx.manager.delete_task(new.task_id) == ""
+        old = await routes.get_task_quality_report(fx.task.task_id)
+        assert old["issues"] == [{"code": "previous"}]
 
 
 @pytest.mark.parametrize("action", ["preview", "crop", "index", "code", "quality"])
@@ -40,6 +209,7 @@ async def test_old_task_cannot_use_new_files(tmp_path: Path, action: str) -> Non
     task.results = [PipelineResult(result, fx.sample.query, doc_dir=leaf.name)]
     newer = fx.manager.create_task(task.image_dir, str(leaf))
     newer.status = TaskStatus.COMPLETED
+    newer.output_claimed = True
     newer.results = [PipelineResult(result, fx.sample.query)]
     (root / "files").mkdir(exist_ok=True)
     (root / "files" / "test.py").write_text("pass")
@@ -119,6 +289,7 @@ async def test_nested_active_output_blocks_overlap_only(tmp_path: Path) -> None:
     root = fx.sample.result.parent
     child = fx.manager.create_task(fx.task.image_dir, str(root / "leaf"))
     child.status = TaskStatus.COMPLETED
+    child.output_claimed = True
     async with fx.manager.hold_delivery(child):
         with pytest.raises(OutputDirectoryBusyError):
             fx.manager.create_task(fx.task.image_dir, str(root))
@@ -159,6 +330,19 @@ async def test_claim_failure_never_starts_writer(
         if operation == "claim_output":
             manager = TaskManager(manager.pipeline, db=db, storage=manager.storage)
         await manager.load_persisted_tasks()
+        root = fx.sample.result.parent
+        cache = root / ".exports" / "original.pdf"
+        cache.parent.mkdir()
+        cache.write_bytes(initial)
+        (root / "files-index.json").write_text("[]")
+        assert isinstance(await manager.resume_task(task.task_id), str)
+        assert cache.read_bytes() == initial
+        retry = await manager.retry_task(task.task_id)
+        assert isinstance(retry, Task)
+        assert retry.output_dir != task.output_dir
+        assert retry.code is None
+        if retry.registration:
+            await retry.registration
         with patch.object(routes, "_get_manager", return_value=manager):
             with pytest.raises(ApiBusinessError) as exc:
                 await routes.crop_figure(task.task_id, CropFigureRequest(

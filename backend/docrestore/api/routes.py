@@ -31,8 +31,8 @@ import json
 import logging
 import shutil
 import zipfile
-from collections.abc import Collection, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncIterator, Collection, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Literal
@@ -444,7 +444,7 @@ def _build_result_zip_bytes(
     *,
     export_formats: list[str] | None = None,
     incomplete_dirs: Collection[str] = (),
-    code_mode: bool = False,
+    code_dirs: Collection[str] = (),
     private: bool = False,
 ) -> bytes:
     """打包任务结果为 zip 字节。
@@ -465,7 +465,7 @@ def _build_result_zip_bytes(
             incomplete = d in incomplete_dirs
             _add_doc_to_zip(
                 zf, doc_dir, d, output_root, incomplete=incomplete,
-                code_mode=code_mode, private=private,
+                code_mode=d in code_dirs, private=private,
             )
             _add_exports_to_zip(
                 zf, doc_dir, d, formats, output_root, incomplete=incomplete,
@@ -582,15 +582,22 @@ def _add_exports_to_zip(
         zf.write(product, arcname=arcname)
 
 
-#: 代码模式额外打包内容：
-#: - ``files/`` 整树（还原出来的源文件）
-#: - ``files-index.json``（路径 + 行号 + 来源页 + flags 索引）
-#: - ``.quality_report.json``（debug，便于离线复盘）
-_CODE_MODE_EXTRA_FILES: tuple[str, ...] = (
-    "files-index.json",
-    ".quality_report.json",
-)
-_CODE_MODE_EXTRA_DIRS: tuple[str, ...] = ("files",)
+def _add_code_to_zip(
+    zf: zipfile.ZipFile, directory: Path, prefix: str, output_root: Path,
+) -> None:
+    """只打包本次索引声明的文件，避免把复用目录内的其他源码一并交付。"""
+    index = directory / "files-index.json"
+    if not _zip_safe_file(index, output_root):
+        return
+    raw = index.read_bytes()
+    entries = _parse_code_index(raw)
+    base = prefix + "/" if prefix else ""
+    zf.writestr(base + index.name, raw)
+    for entry in entries:
+        name = str(entry["path"])
+        path = directory / "files" / name
+        if _zip_safe_file(path, output_root) and path.resolve() == path.absolute():
+            zf.write(path, arcname=base + "files/" + name)
 
 
 def _add_doc_to_zip(
@@ -602,7 +609,7 @@ def _add_doc_to_zip(
 ) -> None:
     """将单个文档目录写入 zip：
     - 文档模式：``document.md`` + ``images/``
-    - 代码模式叠加：``files/`` 整树 + ``files-index.json``（+ debug 报告）
+    - 代码模式叠加：索引和所列源码
     """
     doc_path = doc_dir / "document.md"
     if _zip_safe_file(doc_path, output_root):
@@ -623,21 +630,16 @@ def _add_doc_to_zip(
     else:
         _add_subtree_to_zip(zf, doc_dir, "images", prefix, output_root)
 
-    # 代码模式产物（仅在存在时写入；非代码模式静默跳过）
-    for extra_dir in _CODE_MODE_EXTRA_DIRS:
-        _add_subtree_to_zip(
-            zf, doc_dir, extra_dir, prefix, output_root,
-        )
-    for extra_file in _CODE_MODE_EXTRA_FILES:
-        p = doc_dir / extra_file
-        if _zip_safe_file(p, output_root):
-            arcname = f"{prefix}/{extra_file}" if prefix else extra_file
-            if extra_file == ".quality_report.json" and _zip_protected_code_report(
-                zf, p, arcname, incomplete=incomplete, code_mode=code_mode,
-                private=private,
-            ):
-                continue
-            zf.write(p, arcname=arcname)
+    if code_mode and not incomplete:
+        _add_code_to_zip(zf, doc_dir, prefix, output_root)
+    report = doc_dir / ".quality_report.json"
+    if _zip_safe_file(report, output_root):
+        arcname = f"{prefix}/{report.name}" if prefix else report.name
+        if not _zip_protected_code_report(
+            zf, report, arcname, incomplete=incomplete, code_mode=code_mode,
+            private=private,
+        ):
+            zf.write(report, arcname=arcname)
 
 
 def _zip_protected_code_report(
@@ -1328,14 +1330,21 @@ async def _require_current_output(
         )
 
 
-async def _leaf_delivery_ready(manager: TaskManager, task: Task, raw_dir: str) -> bool:
-    """按请求的叶目录核对交付状态，失败或待核验的兄弟文档各自隔离。"""
+def _delivery_leaf(manager: TaskManager, prefix: str, directory: str) -> str | None:
+    try:
+        document = _storage_key(
+            prefix, (PurePosixPath(directory) / "document.md").as_posix(),
+        )
+        _require_storage_child(manager, prefix, document)
+        return _output_prefix(manager, manager.storage.path_for_key(document).parent)
+    except StorageKeyInvalidError:
+        return None
+
+
+async def _published_leaf(
+    manager: TaskManager, task: Task, leaf: str, *, registered: bool,
+) -> bool:
     private = (task.pii or manager.pipeline.config.pii).enable
-    directory = _validate_doc_dir(raw_dir)
-    prefix = _output_prefix(manager, task.output_dir)
-    if directory is None or prefix is None:
-        return False
-    registered = any(r.doc_dir == directory and not r.error for r in task.results)
     if private and not registered:
         raise ApiBusinessError(
             APIErrorCode.TASK_RESULT_NOT_READY, 404, "尚无此文档结果",
@@ -1344,15 +1353,8 @@ async def _leaf_delivery_ready(manager: TaskManager, task: Task, raw_dir: str) -
         # 未发布本轮结果的目录可能仍存有上轮文件，失败占位也不能认领。
         return False
     try:
-        document = _storage_key(
-            prefix, (PurePosixPath(directory) / "document.md").as_posix(),
-        )
-        _require_storage_child(manager, prefix, document)
-        leaf = _output_prefix(manager, manager.storage.path_for_key(document).parent)
-        if leaf is None or not await _owns_output(manager, task, leaf):
-            return False
         return await asyncio.to_thread(
-            document_delivery_ready, manager.storage.path_for_key(prefix) / directory,
+            document_delivery_ready, manager.storage.path_for_key(leaf),
             private=private, registered=registered,
         )
     except StorageKeyInvalidError:
@@ -1363,6 +1365,44 @@ async def _leaf_delivery_ready(manager: TaskManager, task: Task, raw_dir: str) -
         raise ApiBusinessError(
             APIErrorCode.TASK_RESULT_NOT_READY, 409, "核验状态不可读",
         ) from exc
+
+
+async def _leaf_delivery_ready(manager: TaskManager, task: Task, raw_dir: str) -> bool:
+    """按请求的叶目录核对交付状态，失败或待核验的兄弟文档各自隔离。"""
+    directory = _validate_doc_dir(raw_dir)
+    prefix = _output_prefix(manager, task.output_dir)
+    if directory is None or prefix is None:
+        return False
+    leaf = _delivery_leaf(manager, prefix, directory)
+    if leaf is None or not await _owns_output(manager, task, leaf):
+        return False
+    registered = any(r.doc_dir == directory and not r.error for r in task.results)
+    return await _published_leaf(manager, task, leaf, registered=registered)
+
+
+@asynccontextmanager
+async def _ready_directories(
+    manager: TaskManager, task: Task, prefix: str | None,
+) -> AsyncIterator[list[str]]:
+    if prefix is None:
+        yield []
+        return
+    registered = {r.doc_dir for r in task.results if not r.error}
+    leaves = {
+        directory: leaf for directory in _result_doc_dirs(manager, prefix, task)
+        if (leaf := _delivery_leaf(manager, prefix, directory)) is not None
+    }
+    try:
+        batch = manager.hold_result_batch(task, prefix, set(leaves.values()))
+        async with batch as owned:
+            yield [
+                directory for directory, leaf in leaves.items()
+                if leaf in owned and await _published_leaf(
+                    manager, task, leaf, registered=directory in registered,
+                )
+            ]
+    except OutputOwnershipUnavailable as exc:
+        raise _ownership_conflict(exc) from exc
 
 
 def _pending_delivery() -> ApiBusinessError:
@@ -1728,9 +1768,15 @@ async def get_results(
             "任务尚无结果（未完成或根级错误）",
         )
 
+    prefix = _output_prefix(manager, task.output_dir)
+    async with _ready_directories(manager, task, prefix) as directories:
+        return _result_items(task, set(directories))
+
+
+def _result_items(task: Task, directories: set[str]) -> TaskResultsResponse:
     items = []
     for r in task.results:
-        ready = bool(r.error) or await _leaf_delivery_ready(manager, task, r.doc_dir)
+        ready = bool(r.error) or r.doc_dir in directories
         items.append(TaskResultResponse(
             task_id=task.task_id,
             output_path=str(r.output_path),
@@ -1982,6 +2028,15 @@ async def get_task_asset(task_id: str, asset_path: str) -> Response:
     return FileResponse(path=target)
 
 
+def _require_code_result(task: Task) -> None:
+    if "" not in task.code_directories() or any(
+        not r.doc_dir and r.entity_check_incomplete for r in task.results
+    ):
+        raise ApiBusinessError(
+            APIErrorCode.CODE_DIR_NOT_FOUND, 404, "任务根目录未交付代码文件",
+        )
+
+
 @router.get("/tasks/{task_id}/files-index")
 async def get_task_files_index(
     task_id: str,
@@ -1990,8 +2045,6 @@ async def get_task_files_index(
 
     没跑代码模式 / 任务未完成 / 索引不存在 → 404。
     """
-    import json as _json
-
     manager = _get_manager()
     task = manager.get_task(task_id)
     if task is None:
@@ -2006,30 +2059,62 @@ async def get_task_files_index(
             "任务未生成代码索引（非代码模式或未完成）",
         )
     await _require_current_output(manager, task, prefix)
+    _require_code_result(task)
+    return await _read_code_index(manager, prefix)
+
+
+async def _read_code_index(
+    manager: TaskManager, prefix: str,
+) -> list[dict[str, object]]:
     index_key = _storage_key(prefix, "files-index.json")
 
     try:
         _require_storage_child(manager, prefix, index_key)
         raw = await manager.storage.get_bytes(index_key)
-        data = _json.loads(raw.decode("utf-8"))
+        return _parse_code_index(raw)
     except (StorageKeyInvalidError, StorageKeyNotFoundError) as exc:
         raise ApiBusinessError(
             APIErrorCode.FILES_INDEX_NOT_FOUND, 404,
             "任务未生成代码索引（非代码模式或未完成）",
         ) from exc
-    except (OSError, UnicodeDecodeError, _json.JSONDecodeError) as exc:
+    except OSError as exc:
         raise ApiBusinessError(
             APIErrorCode.FILES_INDEX_PARSE_ERROR, 500,
             f"索引解析失败: {exc}",
             params={"reason": str(exc)},
         ) from exc
 
+
+def _parse_code_index(raw: bytes) -> list[dict[str, object]]:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ApiBusinessError(
+            APIErrorCode.FILES_INDEX_PARSE_ERROR, 500, "索引解析失败",
+        ) from exc
     if not isinstance(data, list):
         raise ApiBusinessError(
             APIErrorCode.FILES_INDEX_BAD_FORMAT, 500, "索引格式异常（非数组）",
         )
-
+    paths: set[str] = set()
+    for entry in data:
+        path = entry.get("path") if isinstance(entry, dict) else None
+        rel = _validate_code_file_path(path) if isinstance(path, str) else None
+        if rel is None or rel.as_posix() != path or path in paths:
+            raise ApiBusinessError(
+                APIErrorCode.FILES_INDEX_BAD_FORMAT, 500, "索引路径无效或重复",
+            )
+        paths.add(path)
     return data
+
+
+def _indexed_file(
+    entries: list[dict[str, object]], rel: PurePosixPath,
+) -> dict[str, object]:
+    for entry in entries:
+        if entry["path"] == rel.as_posix():
+            return entry
+    raise ApiBusinessError(APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在")
 
 
 @router.get("/tasks/{task_id}/files/{file_path:path}")
@@ -2061,6 +2146,8 @@ async def get_task_code_file(
             APIErrorCode.CODE_DIR_NOT_FOUND, 404, "代码目录不存在",
         )
     await _require_current_output(manager, task, prefix)
+    _require_code_result(task)
+    _indexed_file(await _read_code_index(manager, prefix), rel)
     files_prefix = _storage_key(prefix, "files")
     target_key = _storage_key(files_prefix, rel.as_posix())
     try:
@@ -2133,6 +2220,7 @@ async def diagnose_task_code_file(
             APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
         )
     await _require_current_output(manager, task, prefix)
+    _require_code_result(task)
     files_prefix = _storage_key(prefix, "files")
     target_key = _storage_key(files_prefix, rel.as_posix())
     try:
@@ -2148,20 +2236,15 @@ async def diagnose_task_code_file(
             APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
         )
 
-    index_key = _storage_key(prefix, "files-index.json")
-    try:
-        _require_storage_child(manager, prefix, index_key)
-        index_raw = await manager.storage.get_bytes(index_key)
-    except (StorageKeyInvalidError, StorageKeyNotFoundError):
-        index_raw = None
-    language = _code_file_language_from_index(index_raw, rel)
+    entry = _indexed_file(await _read_code_index(manager, prefix), rel)
+    language = entry.get("language")
     async with manager.storage.local_workspace(prefix) as workspace:
         files_root = workspace / "files"
         target = files_root / Path(*rel.parts)
         diagnostic = await asyncio.to_thread(
             diagnose_text,
             path=rel.as_posix(),
-            language=language,
+            language=language if isinstance(language, str) and language else None,
             text=req.content,
             include_root=files_root,
             # 草稿在隔离临时目录诊断，传入真实兄弟目录让同目录 #include 可解析，
@@ -2208,6 +2291,7 @@ async def update_task_code_file(
         raise ApiBusinessError(
             APIErrorCode.CODE_DIR_NOT_FOUND, 404, "代码目录不存在",
         )
+    _require_code_result(task)
     files_prefix = _storage_key(prefix, "files")
     target_key = _storage_key(files_prefix, rel.as_posix())
     try:
@@ -2293,84 +2377,18 @@ async def _write_code_file_and_index(
     """经 Storage 写入代码文件并刷新 files-index；调用方持锁串行化。"""
     _require_storage_child(manager, prefix, files_prefix)
     _require_storage_child(manager, files_prefix, target_key)
-    await manager.storage.put(target_key, content.encode("utf-8"))
-    try:
-        _require_storage_child(manager, prefix, index_key)
-        raw = await manager.storage.get_bytes(index_key)
-    except StorageKeyNotFoundError:
-        return
-    updated = _update_code_index_after_write(raw, rel, content)
-    if updated is not None:
-        _require_storage_child(manager, prefix, index_key)
-        await manager.storage.put(index_key, updated)
-
-
-def _update_code_index_after_write(
-    raw: bytes,
-    rel: PurePosixPath,
-    content: str,
-) -> bytes | None:
-    """刷新 files-index 中的基础行数信息；无需改动时返回 ``None``。"""
-    data: object = json.loads(raw.decode("utf-8"))
-    if not isinstance(data, list):
-        logger.warning(
-            "files-index.json 形态异常（非 list），跳过行数刷新；文件已保存但"
-            "索引行数可能与内容不一致",
-        )
-        return None
-
-    rel_path = rel.as_posix()
+    entries = await _read_code_index(manager, prefix)
+    item = _indexed_file(entries, rel)
     line_count = _count_code_lines(content)
-    changed = False
-    for item in data:
-        if not isinstance(item, dict):
-            continue
-        if item.get("path") != rel_path:
-            continue
-        item["line_count"] = line_count
-        raw_range = item.get("line_no_range")
-        if (
-            isinstance(raw_range, list)
-            and len(raw_range) >= 1
-            and isinstance(raw_range[0], int)
-        ):
-            start = raw_range[0]
-            item["line_no_range"] = (
-                [start, start + line_count - 1] if line_count > 0 else []
-            )
-        changed = True
-        break
-
-    if not changed:
-        return None
-    return (
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    ).encode("utf-8")
-
-
-def _code_file_language_from_index(
-    raw: bytes | None,
-    rel: PurePosixPath,
-) -> str | None:
-    """从 files-index 读取代码语言，索引异常时交给诊断器按扩展名推断。"""
-    if raw is None:
-        return None
-    try:
-        data: object = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, list):
-        return None
-
-    rel_path = rel.as_posix()
-    for item in data:
-        if not isinstance(item, dict):
-            continue
-        if item.get("path") != rel_path:
-            continue
-        language = item.get("language")
-        return language if isinstance(language, str) and language else None
-    return None
+    item["line_count"] = line_count
+    raw_range = item.get("line_no_range")
+    if isinstance(raw_range, list) and raw_range and isinstance(raw_range[0], int):
+        start = raw_range[0]
+        item["line_no_range"] = [start, start + line_count - 1] if line_count else []
+    updated = (json.dumps(entries, ensure_ascii=False, indent=2) + "\n").encode()
+    await manager.storage.put(target_key, content.encode("utf-8"))
+    _require_storage_child(manager, prefix, index_key)
+    await manager.storage.put(index_key, updated)
 
 
 def _result_doc_dirs(
@@ -2425,11 +2443,16 @@ async def download_task_result(
         )
 
     # 收集子目录列表；跳过失败的子文档（markdown 未落盘，没什么可下载的）
-    candidates = _result_doc_dirs(manager, prefix, task)
-    doc_dirs = [directory for directory in candidates
-                if await _leaf_delivery_ready(manager, task, directory)]
-    if candidates and not doc_dirs:
-        raise _pending_delivery()
+    async with _ready_directories(manager, task, prefix) as doc_dirs:
+        if not doc_dirs and _result_doc_dirs(manager, prefix, task):
+            raise _pending_delivery()
+        return await _download_ready(manager, task, prefix, doc_dirs, export_formats)
+
+
+async def _download_ready(
+    manager: TaskManager, task: Task, prefix: str, doc_dirs: list[str],
+    export_formats: list[str],
+) -> Response:
 
     # 至少有一个 document.md 存在才能下载
     has_any = False
@@ -2455,22 +2478,19 @@ async def download_task_result(
 
     # 导出含阻塞子进程/IO（pandoc/weasyprint），offload 到线程池避免阻塞事件循环。
     async with manager.storage.local_workspace(prefix) as workspace:
-        zip_bytes = await asyncio.to_thread(
+        zip_bytes = await finish_before_cancel(asyncio.to_thread(
             _build_result_zip_bytes,
             workspace,
             doc_dirs,
             export_formats=export_formats,
             incomplete_dirs={r.doc_dir for r in task.results
                              if r.entity_check_incomplete},
-            code_mode=(
-                (task.pii or manager.pipeline.config.pii).enable
-                and (task.code or manager.pipeline.config.code).enable
-            ),
+            code_dirs=task.code_directories(),
             private=(task.pii or manager.pipeline.config.pii).enable,
-        )
+        ))
         if export_formats:
             await manager.storage.absorb(workspace, prefix)
-    filename = f"docrestore_{task_id}.zip"
+    filename = f"docrestore_{task.task_id}.zip"
     return Response(
         content=zip_bytes,
         media_type="application/zip",
@@ -3127,6 +3147,10 @@ async def get_task_code_layout(
     if task is None:
         raise ApiBusinessError(
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
+        )
+    if doc_dir not in task.code_directories():
+        raise ApiBusinessError(
+            APIErrorCode.CODE_LAYOUT_NOT_FOUND, 404, "代码版面数据不存在",
         )
     prefix = await _require_output_sidecar(
         manager,

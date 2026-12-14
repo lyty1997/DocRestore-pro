@@ -48,7 +48,7 @@ from docrestore.pipeline.config import (  # noqa: E402
     PowerPointRestoreConfig,
     CodeRestoreConfig,
 )
-from docrestore.pipeline.pipeline import Pipeline  # noqa: E402
+from docrestore.pipeline.pipeline import ImageOverrides, Pipeline  # noqa: E402
 from docrestore.pipeline.quality_report import QualityReport  # noqa: E402
 from docrestore.pipeline.rate_controller import RateController  # noqa: E402
 
@@ -334,7 +334,7 @@ async def test_single_page_tiff_and_excluded_multipage_selection(
     assert cv2.imwrite(str(single), page)
     assert cv2.imwritemulti(str(multiple), [page, 255 - page])
     selected = await _build_pipeline()._scan_task_images(
-        tmp_path, frozenset({multiple}),
+        tmp_path, ImageOverrides(frozenset({multiple}), {}),
     )
     assert selected == [single]
 

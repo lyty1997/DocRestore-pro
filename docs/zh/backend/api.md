@@ -504,6 +504,8 @@ class GPUListResponse(BaseModel):
 #### GET /api/v1/tasks/{task_id}/results — 多文档结果列表
 
 返回 `TaskResultsResponse`，`results` 中每项对应一个子文档（单文档任务长度为 1，`doc_title` / `doc_dir` 可能为空）。
+结果列表和下载各在一次请求中核对一次[输出归属](pipeline.md)，逐分册判断可读性。
+读取期间保留分册占用，拦住交叠写入。失去归属的分册不影响其他分册。
 
 #### GET /api/v1/tasks/{task_id}/result.json — 机器可读结构化 JSON（#5）
 
@@ -542,6 +544,8 @@ class GPUListResponse(BaseModel):
 #### 代码模式文件 API
 
 这些接口只访问 `task.output_dir/files/` 和根目录 `files-index.json`。`file_path` 会拒绝绝对路径、`.`、`..` 和空片段；保存接口只允许覆盖已存在文件，不允许通过 API 新建任意路径。
+成功分册须在任务结果里登记 `code_files_summary`。读取、保存和诊断要求相对路径在当期
+索引中恰好出现一次。代码版面也核对相应分册。复用目录留下的其他文件不交付。
 
 - `GET /tasks/{task_id}/files-index`：返回 `files-index.json` 数组。没有代码模式产物、任务未完成或索引不存在时返回 404。
 - `GET /tasks/{task_id}/files/{file_path:path}`：返回 `text/plain; charset=utf-8` 源文件内容。
@@ -555,6 +559,7 @@ class GPUListResponse(BaseModel):
 - 根据 `task.results` 的 `doc_dir` 列表打包：
   - 单文档（`doc_dir` 为空）：`document.md` + `images/`
   - 多文档：每个子文档占一层子目录
+  - 代码分册附本轮索引及索引内的源码，隐私检查未完成时仅提供受限稿和受保护的报告
 - 至少一个 `document.md` 存在时才允许下载，否则 404
 
 zip 结构示例（多文档）：
@@ -584,6 +589,7 @@ doc-2/images/...
 #### POST /api/v1/tasks/{task_id}/cancel | /retry & DELETE /api/v1/tasks/{task_id}
 
 - `cancel`：取消运行中的任务；非运行态返回 409
+- `resume` 仅复用仍持有完整输出目录的失败任务。未取得或已失去归属时不探测旧模式、不清理导出缓存。
 - `retry`：将失败任务的 `image_dir / config snapshot`（`llm/ocr/pii/code/ppt`）复制为新任务并启动，**不复用原 `output_dir`**（`create_task` 自动生成新的，从头跑；与上表一致，续跑复用 `output_dir` 走 `resume`），响应 `task_id` 为新任务 ID
 - `DELETE`：删除任务记录与产物目录；任务仍在运行时返回 409
 

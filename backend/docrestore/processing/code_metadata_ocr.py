@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import tempfile
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING
 from PIL import Image
 
 from docrestore.processing.code_column_ocr import (
-    ColumnOCRConfig, enhance_column_crop, remap_crop_text_line,
+    ColumnOCRConfig, enhance_column_crop, remap_crop_text_line, verified_ocr_image,
 )
 from docrestore.processing.ide_meta_extract import (
     FILENAME_RE, IDEMeta, PathCandidate, _extract_for_column,
@@ -55,16 +56,8 @@ async def retry_crossed_metadata(
     affected = crossed_metadata_columns(layout)
     if not affected:
         return
-    image_path = page.ocr_input_path or page.image_path
-    try:
-        with Image.open(image_path) as source:
-            if source.size != page.image_size:
-                for index in affected:
-                    _unresolved(metas[index])
-                return
-            source.load()
-            image = source.copy()
-    except (OSError, ValueError):
+    image = await asyncio.to_thread(verified_ocr_image, page)
+    if image is None:
         for index in affected:
             _unresolved(metas[index])
         return

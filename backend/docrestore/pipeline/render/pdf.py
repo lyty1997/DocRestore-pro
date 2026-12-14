@@ -23,7 +23,7 @@
 
 设计见 ``docs/zh/pdf-mode.md``。要点：
 
-- **幂等**：目标目录写 ``.render_done.json`` sentinel，PDF 内容哈希命中则整本跳过，
+- **幂等**：目标目录写 ``.render_done.json``，原件、参数和逐页摘要匹配才整本跳过，
   支撑 resume / retry 复用同 image_dir 时不重渲染、OCR 缓存键不漂移。
 - **命名**：``{name_prefix}page_{N:0Wd}.png``（N 从 1，零填充），保证 scan_images
   字典序 = 页序，且多 PDF 间 basename 全局唯一（name_prefix 带净化后的 pdf stem）。
@@ -38,7 +38,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import re
@@ -49,6 +48,7 @@ from threading import Event
 from typing import TYPE_CHECKING, NamedTuple
 
 from PIL import Image
+from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
     from docrestore.pipeline.config import PdfRenderConfig
@@ -100,28 +100,47 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _read_sentinel(out_dir: Path, expected_digest: str) -> int | None:
-    """sentinel 命中（PDF 哈希一致）则返回已渲染页数，否则 None（需重渲染）。"""
-    path = out_dir / _SENTINEL_NAME
-    if not path.is_file():
-        return None
+class RenderManifest(BaseModel):
+    """逐页核对实际写出的 PNG。坏页不会占位，磁盘上的旧页不参加本轮。"""
+
+    pdf_sha256: str
+    source_pages: int = Field(gt=0)
+    rendered: int = Field(ge=0)
+    expected_pages: int = Field(gt=0)
+    dpi: int
+    max_long_side: int
+    width: int
+    name_prefix: str
+    naming: str
+    pdfium: str
+    pages: dict[str, str]
+
+
+def _read_sentinel(
+    out_dir: Path, digest: str, cfg: PdfRenderConfig, prefix: str, word: str,
+) -> RenderManifest | None:
+    """只复用当前参数下的完整渲染。页名从请求推导，不能使用文件提供的路径。"""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        saved = RenderManifest.model_validate_json(
+            (out_dir / _SENTINEL_NAME).read_bytes(), strict=True,
+        )
+        limit = min(saved.source_pages, cfg.max_pages)
+        if (saved.pdf_sha256 != digest or saved.name_prefix != prefix
+                or saved.dpi != cfg.dpi or saved.max_long_side != cfg.max_long_side
+                or saved.pdfium != _pdfium_version()
+                or saved.rendered != limit or saved.expected_pages != limit
+                or len(saved.pages) != limit):
+            return None
+        width = max(cfg.zero_pad, len(str(limit)))
+        for i, (name, sha) in enumerate(saved.pages.items(), 1):
+            if name != f"{prefix}{word}_{i:0{width}d}.png":
+                return None
+            path = out_dir / name
+            if path.is_symlink() or not path.is_file() or _file_sha256(path) != sha:
+                return None
+        return saved
+    except (OSError, ValueError):
         return None
-    if not isinstance(data, dict) or data.get("pdf_sha256") != expected_digest:
-        return None
-    rendered = data.get("rendered")
-    if not isinstance(rendered, int):
-        return None
-    # 仅当上次渲染完整才算幂等命中：expected_pages 记录上次预期页数
-    # （min(源页数, 上限)）。若 rendered < expected_pages 说明上次有坏页被跳过，
-    # 不复用此缓存——下次重跑重试缺页，避免缺页被 sentinel 永久固化。旧 sentinel
-    # 无该字段时视为完成（向后兼容）。
-    expected = data.get("expected_pages")
-    if isinstance(expected, int) and rendered < expected:
-        return None
-    return rendered
 
 
 def _write_sentinel(
@@ -129,7 +148,7 @@ def _write_sentinel(
     digest: str,
     *,
     source_pages: int,
-    rendered: int,
+    pages: dict[str, str],
     expected_pages: int,
     width: int,
     cfg: PdfRenderConfig,
@@ -142,20 +161,15 @@ def _write_sentinel(
     它与 ``rendered`` 是否相等，缺页时不被复用。``page_word`` 是文件名中「页」的词
     （PDF=``page``、PPTX 幻灯片=``slide``），只影响 naming 记录，不改判定逻辑。
     """
-    payload = {
-        "pdf_sha256": digest,
-        "source_pages": source_pages,
-        "rendered": rendered,
-        "expected_pages": expected_pages,
-        "dpi": cfg.dpi,
-        "max_long_side": cfg.max_long_side,
-        "width": width,
-        "name_prefix": name_prefix,
-        "naming": f"{name_prefix}{page_word}_{{N:0{width}d}}.png",
-        "pdfium": _pdfium_version(),
-    }
+    payload = RenderManifest(
+        pdf_sha256=digest, source_pages=source_pages, rendered=len(pages),
+        pages=pages, expected_pages=expected_pages,
+        dpi=cfg.dpi, max_long_side=cfg.max_long_side, width=width,
+        name_prefix=name_prefix, naming=f"{name_prefix}{page_word}_{{N:0{width}d}}.png",
+        pdfium=_pdfium_version(),
+    )
     (out_dir / _SENTINEL_NAME).write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8",
+        payload.model_dump_json(indent=2), encoding="utf-8",
     )
 
 
@@ -170,11 +184,8 @@ def _to_rgb_bounded(image: Image.Image, max_long_side: int) -> Image.Image:
     return rgb
 
 
-def _save_pdf_page(image: Image.Image, target: Path, cancelled: Event | None) -> None:
-    """可取消渲染先在同目录编码整页，确认仍需此页后原子发布。"""
-    if cancelled is None:
-        image.save(target)
-        return
+def _save_pdf_page(image: Image.Image, target: Path, cancelled: Event | None) -> str:
+    """在同目录编码整页，记录本轮字节的摘要后原子发布。"""
     temporary = target.with_name(f".render-{uuid.uuid4().hex}.tmp")
     try:
         mode = target.lstat().st_mode & 0o666
@@ -185,9 +196,11 @@ def _save_pdf_page(image: Image.Image, target: Path, cancelled: Event | None) ->
     try:
         with os.fdopen(fd, "wb") as stream:
             image.save(stream, format="PNG")
-        if cancelled.is_set():
+        digest = _file_sha256(temporary)
+        if cancelled is not None and cancelled.is_set():
             raise CancelledError
         temporary.replace(target)
+        return digest
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -198,6 +211,8 @@ class PdfRenderResult(NamedTuple):
     rendered: int
     expected: int
     pdf_sha256: str = ""
+    pages: tuple[tuple[str, str], ...] = ()
+    source_pages: int = 0
 
 
 def render_pdf_to_dir(
@@ -231,17 +246,20 @@ def render_pdf_to_dir(
     digest = _file_sha256(pdf_path)
     check_cancelled()
 
-    cached = _read_sentinel(out_dir, digest)
+    cached = _read_sentinel(out_dir, digest, cfg, name_prefix, page_word)
     if cached is not None:
         logger.info(
-            "PDF 渲染幂等命中，跳过: %s (%d 页)", pdf_path.name, cached,
+            "PDF 渲染幂等命中，跳过: %s (%d 页)", pdf_path.name, cached.rendered,
         )
         # 命中即上次渲染完整（_read_sentinel 仅在 rendered==expected 时命中），
         # 故 expected == rendered，无缺页。
-        return PdfRenderResult(cached, cached, digest)
+        return PdfRenderResult(
+            cached.rendered, cached.expected_pages, digest,
+            tuple(cached.pages.items()), cached.source_pages,
+        )
 
     doc = pdfium.PdfDocument(str(pdf_path))
-    rendered = 0
+    pages: dict[str, str] = {}
     try:
         source_pages = len(doc)
         limit = min(source_pages, cfg.max_pages)
@@ -259,8 +277,7 @@ def render_pdf_to_dir(
                 image = _to_rgb_bounded(raw, cfg.max_long_side)
                 check_cancelled()
                 dst = out_dir / f"{name_prefix}{page_word}_{i + 1:0{width}d}.png"
-                _save_pdf_page(image, dst, cancelled)
-                rendered += 1
+                pages[dst.name] = _save_pdf_page(image, dst, cancelled)
             except (pdfium.PdfiumError, OSError, ValueError, RuntimeError) as exc:
                 # RecursionError/NotImplementedError 是 RuntimeError 子类、属编程 bug，
                 # 先判子类上抛，勿被当"坏页"吞掉长期掩盖（否则真 bug 伪装成坏页跳过）。
@@ -276,6 +293,7 @@ def render_pdf_to_dir(
                     "PDF 第 %d 页渲染失败，跳过: %s",
                     i + 1, pdf_path.name, exc_info=True,
                 )
+        rendered = len(pages)
         if rendered < limit:
             logger.warning(
                 "PDF 渲染不完整：%d/%d 页成功，其余坏页已跳过；本次不计为完成态，"
@@ -286,9 +304,11 @@ def render_pdf_to_dir(
         doc.close()
 
     check_cancelled()
+    if _file_sha256(pdf_path) != digest:
+        raise ValueError("PDF 在渲染期间发生变化")
     _write_sentinel(
-        out_dir, digest, source_pages=source_pages, rendered=rendered,
+        out_dir, digest, source_pages=source_pages, pages=pages,
         expected_pages=limit, width=width, cfg=cfg, name_prefix=name_prefix,
         page_word=page_word,
     )
-    return PdfRenderResult(rendered, limit, digest)
+    return PdfRenderResult(rendered, limit, digest, tuple(pages.items()), source_pages)

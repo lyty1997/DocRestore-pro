@@ -50,6 +50,7 @@ def fixture_task(tmp_path: Path) -> Delivered:
     manager = TaskManager(Pipeline(PipelineConfig()), storage=storage)
     task = manager.create_task(str(photo.parent), str(sample.result.parent))
     task.status = TaskStatus.COMPLETED
+    task.output_claimed = True
     task.results = [PipelineResult(
         output_path=sample.result, markdown=sample.result.read_text("utf-8"),
     )]

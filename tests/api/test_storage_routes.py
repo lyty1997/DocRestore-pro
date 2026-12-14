@@ -27,7 +27,7 @@ from docrestore.api.upload import (
     UploadSession,
     cleanup_expired_sessions,
 )
-from docrestore.models import PipelineResult
+from docrestore.models import PipelineResult, PipelineWarning
 from docrestore.output.code_layout_sidecar import (
     CodeFileLayout,
     CodeLayout,
@@ -208,7 +208,10 @@ async def test_object_and_workspace_routes_use_storage(
     storage, outputs = _install_storage(tmp_path)
     output_dir = outputs / "code-task"
     _write_code_outputs(output_dir)
-    _inject_task("storage-code", output_dir)
+    _inject_task("storage-code", output_dir, results=[PipelineResult(
+        output_dir / "document.md", "",
+        warnings=[PipelineWarning("code_files_summary", {"files": 1})],
+    )])
     prefix = "outputs/code-task"
 
     storage.calls.clear()
@@ -224,6 +227,18 @@ async def test_object_and_workspace_routes_use_storage(
     assert source.text == "print('old')\n"
     _assert_call(storage, "exists", f"{prefix}/files/src/main.py")
     _assert_call(storage, "get_bytes", f"{prefix}/files/src/main.py")
+
+    previous = output_dir / "files" / "previous.py"
+    previous.write_text("previous")
+    stale_url = "/api/v1/tasks/storage-code/files/previous.py"
+    stale = await api_client.get(stale_url)
+    overwrite = await api_client.put(stale_url, json={"content": "other"})
+    draft = await api_client.post(
+        "/api/v1/tasks/storage-code/code-diagnostics",
+        json={"file_path": "previous.py", "content": "other"},
+    )
+    assert [r.status_code for r in (stale, overwrite, draft)] == [404, 404, 404]
+    assert previous.read_text() == "previous"
 
     storage.calls.clear()
     diagnostic = await api_client.post(

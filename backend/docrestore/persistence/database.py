@@ -486,6 +486,7 @@ class TaskDatabase:
             cursor = await db.execute(
                 """UPDATE tasks SET status='processing', updated_at=?, output_claimed=1
                 WHERE task_id=? AND output_dir=? AND output_superseded=0
+                AND status IN ('pending','processing') AND output_claimed=0
                 AND NOT EXISTS (
                     SELECT 1 FROM task_output_exclusions WHERE task_id=?
                 )""",

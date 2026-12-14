@@ -24,6 +24,7 @@ class OriginalBinding(BaseModel):
     original: str
     body: str
     anchored: str
+    pages: dict[str, str] | None = None
 
 
 def _digest(path: Path) -> str:
@@ -33,10 +34,11 @@ def _digest(path: Path) -> str:
 
 def bind_original(
     directory: Path, kind: Literal["pdf", "pptx"], original: str,
+    *, pages: dict[str, str] | None = None,
 ) -> None:
     """摘要取自转换输入，不能等到暂存时再从原路径补算。"""
     binding = OriginalBinding(
-        version=1, kind=kind, original=original,
+        version=1, kind=kind, original=original, pages=pages,
         body=_digest(directory / "document.md"),
         anchored=_digest(directory / ANCHORED_DOCUMENT_FILENAME),
     )

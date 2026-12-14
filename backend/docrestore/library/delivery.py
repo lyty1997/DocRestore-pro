@@ -80,17 +80,28 @@ class WatchedFiles:
         self._selections: dict[Path, SelectedInputs] = {}
         self._links: dict[Path, str] = {}
 
-    def read(self, path: Path) -> bytes | None:
+    def _observe(self, path: Path) -> bytes | None:
         if path.resolve() != path or path.is_symlink():
             raise LibraryError("RESULT_NOT_DELIVERED")
         data = None
         stamp = None
         if path.exists():
             info = regular(path)
-            data = read_file(path, MAX_OBJECT)
-            stamp = (info.st_dev, info.st_ino, info.st_ctime_ns, digest(data))
+            # 超限的原件也登记身份和变更时间，复核时不把整个大文件读入内存。
+            if info.st_size <= MAX_OBJECT:
+                data = read_file(path, MAX_OBJECT)
+            stamp = (
+                info.st_dev, info.st_ino, info.st_ctime_ns,
+                digest(data) if data is not None else "oversize",
+            )
         if self._observed.setdefault(path, stamp) != stamp:
             raise LibraryError("SNAPSHOT_CHANGED")
+        return data
+
+    def read(self, path: Path) -> bytes | None:
+        data = self._observe(path)
+        if data is None and self._observed[path] is not None:
+            raise LibraryError("LIBRARY_FILE_TOO_LARGE", 413)
         return data
 
     def optional(self, path: Path) -> bytes | None:
@@ -129,7 +140,7 @@ class WatchedFiles:
 
     def verify(self) -> str:
         for path in self._observed:
-            self.read(path)
+            self._observe(path)
         for link, expected in self._links.items():
             try:
                 if (not managed_directory(link.parent)
@@ -195,8 +206,8 @@ class Delivery:
             Report.model_validate_json(raw, strict=True) if raw is not None else None
         )
         issues = report.issues if report else []
-        if any(issue.code.startswith("code.") for issue in issues):
-            self.format = "code"
+        if self.format != "code" and any(i.code.startswith("code.") for i in issues):
+            raise LibraryError("RESULT_NOT_DELIVERED")
         if any(issue.code == "privacy.entity_check_incomplete" for issue in issues):
             self.codes.add("pii_entity_check_incomplete")
         meta_raw = self.files.read(self.directory / DOC_META_FILENAME)
@@ -237,14 +248,13 @@ class Delivery:
                 "files-index.json", ".code_layout.json", CODE_MODE_MARKER_FILENAME,
             )
         ]
-        if (
-            self.format == "code" or "code_files_summary" in self.codes
-            or any(value is not None for value in markers)
-        ):
+        if self.format == "code":
             from .code import inspect_code
-            self.format = "code"
             inspect_code(self, body, markers[0], markers[1], warnings)
         else:
+            if ("code_files_summary" in self.codes
+                    or any(m is not None for m in markers)):
+                raise LibraryError("RESULT_NOT_DELIVERED")
             from .document import inspect_document
             inspect_document(self, body, anchored)
         self.ready()
@@ -322,10 +332,9 @@ def _select(manager: TaskManager, task: Task, request: TaskInput) -> Delivery:
         or result.output_path != directory / "document.md"
     ):
         raise LibraryError("RESULT_NOT_DELIVERED")
-    config = manager.pipeline.config
-    code = (task.code or config.code).enable
-    ppt = (task.ppt or config.ppt).enable
-    private = (task.pii or config.pii).enable
+    code = result.doc_dir in task.code_directories()
+    ppt = task.ppt is not None and task.ppt.enable
+    private = task.pii is None or task.pii.enable
     return Delivery(
         directory, Path(task.image_dir) if task.image_dir else None,
         result, request, private, "code" if code else "ppt" if ppt else "document",

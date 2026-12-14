@@ -170,13 +170,23 @@ def test_two_way_tie_keeps_first_when_score_is_not_sufficient(
     assert source.line_selection_evidence[7]["method"] == "first_observation"
 
 
-def test_multiline_backticks_protect_interior_conflicts() -> None:
+@pytest.mark.parametrize(("language", "opening", "closing"), [
+    ("javascript", "const x = `", "`;"),
+    ("cpp", 'auto x = R"(', ')";'),
+    ("cpp", 'auto x = u8R"doc(', ')doc";'),
+    ("python", 'x = f"""', '"""'),
+    ("python", "x = r'''", "'''"),
+    ("rust", 'let x = r#"', '"#;'),
+])
+def test_multiline_literals_protect_interior_conflicts(
+    language: str, opening: str, closing: str,
+) -> None:
     values = ("red", "blue")
     pcs, ledgers = _pair_with_ledgers(*values)
     for pc in pcs:
-        pc.meta.language = "javascript"
-        pc.column.lines.insert(0, CodeLine(6, "const x = `", 0, None))
-        pc.column.lines.append(CodeLine(8, "`;", 0, None))
+        pc.meta.language = language
+        pc.column.lines.insert(0, CodeLine(6, opening, 0, None))
+        pc.column.lines.append(CodeLine(8, closing, 0, None))
     source, = group_into_files(pcs, ledgers)
     assert source.merged_text.splitlines()[1] == values[0]
     assert source.line_selection_evidence[7]["method"] == "first_observation"

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
 from pathlib import Path
 
@@ -25,7 +26,6 @@ from docrestore.pipeline.quality_report import (
     QualityReport, detect_code_mode_quality, protect_incomplete_code_report,
 )
 from docrestore.processing.code_assembly import assemble_columns
-from docrestore.processing import code_column_ocr
 from docrestore.processing.code_column_ocr import (
     ColumnOCRConfig,
     compute_column_crop_boxes,
@@ -171,6 +171,7 @@ async def test_rerun_column_ocr_reports_dual_column_differences(
     Image.new("RGB", (400, 200), color=(30, 30, 30)).save(image_path)
     page = PageOCR(
         image_path=image_path,
+        geometry_sha256=hashlib.sha256(image_path.read_bytes()).hexdigest(),
         image_size=(400, 200),
         raw_text="",
         text_lines=[line for column in _layout().columns for line in column],
@@ -200,6 +201,7 @@ async def test_rerun_column_ocr_crops_from_actual_ocr_input(
     page = PageOCR(
         image_path=original_path,
         ocr_input_path=crop_path,
+        geometry_sha256=hashlib.sha256(crop_path.read_bytes()).hexdigest(),
         image_size=(400, 200),
         raw_text="",
         text_lines=[line for column in _layout().columns for line in column],
@@ -256,6 +258,7 @@ async def test_rerun_column_ocr_survives_crop_column_count_mismatch(
     )
     page = PageOCR(
         image_path=image_path,
+        geometry_sha256=hashlib.sha256(image_path.read_bytes()).hexdigest(),
         image_size=(400, 200),
         raw_text="",
         text_lines=[line for column in layout.columns for line in column],
@@ -294,6 +297,7 @@ async def test_secondary_ocr_preserves_first_pass_and_reports_unverified_changes
     ]
     layout = IDELayout([_anchor(30, 45)], [first], [], [], [])
     page = PageOCR(image_path=image_path, image_size=(300, 180), raw_text="",
+                   geometry_sha256=hashlib.sha256(image_path.read_bytes()).hexdigest(),
                    text_lines=first)
     # padding=0、scale=1：裁图起点为 (30, 20)。
     candidate = [TextLine((x1 - 30, y1 - 20, x2 - 30, y2 - 20), line.text, line.score)
@@ -342,15 +346,16 @@ async def test_secondary_ocr_preserves_first_pass_and_reports_unverified_changes
 
 @pytest.mark.asyncio
 async def test_unavailable_crop_is_reported_for_the_affected_column(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """裁图未创建时也不能静默宣称完成二次对照。"""
     image_path = tmp_path / "page.png"
     Image.new("RGB", (400, 200), "white").save(image_path)
     layout = _layout()
     page = PageOCR(image_path=image_path, image_size=(400, 200), raw_text="",
+                   geometry_sha256=hashlib.sha256(image_path.read_bytes()).hexdigest(),
                    text_lines=[line for column in layout.columns for line in column])
-    monkeypatch.setattr(code_column_ocr, "create_column_crops", lambda *args: [])
+    Image.new("RGB", page.image_size, "black").save(image_path)
     observed = await rerun_column_ocr(
         page, layout, FakeColumnOCREngine(), tmp_path / "out",
         ColumnOCRConfig(enabled=True),

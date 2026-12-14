@@ -113,7 +113,8 @@ class Task:
     """任务记录。
 
     llm/ocr/pii/code 为本次任务的完整 Config 快照：
-    - None → pipeline 使用默认配置
+    - 新任务在创建时固定有效 pii，历史记录缺失时按启用处理
+    - 其他配置为 None → pipeline 使用默认配置
     - 非空 → 上游（API 层）合成的完整 Config，下游直接使用、不再合并
     """
 
@@ -141,6 +142,14 @@ class Task:
         """兼容属性：返回第一份结果。"""
         return self.results[0] if self.results else None
 
+    def code_directories(self) -> set[str]:
+        """只有代码管线写入分册汇总。即使请求了代码模式，PPTX 也可能走直解析。"""
+        return {
+            result.doc_dir for result in self.results
+            if not result.error
+            and any(w.code == "code_files_summary" for w in result.warnings)
+        }
+
 
 def _overlaps(first: str | None, second: str | None) -> bool:
     """Storage key 已规范化，按目录段比较，避免把 leaf2 误判为 leaf 的子目录。"""
@@ -156,7 +165,7 @@ def _occupied(prefix: str | None, held: set[str]) -> bool:
 
 @dataclass
 class _OutputPeers:
-    newer: bool = False
+    newer: set[str] = field(default_factory=set)
     superseded: tuple[str, ...] = ()
     nested: tuple[tuple[str, str], ...] = ()
 
@@ -421,7 +430,7 @@ class TaskManager:
                             else None
                         ),
                         ocr=self.rebind_ocr_for_runtime(row.ocr),
-                        pii=row.pii,
+                        pii=row.pii or PIIConfig(enable=True),
                         code=row.code,
                         ppt=row.ppt,
                         error=self._error_for_exposure(
@@ -609,10 +618,10 @@ class TaskManager:
             status=TaskStatus.PENDING,
             image_dir=image_dir,
             output_dir=output_dir,
-            output_claimed=self._db is None,
+            output_claimed=False,
             llm=llm,
             ocr=ocr,
-            pii=pii,
+            pii=(pii or self._pipeline.config.pii).model_copy(deep=True),
             code=code,
             ppt=ppt,
         )
@@ -777,9 +786,11 @@ class TaskManager:
         if _occupied(prefix, self._active_output_prefixes):
             raise OutputDirectoryBusyError(output_dir, "处理")
 
-    async def _claim_output(self, task: Task, prefix: str) -> None:
+    async def _claim_output(self, task: Task, peers: _OutputPeers) -> None:
         """已持有工作区占用，先落实新旧归属，再允许转换写入。"""
-        peers = await self._output_peers(task, prefix, include_older=True)
+        # 核对期间任务可能已取消。受 shield 保护的收尾不得再认领目录。
+        if task.status is not TaskStatus.PROCESSING:
+            raise asyncio.CancelledError
         if peers.newer or task.output_superseded or task.excluded_outputs:
             raise OutputDirectoryBusyError(task.output_dir, "复用")
         if self._db is not None:
@@ -820,7 +831,9 @@ class TaskManager:
                         message="任务持久化失败", message_key="progress.failed",
                     ))
                 return
-            await finish_before_cancel(self._claim_output(task, output_prefix))
+            # 核对阶段只读，允许取消。只保护归属事务与内存同步。
+            peers = await self._output_peers(task, output_prefix, include_older=True)
+            await finish_before_cancel(self._claim_output(task, peers))
             results = await self._process_in_output_workspace(
                 task_id,
                 task,
@@ -1239,7 +1252,7 @@ class TaskManager:
                 else None
             ),
             ocr=self.rebind_ocr_for_runtime(row.ocr),
-            pii=row.pii,
+            pii=row.pii or PIIConfig(enable=True),
             code=row.code,
             ppt=row.ppt,
             error=self._error_for_exposure(
@@ -1314,8 +1327,38 @@ class TaskManager:
         return (
             not task.output_claimed or task.output_superseded
             or _occupied(prefix, task.excluded_outputs)
-            or (await self._output_peers(task, prefix)).newer
+            or bool((await self._output_peers(task, prefix)).newer)
         )
+
+    @asynccontextmanager
+    async def hold_result_batch(
+        self, task: Task, root: str, leaves: set[str],
+    ) -> AsyncIterator[set[str]]:
+        """先占用可读分册，再对整批做一次归属核对。占用中的兄弟分册独立跳过。"""
+        async with self._lock:
+            busy = (self._active_output_prefixes | self._deleting_output_prefixes
+                    | self._resuming_output_prefixes)
+            # 创建已完成、run_task 尚未启动的写者也有优先权，不能抢占后让它启动失败。
+            busy.update(
+                prefix for other in self._tasks.values()
+                if other.status is TaskStatus.PENDING and not other.registration_failed
+                and (prefix := self._try_output_prefix(other.output_dir)) is not None
+            )
+            held = {
+                leaf for leaf in leaves
+                if (leaf == root or leaf.startswith(root + "/"))
+                and not _occupied(leaf, busy)
+                and not _occupied(leaf, task.excluded_outputs)
+            }
+            if (not task.output_claimed or task.output_superseded
+                    or self.get_task(task.task_id) is not task):
+                held.clear()
+            self._active_output_prefixes.update(held)
+        try:
+            newer = (await self._output_peers(task, root)).newer if held else set()
+            yield {leaf for leaf in held if not _occupied(leaf, newer)}
+        finally:
+            self._active_output_prefixes.difference_update(held)
 
     @asynccontextmanager
     async def hold_delivery(
@@ -1744,7 +1787,7 @@ class TaskManager:
         self, owners: dict[str, tuple[str, str]], task: Task, prefix: str,
         include_older: bool,
     ) -> _OutputPeers:
-        newer = False
+        newer: set[str] = set()
         superseded = []
         nested = []
         current = task.created_at.timestamp()
@@ -1759,10 +1802,10 @@ class TaskManager:
             candidate = self._try_output_prefix(path)
             if candidate is None and _norm_dir(path) == _norm_dir(task.output_dir):
                 candidate = prefix
-            if not _overlaps(candidate, prefix):
+            if candidate is None or not _overlaps(candidate, prefix):
                 continue
             if when is None or when >= current:
-                newer = True
+                newer.add(candidate)
             if include_older and (when is None or when <= current):
                 if candidate and prefix.startswith(candidate + "/"):
                     nested.append((key, prefix))
@@ -1956,6 +1999,11 @@ class TaskManager:
             self._resuming_output_prefixes.add(output_prefix)
 
         try:
+            try:
+                if await self.delivery_reused(task, output_prefix):
+                    return "未持有完整输出目录，请使用新目录重试"
+            except OutputOwnershipUnavailable:
+                return "输出目录归属核对失败，请稍后重试"
             async with self._storage.local_workspace(
                 output_prefix,
             ) as output_workspace:
@@ -2029,20 +2077,30 @@ class TaskManager:
             )
             return None, None
 
-        # 只读兼容探测不能用 local_workspace 物化一个已经不存在的旧目录。
-        if not await self._storage.list_keys(output_prefix):
+        # 重试和路由的 OCR 选项预检也会到这里。无归属的旧目录不得探测。
+        try:
+            async with self._lock:
+                self._require_idle(task.output_dir, output_prefix)
+                self._active_output_prefixes.add(output_prefix)
+        except OutputDirectoryBusyError:
             return None, None
-
-        async with self._storage.local_workspace(
-            output_prefix,
-        ) as output_workspace:
-            code = self._retry_code_config(task, output_workspace)
-            ppt = (
-                self._retry_ppt_config(task, output_workspace)
-                if code is None
-                else None
-            )
-            return code, ppt
+        try:
+            if await self.delivery_reused(task, output_prefix):
+                return None, None
+            # 不能用 local_workspace 物化一个已经不存在的旧目录。
+            if not await self._storage.list_keys(output_prefix):
+                return None, None
+            async with self._storage.local_workspace(output_prefix) as output_workspace:
+                code = self._retry_code_config(task, output_workspace)
+                ppt = (
+                    self._retry_ppt_config(task, output_workspace)
+                    if code is None else None
+                )
+                return code, ppt
+        except OutputOwnershipUnavailable:
+            return None, None
+        finally:
+            self._active_output_prefixes.discard(output_prefix)
 
     @staticmethod
     def _retry_code_config(

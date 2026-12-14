@@ -104,6 +104,25 @@ async def test_single_pdf_root_fastpath(tmp_path: Path) -> None:
     assert not (output_dir / ".content_crop").exists()
 
 
+async def test_changed_pdf_page_prevents_binding(tmp_path: Path) -> None:
+    image_dir = tmp_path / "in"
+    image_dir.mkdir()
+    make_pdf(image_dir / "doc.pdf", ["one"])
+    engine = MagicMock()
+
+    async def ocr(path: Path, output: Path) -> PageOCR:
+        Image.new("RGB", (100, 100)).save(path)
+        return PageOCR(image_path=path, image_size=(100, 100), raw_text="other")
+
+    engine.ocr = AsyncMock(side_effect=ocr)
+    pipe = _build_pipeline()
+    pipe.set_ocr_engine(engine)
+    output = tmp_path / "out"
+    with pytest.raises(ValueError, match="渲染页在识别期间发生变化"):
+        await pipe.process_tree(image_dir, output)
+    assert not (output / ".original.json").exists()
+
+
 @pytest.mark.parametrize(
     ("private", "sensitive"), [(False, False), (True, False), (True, True)],
 )
@@ -475,6 +494,9 @@ async def test_corrupt_pdf_partial_failure(tmp_path: Path) -> None:
     output_dir = tmp_path / "out"
     image_dir.mkdir()
     make_pdf(image_dir / "good.pdf", ["g"])  # 1 页
+    make_pdf(image_dir / "bad.pdf", ["previous"])
+    await _build_pipeline().process_tree(image_dir, output_dir)
+    assert (image_dir / "bad" / "bad_page_0001.png").exists()
     (image_dir / "bad.pdf").write_bytes(b"%PDF-1.4 broken \x00\x01")
 
     results = await _build_pipeline().process_tree(image_dir, output_dir)

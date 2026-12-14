@@ -127,19 +127,22 @@ def test_cancel_during_pdf_page_leaves_no_finished_render_and_can_retry(
 
 
 def test_idempotent_short_circuit(tmp_path: Path) -> None:
-    """sentinel 命中则整本跳过：删掉一页 PNG 后二次调用不重渲染。"""
+    """完整页命中不重写，替换同名 PNG 后不能再命中。"""
     pdf = tmp_path / "doc.pdf"
     make_pdf(pdf, ["A", "B"])
     out = tmp_path / "out"
     cfg = PdfRenderConfig()
 
     first = render_pdf_to_dir(pdf, out, cfg=cfg, name_prefix="d_").rendered
-    (out / "d_page_0002.png").unlink()  # 故意删除一页
-
+    page = out / "d_page_0002.png"
+    stamp, original = page.stat().st_mtime_ns, page.read_bytes()
     second = render_pdf_to_dir(pdf, out, cfg=cfg, name_prefix="d_").rendered
 
     assert first == second == 2  # 返回缓存页数
-    assert not (out / "d_page_0002.png").exists()  # 幂等短路，未重渲染
+    assert page.stat().st_mtime_ns == stamp
+    page.write_bytes(original + b"changed")
+    render_pdf_to_dir(pdf, out, cfg=cfg, name_prefix="d_")
+    assert page.read_bytes() == original
 
 
 def test_sentinel_busts_on_content_change(tmp_path: Path) -> None:
@@ -264,8 +267,8 @@ def test_incomplete_render_not_cached_as_complete(tmp_path: Path) -> None:
     assert (out / "d_page_0002.png").exists()
 
 
-def test_legacy_sentinel_without_expected_is_honored(tmp_path: Path) -> None:
-    """旧 sentinel 无 expected_pages 字段 → 向后兼容视为完成，不强制重渲。"""
+def test_legacy_sentinel_without_expected_is_rebuilt(tmp_path: Path) -> None:
+    """旧 sentinel 无完整页证明，重渲并恢复缺页。"""
     pdf = tmp_path / "doc.pdf"
     make_pdf(pdf, ["A", "B"])
     out = tmp_path / "out"
@@ -280,5 +283,5 @@ def test_legacy_sentinel_without_expected_is_honored(tmp_path: Path) -> None:
 
     count = render_pdf_to_dir(pdf, out, cfg=cfg, name_prefix="d_").rendered
 
-    assert count == 2  # 命中缓存返回页数
-    assert not (out / "d_page_0002.png").exists()  # 未重渲（向后兼容短路）
+    assert count == 2
+    assert (out / "d_page_0002.png").exists()

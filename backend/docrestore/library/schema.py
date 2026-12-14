@@ -16,6 +16,9 @@ from .files import regular, sync_dir
 from docrestore.runtime._atomic import rename_noreplace
 
 # 每个版本只能增加新表和索引。变更旧记录须另写带前后校验的迁移。
+_BLOCKS_PARENT = (
+    "CREATE INDEX IF NOT EXISTS blocks_parent ON blocks(revision,unit,parent)"
+)
 MIGRATIONS: tuple[tuple[str, ...], ...] = (
     (
         """CREATE TABLE library (
@@ -149,6 +152,7 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
             FOREIGN KEY(revision,unit,parent) REFERENCES blocks(revision,unit,id)
                 DEFERRABLE INITIALLY DEFERRED
         )""",
+        _BLOCKS_PARENT,
         """CREATE TABLE anchors (
             id TEXT PRIMARY KEY NOT NULL, revision TEXT NOT NULL, unit TEXT NOT NULL,
             block TEXT NOT NULL, ordinal INTEGER NOT NULL,
@@ -330,9 +334,12 @@ def migrate(path: Path, store_id: str, *, create: bool = False) -> None:
         _check_existing_backup(backup, store_id, version)
     elif 0 < version < VERSION:
         _backup(path, backup)
-    if version < VERSION:
-        with connect(path, write=True) as db:
+    with connect(path, write=True) as db:
+        if version < VERSION:
             _apply(db, version, store_id)
+        # 仅补查询索引，不改变行格式和备份版本，既有正式备份仍可恢复。
+        db.execute(_BLOCKS_PARENT)
+    if version < VERSION:
         sync_dir(path.parent)
     if backup.exists():
         regular(backup)

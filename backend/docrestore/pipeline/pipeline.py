@@ -41,7 +41,7 @@ from collections import Counter
 from collections.abc import (
     AsyncIterator, Callable, Collection, Mapping, Sequence,
 )
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from difflib import Match, SequenceMatcher
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -49,6 +49,7 @@ from urllib.parse import unquote
 
 if TYPE_CHECKING:
     from docrestore.pipeline.canvas_ocr import CanvasRun
+    from docrestore.pipeline.render import PdfRenderResult
     from docrestore.processing.code_context import CodeContextProvider
     from docrestore.processing.code_diagnostics import CodeDiagnostic
     from docrestore.processing.code_file_grouping import SourceFile
@@ -121,6 +122,7 @@ from docrestore.output.geometry_reference import (
     remove_legacy_geometry_image,
 )
 from docrestore.output.markdown_refs import iter_page_markers, rendered_inline_text
+from docrestore.output.original import ORIGINAL_FILENAME, bind_original
 from docrestore.output.renderer import PageReferences, Renderer
 from docrestore.output.doc_meta_sidecar import with_entity_check_notice
 from docrestore.pipeline.config import (
@@ -2594,13 +2596,12 @@ def resolve_excluded_paths(
 
 async def _filter_excluded_leaves(
     leaf_dirs: list[Path],
-    exclude_abs: frozenset[Path],
+    overrides: ImageOverrides,
 ) -> list[Path]:
     """剔除"排除清单生效后剩余图为空"的叶子目录。"""
     kept: list[Path] = []
     for d in leaf_dirs:
-        imgs = await asyncio.to_thread(scan_images, d)
-        if any(p not in exclude_abs for p in imgs):
+        if await asyncio.to_thread(overrides.selected, d):
             kept.append(d)
     return kept
 
@@ -2639,6 +2640,20 @@ class ImageOverrides:
 
     exclude: frozenset[Path]
     crop_boxes: dict[Path, _CropBoxTuple]
+    renders: Mapping[Path, PdfRenderResult] = field(default_factory=dict)
+
+    def selected(self, directory: Path) -> list[Path]:
+        """只接收本轮实际渲染的页。混入的普通照片仍保留，但不能据此绑定 PDF。"""
+        images = scan_images(directory)
+        if render := self.renders.get(directory):
+            names = {name for name, _ in render.pages}
+            images = [
+                p for p in images if p.name in names
+                or not re.fullmatch(r".+_page_\d+\.png", p.name)
+            ]
+            if names - {p.name for p in images}:
+                raise ValueError("本轮 PDF 渲染页缺失")
+        return [p for p in images if p not in self.exclude]
 
     @classmethod
     def resolve(cls, image_dir: Path, ocr: OCRConfig) -> ImageOverrides:
@@ -2732,7 +2747,9 @@ def _reset_geometry_run_state(
 ) -> None:
     """开跑前失效上一轮 bbox sidecar/ref，避免失败或页数减少时混代。"""
     root = output_dir.resolve(strict=False)
-    for filename in (".layout.json", ".ppt_layout.json", ".code_layout.json"):
+    for filename in (
+        ".layout.json", ".ppt_layout.json", ".code_layout.json", ORIGINAL_FILENAME,
+    ):
         sidecar = root / filename
         if sidecar.is_symlink():
             sidecar.unlink()
@@ -2830,15 +2847,19 @@ def _scan_pdfs(image_dir: Path) -> list[Path]:
     )
 
 
-def _bind_pdf_results(
-    results: list[PipelineResult], originals: dict[str, str],
+def _bind_pdf_result(
+    render: PdfRenderResult, directory: Path, pages: list[PageOCR], output: Path,
 ) -> None:
-    """按同轮展开时的分册记录绑定，不从日后可被覆盖的输入缓存推断。"""
-    from docrestore.output.original import bind_original
-
-    for result in results:
-        if not result.error and (original := originals.get(result.doc_dir)):
-            bind_original(result.output_path.parent, "pdf", original)
+    """完整有序的 OCR 来源与渲染字节都匹配时才证明原件与正文同版。"""
+    if (not render.pdf_sha256 or len(render.pages) != render.source_pages
+            or [page.image_path for page in pages] != [
+                directory / name for name, _ in render.pages
+            ]):
+        return
+    for name, expected in render.pages:
+        if _file_sha256(directory / name) != expected:
+            raise ValueError("PDF 渲染页在识别期间发生变化")
+    bind_original(output, "pdf", render.pdf_sha256, pages=dict(render.pages))
 
 
 def _raise_leaf_termination_failure(
@@ -3139,7 +3160,7 @@ class Pipeline:
 
     async def _expand_pdfs(
         self, image_dir: Path, *, private: bool = False,
-    ) -> tuple[list[PipelineResult], dict[str, int], dict[str, str]]:
+    ) -> tuple[list[PipelineResult], dict[str, int], dict[Path, PdfRenderResult]]:
         """摄取入口 PDF 展开（Epic A）：image_dir 根层 *.pdf 逐页渲染成 PNG。
 
         - 单 PDF → 渲染到 image_dir 根（命中 process_many 快路）；
@@ -3165,7 +3186,7 @@ class Pipeline:
         # #96：部分缺页（rendered<expected，坏页跳过但非整篇失败）→ 缺页数按 doc_dir
         # 回传（单 PDF=根 ""、多 PDF=stem），由 process_tree 挂到对应结果 warnings。
         missing_by_doc: dict[str, int] = {}
-        originals: dict[str, str] = {}
+        renders: dict[Path, PdfRenderResult] = {}
         for pdf in pdfs:
             base = safe_pdf_stem(pdf.name)
             stem, suffix = base, 2
@@ -3188,6 +3209,8 @@ class Pipeline:
                     await _finish_before_cancel(operation, on_cancel=cancelled.set)
                     if private else await operation
                 )
+                if not render.rendered:
+                    raise ValueError("PDF 未成功渲染任何页面")
             except asyncio.CancelledError:
                 cancelled.set()
                 raise
@@ -3210,12 +3233,11 @@ class Pipeline:
                     ),
                 )
                 continue
-            if not private and render.pdf_sha256:
-                originals[doc_key] = render.pdf_sha256
+            renders[out_dir] = render
             missing = render.expected - render.rendered
             if missing > 0:
                 missing_by_doc[doc_key] = missing
-        return failures, missing_by_doc, originals
+        return failures, missing_by_doc, renders
 
     async def process_tree(
         self,
@@ -3261,12 +3283,13 @@ class Pipeline:
                 # Epic A：PDF 输入 → 逐页 PNG 展开（摄取入口，未持 gpu_lock）。
                 # 单 PDF 落根命中 process_many 快路，多 PDF 分子目录走多文档分支；
                 # 坏 PDF 转占位失败结果，合入返回供 TaskManager 聚合。
-                pdf_failures, pdf_missing, originals = await self._expand_pdfs(
+                pdf_failures, pdf_missing, renders = await self._expand_pdfs(
                     image_dir, private=private,
                 )
 
-                leaf_dirs = await asyncio.to_thread(
-                    find_image_dirs, image_dir,
+                leaf_dirs = (
+                    list(renders) if renders or pdf_failures
+                    else await asyncio.to_thread(find_image_dirs, image_dir)
                 )
                 if not leaf_dirs:
                     if pdf_failures:
@@ -3280,9 +3303,11 @@ class Pipeline:
                 overrides = ImageOverrides.resolve(
                     image_dir, ocr or self._config.ocr,
                 )
+                if renders:
+                    overrides = replace(overrides, renders=renders)
                 if overrides.exclude:
                     leaf_dirs = await _filter_excluded_leaves(
-                        leaf_dirs, overrides.exclude,
+                        leaf_dirs, overrides,
                     )
                     if not leaf_dirs:
                         msg = "图片已全部被排除" + ("" if private else f": {image_dir}")
@@ -3308,10 +3333,6 @@ class Pipeline:
                 await self._rewrite_doc_meta_for_pdf(
                     changed, output_dir, code_enabled=code_cfg.enable, private=private,
                 )
-                if originals and not code_cfg.enable:
-                    await _finish_before_cancel(
-                        asyncio.to_thread(_bind_pdf_results, results, originals),
-                    )
                 return [*results, *pdf_failures]
 
     async def _process_subdirs(
@@ -3674,12 +3695,10 @@ class Pipeline:
     async def _scan_task_images(
         self,
         image_dir: Path,
-        exclude_abs: frozenset[Path],
+        overrides: ImageOverrides,
     ) -> list[Path]:
         """扫描输入图并应用任务级排除清单；剩余为空抛 FileNotFoundError。"""
-        images = await asyncio.to_thread(scan_images, image_dir)
-        if exclude_abs:
-            images = [p for p in images if p not in exclude_abs]
+        images = await asyncio.to_thread(overrides.selected, image_dir)
         if not images:
             msg = f"未找到图片文件: {image_dir}"
             raise FileNotFoundError(msg)
@@ -3738,7 +3757,7 @@ class Pipeline:
             overrides = ImageOverrides.resolve(
                 image_dir, ocr_effective or self._config.ocr,
             )
-        images = await self._scan_task_images(image_dir, overrides.exclude)
+        images = await self._scan_task_images(image_dir, overrides)
         if self._engine_manager is None and self._ocr_engine is None:
             msg = "OCR 引擎未初始化"
             raise RuntimeError(msg)
@@ -4014,6 +4033,11 @@ class Pipeline:
         await _finish_before_cancel(self._write_doc_meta_sidecar(
             output_dir, result, code_enabled=code_cfg.enable, private=pii_cfg.enable,
         ))
+        render = overrides.renders.get(image_dir)
+        if render and not (pii_cfg.enable or code_cfg.enable or result.error):
+            await _finish_before_cancel(asyncio.to_thread(
+                _bind_pdf_result, render, image_dir, pages_ref, output_dir,
+            ))
         return result
 
     @staticmethod

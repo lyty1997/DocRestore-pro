@@ -37,6 +37,7 @@ from httpx import AsyncClient
 from PIL import Image
 
 from docrestore.api import routes
+from docrestore.models import PipelineResult, PipelineWarning
 from docrestore.output.code_layout_sidecar import (
     CodeFileLayout,
     CodeLayout,
@@ -76,6 +77,7 @@ def _inject_task(
     task_id: str,
     output_dir: Path,
     image_dir: Path | None = None,
+    doc_dir: str = "",
 ) -> None:
     """注入一个已完成 Task，output_dir 指向给定目录。"""
     assert routes._task_manager is not None
@@ -84,6 +86,10 @@ def _inject_task(
         status=TaskStatus.COMPLETED,
         image_dir=str(image_dir or output_dir / "imgs"),
         output_dir=str(output_dir),
+        results=[PipelineResult(
+            output_dir / doc_dir / "document.md", "", doc_dir=doc_dir,
+            warnings=[PipelineWarning("code_files_summary", {"files": 1})],
+        )],
     )
     routes._task_manager._tasks[task_id] = task
 
@@ -169,7 +175,7 @@ async def test_multi_doc_selects_by_doc_dir(
     write_code_layout(sub, CodeLayout(files=[CodeFileLayout(
         path="a.py", lines=[CodeLineBox(7, "p.col0", (0, 0, 5, 5))],
     )]))
-    _inject_task("c-multi", out)
+    _inject_task("c-multi", out, doc_dir="projA")
 
     resp_root = await api_client.get("/api/v1/tasks/c-multi/code-layout")
     assert resp_root.status_code == 404

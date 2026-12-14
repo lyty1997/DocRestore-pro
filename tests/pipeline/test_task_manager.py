@@ -78,8 +78,7 @@ def _make_manager(
 ) -> TaskManager:
     """构造不启动 Pipeline 的 TaskManager。"""
     pipeline = MagicMock()
-    # TaskManager 只在运行时读 pipeline.config.debug / process_tree，
-    # 这里 MagicMock 足以。
+    pipeline.config = PipelineConfig()
     return TaskManager(
         pipeline=pipeline, scheduler=None, db=db, storage=storage,
     )

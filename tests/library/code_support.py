@@ -5,7 +5,7 @@
 
 from pathlib import Path
 
-from docrestore.models import PipelineResult
+from docrestore.models import PipelineResult, PipelineWarning
 from docrestore.output.code_layout_sidecar import build_code_layout, write_code_layout
 from docrestore.output.code_renderer import render_code_files
 from docrestore.processing.code_assembly import CodeColumn, CodeLine
@@ -30,7 +30,6 @@ def _column(name: str, rows: list[str]) -> PageColumn:
 
 async def code_task(tmp_path: Path, *, missing_winner: bool = False) -> Delivered:
     fx = fixture_task(tmp_path)
-    fx.manager.pipeline.config.code.enable = True
     fx.task.results = []
     for sub in ("", "left", "right"):
         directory = fx.sample.result.parent / sub
@@ -48,5 +47,8 @@ async def code_task(tmp_path: Path, *, missing_winner: bool = False) -> Delivere
         layout = build_code_layout([source])
         assert layout is not None
         write_code_layout(directory, layout)
-        fx.task.results.append(PipelineResult(result.document_path, "", doc_dir=sub))
+        fx.task.results.append(PipelineResult(
+            result.document_path, "", doc_dir=sub,
+            warnings=[PipelineWarning("code_files_summary", {"files": 1})],
+        ))
     return fx

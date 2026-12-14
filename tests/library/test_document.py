@@ -7,18 +7,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+from io import BytesIO
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import pytest
 from PIL import Image
 from pptx import Presentation
 
+from docrestore.api import routes
+from docrestore.api.errors import ApiBusinessError
 from docrestore.api.routes import _stage_files
 from docrestore.library.candidate import Attempt, Candidate
 from docrestore.library.contracts import LibraryError, Principal, canonical, digest
 from docrestore.library.delivery import Delivery, Notice
+from docrestore.library.objects import MAX_OBJECT
 from docrestore.library.store import Store
 from docrestore.models import PipelineResult, PipelineWarning
 from docrestore.output.doc_meta_sidecar import (
@@ -29,11 +34,141 @@ from docrestore.output.geometry_reference import publish_geometry_reference
 from docrestore.output.original import ORIGINAL_FILENAME
 from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME
 from docrestore.pipeline.render import pptx_to_markdown
-from docrestore.pipeline.task_manager import TaskStatus
+from docrestore.pipeline.task_manager import Task, TaskManager, TaskStatus
 from tests.pipeline.test_pdf_ingest import _build_pipeline
 from tests.support.pdf_fixtures import make_pdf
 
+from .code_support import code_task
 from .task_support import fixture_task
+
+
+@pytest.mark.parametrize("large", [False, True])
+async def test_unusable_optional_photo_keeps_body(
+    tmp_path: Path, store: Store, owner: Principal, large: bool,
+) -> None:
+    fx = fixture_task(tmp_path)
+    before = await fx.prepare(store, owner)
+    with fx.photo.open("wb") as stream:
+        stream.write(b"invalid image")
+        if large:
+            stream.truncate(MAX_OBJECT + 1)
+    item = await fx.prepare(store, owner)
+    unit, = item.units
+    assert unit.body.sha256 == before.units[0].body.sha256
+    assert not unit.assets
+    reason = "ORIGINAL_TOO_LARGE" if large else "ORIGINAL_INVALID"
+    assert reason in unit.missing
+    with fx.sample.result.open("wb") as stream:
+        if large:
+            stream.truncate(MAX_OBJECT + 1)
+    with pytest.raises(LibraryError, match=(
+        "LIBRARY_FILE_TOO_LARGE" if large else "RESULT_NOT_DELIVERED"
+    )):
+        await fx.prepare(store, owner)
+
+
+@pytest.mark.parametrize("large", [False, True])
+async def test_unusable_original_still_watched(
+    tmp_path: Path, store: Store, owner: Principal, large: bool,
+) -> None:
+    fx = fixture_task(tmp_path)
+    with fx.photo.open("wb") as stream:
+        stream.truncate(MAX_OBJECT + 1 if large else 12)
+    save = Delivery.save
+
+    def replace(delivery: Delivery, target: Store, attempt: Attempt) -> Candidate:
+        Image.new("RGB", (20, 20)).save(fx.photo)
+        return save(delivery, target, attempt)
+
+    with (
+        patch.object(Delivery, "save", replace),
+        pytest.raises(LibraryError, match="SNAPSHOT_CHANGED"),
+    ):
+        await fx.prepare(store, owner)
+    assert not any(store.objects.usage().values())
+
+
+async def test_pdf_cannot_inherit_code_from_previous_delivery(
+    tmp_path: Path, store: Store, owner: Principal,
+) -> None:
+    fx = await code_task(tmp_path)
+    original = tmp_path / "pdf" / "volume.pdf"
+    original.parent.mkdir()
+    make_pdf(original, ["new"])
+    fx.manager = TaskManager(_build_pipeline(), storage=fx.manager.storage)
+    fx.task = fx.manager.create_task(str(original.parent), fx.task.output_dir)
+    await fx.manager.run_task(fx.task.task_id)
+    assert fx.task.status == TaskStatus.COMPLETED
+    assert original.stem in fx.task.results[0].markdown
+    with pytest.raises(LibraryError, match="RESULT_NOT_DELIVERED"):
+        await fx.prepare(store, owner)
+    with patch.object(routes, "_get_manager", return_value=fx.manager):
+        with pytest.raises(ApiBusinessError):
+            await routes.get_task_files_index(fx.task.task_id)
+        with pytest.raises(ApiBusinessError):
+            await routes.get_task_code_file(fx.task.task_id, "src/m.py")
+        response = await routes.download_task_result(fx.task.task_id)
+        with ZipFile(BytesIO(bytes(response.body))) as archive:
+            assert original.stem in archive.read("document.md").decode()
+            assert "files-index.json" not in archive.namelist()
+            assert not any(name.startswith("files/") for name in archive.namelist())
+
+
+async def test_pdf_retry_uses_only_current_render(
+    tmp_path: Path, store: Store, owner: Principal,
+) -> None:
+    fx = fixture_task(tmp_path)
+    root = tmp_path / "pdf"
+    root.mkdir()
+    path = root / "volume.pdf"
+    make_pdf(path, ["one", "two"])
+    pipe = _build_pipeline()
+    pipe.config.debug = False
+    fx.manager = TaskManager(pipe, storage=fx.manager.storage)
+    failed = fx.manager.create_task(str(root))
+    with patch.object(pipe, "process_many", side_effect=ValueError("after render")):
+        await fx.manager.run_task(failed.task_id)
+    assert failed.status is TaskStatus.FAILED
+    old_pages = sorted(root.glob("*.png"))
+    assert len(old_pages) == 2
+    make_pdf(path, ["new"])
+    retry = await fx.manager.retry_task(failed.task_id)
+    assert isinstance(retry, Task)
+    await fx.manager.run_task(retry.task_id)
+    assert retry.status is TaskStatus.COMPLETED
+    fx.task = retry
+    item = await fx.prepare(store, owner)
+    assert old_pages[0].name in retry.results[0].markdown
+    assert old_pages[1].name not in retry.results[0].markdown
+    asset, = item.units[0].assets
+    assert store.objects.read(item.attempt.holder, asset.ref) == path.read_bytes()
+
+
+@pytest.mark.parametrize("change", ["truncated", "exclude", "mixed"])
+async def test_incomplete_pdf_has_no_whole_original(
+    tmp_path: Path, store: Store, owner: Principal, change: str,
+) -> None:
+    fx = fixture_task(tmp_path)
+    root = tmp_path / "pdf"
+    root.mkdir()
+    path = root / "book.pdf"
+    make_pdf(path, ["first", "last"])
+    pipe = _build_pipeline()
+    fx.task.image_dir = str(root)
+    output = fx.sample.result.parent
+    await pipe.process_tree(root, output)
+    assert (output / ORIGINAL_FILENAME).is_file()
+    if change == "truncated":
+        pipe.config.pdf.max_pages = 1
+    elif change == "exclude":
+        pipe.config.ocr.exclude_images = [sorted(root.glob("*.png"))[-1].name]
+    else:
+        Image.new("RGB", (80, 60)).save(root / "photo.png")
+    fx.task.results = await pipe.process_tree(root, output)
+    assert not (output / ORIGINAL_FILENAME).exists()
+    item = await fx.prepare(store, owner)
+    assert "ORIGINAL_MISSING" in item.units[0].missing
+    assert all(a.media_type != "application/pdf" for a in item.units[0].assets)
 
 
 async def test_failed_batch_and_export(
@@ -115,7 +250,8 @@ async def test_blocked(
     elif reason == "duplicate":
         fx.task.results.append(fx.task.results[0])
     else:
-        fx.manager.pipeline.config.pii.enable = True
+        assert fx.task.pii is not None
+        fx.task.pii.enable = True
         (root / ".ppvl_runs").mkdir()
     with pytest.raises(LibraryError, match="RESULT_NOT_DELIVERED"):
         await fx.prepare(store, owner)
@@ -352,6 +488,7 @@ async def test_older_task_does_not_inherit_reused_output(
     fx = fixture_task(tmp_path)
     second = fx.manager.create_task(fx.task.image_dir, fx.task.output_dir)
     second.status = TaskStatus.COMPLETED
+    second.output_claimed = True
     second.results = list(fx.task.results)
     with pytest.raises(LibraryError, match="SNAPSHOT_CHANGED"):
         await fx.prepare(store, owner)
@@ -369,7 +506,8 @@ async def test_unmarked_prefix_and_private_inputs(
     fx.sample.result.write_text(prefix + section + "\n", "utf-8")
     anchored = fx.sample.result.parent / ANCHORED_DOCUMENT_FILENAME
     anchored.write_text(f"{prefix}<!-- page: {page} -->\n{section}\n", "utf-8")
-    fx.manager.pipeline.config.pii.enable = True
+    assert fx.task.pii is not None
+    fx.task.pii.enable = True
     item = await fx.prepare(store, owner)
     unit = item.units[0]
     assert unit.evidence["pages"] == [{
@@ -402,6 +540,7 @@ async def test_deleted_successor_does_not_reopen_old_output(
     fx = fixture_task(tmp_path)
     replacement = fx.manager.create_task(fx.task.image_dir, fx.task.output_dir)
     replacement.status = TaskStatus.COMPLETED
+    replacement.output_claimed = True
     new_text = "其他任务的成稿"
     fx.sample.result.write_text(new_text, "utf-8")
     replacement.results = [PipelineResult(fx.sample.result, new_text)]

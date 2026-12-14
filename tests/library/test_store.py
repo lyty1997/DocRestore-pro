@@ -63,6 +63,24 @@ def test_migrate_retry(store: Store) -> None:
         assert not backup.exists()
         with schema.connect(path) as db:
             assert db.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION
+            plan = db.execute(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM blocks "
+                "WHERE revision=? AND unit=? AND parent=?", ("r", "u", "p"),
+            ).fetchone()
+            assert "parent=?" in plan[3]
+
+
+def test_current_database_gets_parent_index_without_upgrade(store: Store) -> None:
+    store.close()
+    with schema.connect(store.path, write=True) as db:
+        db.execute("DROP INDEX blocks_parent")
+    reopened = Store(store.settings)
+    reopened.open()
+    reopened.close()
+    with schema.connect(store.path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION
+        columns = [row[2] for row in db.execute("PRAGMA index_info(blocks_parent)")]
+        assert columns == ["revision", "unit", "parent"]
 
 
 def test_newer_database_unchanged(store: Store) -> None:

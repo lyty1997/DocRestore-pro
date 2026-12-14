@@ -26,6 +26,7 @@ from docrestore.output.original import ORIGINAL_FILENAME, OriginalBinding
 from docrestore.output.ppt_layout import PPT_LAYOUT_FILENAME
 from docrestore.output.renderer import published_images, strip_page_markers
 from docrestore.pipeline.render import safe_pdf_stem, safe_pptx_stem
+from docrestore.pipeline.render.pdf import RenderManifest
 
 from .contracts import LibraryError, digest
 from .delivery import Delivery, Material, Notice, ReadingUnit
@@ -40,11 +41,6 @@ class _Body(BaseModel):
 class _Asset(BaseModel):
     path: str
     exists: bool
-
-
-class _Render(BaseModel):
-    pdf_sha256: str
-    name_prefix: str
 
 
 class _Export(BaseModel):
@@ -62,7 +58,7 @@ def _image(data: bytes, name: str, role: Role) -> Material:
         with Image.open(io.BytesIO(data)) as image:
             media_type = Image.MIME.get(image.format or "", "")
             image.verify()
-    except (OSError, ValueError, Image.DecompressionBombError):
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         raise LibraryError("ASSET_INVALID", 422) from None
     if media_type not in {"image/jpeg", "image/png", "image/webp",
                           "image/tiff", "image/bmp", "image/gif"}:
@@ -121,8 +117,11 @@ def _bound_digest(
             marker = delivery.files.optional(sentinel)
             if not marker:
                 return None
-            render = _Render.model_validate_json(marker, strict=True)
+            render = RenderManifest.model_validate_json(marker, strict=True)
             if (render.pdf_sha256 != binding.original
+                    or not binding.pages or binding.pages != render.pages
+                    or len(binding.pages) != render.source_pages
+                    or render.rendered != render.source_pages
                     or render.name_prefix != f"{stem}_"):
                 return None
         return binding.original
@@ -232,6 +231,14 @@ def _photo_original(delivery: Delivery, name: str) -> bytes | None:
     return data
 
 
+def _original_error(exc: LibraryError) -> str:
+    if exc.code == "ASSET_INVALID":
+        return "ORIGINAL_INVALID"
+    if exc.code == "LIBRARY_FILE_TOO_LARGE":
+        return "ORIGINAL_TOO_LARGE"
+    raise exc
+
+
 def _originals(
     delivery: Delivery, unit: ReadingUnit, pages: list[JsonValue],
     body: bytes, anchored: bytes,
@@ -239,7 +246,11 @@ def _originals(
     if delivery.private:
         unit.missing.append("ORIGINAL_RESTRICTED")
         return
-    original = _document_original(delivery, pages, body, anchored)
+    try:
+        original = _document_original(delivery, pages, body, anchored)
+    except LibraryError as exc:
+        unit.missing.append(_original_error(exc))
+        return
     if original:
         unit.assets.append(original)
         return
@@ -251,11 +262,14 @@ def _originals(
         if name in seen:
             continue
         seen.add(name)
-        data = _photo_original(delivery, name)
-        if data is not None:
-            unit.assets.append(_image(data, name, "original"))
-        else:
-            unit.missing.append("ORIGINAL_MISSING")
+        try:
+            data = _photo_original(delivery, name)
+            if data is not None:
+                unit.assets.append(_image(data, name, "original"))
+            else:
+                unit.missing.append("ORIGINAL_MISSING")
+        except LibraryError as exc:
+            unit.missing.append(_original_error(exc))
     if not seen:
         unit.missing.append("ORIGINAL_MISSING")
 

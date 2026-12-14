@@ -94,7 +94,8 @@ async def test_private_task_flag_is_not_same_as_explicit_local_only(
     library_app.state.task_manager = fx.manager
     payload = {**fx.request(1).model_dump(), "processing_policy": {"local_only": True}}
     item = await prepare(desk, payload)
-    fx.manager.pipeline.config.pii.enable = True
+    assert fx.task.pii is not None
+    fx.task.pii.enable = True
     result = await submit(desk, item, approve(choice(store, item)))
     assert result.status_code == 409
     assert result.json()["code"] == "SNAPSHOT_CHANGED"

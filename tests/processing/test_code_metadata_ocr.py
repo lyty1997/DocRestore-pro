@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,11 @@ from docrestore.processing.code_metadata_ocr import (
 from docrestore.processing.ide_layout import IDELayout, LineNumberAnchor
 from docrestore.processing.ide_meta_extract import extract_ide_metas
 from docrestore.supervisor.base import ProcessTerminationError
+
+
+def _page(path: Path, size: tuple[int, int] = (400, 200)) -> PageOCR:
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    return PageOCR(path, size, "", geometry_sha256=sha)
 
 
 def _layout() -> IDELayout:
@@ -57,13 +63,32 @@ class _HeaderEngine:
         )
 
 
+@pytest.mark.parametrize("replaced", [True, False])
+async def test_unverified_image_cannot_supply_file_identity(
+    tmp_path: Path, replaced: bool,
+) -> None:
+    path = tmp_path / "input.png"
+    Image.new("RGB", (400, 200), "white").save(path)
+    page = PageOCR(path, (400, 200), "")
+    if replaced:
+        page.geometry_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+        Image.new("RGB", page.image_size, "black").save(path)
+    layout = _layout()
+    metas = extract_ide_metas(layout)
+    engine = _HeaderEngine()
+    await retry_crossed_metadata(page, layout, metas, engine, tmp_path)  # type: ignore[arg-type]
+    assert engine.calls == 0
+    assert all(meta.path is None for meta in metas)
+    assert all("code.meta.cross_column_unresolved" in meta.flags for meta in metas)
+
+
 @pytest.mark.asyncio
 async def test_crossed_breadcrumb_retries_each_affected_column(
     tmp_path: Path,
 ) -> None:
     image_path = tmp_path / "input.png"
     Image.new("RGB", (400, 200), "white").save(image_path)
-    page = PageOCR(image_path, (400, 200), "")
+    page = _page(image_path)
     layout = _layout()
     metas = extract_ide_metas(layout)
     original_candidates = [list(meta.path_candidates) for meta in metas]
@@ -90,7 +115,7 @@ async def test_disagreement_or_wrong_pixel_space_never_becomes_file_identity(
     metas = extract_ide_metas(layout)
     engine = _HeaderEngine(disagree=True)
     await retry_crossed_metadata(
-        PageOCR(image_path, (400, 200), ""), layout, metas, engine, tmp_path,  # type: ignore[arg-type]
+        _page(image_path), layout, metas, engine, tmp_path,  # type: ignore[arg-type]
     )
     assert metas[0].path is None
     assert "code.meta.cross_column_unresolved" in metas[0].flags
@@ -100,7 +125,7 @@ async def test_disagreement_or_wrong_pixel_space_never_becomes_file_identity(
     mismatched = extract_ide_metas(layout)
     engine = _HeaderEngine()
     await retry_crossed_metadata(
-        PageOCR(image_path, (800, 400), ""), layout, mismatched, engine, tmp_path,  # type: ignore[arg-type]
+        _page(image_path, (800, 400)), layout, mismatched, engine, tmp_path,  # type: ignore[arg-type]
     )
     assert engine.calls == 0
     assert all(m.path is None for m in mismatched)
@@ -132,7 +157,7 @@ async def test_ocr_failure_is_visible_and_temporary_crop_is_removed(
     layout = _layout()
     with pytest.raises(RuntimeError, match="synthetic OCR failure"):
         await retry_crossed_metadata(
-            PageOCR(path, (400, 200), ""), layout, extract_ide_metas(layout),
+            _page(path), layout, extract_ide_metas(layout),
             FailingEngine(), tmp_path,  # type: ignore[arg-type]
         )
     assert not list(tmp_path.glob(".code-meta-ocr-*"))
@@ -153,7 +178,7 @@ async def test_cancel_waits_for_metadata_writer_before_cleaning(tmp_path: Path) 
     Image.new("RGB", (400, 200), "white").save(path)
     layout = _layout()
     task = asyncio.create_task(retry_crossed_metadata(
-        PageOCR(path, (400, 200), ""), layout, extract_ide_metas(layout),
+        _page(path), layout, extract_ide_metas(layout),
         SlowEngine(), tmp_path,  # type: ignore[arg-type]
     ))
     try:
@@ -185,7 +210,7 @@ async def test_unconfirmed_metadata_writer_preserves_workspace(tmp_path: Path) -
     layout = _layout()
     with pytest.raises(ProcessTerminationError):
         await retry_crossed_metadata(
-            PageOCR(path, (400, 200), ""), layout, extract_ide_metas(layout),
+            _page(path), layout, extract_ide_metas(layout),
             UnconfirmedEngine(), tmp_path,  # type: ignore[arg-type]
         )
     assert list(tmp_path.glob(".code-meta-ocr-*"))

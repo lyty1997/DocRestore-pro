@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   dismiss, groups, listStages, operation, reason, retryCleanup,
@@ -79,12 +79,23 @@ function StatusRow({ item, change }: {
   );
 }
 
+async function reloadPages(group: Group, depth: number): Promise<StagePage> {
+  let page = await listStages(group);
+  const items = [...page.items];
+  for (let i = 1; i < depth && page.next_cursor; i++) {
+    page = await listStages(group, page.next_cursor);
+    items.push(...page.items);
+  }
+  return { items, next_cursor: page.next_cursor };
+}
+
 function Inbox({ view, change, libraryId, admitted }: PanelProps): React.JSX.Element {
   const { t, language } = useTranslation();
   const [page, setPage] = useState<StagePage>();
   const [selected, setSelected] = useState(view.stage);
   const [error, setError] = useState<string>();
   const [more, setMore] = useState(false);
+  const pagination = useRef({ depth: 1, appending: false });
   const [counts, setCounts] = useState<Partial<Record<Group, string>>>({});
   const group = view.group;
 
@@ -92,28 +103,34 @@ function Inbox({ view, change, libraryId, admitted }: PanelProps): React.JSX.Ele
     let closed = false;
     let timer: number | undefined;
     async function refresh(): Promise<void> {
+      const depth = pagination.current.depth;
+      const stale = (): boolean => closed || pagination.current.appending
+        || pagination.current.depth !== depth;
       try {
         const pages = await Promise.all(groups.map(async (name) => ({
-          name, result: await listStages(name),
+          name, result: await reloadPages(name, name === group ? depth : 1),
         })));
-        if (closed) return;
+        if (stale()) return;
         const totals: Partial<Record<Group, string>> = {};
         for (const { name, result } of pages) {
           totals[name] = String(result.items.length) + (result.next_cursor ? "+" : "");
           if (group === name) {
             setPage(result);
-            setSelected((current) => current ?? result.items.find((row) => row.can_preview)?.stage_id);
+            setSelected((current) => result.items.some((row) =>
+              row.stage_id === current && row.can_preview)
+              ? current : result.items.find((row) => row.can_preview)?.stage_id);
           }
         }
         setCounts(totals);
         setError(undefined);
       } catch (error_: unknown) {
-        if (!closed) {
+        if (!stale()) {
           setPage(undefined);
           setError(reason(error_));
         }
+      } finally {
+        if (!closed) timer = globalThis.setTimeout(() => { void refresh(); }, 60_000);
       }
-      if (!closed) timer = globalThis.setTimeout(() => { void refresh(); }, 60_000);
     }
     void refresh();
     return () => { closed = true; globalThis.clearTimeout(timer); };
@@ -149,14 +166,18 @@ function Inbox({ view, change, libraryId, admitted }: PanelProps): React.JSX.Ele
   }, [change, group, page, t, view.tracking]);
 
   async function loadMore(): Promise<void> {
-    if (!page?.next_cursor || more) return;
+    if (!page?.next_cursor || pagination.current.appending) return;
+    pagination.current.appending = true;
     setMore(true);
     try {
       const next = await listStages(group, page.next_cursor);
+      pagination.current.depth++;
       setPage({ items: [...page.items, ...next.items], next_cursor: next.next_cursor });
+      setError(undefined);
     } catch (error_: unknown) {
       setError(reason(error_));
     } finally {
+      pagination.current.appending = false;
       setMore(false);
     }
   }

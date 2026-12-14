@@ -41,7 +41,7 @@ async def test_bound_line_endings(
     tmp_path: Path, owner: Principal, store: Store, original: str, final: str,
 ) -> None:
     fx = fixture_task(tmp_path)
-    fx.manager.pipeline.config.code.enable = True
+    fx.task.results[0].warnings = [PipelineWarning("code_files_summary", {"files": 1})]
     rows = original.split("\n")
     source = SourceFile(
         "a.py", "a.py", "python", [_column("first", rows)],
@@ -153,6 +153,10 @@ async def test_deny_incomplete(
         index = json.loads(path.read_bytes())
         if variant == "duplicate":
             index.append(index[0])
+            # 数量与登记一致，单独验证相同路径不能重复。
+            fx.task.results[1].warnings = [
+                PipelineWarning("code_files_summary", {"files": 2}),
+            ]
         else:
             index[0]["path"] = "../" + index[0]["path"]
         path.write_bytes(canonical(index))
@@ -166,7 +170,6 @@ async def test_partial_compatibility(
     tmp_path: Path, owner: Principal, store: Store,
 ) -> None:
     fx = await code_task(tmp_path)
-    fx.manager.pipeline.config.code.enable = False
     path = fx.task.results[1].output_path
     (path.parent / "files-index.json").unlink()
     (path.parent / CODE_LAYOUT_FILENAME).unlink()
@@ -227,6 +230,14 @@ async def test_sidecar_count_is_checked_per_item(
     write_doc_meta(directory, DocMeta(warnings=[
         WarningEntry("code_files_summary", {"files": 2}),
     ]))
+    if result_count is None:
+        # 本轮未登记代码汇总，旧索引、旧元数据和请求模式都不能单独证明归属。
+        fx.task.code = fx.manager.pipeline.config.code.model_copy(
+            update={"enable": True},
+        )
+        with pytest.raises(LibraryError, match="RESULT_NOT_DELIVERED"):
+            await fx.prepare(store, owner, 1)
+        return
     with pytest.raises(LibraryError, match="CODE_INDEX_INCOMPLETE"):
         await fx.prepare(store, owner, 1)
     assert len((await fx.prepare(store, owner, 2)).units) == 1

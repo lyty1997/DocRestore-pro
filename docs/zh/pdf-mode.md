@@ -116,10 +116,13 @@ stop
 不一致（pypdfium2 版本升级、坏页判定漂移），`{stem}_OCR/result.mmd` 缓存键错位，
 resume 退化为全量重 OCR 或产生孤儿缓存。
 
-**机制**：每个 PDF 渲染目标处落一个 sentinel `{目标目录}/.render_done.json`，记录
-`{pdf_sha256, page_count, dpi, pdfium_version, naming}`。渲染前若 sentinel 存在且
-`pdf_sha256` 与当前一致 → **整本跳过**（O(1)）。retry/resume 复用同 `image_dir` 时
-直接命中，渲染产物与 OCR 缓存键稳定对齐。
+每个 PDF 渲染目录的 `.render_done.json` 记录原件摘要、渲染参数、预期页数和实际写出
+的逐页文件名与 SHA-256。复用时逐页核对，参数变化、缺页、页图被替换或旧记录缺少
+证明时重新渲染。渲染失败的分册不再借用旧页。重试只从本轮成功的分册及页清单选渲染页，
+不删除输入目录的其他文件。单独混入的普通照片仍按[自然页](architecture.md)保留。
+
+仅当实际 OCR 的有序来源和完整清单一致、页图摘要仍匹配时，才在本次交付绑定 PDF。
+截断、排除、坏页或混入照片时不承诺整份同版原件。资料库同时核对交付侧与渲染侧的页记录。
 
 ### D3 — 单 PDF 渲染到根、多 PDF 分子目录
 

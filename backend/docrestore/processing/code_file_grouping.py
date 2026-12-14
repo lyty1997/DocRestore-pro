@@ -881,6 +881,22 @@ def _select_line_observation(
     return chosen, {"method": method}
 
 
+# C++ 自定义分隔符、Rust 原始字符串的内容本身仍可含有引号。
+_RAW_STRING_DELIMITER = re.compile(
+    r'R"[^\s()\\]{0,16}\(|\)[^\s()\\]{0,16}"|r#+"|"#+',
+)
+
+
+def _may_span_lines(text: str) -> bool:
+    """来源可能缺行或只有半个定界符，整组保守禁用分数暂选。"""
+    return (
+        any(text.count(quote) % 2 for quote in ("`", "'", '"'))
+        or "\\`" in text or text.endswith("\\")
+        or '"""' in text or "'''" in text
+        or _RAW_STRING_DELIMITER.search(text) is not None
+    )
+
+
 def _merge_columns_by_line_no(
     group: list[PageColumn],
     *,
@@ -914,10 +930,8 @@ def _merge_columns_by_line_no(
     selections: dict[int, tuple[PageColumn, int]] = {}
     selection_evidence: dict[int, dict[str, str | float]] = {}
     disagreements = 0
-    # 不成对的反引号可能跨页。内行本身无引号，缺行时也无法可靠推断结束位置。
     allow_scores = not any(
-        line.text.count("`") % 2 or "\\`" in line.text
-        for pc in group for line in pc.column.lines
+        _may_span_lines(line.text) for pc in group for line in pc.column.lines
     )
     for line_no, obs in observations.items():
         (text, stem, page, index), evidence = _select_line_observation(
