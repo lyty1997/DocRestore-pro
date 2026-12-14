@@ -64,7 +64,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     ppt          TEXT,
     error        TEXT,
     created_at   TEXT NOT NULL,
-    updated_at   TEXT NOT NULL
+    updated_at   TEXT NOT NULL,
+    output_superseded INTEGER NOT NULL DEFAULT 0,
+    output_claimed INTEGER NOT NULL DEFAULT 1
 )"""
 
 _CREATE_TASKS_IDX_STATUS = (
@@ -89,6 +91,13 @@ _CREATE_RESULTS_IDX = (
     "CREATE INDEX IF NOT EXISTS idx_results_task ON task_results(task_id)"
 )
 
+_CREATE_EXCLUSIONS = """\
+CREATE TABLE IF NOT EXISTS task_output_exclusions (
+    task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+    prefix TEXT NOT NULL,
+    PRIMARY KEY(task_id, prefix)
+)"""
+
 
 @dataclass
 class TaskRow:
@@ -105,9 +114,11 @@ class TaskRow:
     error: str | None
     created_at: str
     updated_at: str
-    #: PPT 模式配置快照（末尾 + 默认 None：dataclass 默认值顺序约束，
-    #: 兼容旧测试/旧行不传该字段）。
+    #: PPT 模式配置快照。兼容旧行不传该字段。
     ppt: PowerPointRestoreConfig | None = None
+    output_superseded: bool = False
+    excluded_outputs: set[str] = field(default_factory=set)
+    output_claimed: bool = True
 
 
 @dataclass
@@ -220,9 +231,16 @@ class TaskDatabase:
         await self._db.execute(_CREATE_TASKS_IDX_CREATED)
         await self._db.execute(_CREATE_RESULTS)
         await self._db.execute(_CREATE_RESULTS_IDX)
+        await self._db.execute(_CREATE_EXCLUSIONS)
 
         for col in ("llm", "ocr", "pii", "code", "ppt"):
             await self._migrate_add_column("tasks", col, "TEXT")
+        await self._migrate_add_column(
+            "tasks", "output_superseded", "INTEGER NOT NULL DEFAULT 0",
+        )
+        await self._migrate_add_column(
+            "tasks", "output_claimed", "INTEGER NOT NULL DEFAULT 1",
+        )
         await self._migrate_add_column(
             "task_results", "error", "TEXT NOT NULL DEFAULT ''",
         )
@@ -282,6 +300,7 @@ class TaskDatabase:
         code: CodeRestoreConfig | None = None,
         ppt: PowerPointRestoreConfig | None = None,
         created_at: str | None = None,
+        output_claimed: bool = True,
     ) -> None:
         """插入新任务。llm/ocr/pii/code/ppt 为完整 Config 快照。"""
         now = created_at or datetime.now().isoformat()
@@ -305,6 +324,7 @@ class TaskDatabase:
             ppt.model_dump_json() if ppt is not None else None,
             now,
             now,
+            int(output_claimed),
         )
         async with self._write_txn() as db:
             await db.execute(
@@ -312,8 +332,8 @@ class TaskDatabase:
                 INSERT INTO tasks
                     (task_id, status, image_dir, output_dir,
                      llm, ocr, pii, code, ppt,
-                     created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     created_at, updated_at, output_claimed)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 params,
             )
 
@@ -441,9 +461,47 @@ class TaskDatabase:
                     [(task_id, *r) for r in normalized],
                 )
 
-    async def delete_task(self, task_id: str) -> bool:
-        """删除任务及其结果（CASCADE）。返回是否存在并删除。"""
+    @staticmethod
+    async def _exclude_outputs(
+        db: aiosqlite.Connection, superseded: tuple[str, ...],
+        nested: tuple[tuple[str, str], ...],
+    ) -> None:
+        if superseded:
+            await db.executemany(
+                "UPDATE tasks SET output_superseded=1 WHERE task_id=?",
+                [(other,) for other in superseded],
+            )
+        if nested:
+            await db.executemany(
+                """INSERT INTO task_output_exclusions(task_id,prefix)
+                   VALUES (?,?) ON CONFLICT(task_id,prefix) DO NOTHING""", nested,
+            )
+
+    async def claim_output(
+        self, task_id: str, output_dir: str, superseded: tuple[str, ...],
+        nested: tuple[tuple[str, str], ...],
+    ) -> None:
+        """在同一事务确认后继已登记并撤销被覆盖的旧归属。"""
         async with self._write_txn() as db:
+            cursor = await db.execute(
+                """UPDATE tasks SET status='processing', updated_at=?, output_claimed=1
+                WHERE task_id=? AND output_dir=? AND output_superseded=0
+                AND NOT EXISTS (
+                    SELECT 1 FROM task_output_exclusions WHERE task_id=?
+                )""",
+                (datetime.now().isoformat(), task_id, output_dir, task_id),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("无法确认任务输出登记")
+            await self._exclude_outputs(db, superseded, nested)
+
+    async def delete_task(
+        self, task_id: str, *, superseded: tuple[str, ...] = (),
+        nested: tuple[tuple[str, str], ...] = (),
+    ) -> bool:
+        """与删除同一事务撤销旧任务对复用输出的归属，不因后继消失重新开放。"""
+        async with self._write_txn() as db:
+            await self._exclude_outputs(db, superseded, nested)
             cursor = await db.execute(
                 "DELETE FROM tasks WHERE task_id=?", (task_id,)
             )
@@ -452,6 +510,14 @@ class TaskDatabase:
 
     # ── 读操作 ──────────────────────────────────────────
 
+    async def output_owners(self) -> list[tuple[str, str, str]]:
+        """保留历史持有人和待处理的占用，排除从未取得目录就已终止的任务。"""
+        db = self._get_db()
+        query = """SELECT task_id,output_dir,created_at FROM tasks
+                   WHERE output_claimed=1 OR status IN ('pending','processing')"""
+        async with db.execute(query) as cursor:
+            return [(row[0], row[1], row[2]) for row in await cursor.fetchall()]
+
     async def get_task(self, task_id: str) -> TaskRow | None:
         """查询单个任务。"""
         db = self._get_db()
@@ -459,14 +525,19 @@ class TaskDatabase:
             """\
             SELECT task_id, status, image_dir, output_dir,
                    llm, ocr, pii, code,
-                   error, created_at, updated_at, ppt
+                   error, created_at, updated_at, ppt, output_superseded, output_claimed
             FROM tasks WHERE task_id=?""",
             (task_id,),
         )
         row = await cursor.fetchone()
         if row is None:
             return None
-        return self._row_to_task(row)
+        task = self._row_to_task(row)
+        async with db.execute(
+            "SELECT prefix FROM task_output_exclusions WHERE task_id=?", (task_id,),
+        ) as cursor:
+            task.excluded_outputs = {r[0] for r in await cursor.fetchall()}
+        return task
 
     async def get_results(self, task_id: str) -> list[ResultRow]:
         """查询任务的所有结果。"""
@@ -645,4 +716,6 @@ class TaskDatabase:
             error=row[8],
             created_at=row[9],
             updated_at=row[10],
+            output_superseded=bool(row[12]),
+            output_claimed=bool(row[13]),
         )

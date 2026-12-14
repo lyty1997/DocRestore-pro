@@ -29,6 +29,8 @@ import { TaskProgress } from "./components/TaskProgress";
 import { TaskResult } from "./components/TaskResult";
 import { TokenSettings } from "./components/TokenSettings";
 import { useTaskRunner } from "./features/task/useTaskRunner";
+import { useLibrary } from "./features/library/useLibrary";
+import { LibraryWorkbench } from "./features/library/LibraryWorkbench";
 import "./App.css";
 
 function App(): React.JSX.Element {
@@ -39,6 +41,7 @@ function App(): React.JSX.Element {
   const { theme, toggleTheme } = useTheme();
   const { t } = useTranslation();
   const authStatus = useAuthStatus();
+  const { id: library, open: libraryOpen, navigate, error: libraryError } = useLibrary(authStatus);
 
   const taskListRef = useRef<SidebarTaskListHandle>(null);
 
@@ -65,13 +68,15 @@ function App(): React.JSX.Element {
 
   /** 新建任务模式 */
   const handleNewTask = useCallback(() => {
+    navigate(false);
     setSelectedTaskId(undefined);
-  }, []);
+  }, [navigate]);
 
   /** 选中历史任务 */
   const handleSelectTask = useCallback((tid: string) => {
+    navigate(false);
     setSelectedTaskId(tid);
-  }, []);
+  }, [navigate]);
 
   /** 刷新侧边栏任务列表 */
   const refreshTaskList = useCallback(() => {
@@ -123,7 +128,9 @@ function App(): React.JSX.Element {
       style={{ "--sidebar-width": `${String(sidebarWidth)}px` } as React.CSSProperties}
     >
       <Sidebar
-        selectedTaskId={selectedTaskId}
+        selectedTaskId={libraryOpen ? undefined : selectedTaskId}
+        libraryOpen={libraryOpen}
+        onLibrary={library === undefined ? undefined : () => { navigate(true); }}
         onSelectTask={handleSelectTask}
         onNewTask={handleNewTask}
         onTaskDeleted={handleTaskDeleted}
@@ -143,8 +150,16 @@ function App(): React.JSX.Element {
           />
         )}
 
+        {libraryError !== undefined && (
+          <p role="alert">{t("library.error", { reason: libraryError })}</p>
+        )}
+        {libraryOpen && library !== undefined && (
+          <LibraryWorkbench key={library} libraryId={library}
+            taskId={selectedTaskId ?? (isTerminal ? taskId : undefined)} />
+        )}
+
         {/* 新建任务模式 */}
-        {isCreateMode && (
+        {!libraryOpen && isCreateMode && (
           <>
             <section className="section-form">
               <TaskForm onSubmit={startTask} disabled={isProcessing} />
@@ -212,7 +227,7 @@ function App(): React.JSX.Element {
         )}
 
         {/* 查看历史任务详情 */}
-        {!isCreateMode && (
+        {!libraryOpen && !isCreateMode && (
           <TaskDetail
             key={selectedTaskId}
             taskId={selectedTaskId}

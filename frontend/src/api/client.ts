@@ -248,7 +248,7 @@ function parseBusinessErrorBody(text: string): {
 }
 
 /** 统一错误处理 */
-async function handleResponse<T>(
+export async function handleResponse<T>(
   response: Response,
   schema: { parse: (data: unknown) => T },
 ): Promise<T> {

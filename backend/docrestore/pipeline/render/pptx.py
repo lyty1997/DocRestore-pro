@@ -11,13 +11,16 @@ PPTX 是结构化输入，不需要先栅格化再 OCR。这里用项目已有�
 
 from __future__ import annotations
 
+import hashlib
 import html
+import io
 import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any  # python-pptx 运行期对象无类型存根，边界处集中使用 Any。
 
+from docrestore.output.original import bind_original
 from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME, strip_page_markers
 
 logger = logging.getLogger(__name__)
@@ -318,7 +321,9 @@ def pptx_to_markdown(
     out_dir.mkdir(parents=True, exist_ok=True)
     images_dir = out_dir / "images"
 
-    prs = Presentation(str(pptx_path))
+    with io.BytesIO(pptx_path.read_bytes()) as stream:
+        original = hashlib.sha256(stream.getbuffer()).hexdigest()
+        prs = Presentation(stream)
     pages: list[str] = []
     first_title = stem
     for idx, slide in enumerate(prs.slides, start=1):
@@ -345,6 +350,7 @@ def pptx_to_markdown(
     doc_path = out_dir / "document.md"
     doc_path.write_text(markdown, encoding="utf-8")
     (out_dir / ANCHORED_DOCUMENT_FILENAME).write_text(anchored, encoding="utf-8")
+    bind_original(out_dir, "pptx", original)
     return PptxIngestResult(
         output_path=doc_path,
         markdown=anchored,

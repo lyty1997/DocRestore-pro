@@ -85,6 +85,11 @@ class LocalFileSystemStorage:
 
     # ── key ↔ 路径映射 ────────────────────────────────────────────
 
+    @property
+    def managed_roots(self) -> tuple[Path, ...]:
+        """返回实际注入的受管根，用于校验独立资料库的边界。"""
+        return tuple(self._roots.values())
+
     def path_for_key(self, key: str) -> Path:
         """key → 绝对路径；词法非法或越界抛 ``StorageKeyInvalidError``。
 

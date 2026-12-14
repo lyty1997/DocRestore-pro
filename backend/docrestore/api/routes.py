@@ -108,6 +108,7 @@ from docrestore.ocr.router import _parse_model
 from docrestore.models import TaskProgress
 from docrestore.source_formats import PHOTO_SUFFIXES as _IMAGE_EXTS
 from docrestore.source_formats import is_page_filename
+from docrestore.source_links import STAGE_PREFIX, register_links
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
     CustomWord,
@@ -140,7 +141,9 @@ from docrestore.output.geometry_reference import (
     geometry_references_are_authoritative,
     load_geometry_reference,
 )
-from docrestore.pipeline.task_manager import OutputDirectoryBusyError
+from docrestore.pipeline.task_manager import (
+    OutputDirectoryBusyError, OutputOwnershipUnavailable,
+)
 from docrestore.pipeline.quality_report import (
     PRIVATE_OUTPUT_CONFLICT,
     document_delivery_ready,
@@ -163,6 +166,7 @@ from docrestore.storage.base import (
     StorageKeyNotFoundError,
     validate_key_syntax,
 )
+from docrestore.utils.async_lifecycle import finish_before_cancel
 
 if TYPE_CHECKING:
     from docrestore.ocr.engine_manager import EngineManager
@@ -1015,6 +1019,19 @@ def _crop_figure_sync(
     raise ValueError("缺少裁剪区域")  # 不可达：路由已校验 box/quad 至少一个
 
 
+def _checked_crop_directory(req: CropFigureRequest) -> str:
+    if _safe_relative_file_path(req.source_filename) is None:
+        raise ApiBusinessError(APIErrorCode.INVALID_FILENAME, 400, "非法文件名")
+    doc_rel = _validate_doc_dir(req.doc_dir)
+    if doc_rel is None:
+        raise ApiBusinessError(APIErrorCode.INVALID_FILENAME, 400, "非法文档目录")
+    if req.quad is None and req.box is None:
+        raise ApiBusinessError(
+            APIErrorCode.INVALID_CROP_REGION, 400, "缺少裁剪区域（box 或 quad）",
+        )
+    return doc_rel
+
+
 @router.post(
     "/tasks/{task_id}/crop-figure",
     response_model=CropFigureResponse,
@@ -1037,21 +1054,7 @@ async def crop_figure(
         )
 
     filename = req.source_filename
-    if _safe_relative_file_path(filename) is None:
-        raise ApiBusinessError(
-            APIErrorCode.INVALID_FILENAME, 400, "非法文件名",
-        )
-    doc_rel = _validate_doc_dir(req.doc_dir)
-    if doc_rel is None:
-        raise ApiBusinessError(
-            APIErrorCode.INVALID_FILENAME, 400, "非法文档目录",
-        )
-    # box / quad 二选一：quad 优先（四角透视校正），否则 box（矩形裁剪）。
-    if req.quad is None and req.box is None:
-        raise ApiBusinessError(
-            APIErrorCode.INVALID_CROP_REGION, 400, "缺少裁剪区域（box 或 quad）",
-        )
-    # 绑定为局部变量：闭包内 mypy 不沿用外层的 task 非空 / doc_rel 非 None 窄化。
+    doc_rel = _checked_crop_directory(req)
     src_root = Path(task.image_dir)
     prefix = _output_prefix(manager, task.output_dir)
     if prefix is None:
@@ -1059,7 +1062,7 @@ async def crop_figure(
             APIErrorCode.WRITE_FAILED, 500, "裁剪图写盘失败",
         )
 
-    try:
+    async def crop() -> str:
         async with manager.storage.local_workspace(prefix) as workspace:
             out_images = workspace / doc_rel / "images"
             name = await asyncio.to_thread(
@@ -1070,6 +1073,13 @@ async def crop_figure(
 
             await asyncio.to_thread(publish_manual_image, out_images.parent, name)
             await manager.storage.absorb(workspace, prefix)
+            return name
+
+    try:
+        async with manager.hold_delivery(task, Path(task.output_dir) / doc_rel):
+            name = await finish_before_cancel(crop())
+    except OutputDirectoryBusyError as exc:
+        raise _ownership_conflict(exc) from exc
     except DegenerateQuadError as exc:
         raise ApiBusinessError(
             APIErrorCode.INVALID_CROP_REGION, 400, "四角区域退化，无法矫正",
@@ -1292,6 +1302,32 @@ async def _check_private_output(output_dir: str | None, private: bool) -> None:
 _AUDIT_PENDING_MESSAGE = "本轮文档尚未完成核验或发布"
 
 
+def _ownership_conflict(exc: OutputDirectoryBusyError) -> ApiBusinessError:
+    if isinstance(exc, OutputOwnershipUnavailable):
+        return ApiBusinessError(
+            APIErrorCode.TASK_ACTION_CONFLICT, 503, "暂时无法核实输出目录归属",
+        )
+    return ApiBusinessError(
+        APIErrorCode.TASK_ACTION_CONFLICT, 409, "输出目录已被复用或正在使用",
+    )
+
+
+async def _owns_output(manager: TaskManager, task: Task, prefix: str) -> bool:
+    try:
+        return not await manager.delivery_reused(task, prefix)
+    except OutputOwnershipUnavailable as exc:
+        raise _ownership_conflict(exc) from exc
+
+
+async def _require_current_output(
+    manager: TaskManager, task: Task, prefix: str,
+) -> None:
+    if not await _owns_output(manager, task, prefix):
+        raise ApiBusinessError(
+            APIErrorCode.TASK_ACTION_CONFLICT, 409, "输出目录已被复用",
+        )
+
+
 async def _leaf_delivery_ready(manager: TaskManager, task: Task, raw_dir: str) -> bool:
     """按请求的叶目录核对交付状态，失败或待核验的兄弟文档各自隔离。"""
     private = (task.pii or manager.pipeline.config.pii).enable
@@ -1304,14 +1340,17 @@ async def _leaf_delivery_ready(manager: TaskManager, task: Task, raw_dir: str) -
         raise ApiBusinessError(
             APIErrorCode.TASK_RESULT_NOT_READY, 404, "尚无此文档结果",
         )
-    if not registered and task.status.value in {"pending", "processing"}:
-        # 任务已创建但第一份 pending 摘要尚未来得及写时，也不能读上轮磁盘文件。
+    if not registered and task.status.value in {"pending", "processing", "failed"}:
+        # 未发布本轮结果的目录可能仍存有上轮文件，失败占位也不能认领。
         return False
     try:
         document = _storage_key(
             prefix, (PurePosixPath(directory) / "document.md").as_posix(),
         )
         _require_storage_child(manager, prefix, document)
+        leaf = _output_prefix(manager, manager.storage.path_for_key(document).parent)
+        if leaf is None or not await _owns_output(manager, task, leaf):
+            return False
         return await asyncio.to_thread(
             document_delivery_ready, manager.storage.path_for_key(prefix) / directory,
             private=private, registered=registered,
@@ -1697,7 +1736,7 @@ async def get_results(
             output_path=str(r.output_path),
             markdown=with_entity_check_notice(
                 r.markdown, incomplete=r.entity_check_incomplete,
-            ) if ready else "",
+            ) if ready and not r.error else "",
             doc_title=r.doc_title if ready else "",
             doc_dir=r.doc_dir,
             error=r.error if ready else _AUDIT_PENDING_MESSAGE,
@@ -1874,7 +1913,7 @@ async def update_result_markdown(
         task_id, result_index, req.markdown,
     )
     if error is not None:
-        # task 存在/已完成/索引合法，剩下的只有写 sink 边界越界或落盘失败
+        # 成稿仍须核对当前归属、交付占用和写入边界。
         raise ApiBusinessError(
             APIErrorCode.MARKDOWN_UPDATE_FAILED, 400, error,
             params={"reason": error},
@@ -1966,6 +2005,7 @@ async def get_task_files_index(
             APIErrorCode.FILES_INDEX_NOT_FOUND, 404,
             "任务未生成代码索引（非代码模式或未完成）",
         )
+    await _require_current_output(manager, task, prefix)
     index_key = _storage_key(prefix, "files-index.json")
 
     try:
@@ -2020,6 +2060,7 @@ async def get_task_code_file(
         raise ApiBusinessError(
             APIErrorCode.CODE_DIR_NOT_FOUND, 404, "代码目录不存在",
         )
+    await _require_current_output(manager, task, prefix)
     files_prefix = _storage_key(prefix, "files")
     target_key = _storage_key(files_prefix, rel.as_posix())
     try:
@@ -2091,6 +2132,7 @@ async def diagnose_task_code_file(
         raise ApiBusinessError(
             APIErrorCode.FILE_NOT_FOUND, 404, "文件不存在",
         )
+    await _require_current_output(manager, task, prefix)
     files_prefix = _storage_key(prefix, "files")
     target_key = _storage_key(files_prefix, rel.as_posix())
     try:
@@ -2191,8 +2233,8 @@ async def update_task_code_file(
 
     try:
         # 文件 + 索引 RMW 共用同一 Storage，并用锁串行化避免并发覆盖（B7 PUT）。
-        async with _CODE_FILE_WRITE_LOCK:
-            await _write_code_file_and_index(
+        async with _CODE_FILE_WRITE_LOCK, manager.hold_delivery(task):
+            await finish_before_cancel(_write_code_file_and_index(
                 manager,
                 prefix,
                 files_prefix,
@@ -2200,7 +2242,9 @@ async def update_task_code_file(
                 index_key,
                 rel,
                 req.content,
-            )
+            ))
+    except OutputDirectoryBusyError as exc:
+        raise _ownership_conflict(exc) from exc
     except (
         OSError,
         UnicodeDecodeError,
@@ -2571,6 +2615,7 @@ async def get_task_quality_report(task_id: str) -> dict[str, object]:
     prefix = _output_prefix(manager, task.output_dir)
     if prefix is None:
         return {"summary": {"total": 0}, "issues": []}
+    await _require_current_output(manager, task, prefix)
     reports = await _task_quality_reports(
         manager, prefix, private=(task.pii or manager.pipeline.config.pii).enable,
         code_mode=(task.code or manager.pipeline.config.code).enable,
@@ -3091,6 +3136,9 @@ async def get_task_code_layout(
         APIErrorCode.CODE_LAYOUT_NOT_FOUND,
         "代码版面数据不存在",
     )
+    await _require_current_output(
+        manager, task, _storage_key(prefix, doc_dir) if doc_dir else prefix,
+    )
 
     def _load(output_dir: Path) -> CodeLayoutPayload | None:
         from docrestore.output.code_layout_sidecar import load_code_layout
@@ -3586,20 +3634,20 @@ def _stage_files(raw_paths: list[str]) -> StageServerSourceResponse:
             "一批输入要么全是图片、要么全是 PDF、要么全是 PPTX，不可混合",
         )
 
-    stage_dir = Path(tempfile.mkdtemp(prefix="docrestore_src_"))
+    stage_dir = Path(tempfile.mkdtemp(prefix=STAGE_PREFIX))
     used_names: set[str] = set()
-    for src in resolved:
-        name = _allocate_link_name(src.name, used_names)
-        used_names.add(name)
-        try:
+    try:
+        for src in resolved:
+            name = _allocate_link_name(src.name, used_names)
+            used_names.add(name)
             (stage_dir / name).symlink_to(src)
-        except OSError as exc:
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            raise ApiBusinessError(  # noqa: B904
-                APIErrorCode.STAGE_SYMLINK_FAILED, 500,
-                f"创建符号链接失败: {src} → {exc}",
-                params={"path": str(src), "reason": str(exc)},
-            )
+        register_links(stage_dir, used_names)
+    except (OSError, ValueError, RuntimeError) as exc:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise ApiBusinessError(
+            APIErrorCode.STAGE_SYMLINK_FAILED, 500, "服务器输入链接创建或登记失败",
+            params={"path": str(stage_dir), "reason": type(exc).__name__},
+        ) from exc
 
     logger.info(
         "服务器源 stage 完成: %d 个文件 → %s",

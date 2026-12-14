@@ -1,0 +1,294 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useState } from "react";
+
+import {
+  dismiss, groups, listStages, operation, reason, retryCleanup,
+  type Group, type LibraryItem, type StagePage,
+} from "../../api/library";
+import type { Receipt, Target } from "../../api/revisions";
+import { useTranslation, type TranslationFn } from "../../i18n";
+import { AddMaterial } from "./AddMaterial";
+import { Archive } from "./Archive";
+import { StageDetail } from "./StageDetail";
+
+import "./library.css";
+
+interface Props {
+  readonly libraryId: string;
+  readonly taskId: string | undefined;
+}
+
+interface View {
+  readonly group: Group;
+  readonly stage?: string | undefined;
+  readonly tracking?: string[];
+  readonly revision: number;
+}
+
+function duration(seconds: number, t: TranslationFn): string {
+  if (seconds >= 86_400) return t("library.daysLeft", { n: Math.ceil(seconds / 86_400) });
+  if (seconds >= 3600) return t("library.hoursLeft", { n: Math.ceil(seconds / 3600) });
+  return t("library.minutesLeft", { n: Math.ceil(seconds / 60) });
+}
+
+interface PanelProps {
+  readonly view: View;
+  readonly libraryId: string;
+  readonly admitted: (receipt: Receipt) => void;
+  readonly change: (group: Group, message: string, stage?: string) => void;
+}
+
+function StatusRow({ item, change }: {
+  readonly item: LibraryItem;
+  readonly change: PanelProps["change"];
+}): React.JSX.Element {
+  const { t } = useTranslation();
+  const [error, setError] = useState<string>();
+  const pending = item.state === "preparing";
+  const failed = item.state === "failed";
+  const cleanup = !pending && !failed;
+  async function apply(): Promise<void> {
+    try {
+      if (failed) {
+        await dismiss(item.operation_id);
+        change("preparing", "");
+      } else {
+        const reply = await retryCleanup(item.operation_id);
+        change("cleanup", t(reply.state === "discarding" ? "library.cleanupHint" : "library.cleaned"));
+      }
+    } catch (error_: unknown) { setError(reason(error_)); }
+  }
+  return (
+    <div className="lib-card lib-row">
+      <div>
+        <strong>{t("library." + (cleanup ? "cleanup" : item.state))}</strong>
+        {item.ordinal !== undefined && <span> · {t("library.unit", { n: item.ordinal + 1 })}</span>}
+        <p className="lib-note">{item.operation_id} {item.reason}</p>
+        {failed && <p>{t("library.resubmit")}</p>}
+        {cleanup && <p>{t("library.cleanupHint")}</p>}
+        {error && <p role="alert">{t("library.error", { reason: error })}</p>}
+      </div>
+      {!pending && <button type="button" onClick={() => { void apply(); }}>
+        {t(failed ? "library.dismiss" : "library.retryCleanup")}
+      </button>}
+    </div>
+  );
+}
+
+function Inbox({ view, change, libraryId, admitted }: PanelProps): React.JSX.Element {
+  const { t, language } = useTranslation();
+  const [page, setPage] = useState<StagePage>();
+  const [selected, setSelected] = useState(view.stage);
+  const [error, setError] = useState<string>();
+  const [more, setMore] = useState(false);
+  const [counts, setCounts] = useState<Partial<Record<Group, string>>>({});
+  const group = view.group;
+
+  useEffect(() => {
+    let closed = false;
+    let timer: number | undefined;
+    async function refresh(): Promise<void> {
+      try {
+        const pages = await Promise.all(groups.map(async (name) => ({
+          name, result: await listStages(name),
+        })));
+        if (closed) return;
+        const totals: Partial<Record<Group, string>> = {};
+        for (const { name, result } of pages) {
+          totals[name] = String(result.items.length) + (result.next_cursor ? "+" : "");
+          if (group === name) {
+            setPage(result);
+            setSelected((current) => current ?? result.items.find((row) => row.can_preview)?.stage_id);
+          }
+        }
+        setCounts(totals);
+        setError(undefined);
+      } catch (error_: unknown) {
+        if (!closed) {
+          setPage(undefined);
+          setError(reason(error_));
+        }
+      }
+      if (!closed) timer = globalThis.setTimeout(() => { void refresh(); }, 60_000);
+    }
+    void refresh();
+    return () => { closed = true; globalThis.clearTimeout(timer); };
+  }, [group]);
+
+  useEffect(() => {
+    if (group !== "preparing") return;
+    const ids = view.tracking ?? page?.items.filter((row) =>
+      row.state === "preparing").map((row) => row.operation_id);
+    if (!ids?.length) return;
+    let stopped = false;
+    let timer: number | undefined;
+    async function check(tracked: string[]): Promise<void> {
+      try {
+        const states = await Promise.all(tracked.map((op) => operation(op)));
+        if (stopped) return;
+        if (states.every((row) => row.state !== "preparing")) {
+          const failed = states.find((row) => row.state === "failed");
+          const ready = states.find((row) => row.stage_id !== undefined);
+          if (failed) change("preparing", t("library.failed"));
+          else if (ready) change(ready.state === "isolated" ? "isolated" : "pending", "",
+            ready.can_preview ? ready.stage_id : undefined);
+          else change("preparing", "");
+          return;
+        }
+        timer = globalThis.setTimeout(() => { void check(tracked); }, 1500);
+      } catch (error_: unknown) {
+        if (!stopped) setError(reason(error_));
+      }
+    }
+    void check(ids);
+    return () => { stopped = true; globalThis.clearTimeout(timer); };
+  }, [change, group, page, t, view.tracking]);
+
+  async function loadMore(): Promise<void> {
+    if (!page?.next_cursor || more) return;
+    setMore(true);
+    try {
+      const next = await listStages(group, page.next_cursor);
+      setPage({ items: [...page.items, ...next.items], next_cursor: next.next_cursor });
+    } catch (error_: unknown) {
+      setError(reason(error_));
+    } finally {
+      setMore(false);
+    }
+  }
+
+  const active = selected ?? page?.items.find((row) => row.can_preview)?.stage_id;
+  const status = group === "preparing" || group === "cleanup";
+  return (
+    <>
+      <nav className="lib-tabs" aria-label={t("library.inbox")}>
+        {groups.map((name) => (
+          <button type="button" key={name} aria-pressed={name === group}
+            onClick={() => { change(name, ""); }}>
+            {t("library." + name)} <small>{counts[name] ?? "–"}</small>
+          </button>
+        ))}
+        <button type="button" className="lib-refresh" onClick={() => { change(group, ""); }}
+          title={t("library.refresh")} aria-label={t("library.refresh")}>
+          <svg width="17" height="17" aria-hidden="true" viewBox="0 0 24 24"
+            stroke="currentColor" fill="none" strokeWidth="1.8">
+            <path d="M20 4v6h-6m6 0a8 8 0 1 0-.4 5" />
+          </svg>
+        </button>
+      </nav>
+      {error && <p role="alert">{t("library.error", { reason: error })}</p>}
+      {page === undefined && !error && <p role="status">{t("common.loading")}</p>}
+      {page?.items.length === 0 && (
+        <div className="lib-empty">
+          <svg width="52" height="52" viewBox="0 0 48 48" fill="none"
+            stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" aria-hidden="true">
+            <path d="M11 22V6h20l6 6v10M30 6v7h7M17 17h13M17 22h8M10 21 5 31v11h38V31l-5-10" />
+            <path d="M5 31h13l2 4h8l2-4h13" />
+          </svg>
+          <h2>{t("library.empty")}</h2>
+          {group === "pending" && <p className="lib-note">{t("library.emptyHint")}</p>}
+        </div>
+      )}
+      {page && page.items.length > 0 && (
+        <div className={status ? "lib-stack" : "lib-columns"}>
+          <div className="lib-stack lib-list">
+            {page.items.map((row) => status ? (
+              <StatusRow key={row.operation_id} item={row} change={change} />
+            ) : (
+              <button type="button" key={row.operation_id} className="lib-item"
+                aria-pressed={row.stage_id === active} disabled={!row.can_preview}
+                onClick={() => { setSelected(row.stage_id); }}>
+                <span>{row.name ?? t("library.isolatedItem")}</span>
+                <small>{t("library.expires", {
+                  when: new Date(row.expires_at ?? "").toLocaleString(language, {
+                    dateStyle: "medium", timeStyle: "short",
+                  }),
+                })}</small>
+                <div className="lib-row">
+                  {row.remaining_seconds !== undefined &&
+                    <small>{t("library.remaining", { time: duration(row.remaining_seconds, t) })}</small>}
+                  {row.expiring && <span className="lib-soon">{t("library.soon")}</span>}
+                </div>
+              </button>
+            ))}
+            {page.next_cursor && (
+              <button type="button" disabled={more} onClick={() => { void loadMore(); }}>
+                {t("library.more")}
+              </button>
+            )}
+          </div>
+          {!status && (active === undefined
+            ? <p className="lib-note">{t(group === "isolated" ? "library.incomplete" : "library.noSelection")}</p>
+            : <StageDetail key={active} id={active} changed={change}
+                libraryId={libraryId} admitted={admitted} />)}
+        </div>
+      )}
+    </>
+  );
+}
+
+export function LibraryWorkbench({ libraryId, taskId }: Props): React.JSX.Element {
+  const { t } = useTranslation();
+  const [adding, setAdding] = useState(false);
+  const [target, setTarget] = useState<Target | "first">();
+  const archive = target !== undefined;
+  const [message, setMessage] = useState("");
+  const [view, setView] = useState<View>({ group: "pending", revision: 0 });
+  const change = useCallback((group: Group, note: string, stage?: string) => {
+    setMessage(note);
+    setTarget(undefined);
+    setView((old) => ({ group, stage, revision: old.revision + 1 }));
+  }, []);
+
+  return (
+    <section className="lib lib-stack">
+      <header className="lib-row">
+        <div>
+          <h1>{t("library.nav")}</h1>
+          <p className="lib-note">{t(archive ? "library.archiveHint" : "library.hint")}</p>
+        </div>
+        {!adding && <div className="lib-row">
+          <button type="button" onClick={() => {
+            if (archive) change("pending", "");
+            else { setTarget("first"); setMessage(""); }
+          }}>{t(archive ? "library.inbox" : "library.archive")}</button>
+          <button className="lib-primary" type="button"
+          onClick={() => { setAdding(true); setMessage(""); }}>
+          <span aria-hidden="true">＋</span> {t("library.add")}
+          </button>
+        </div>}
+      </header>
+      {message && <p className="lib-message" role="status">{message}</p>}
+      {adding ? (
+        <AddMaterial taskId={taskId} cancel={() => { setAdding(false); }}
+          submitted={(ids, failed) => {
+            setAdding(false);
+            setTarget(undefined);
+            setMessage(failed === 0 ? t("library.submitted", { n: ids.length })
+              : t("library.batchFail", { done: ids.length, failed }));
+            setView((old) => ({
+              group: "preparing", tracking: ids, revision: old.revision + 1,
+            }));
+          }} />
+      ) : (
+        archive ? <Archive key={view.revision} target={target} libraryId={libraryId}
+          changed={(result) => {
+            setTarget("first");
+            setView((old) => ({ group: "pending", revision: old.revision + 1 }));
+            setMessage(result.state === "deleted"
+              ? t("library.removed", { n: result.shared_objects }) : t("library.removing"));
+          }}
+          navigate={(next) => { setTarget(next); setMessage(""); }} /> :
+        <Inbox key={view.revision} view={view} change={change} libraryId={libraryId}
+          admitted={(receipt) => {
+            setTarget(receipt);
+            setMessage(t(receipt.reused ? "library.reused" : "library.saved"));
+          }} />
+      )}
+    </section>
+  );
+}

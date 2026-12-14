@@ -606,6 +606,8 @@ doc-2/images/...
 - 请求：`StageServerSourceRequest { paths: list[str] }`，每条必须是绝对路径、存在、普通文件、后缀在 `_IMAGE_EXTS`
 - 数量上限 `_STAGE_FILES_MAX=5000`
 - 后端在 `tempfile.mkdtemp(prefix="docrestore_src_")` 中为每个源文件创建符号链接，名称冲突时追加 `_1/_2/...`
+- 同目录的 `.docrestore-sources.json` 只保存链接和目标文件身份摘要，数量统计只含原件。
+  资料库只在受管私有临时目录中重验登记的末级链接，无法核对时原件列为缺件。
 - 返回临时目录路径（调用方使用后自行管理，不自动清理）
 
 #### 上传会话链（/api/v1/uploads/...）
@@ -698,7 +700,8 @@ ProcessSupervisor，也不得把管理 route include 回业务 router。
   shutdown 的资源步骤彼此隔离，全部尝试后传播首个失败，且始终清除迁移期全局 manager 引用；production
   对每个资源步骤独立执行有界等待，超时或异常只记录稳定码与步骤名并继续后续清理。
 - **任务删除事务**：未共享目录按“删除中 marker → 引用检查 → Storage prefix 删除 → DB 删除 →
-  内存摘除”提交；Storage 失败不动元数据，DB 失败保留记录并可幂等重试，共享目录只删当前记录。
+  内存摘除”提交。Storage 失败不动元数据，DB 失败保留记录并可幂等重试。共享目录只删当前记录，
+  同一事务撤销[旧任务的交付归属](pipeline.md)。引用核对失败时保留记录和产物。
 - **WebSocket 广播**：`TaskManager.subscribe_progress()` 返回单生产者多消费者的 `asyncio.Queue`（maxsize=1 背压），连接断开时 `unsubscribe_progress()`。
 - **Assets 安全**：`_validate_asset_path` 先做词法白名单，再以当前任务 Storage prefix 校验
   `key` 的词法与解析后归属；既拒绝路径穿越，也拒绝同一 outputs 根内借软链跨到兄弟任务。

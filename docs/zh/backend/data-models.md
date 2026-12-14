@@ -225,6 +225,11 @@ class PipelineWarning:
 
 `process_many()` 返回**单个** `PipelineResult`（一个目录一篇文档）。`process_tree()` 多子目录时每个叶子目录一份、聚合为 `list[PipelineResult]`，各自产物位于 `output_dir/{doc_dir}/` 下。
 
+PDF 渲染结果 `PdfRenderResult` 包含成功页数、预期页数和 `pdf_sha256`。普通 PDF 文档和
+直解析 PPTX 在交付目录写入 [OriginalBinding](../../../backend/docrestore/output/original.py)。
+版本 1 记录种类、原件、成稿及带页标稿的摘要，不含源路径。是否可用须先核对
+[任务归属](pipeline.md)，再验证[同版输入](../wiki-rag-admission.md)。
+
 > **消费方契约（两处易踩坑）**：① `warnings` 是 `PipelineWarning` 对象列表（`{code, params}`），**不是** `list[str]`——直接拼接/字符串匹配会拿到对象；本地化展示按 `code` 翻译、`params` 插值（对外 JSON 形态见 `json-export.md`）。② `error` 字段是 `process_tree` 部分失败语义的关键：`error` 非空、`markdown` 可能为空的失败子文档**不能**当成功文档入库/展示，前端应显示错误文本而非预览。
 
 ### 3.12 TaskProgress

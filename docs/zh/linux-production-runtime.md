@@ -104,6 +104,14 @@ symlink 逃逸以及依赖调用者当前目录的相对路径。
 | `--cache-root` | `TMPDIR/TMP/TEMP` 和第三方 cache | 临时文件、下载/编译 cache |
 | `--logs-root` | runtime/访问/LLM timing 日志 | 脱敏日志 |
 | `--config-root` | 鉴权与本地配置 | token/config；权限由部署者控制 |
+| `--library-root` | 仅在 `--enable-library` 时必填 | 资料库的不可变对象、发布临时区与独立限制记录 |
+
+不开启资料库时仍使用原有八根，拒绝孤立的 `--library-root`。启用时第九根同样经过路径、
+实体和持久化检查。数据库与受保护的迁移副本在 `--db-root`，独立的 `library-head.json`
+在 `--config-root`。主库、对象根、终点任一丢失或不一致时拒绝启动，参见
+[资料库的启停与恢复](wiki-rag-admission.md#81-服务与存储)。生产只从已验证的运行上下文取得配置。
+[正式库备份与原实例恢复](wiki-rag-admission.md#55-正式库备份与原实例恢复)使用资料库根下的
+`backups/` 和 `restored/`，数据库根中的恢复临时文件及切换前副本受同等保护。恢复时须停服。
 
 现有 TaskManager 的 workspace、`.llm_cache` 和 `.exports` 都属于 outputs Storage 契约，因此 #46 不做
 一次高风险的物理拆分。`tasks-root` 只承载运行时协调状态；若以后要拆 Pipeline task state，必须新增明确的

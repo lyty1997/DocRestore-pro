@@ -32,6 +32,8 @@ const SIDEBAR_DEFAULT = 220;
 const COLLAPSE_THRESHOLD = 100;
 
 interface SidebarProps {
+  readonly libraryOpen?: boolean;
+  readonly onLibrary?: (() => void) | undefined;
   /** 当前选中的历史任务 ID（undefined 表示新建模式） */
   readonly selectedTaskId: string | undefined;
   /** 选中历史任务回调 */
@@ -52,6 +54,8 @@ interface SidebarProps {
 }
 
 export function Sidebar({
+  libraryOpen = false,
+  onLibrary,
   selectedTaskId,
   onSelectTask,
   onNewTask,
@@ -155,13 +159,24 @@ export function Sidebar({
       <div className="sidebar-nav">
         <button
           type="button"
-          className={`nav-item ${selectedTaskId === undefined ? "active" : ""}`}
+          className={`nav-item ${!libraryOpen && selectedTaskId === undefined ? "active" : ""}`}
           onClick={onNewTask}
           title={t("sidebar.newTask")}
         >
           <span className="nav-icon">+</span>
           {!collapsed && <span>{t("sidebar.newTask")}</span>}
         </button>
+        {onLibrary !== undefined && (
+          <button type="button" className={libraryOpen ? "nav-item active" : "nav-item"}
+            onClick={onLibrary} aria-current={libraryOpen ? "page" : undefined}
+            title={t("library.nav")} aria-label={t("library.nav")}>
+            <svg className="nav-icon" width="19" height="19" viewBox="0 0 24 24"
+              fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+              <path d="M3 4h5v16H3zM8 4h5v16H8zM14 6l4-1 4 14-4 1zM3 8h5M8 16h5" />
+            </svg>
+            {!collapsed && <span>{t("library.nav")}</span>}
+          </button>
+        )}
       </div>
 
       {/* 可折叠任务列表 */}

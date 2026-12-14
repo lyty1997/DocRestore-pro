@@ -31,6 +31,7 @@ DocRestore Pro modified this file after 2026-07-03.
 [#171](https://github.com/lyty1997/DocRestore-pro/issues/171) 的[任务与验收总表](wiki-rag-verification.md)
 串起[暂存录入](wiki-rag-admission.md)、[阅读校对与主题](wiki-rag-reading.md)、
 [全文与图向量检索](wiki-rag-retrieval.md)、[Agent、输入、问答与草稿](wiki-rag-integration.md)。
+[#173 验收记录](wiki-admission-acceptance.md)列出桌面暂存与准入的实测范围。
 下述移动体验保留为长期方向。
 
 DocRestore 当前将连续拍摄的文档照片还原为格式化的 Markdown 文档（含插图）。目标产品已经调整为

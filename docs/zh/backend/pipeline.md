@@ -186,6 +186,20 @@ class TaskManager:
   依赖 Storage。
 - **默认输出根**：未显式传 `output_dir` 时，从同一 Storage 的 outputs 根生成
   `docrestore_<task_id>`，确保 `DOCRESTORE_WORK_ROOT` 同时约束创建、处理和删除。
+- **复用后的交付归属**　启用任务库时，异步登记成功后才允许执行转换。写入前确认归属，
+  登记或归属持久化失败不得落成稿或调试文件。按 Storage 路径分段核对相同及父子目录，
+  创建、执行、续跑、交付与删除的并发占用覆盖交叠范围。交付按实际子文档核对，未重用的
+  兄弟文档仍可访问。删除任一任务时保护仍有引用的树。
+  整个目录失效记入 `output_superseded`，仅子树失效以 `task_output_exclusions` 记录旧任务 ID
+  和被重用的 Storage 前缀。写入前撤销旧归属，删除后继时同事务补齐历史记录。
+  新任务登记时 `output_claimed=0`，仅在撤销旧归属的同一事务置为 1。未取得归属就失败的
+  任务不能读取、裁图、编辑或清理目录，删除只清记录。重启后仍遵守此限制。失败分册只有
+  错误信息，加载时不从磁盘读取上轮残留的正文。批次中的成功分册不受影响。
+  [兼容加列](https://www.sqlite.org/lang_altertable.html#alter_table_add_column)为历史记录
+  保留 `output_claimed=1` 和 `output_superseded=0` 的默认值，仍需核对同目录和父子目录。
+  再次加载和按 ID 取任务都保留失效状态。
+  删除前同时核对内存与任务库的 ID、路径、创建时间。载入失败的记录仍持有其输出，
+  无法判明先后时拒绝交付或编辑。旧版本已经删掉后继且无其他证据的历史无法反推。
 - **WS 进度推送**：采用 `subscribe → publish → unsubscribe` 模式。
   - 每个订阅队列 `Queue(maxsize=1)`，用于背压；慢消费者会丢弃中间进度，只保留最新一条。
 

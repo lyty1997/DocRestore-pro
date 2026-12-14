@@ -37,6 +37,8 @@ from typing import TYPE_CHECKING
 
 import aiofiles
 
+from docrestore.output.code_layout_sidecar import source_binding
+
 if TYPE_CHECKING:
     from docrestore.processing.code_file_grouping import PageColumn, SourceFile
     from docrestore.processing.code_diagnostics import (
@@ -197,6 +199,7 @@ async def render_code_files(
         }
         if diagnostic is not None:
             entry.update(_diagnostic_index_fields(diagnostic))
+        entry["source_binding"] = source_binding(src, entry)
         index_entries.append(entry)
 
         document_chunks.append(_render_document_chunk(rel_path, src))

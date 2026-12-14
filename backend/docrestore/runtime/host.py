@@ -272,6 +272,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--cache-root", type=Path)
     parser.add_argument("--logs-root", type=Path)
     parser.add_argument("--config-root", type=Path)
+    parser.add_argument("--enable-library", action="store_true")
+    parser.add_argument("--library-root", type=Path)
     parser.add_argument("--paddle-server-port", default=8119, type=int)
     return parser
 
@@ -375,6 +377,8 @@ def _settings_from_args(args: argparse.Namespace) -> RuntimeSettings:
         cache_root=roots["cache_root"],
         logs_root=roots["logs_root"],
         config_root=roots["config_root"],
+        enable_library=args.enable_library,
+        library_root=args.library_root,
         paddle_server_port=args.paddle_server_port,
     )
 

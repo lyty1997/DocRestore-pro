@@ -230,6 +230,9 @@ def render_pdf_to_dir(
    `out_dir/f"{name_prefix}page_{i+1:0{width}d}.png"`。
 5. 把成功页数与预期页数写入 `.render_done.json`。取消时跳过此步。
 
+首次渲染和缓存命中都通过 `PdfRenderResult.pdf_sha256` 传递输入摘要。普通文档转换按分册
+将本轮摘要与已交付稿件绑定，暂存时再核对[原件同版依据](wiki-rag-admission.md)。
+
 任务取消会通知渲染线程停止。普通任务可以立即返回，私有任务等待已经开始的本机渲染
 结束。渲染线程在页间检查取消，先在同目录临时文件中写完整 PNG，再检查取消并发布。
 编码期间收到取消会丢弃临时页，再次运行可重新渲染整份 PDF。

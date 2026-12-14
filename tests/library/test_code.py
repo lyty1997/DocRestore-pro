@@ -1,0 +1,256 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+
+"""#191 同名源码、逐行映射、同版冲突与兼容部分稿。"""
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from docrestore.api.errors import ApiBusinessError
+from docrestore.api.routes import update_task_code_file
+from docrestore.api.schemas import UpdateCodeFileRequest
+from docrestore.library.contracts import LibraryError, Principal, canonical, digest
+from docrestore.library.delivery import current_delivery
+from docrestore.library.store import Store
+from docrestore.models import PipelineWarning
+from docrestore.output.code_layout_sidecar import (
+    CODE_LAYOUT_FILENAME, build_code_layout, build_refined_line_map, write_code_layout,
+)
+from docrestore.output.code_renderer import CODE_MODE_MARKER_FILENAME, render_code_files
+from docrestore.output.doc_meta_sidecar import (
+    INCOMPLETE_ENTITY_NOTICE,
+    DocMeta,
+    WarningEntry,
+    write_doc_meta,
+)
+from docrestore.persistence.database import TaskDatabase
+from docrestore.processing.code_file_grouping import SourceFile
+
+from .code_support import _column, code_task
+from .task_support import fixture_task
+
+
+@pytest.mark.parametrize(("original", "final"), [
+    ("a\nb\n", "a\nb\n"), ("a\nb", "a\nnew\n"), ("a\nb", "a\nb"),
+    ("a\nb\n\n", "a\nb\n\n"),
+])
+async def test_bound_line_endings(
+    tmp_path: Path, owner: Principal, store: Store, original: str, final: str,
+) -> None:
+    fx = fixture_task(tmp_path)
+    fx.manager.pipeline.config.code.enable = True
+    rows = original.split("\n")
+    source = SourceFile(
+        "a.py", "a.py", "python", [_column("first", rows)],
+        final, len(rows), (5, 4 + len(rows)),
+        refined_line_map=build_refined_line_map(original, final, 5),
+    )
+    folder = fx.sample.result.parent
+    await render_code_files([source], folder)
+    layout = build_code_layout([source])
+    assert layout is not None
+    write_code_layout(folder, layout)
+    item = await fx.prepare(store, owner)
+    unit, = item.units
+    assert "CODE_BOXES_UNAVAILABLE" not in unit.missing
+    boxes = unit.evidence["boxes"]
+    assert isinstance(boxes, list)
+    assert [b["line"] for b in boxes if isinstance(b, dict)] == (
+        [1, 2] if original == final else [1]
+    )
+    assert store.objects.read(item.attempt.holder, unit.body) == (
+        final if final.endswith("\n") else final + "\n"
+    ).encode()
+
+
+async def test_code_per_document(
+    tmp_path: Path, owner: Principal, store: Store,
+) -> None:
+    fx = await code_task(tmp_path)
+    for number, label in enumerate(("root", "left", "right")):
+        item = await fx.prepare(store, owner, number)
+        directory = fx.task.results[number].output_path.parent
+        raw = (directory / "files-index.json").read_bytes()
+        index = json.loads(raw)[0]
+        unit, = item.units
+        body = store.objects.read(item.attempt.holder, unit.body)
+        assert body == (directory / "files" / unit.name).read_bytes()
+        assert body.startswith(label.encode())
+        assert digest(body) == index["source_binding"]["body"]
+        assert unit.evidence["precision"] == "line_box"
+        boxes = unit.evidence["boxes"]
+        assert isinstance(boxes, list)
+        assert [b["line"] for b in boxes if isinstance(b, dict)] == [1, 4]
+        assert all(b["page"] == label + ".col0" for b in boxes if isinstance(b, dict))
+        assert unit.evidence["conflict_lines"] == [5]
+        material, = unit.assets
+        assert material.ref.role == "comparison"
+        assert material.comparison_kind == "ocr"
+        conflict = store.objects.read(item.attempt.holder, material.ref)
+        assert json.loads(conflict) == index["line_conflicts"]
+        assert label + "2" not in item.model_dump_json()
+
+
+@pytest.mark.parametrize("variant", ["edited", "legacy", "missing", "map", "index"])
+async def test_text_only(
+    tmp_path: Path, store: Store, owner: Principal, variant: str,
+) -> None:
+    fx = await code_task(tmp_path)
+    directory = fx.task.results[2].output_path.parent
+    path = directory / "files-index.json"
+    layout = directory / CODE_LAYOUT_FILENAME
+    source = directory / "files/src/m.py"
+    if variant == "edited":
+        text = source.read_bytes().replace(directory.name.encode(), b"xxxxx")
+        source.write_bytes(text)
+    elif variant == "missing":
+        layout.unlink()
+    elif variant == "map":
+        raw = json.loads(layout.read_bytes())
+        raw["files"][0]["line_map"][1] = raw["files"][0]["line_map"][0]
+        layout.write_bytes(canonical(raw))
+    else:
+        index = json.loads(path.read_bytes())
+        if variant == "legacy":
+            index[0].pop("source_binding")
+        else:
+            index[0]["line_no_range"][0] += 1
+        path.write_bytes(canonical(index))
+    item = await fx.prepare(store, owner, 2)
+    unit = item.units[0]
+    assert unit.evidence["precision"] == "file_line"
+    assert unit.evidence["boxes"] == []
+    assert store.objects.read(item.attempt.holder, unit.body) == source.read_bytes()
+    if variant not in {"missing", "map"}:
+        assert "CODE_MAPPING_UNVERIFIED" in unit.missing
+        assert unit.assets == []
+
+
+@pytest.mark.parametrize(("variant", "reason"), [
+    ("index", "CODE_INDEX_REQUIRED"), ("file", "CODE_FILE_MISSING"),
+    ("duplicate", "CODE_PATH_AMBIGUOUS"), ("link", "RESULT_NOT_DELIVERED"),
+    ("alias", "CODE_PATH_AMBIGUOUS"), ("unknown", "CODE_INDEX_INVALID"),
+])
+async def test_deny_incomplete(
+    tmp_path: Path, owner: Principal, store: Store, variant: str, reason: str,
+) -> None:
+    fx = await code_task(tmp_path)
+    directory = fx.task.results[1].output_path.parent
+    path = directory / "files-index.json"
+    source = directory / "files/src/m.py"
+    if variant == "index":
+        path.unlink()
+    elif variant == "unknown":
+        path.write_bytes(canonical({"version": 2}))
+    elif variant in {"link", "file"}:
+        source.unlink()
+        if variant == "link":
+            source.symlink_to(directory.parent / "files/src/m.py")
+    else:
+        index = json.loads(path.read_bytes())
+        if variant == "duplicate":
+            index.append(index[0])
+        else:
+            index[0]["path"] = "../" + index[0]["path"]
+        path.write_bytes(canonical(index))
+    with pytest.raises(LibraryError, match=reason):
+        await fx.prepare(store, owner, 1)
+    assert not any(store.objects.usage().values())
+    assert (await fx.prepare(store, owner, 2)).format == "code"
+
+
+async def test_partial_compatibility(
+    tmp_path: Path, owner: Principal, store: Store,
+) -> None:
+    fx = await code_task(tmp_path)
+    fx.manager.pipeline.config.code.enable = False
+    path = fx.task.results[1].output_path
+    (path.parent / "files-index.json").unlink()
+    (path.parent / CODE_LAYOUT_FILENAME).unlink()
+    (path.parent / CODE_MODE_MARKER_FILENAME).touch()
+    with pytest.raises(LibraryError, match="CODE_INDEX_REQUIRED"):
+        await fx.prepare(store, owner, 1)
+    content = INCOMPLETE_ENTITY_NOTICE + "\n\n" + path.read_text("utf-8")
+    path.write_text(content, "utf-8")
+    item = await fx.prepare(store, owner, 1)
+    assert item.format == "code"
+    assert item.decision.isolated
+    assert len(item.refs) == 1
+    saved = store.objects.read(item.attempt.holder, item.units[0].body)
+    assert saved == path.read_bytes()
+
+
+async def test_declared_count_and_edit_lock(
+    tmp_path: Path, owner: Principal, store: Store,
+) -> None:
+    fx = await code_task(tmp_path)
+    with patch("docrestore.api.routes._get_manager", return_value=fx.manager):
+        async with current_delivery(store, fx.manager, fx.request()) as selected:
+            unit = selected.units[0]
+            edit = UpdateCodeFileRequest(content=unit.body.decode().upper())
+            with pytest.raises(ApiBusinessError) as blocked:
+                await update_task_code_file(fx.task.task_id, unit.name, edit)
+            assert blocked.value.status_code == 409
+        await update_task_code_file(fx.task.task_id, unit.name, edit)
+    changed = await fx.prepare(store, owner)
+    assert changed.units[0].evidence["boxes"] == []
+    assert changed.provenance["seal"] != selected.seal
+    fx.task.results[1].warnings = [PipelineWarning("code_files_summary", {"files": 2})]
+    with pytest.raises(LibraryError, match="CODE_INDEX_INCOMPLETE"):
+        await fx.prepare(store, owner, 1)
+
+
+async def test_conflicting_box_does_not_replace_missing_winner(
+    tmp_path: Path, owner: Principal, store: Store,
+) -> None:
+    fx = await code_task(tmp_path, missing_winner=True)
+    item = await fx.prepare(store, owner, 2)
+    boxes = item.units[0].evidence["boxes"]
+    assert isinstance(boxes, list)
+    assert [b["line"] for b in boxes if isinstance(b, dict)] == [4]
+    assert item.units[0].evidence["conflict_lines"] == [5]
+
+
+@pytest.mark.parametrize("result_count", [None, 1])
+async def test_sidecar_count_is_checked_per_item(
+    tmp_path: Path, owner: Principal, store: Store, result_count: int | None,
+) -> None:
+    fx = await code_task(tmp_path)
+    result = fx.task.results[1]
+    result.warnings = [] if result_count is None else [
+        PipelineWarning("code_files_summary", {"files": result_count}),
+    ]
+    directory = result.output_path.parent
+    write_doc_meta(directory, DocMeta(warnings=[
+        WarningEntry("code_files_summary", {"files": 2}),
+    ]))
+    with pytest.raises(LibraryError, match="CODE_INDEX_INCOMPLETE"):
+        await fx.prepare(store, owner, 1)
+    assert len((await fx.prepare(store, owner, 2)).units) == 1
+    write_doc_meta(directory, DocMeta(warnings=[
+        WarningEntry("code_files_summary", {"files": "1"}),
+    ]))
+    assert len((await fx.prepare(store, owner, 1)).units) == 1
+
+
+async def test_code_edit_requires_output_ownership(tmp_path: Path) -> None:
+    fx = await code_task(tmp_path)
+    root = fx.task.results[0].output_path.parent
+    index = root / "files-index.json"
+    file = root / "files/src/m.py"
+    before = file.read_bytes(), index.read_bytes()
+    edit = UpdateCodeFileRequest(content=before[0].decode().upper())
+    disconnected = TaskDatabase(str(tmp_path / "unavailable.db"))
+    with patch("docrestore.api.routes._get_manager", return_value=fx.manager):
+        with (
+            patch.object(fx.manager, "_db", disconnected),
+            pytest.raises(ApiBusinessError) as blocked,
+        ):
+            await update_task_code_file(fx.task.task_id, "src/m.py", edit)
+        assert blocked.value.status_code == 503
+        assert (file.read_bytes(), index.read_bytes()) == before
+        await update_task_code_file(fx.task.task_id, "src/m.py", edit)
+        assert file.read_bytes() == edit.content.encode()

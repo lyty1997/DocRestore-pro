@@ -2830,6 +2830,17 @@ def _scan_pdfs(image_dir: Path) -> list[Path]:
     )
 
 
+def _bind_pdf_results(
+    results: list[PipelineResult], originals: dict[str, str],
+) -> None:
+    """按同轮展开时的分册记录绑定，不从日后可被覆盖的输入缓存推断。"""
+    from docrestore.output.original import bind_original
+
+    for result in results:
+        if not result.error and (original := originals.get(result.doc_dir)):
+            bind_original(result.output_path.parent, "pdf", original)
+
+
 def _raise_leaf_termination_failure(
     tasks: Sequence[asyncio.Task[PipelineResult]],
 ) -> None:
@@ -3128,7 +3139,7 @@ class Pipeline:
 
     async def _expand_pdfs(
         self, image_dir: Path, *, private: bool = False,
-    ) -> tuple[list[PipelineResult], dict[str, int]]:
+    ) -> tuple[list[PipelineResult], dict[str, int], dict[str, str]]:
         """摄取入口 PDF 展开（Epic A）：image_dir 根层 *.pdf 逐页渲染成 PNG。
 
         - 单 PDF → 渲染到 image_dir 根（命中 process_many 快路）；
@@ -3139,13 +3150,13 @@ class Pipeline:
         转占位失败结果返回，交 process_tree 合入 results（复用部分失败聚合）。
         """
         if not self._config.pdf.enable:
-            return [], {}
+            return [], {}, {}
 
         from docrestore.pipeline.render import render_pdf_to_dir, safe_pdf_stem
 
         pdfs = await asyncio.to_thread(_scan_pdfs, image_dir)
         if not pdfs:
-            return [], {}
+            return [], {}, {}
 
         cfg = self._config.pdf
         single = len(pdfs) == 1
@@ -3154,6 +3165,7 @@ class Pipeline:
         # #96：部分缺页（rendered<expected，坏页跳过但非整篇失败）→ 缺页数按 doc_dir
         # 回传（单 PDF=根 ""、多 PDF=stem），由 process_tree 挂到对应结果 warnings。
         missing_by_doc: dict[str, int] = {}
+        originals: dict[str, str] = {}
         for pdf in pdfs:
             base = safe_pdf_stem(pdf.name)
             stem, suffix = base, 2
@@ -3198,10 +3210,12 @@ class Pipeline:
                     ),
                 )
                 continue
+            if not private and render.pdf_sha256:
+                originals[doc_key] = render.pdf_sha256
             missing = render.expected - render.rendered
             if missing > 0:
                 missing_by_doc[doc_key] = missing
-        return failures, missing_by_doc
+        return failures, missing_by_doc, originals
 
     async def process_tree(
         self,
@@ -3247,7 +3261,7 @@ class Pipeline:
                 # Epic A：PDF 输入 → 逐页 PNG 展开（摄取入口，未持 gpu_lock）。
                 # 单 PDF 落根命中 process_many 快路，多 PDF 分子目录走多文档分支；
                 # 坏 PDF 转占位失败结果，合入返回供 TaskManager 聚合。
-                pdf_failures, pdf_missing = await self._expand_pdfs(
+                pdf_failures, pdf_missing, originals = await self._expand_pdfs(
                     image_dir, private=private,
                 )
 
@@ -3283,22 +3297,21 @@ class Pipeline:
                         llm, gpu_lock, pii, ocr, code=code, ppt=ppt,
                         overrides=overrides,
                     )
-                    changed = _apply_pdf_missing_warnings([result], pdf_missing)
-                    await self._rewrite_doc_meta_for_pdf(
-                        changed, output_dir, code_enabled=code_cfg.enable,
-                        private=private,
+                    results = [result]
+                else:
+                    # 多子目录共享相同的分册登记和缺页处理。
+                    results = await self._process_subdirs(
+                        leaf_dirs, image_dir, output_dir, on_progress,
+                        llm, gpu_lock, pii, ocr, code, ppt, overrides,
                     )
-                    return [result, *pdf_failures]
-
-                # 多子目录：warmup cold start + 并发剩余（详见 _process_subdirs）
-                results = await self._process_subdirs(
-                    leaf_dirs, image_dir, output_dir, on_progress,
-                    llm, gpu_lock, pii, ocr, code, ppt, overrides,
-                )
                 changed = _apply_pdf_missing_warnings(results, pdf_missing)
                 await self._rewrite_doc_meta_for_pdf(
                     changed, output_dir, code_enabled=code_cfg.enable, private=private,
                 )
+                if originals and not code_cfg.enable:
+                    await _finish_before_cancel(
+                        asyncio.to_thread(_bind_pdf_results, results, originals),
+                    )
                 return [*results, *pdf_failures]
 
     async def _process_subdirs(

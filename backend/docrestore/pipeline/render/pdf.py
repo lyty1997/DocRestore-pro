@@ -197,6 +197,7 @@ class PdfRenderResult(NamedTuple):
 
     rendered: int
     expected: int
+    pdf_sha256: str = ""
 
 
 def render_pdf_to_dir(
@@ -237,7 +238,7 @@ def render_pdf_to_dir(
         )
         # 命中即上次渲染完整（_read_sentinel 仅在 rendered==expected 时命中），
         # 故 expected == rendered，无缺页。
-        return PdfRenderResult(cached, cached)
+        return PdfRenderResult(cached, cached, digest)
 
     doc = pdfium.PdfDocument(str(pdf_path))
     rendered = 0
@@ -290,4 +291,4 @@ def render_pdf_to_dir(
         expected_pages=limit, width=width, cfg=cfg, name_prefix=name_prefix,
         page_word=page_word,
     )
-    return PdfRenderResult(rendered, limit)
+    return PdfRenderResult(rendered, limit, digest)

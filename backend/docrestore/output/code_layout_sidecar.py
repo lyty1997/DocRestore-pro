@@ -37,6 +37,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -199,6 +201,26 @@ def to_dict(layout: CodeLayout) -> dict[str, object]:
     return {
         "version": layout.version,
         "files": [_file_to_dict(file_layout) for file_layout in layout.files],
+    }
+
+
+def _summary(value: object) -> str:
+    payload = json.dumps(
+        value, ensure_ascii=False, allow_nan=False,
+        sort_keys=True, separators=(",", ":"),
+    ).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def source_binding(src: SourceFile, entry: dict[str, object]) -> dict[str, str]:
+    """只绑定本轮渲染的文件与元数据。后续手工编辑不能更新这份证明。"""
+    body = src.merged_text
+    if body and not body.endswith("\n"):
+        body += "\n"
+    return {
+        "body": hashlib.sha256(body.encode()).hexdigest(),
+        "index": _summary(entry),
+        "layout": _summary(_file_to_dict(_file_layout_from_source(src))),
     }
 
 

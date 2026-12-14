@@ -29,8 +29,8 @@ import logging
 import os
 import traceback
 import uuid
-from collections.abc import Coroutine
-from contextlib import suppress
+from collections.abc import AsyncIterator, Coroutine
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
@@ -130,11 +130,43 @@ class Task:
     results: list[PipelineResult] = field(default_factory=list)
     error: str | None = None
     created_at: datetime = field(default_factory=datetime.now)
+    output_superseded: bool = False
+    excluded_outputs: set[str] = field(default_factory=set)
+    output_claimed: bool = True
+    registration: asyncio.Task[None] | None = field(default=None, repr=False)
+    registration_failed: bool = False
 
     @property
     def result(self) -> PipelineResult | None:
         """兼容属性：返回第一份结果。"""
         return self.results[0] if self.results else None
+
+
+def _overlaps(first: str | None, second: str | None) -> bool:
+    """Storage key 已规范化，按目录段比较，避免把 leaf2 误判为 leaf 的子目录。"""
+    return first is not None and second is not None and (
+        first == second
+        or first.startswith(second + "/") or second.startswith(first + "/")
+    )
+
+
+def _occupied(prefix: str | None, held: set[str]) -> bool:
+    return any(_overlaps(prefix, other) for other in held)
+
+
+@dataclass
+class _OutputPeers:
+    newer: bool = False
+    superseded: tuple[str, ...] = ()
+    nested: tuple[tuple[str, str], ...] = ()
+
+    def mark(self, tasks: dict[str, Task]) -> None:
+        for key in self.superseded:
+            if old := tasks.get(key):
+                old.output_superseded = True
+        for key, prefix in self.nested:
+            if old := tasks.get(key):
+                old.excluded_outputs.add(prefix)
 
 
 def _norm_dir(path: str) -> str:
@@ -156,6 +188,10 @@ class OutputDirectoryBusyError(RuntimeError):
         super().__init__(
             f"输出目录正在{operation}，暂不能复用: {output_dir}",
         )
+
+
+class OutputOwnershipUnavailable(OutputDirectoryBusyError):
+    """无法查全输出目录的持有人，保留原记录和文件供重试。"""
 
 
 class OutputDirectoryDeletingError(OutputDirectoryBusyError):
@@ -393,6 +429,9 @@ class TaskManager:
                             code="TASK_FAILED",
                         ),
                         created_at=datetime.fromisoformat(row.created_at),
+                        output_superseded=row.output_superseded,
+                        excluded_outputs=row.excluded_outputs,
+                        output_claimed=row.output_claimed,
                     )
                 except Exception as exc:
                     # 单条行损坏（status 不在枚举 / config JSON 损坏 / 时间格式
@@ -440,7 +479,12 @@ class TaskManager:
                             output_prefix,
                             production_runtime=self._production_runtime,
                         )
-                        if output_prefix is not None
+                        if not r.error and output_prefix is not None
+                        and task.output_claimed and not task.output_superseded
+                        and not _occupied(
+                            self._try_output_prefix(str(output_path.parent)),
+                            task.excluded_outputs,
+                        )
                         else ""
                     )
                     task.results.append(PipelineResult(
@@ -558,20 +602,14 @@ class TaskManager:
                 StorageArea.OUTPUTS, f"docrestore_{task_id}",
             )
             output_dir = str(self._storage.path_for_key(output_key))
-        else:
-            output_prefix = self._try_output_prefix(output_dir)
-            if output_prefix in self._deleting_output_prefixes:
-                raise OutputDirectoryDeletingError(output_dir)
-            if output_prefix in self._resuming_output_prefixes:
-                raise OutputDirectoryBusyError(output_dir, "继续")
-            if output_prefix in self._active_output_prefixes:
-                raise OutputDirectoryBusyError(output_dir, "处理")
+        self._require_idle(output_dir, self._try_output_prefix(output_dir))
         ocr = self.rebind_ocr_for_runtime(ocr)
         task = Task(
             task_id=task_id,
             status=TaskStatus.PENDING,
             image_dir=image_dir,
             output_dir=output_dir,
+            output_claimed=self._db is None,
             llm=llm,
             ocr=ocr,
             pii=pii,
@@ -582,7 +620,7 @@ class TaskManager:
 
         # 异步写 DB（不阻塞创建流程）
         if self._db is not None:
-            self.spawn_background(
+            task.registration = self.spawn_background(
                 self._persist_new_task(task),
                 name=f"persist-new-task-{task_id}",
             )
@@ -605,13 +643,11 @@ class TaskManager:
                 code=task.code,
                 ppt=task.ppt,
                 created_at=task.created_at.isoformat(),
+                output_claimed=False,
             )
         except Exception as exc:
-            # 新任务 INSERT 失败（DB 锁/磁盘满/主键冲突）不再仅打日志静默：把失败挂到
-            # 内存任务的 error 字段——get_task（内存态）据此对用户可见，不至于
-            # "API 报成功、任务在 DB/列表里凭空消失"（#25）。不改 status：run_task 与
-            # 本协程并发，避免抢改状态；后续 update/complete 的 UPDATE 会因缺行
-            # rowcount=0 再留痕（同 #25）。
+            # 保留内存态错误。run_task 等待登记结束，失败时绝不打开输出工作区。
+            task.registration_failed = True
             if self._production_runtime:
                 error = stable_failure_summary(
                     "TASK_PERSISTENCE_FAILED", exc,
@@ -733,30 +769,58 @@ class TaskManager:
             task.error = safe_error
             return True
 
+    def _require_idle(self, output_dir: str, prefix: str | None) -> None:
+        if _occupied(prefix, self._deleting_output_prefixes):
+            raise OutputDirectoryDeletingError(output_dir)
+        if _occupied(prefix, self._resuming_output_prefixes):
+            raise OutputDirectoryBusyError(output_dir, "继续")
+        if _occupied(prefix, self._active_output_prefixes):
+            raise OutputDirectoryBusyError(output_dir, "处理")
+
+    async def _claim_output(self, task: Task, prefix: str) -> None:
+        """已持有工作区占用，先落实新旧归属，再允许转换写入。"""
+        peers = await self._output_peers(task, prefix, include_older=True)
+        if peers.newer or task.output_superseded or task.excluded_outputs:
+            raise OutputDirectoryBusyError(task.output_dir, "复用")
+        if self._db is not None:
+            try:
+                await self._db.claim_output(
+                    task.task_id, task.output_dir, peers.superseded, peers.nested,
+                )
+            except Exception as exc:
+                logger.error("任务输出归属登记失败，错误类型 %s", type(exc).__name__)
+                raise OutputOwnershipUnavailable(task.output_dir, "登记") from None
+        task.output_claimed = True
+        peers.mark(self._tasks)
+
     async def run_task(  # noqa: C901
         self, task_id: str,
     ) -> None:
         """PENDING → PROCESSING → pipeline.process_tree() → COMPLETED / FAILED"""
         task: Task | None = None
         output_prefix: str | None = None
-        output_claimed = False
+        output_held = False
         try:
             async with self._lock:
                 task = self._tasks.get(task_id)
-                if task is None:
+                if task is None or task.status != TaskStatus.PENDING:
                     return
                 output_prefix = self._output_prefix(task.output_dir)
-                if output_prefix in self._deleting_output_prefixes:
-                    raise OutputDirectoryDeletingError(task.output_dir)
-                if output_prefix in self._resuming_output_prefixes:
-                    raise OutputDirectoryBusyError(task.output_dir, "继续")
-                if output_prefix in self._active_output_prefixes:
-                    raise OutputDirectoryBusyError(task.output_dir, "处理")
+                self._require_idle(task.output_dir, output_prefix)
                 self._active_output_prefixes.add(output_prefix)
-                output_claimed = True
+                output_held = True
                 task.status = TaskStatus.PROCESSING
 
-            await self._persist_status(task_id, "processing")
+            if task.registration is not None:
+                await asyncio.shield(task.registration)
+            if task.registration_failed:
+                if await self._finalize(task_id, TaskStatus.FAILED, error=task.error):
+                    self.publish_progress(task_id, TaskProgress(
+                        stage="failed", current=0, total=0, percent=0.0,
+                        message="任务持久化失败", message_key="progress.failed",
+                    ))
+                return
+            await finish_before_cancel(self._claim_output(task, output_prefix))
             results = await self._process_in_output_workspace(
                 task_id,
                 task,
@@ -878,7 +942,7 @@ class TaskManager:
                     logger.exception("任务 %s 启动前失败", task_id)
         finally:
             self._running_tasks.pop(task_id, None)
-            if output_claimed and output_prefix is not None:
+            if output_held and output_prefix is not None:
                 async with self._lock:
                     self._active_output_prefixes.discard(output_prefix)
 
@@ -986,6 +1050,7 @@ class TaskManager:
         # debug 模式：完整 traceback 落盘到 output_dir/debug/error.txt
         if (
             write_debug
+            and task.output_claimed
             and self._pipeline.config.debug
             and not self._production_runtime
             and not private
@@ -1182,6 +1247,9 @@ class TaskManager:
                 code="TASK_FAILED",
             ),
             created_at=datetime.fromisoformat(row.created_at),
+            output_superseded=row.output_superseded,
+            excluded_outputs=row.excluded_outputs,
+            output_claimed=row.output_claimed,
         )
 
     async def list_tasks(
@@ -1240,6 +1308,44 @@ class TaskManager:
         return TaskListResult(
             tasks=items, total=total, page=page, page_size=page_size,
         )
+
+    async def delivery_reused(self, task: Task, prefix: str) -> bool:
+        """预览、编辑与交付都核对同一份历史撤销和当前占用记录。"""
+        return (
+            not task.output_claimed or task.output_superseded
+            or _occupied(prefix, task.excluded_outputs)
+            or (await self._output_peers(task, prefix)).newer
+        )
+
+    @asynccontextmanager
+    async def hold_delivery(
+        self, task: Task, directory: Path | None = None,
+    ) -> AsyncIterator[None]:
+        """在既有输出生命周期内独占一次已交付快照或编辑。"""
+        root = self._output_prefix(task.output_dir)
+        prefix = self._output_prefix(str(directory)) if directory else root
+        async with self._lock:
+            if prefix != root and not prefix.startswith(root + "/"):
+                raise OutputDirectoryBusyError(task.output_dir, "复用")
+            if (
+                self.get_task(task.task_id) is not task
+                or task.status not in _TERMINAL_STATUSES
+                or (task.status == TaskStatus.FAILED and not any(
+                    not r.error
+                    and self._try_output_prefix(str(r.output_path.parent)) == prefix
+                    for r in task.results
+                ))
+            ):
+                raise OutputDirectoryBusyError(task.output_dir, "处理")
+            self._require_idle(task.output_dir, prefix)
+            self._active_output_prefixes.add(prefix)
+        try:
+            if await self.delivery_reused(task, prefix):
+                raise OutputDirectoryBusyError(task.output_dir, "复用")
+            yield
+        finally:
+            # 与 create_task 同一事件循环内的无等待操作，取消也不遗留占用。
+            self._active_output_prefixes.discard(prefix)
 
     async def update_result_markdown(
         self,
@@ -1302,11 +1408,19 @@ class TaskManager:
             markdown, incomplete=result.entity_check_incomplete,
         )
         payload = markdown.encode("utf-8")
-        await self._storage.put(output_key, payload)
-        await self._storage.put(anchored_key, payload)
 
-        # 更新内存（保留 marker，供当前前端会话继续同步滚动）
-        result.markdown = markdown
+        async def save() -> None:
+            await self._storage.put(output_key, payload)
+            await self._storage.put(anchored_key, payload)
+            result.markdown = markdown
+
+        try:
+            async with self.hold_delivery(task, result.output_path.parent):
+                await finish_before_cancel(save())
+        except OutputOwnershipUnavailable:
+            return "输出目录归属核对失败，请稍后重试"
+        except OutputDirectoryBusyError:
+            return "输出目录已被复用或当前正被占用，无法编辑此结果"
 
         return None
 
@@ -1466,6 +1580,13 @@ class TaskManager:
         if task.status in (TaskStatus.PENDING, TaskStatus.PROCESSING):
             return "任务运行中，请先取消"
 
+        if task.registration is not None and not task.registration.cancelled():
+            await asyncio.shield(task.registration)
+        if task.registration_failed:
+            # 未获准写入的内存任务没有目录所有权，也不能删除同 ID 的已有记录。
+            self._tasks.pop(task_id, None)
+            return ""
+
         # Storage 删除前二次校验边界（#34 TOCTOU 防御）：以当前注入的
         # Storage outputs 根为真相源，而不是另查全局 DOCRESTORE_WORK_ROOT。
         try:
@@ -1482,21 +1603,26 @@ class TaskManager:
             )
 
         async with self._lock:
-            if output_prefix in self._deleting_output_prefixes:
+            if _occupied(output_prefix, self._deleting_output_prefixes):
                 return "任务正在删除，请稍后"
-            if output_prefix in self._resuming_output_prefixes:
+            if _occupied(output_prefix, self._resuming_output_prefixes):
                 return "任务正在继续，暂不能删除"
-            if output_prefix in self._active_output_prefixes:
+            if _occupied(output_prefix, self._active_output_prefixes):
                 return "任务仍在处理或收尾，暂不能删除"
             self._deleting_output_prefixes.add(output_prefix)
 
         try:
             # 共享目录护栏（#20）：检查时排除当前任务，而不是预先摘除记录；
             # 这样 Storage 删除失败时内存/DB 元数据仍完整可见、可重试。
-            shared = await self._output_dir_referenced(
-                task.output_dir, exclude_task_id=task_id,
-            )
-            if shared:
+            try:
+                peers = await self._output_peers(
+                    task, output_prefix, include_older=True,
+                ) if task.output_claimed else _OutputPeers()
+            except OutputOwnershipUnavailable:
+                return "输出目录归属核对失败，请稍后重试"
+            if not task.output_claimed:
+                logger.info("任务未取得输出归属，仅删记录: task=%s", task_id)
+            elif peers.newer or peers.superseded or peers.nested:
                 logger.info(
                     "output_dir 仍被其它任务引用（resume 复用），"
                     "跳过 Storage 删除仅删记录: task=%s dir=%s",
@@ -1560,7 +1686,12 @@ class TaskManager:
             # delete_prefix 会收敛，不产生重启后复活的幽灵任务。
             if self._db is not None:
                 try:
-                    await self._db.delete_task(task_id)
+                    if peers.superseded or peers.nested:
+                        await self._db.delete_task(
+                            task_id, superseded=peers.superseded, nested=peers.nested,
+                        )
+                    else:
+                        await self._db.delete_task(task_id)
                 except Exception as exc:  # noqa: BLE001
                     if self._production_runtime:
                         error = stable_failure_summary(
@@ -1576,72 +1707,68 @@ class TaskManager:
                     return f"任务记录删除失败，可能在重启后重现: {exc}"
 
             async with self._lock:
+                peers.mark(self._tasks)
                 self._tasks.pop(task_id, None)
             return ""
         finally:
             async with self._lock:
                 self._deleting_output_prefixes.discard(output_prefix)
 
-    async def _output_dir_referenced(
-        self,
-        output_dir: str,
-        *,
-        exclude_task_id: str | None = None,
-    ) -> bool:
-        """output_dir 是否仍被任一任务引用（内存 + DB 全状态）。
-
-        delete_task/cleanup 删除 prefix 前的护栏（#20）：镜像 collect_referenced_image_
-        dirs 对 image_dir 的引用保护，防止删 A 连根删掉 resume 复用同目录的 B。共享
-        任务可能是任意状态（B 可 PROCESSING，也可已 COMPLETED），故内存 + DB 全状态
-        扫描。``exclude_task_id`` 用于在不预先摘除元数据的前提下排除待删任务自身。
-
-        DB 扫描失败按 fail-safe 处理：宁可漏删残留目录，也不冒险 rmtree 掉可能共享
-        的目录 → 返回 True（跳过删除、保留目录），并留 warning 让残留可见。
-        """
-        output_prefix = self._output_prefix(output_dir)
-        norm = _norm_dir(output_dir)
-
-        def _matches(candidate: str) -> bool:
-            candidate_prefix = self._try_output_prefix(candidate)
-            if candidate_prefix is not None:
-                return candidate_prefix == output_prefix
-            # 损坏/历史越界行无法 canonicalize 时保留原词法比较，既不让一条
-            # 无关坏行阻断全部清理，也不漏掉同一坏路径的直接重复引用。
-            return _norm_dir(candidate) == norm
-
-        async with self._lock:
-            if any(
-                t.task_id != exclude_task_id
-                and _matches(t.output_dir)
-                for t in self._tasks.values()
-            ):
-                return True
-
+    async def _output_peers(
+        self, task: Task, prefix: str, *, include_older: bool = False,
+    ) -> _OutputPeers:
+        """按目录段核对交叠范围。写入和删除还须知道哪些旧任务受影响。"""
+        owners = {
+            other.task_id: (other.output_dir, other.created_at.isoformat())
+            for other in self._tasks.values()
+            if not other.registration_failed and (
+                other.output_claimed or other.status not in _TERMINAL_STATUSES
+            )
+        }
         if self._db is not None:
-            for status in ("pending", "processing", "completed", "failed"):
-                page = 1
-                while True:
-                    try:
-                        result = await self._db.list_tasks(
-                            status=status, page=page, page_size=200,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "校验 output_dir 引用时 DB 查询失败，按 fail-safe 保守"
-                            "跳过删除 prefix（保留目录）: dir=%s status=%s",
-                            self._log_value(output_dir), status,
-                        )
-                        return True
-                    if any(
-                        t.task_id != exclude_task_id
-                        and _matches(t.output_dir)
-                        for t in result.tasks
-                    ):
-                        return True
-                    if len(result.tasks) < 200:
-                        break
-                    page += 1
-        return False
+            try:
+                for key, path, created in await self._db.output_owners():
+                    owners.setdefault(key, (path, created))
+            except Exception as exc:
+                logger.warning("核对任务输出归属失败，错误类型 %s", type(exc).__name__)
+                raise OutputOwnershipUnavailable(task.output_dir, "核对") from None
+        owners.pop(task.task_id, None)
+        if not owners:
+            return _OutputPeers()
+
+        return await asyncio.to_thread(
+            self._classify_owners, owners, task, prefix, include_older,
+        )
+
+    def _classify_owners(
+        self, owners: dict[str, tuple[str, str]], task: Task, prefix: str,
+        include_older: bool,
+    ) -> _OutputPeers:
+        newer = False
+        superseded = []
+        nested = []
+        current = task.created_at.timestamp()
+        for key, (path, created) in owners.items():
+            try:
+                when = datetime.fromisoformat(created).timestamp()
+            except (ValueError, OSError, OverflowError, TypeError):
+                # 时间损坏或先后不明时，不能认领共享文件，也不能在删除后归还。
+                when = None
+            if not include_older and when is not None and when < current:
+                continue
+            candidate = self._try_output_prefix(path)
+            if candidate is None and _norm_dir(path) == _norm_dir(task.output_dir):
+                candidate = prefix
+            if not _overlaps(candidate, prefix):
+                continue
+            if when is None or when >= current:
+                newer = True
+            if include_older and (when is None or when <= current):
+                if candidate and prefix.startswith(candidate + "/"):
+                    nested.append((key, prefix))
+                else:
+                    superseded.append(key)
+        return _OutputPeers(newer, tuple(superseded), tuple(nested))
 
     async def collect_referenced_image_dirs(self) -> set[str]:
         """返回所有任务（内存 + DB）引用的 image_dir 集合。
@@ -1814,15 +1941,15 @@ class TaskManager:
         # 在触碰复用目录（探测旧模式/清缓存）前登记续跑 reservation。删除方会拒绝
         # 同目录删除；并发双击也只有一个能进入工作区。
         async with self._lock:
-            if output_prefix in self._deleting_output_prefixes:
+            if _occupied(output_prefix, self._deleting_output_prefixes):
                 return "输出目录正在删除，请稍后再继续"
-            if output_prefix in self._resuming_output_prefixes:
+            if _occupied(output_prefix, self._resuming_output_prefixes):
                 return "该任务已有续跑任务在运行，请勿重复点击继续"
-            if output_prefix in self._active_output_prefixes:
+            if _occupied(output_prefix, self._active_output_prefixes):
                 return "输出目录仍在处理或收尾，请稍后再继续"
             if any(
                 t.status in (TaskStatus.PENDING, TaskStatus.PROCESSING)
-                and self._try_output_prefix(t.output_dir) == output_prefix
+                and _overlaps(self._try_output_prefix(t.output_dir), output_prefix)
                 for t in self._tasks.values()
             ):
                 return "该任务已有续跑任务在运行，请勿重复点击继续"
@@ -1854,13 +1981,13 @@ class TaskManager:
                 )
 
             async with self._lock:
-                if output_prefix in self._deleting_output_prefixes:
+                if _occupied(output_prefix, self._deleting_output_prefixes):
                     return "输出目录正在删除，请稍后再继续"
-                if output_prefix in self._active_output_prefixes:
+                if _occupied(output_prefix, self._active_output_prefixes):
                     return "输出目录仍在处理或收尾，请稍后再继续"
                 if any(
                     t.status in (TaskStatus.PENDING, TaskStatus.PROCESSING)
-                    and self._try_output_prefix(t.output_dir) == output_prefix
+                    and _overlaps(self._try_output_prefix(t.output_dir), output_prefix)
                     for t in self._tasks.values()
                 ):
                     return "该任务已有续跑任务在运行，请勿重复点击继续"
