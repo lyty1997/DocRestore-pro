@@ -4,8 +4,11 @@
  */
 
 import { cleanup, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 
+import { getFilesIndex } from "../../src/api/client";
+import { FilesIndexSchema } from "../../src/api/schemas";
 import { DocCodePreview } from "../../src/components/DocCodePreview";
 import { LanguageProvider } from "../../src/i18n";
 
@@ -17,6 +20,10 @@ vi.mock("../../src/api/client", async (importOriginal) => {
     getFilesIndex: vi.fn().mockResolvedValue([]),
   };
 });
+
+vi.mock("../../src/components/CodeViewer", () => ({
+  CodeViewer: () => <div>合成代码查看器</div>,
+}));
 
 afterEach(cleanup);
 
@@ -73,4 +80,29 @@ it("隐私检查与回退提示可读并包含受影响页数", () => {
   expect(warning.textContent).toContain("已遮盖并回退受影响的精修内容");
   expect(warning.textContent).toContain("已回退至来源");
   expect(warning.textContent).toContain("已关闭性能剖析");
+});
+
+it.each([
+  ["repeat_review_skipped", "跳过相关精修或补缺"],
+  ["repeat_review_required", "已保留识别结果"],
+])("长重复提示 %s 在文档和代码视图都可见", async (code, text) => {
+  vi.mocked(getFilesIndex).mockResolvedValueOnce(FilesIndexSchema.parse([{
+    path: "sample.c", filename: "sample.c", source_pages: [],
+  }]));
+  render(
+    <LanguageProvider>
+      <DocCodePreview
+        taskId="sample"
+        onResultsChange={vi.fn()}
+        results={[{
+          task_id: "sample", output_path: "", markdown: "合成正文", error: "",
+          warnings: [{ code, params: {} }],
+        }]}
+      />
+    </LanguageProvider>,
+  );
+  expect(screen.getByRole("alert").textContent).toContain(text);
+  await userEvent.click(await screen.findByRole("button", { name: "代码模式" }));
+  expect(screen.getByText("合成代码查看器")).not.toBeNull();
+  expect(screen.getByRole("alert").textContent).toContain("对照原图和质量报告");
 });

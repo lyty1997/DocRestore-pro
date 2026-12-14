@@ -129,6 +129,10 @@ class PageOCR:
     asset_directory_key: str | None = None
     #: 与上一来源页实际采纳的重叠物理行数；None 表示没有可用的归并决定。
     source_overlap_before: int | None = None
+    #: 脱敏前发现的精确来源候选；只保存页序与行号，归并后决定是否告警。
+    source_exact_overlap_review: dict[str, int] | None = None
+    #: 清洗来源存在未经确认的长重复，模型处理须保留来源并跳过受影响阶段。
+    repeat_review_required: bool = False
 
     @property
     def artifact_stem(self) -> str:

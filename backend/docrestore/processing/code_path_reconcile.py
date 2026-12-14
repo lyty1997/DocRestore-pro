@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -8,27 +15,9 @@
 
 """代码模式 Stage 1：批量文件名/路径归一（AGE-80）
 
-跨全 batch 把低置信 / 少数派的噪声 path 碎片 **snap 回** 高置信权威值，让
-S2 按文件名分桶时不被 OCR 字符噪声拆散。基于统计事实：正确名字在整批里
-高频反复出现，而每种 OCR 错读零星、置信度低。
-
-三步：
-  1. ``build_vocabulary``：按 ``path_confidence`` 加权统计每个 full-path 的
-     支持度，支持度 ≥ τ 或频次 ≥ k 的进**权威集**。
-  2. ``build_canonical_map``：把权威集里互为近重复的 path 归到同一簇，簇的
-     canonical = 支持度最高者（传递解析，解决「typo+虚假目录段」同时出现时
-     落到中间变体的问题）。
-  3. ``reconcile_paths``：①自身是权威但非 canonical 的少数派变体 → 直接 snap
-     到 canonical；②非权威碎片 → 找最近权威目标、经 canonical 解析后 snap。
-     就地改写 ``meta.path/filename``，标 ``code.meta.snapped_to_vocab`` 并把原值
-     记进 ``path_candidates``（可溯源）。等距多邻 → ``code.meta.snap_ambiguous``。
-     无近邻的 garbage（如 ``giesz.cc``）保持原样，留 S2 行号裁决。
-
-保守约束（S1 在 S2 之前落地，需自我设限防误并）：
-  - **同扩展名硬约束**：``.h`` 与 ``.cc`` 永不合；``.c``↔``.cc`` 这类扩展名
-    OCR 漏字符交 S2 行号救援，S1 不跨扩展名。
-  - **少数派守门**：仅当碎片支持度 ≤ ``minority_ratio`` × 目标支持度才 snap，
-    避免把两个体量相当的同名近邻文件合并（那种交 S2 内容裁决）。
+按批次统计路径、频次和置信度，并生成相近路径候选。出现频率和编辑距离
+只能提供复核线索，不能证明两个名称指向同一文件：本模块不改写观察到的
+``meta.path/filename``，候选及歧义留在元数据中供后续检查。
 """
 
 from __future__ import annotations
@@ -125,7 +114,7 @@ def reconcile_paths(
     vocab: PathVocabulary,
     config: ReconcileConfig | None = None,
 ) -> None:
-    """就地把噪声 path 碎片 snap 回权威值；无权威集时直接返回（不抛）。"""
+    """记录近似路径建议，保留本栏观察到的原路径和文件名。"""
     cfg = config or ReconcileConfig()
     if not vocab.authoritative:
         return
@@ -134,14 +123,14 @@ def reconcile_paths(
         meta = pc.meta
         if not meta.path or not meta.filename:
             continue
-        # ① 自身是权威但非 canonical 的少数派变体 → 直接归并到 canonical。
+        # ① 少数派权威路径可能是另一个真实文件，只记录候选。
         own_canonical = canonical.get(meta.path, meta.path)
         if own_canonical != meta.path:
-            _apply_snap(meta, own_canonical)
+            _record_suggestion(meta, own_canonical)
             continue
         if meta.path in vocab.authoritative:
             continue  # 自身即 canonical 权威 → 保留
-        # ② 非权威碎片 → 找最近权威目标，经 canonical 解析后 snap。
+        # ② 非权威碎片同样只记录最近权威目标。
         own_support = vocab.paths.get(meta.path, 0.0)
         candidates = _candidates_for(
             meta.path, own_support, vocab.authoritative, vocab, cfg,
@@ -153,7 +142,7 @@ def reconcile_paths(
             _append_flag(meta, "code.meta.snap_ambiguous")
             continue
         if target is not None:
-            _apply_snap(meta, canonical.get(target, target))
+            _record_suggestion(meta, canonical.get(target, target))
 
 
 def _candidates_for(
@@ -206,23 +195,22 @@ def _select_target(
     return candidates[0][1], False
 
 
-def _apply_snap(meta: IDEMeta, target_path: str) -> None:
-    """就地把 meta 改写为 target_path，记录原值到 path_candidates。"""
+def _record_suggestion(meta: IDEMeta, target_path: str) -> None:
+    """保存词表候选；频次和编辑距离不能代替来源身份。"""
     original = meta.path or ""
     target_file = _filename_of(target_path)
-    meta.path_candidates.append(PathCandidate(
-        path=target_path,
-        filename=target_file,
-        language=meta.language,
-        source="vocab",
-        confidence=_SNAPPED_CONFIDENCE,
-        raw_text=original,
-        flags=["code.meta.snapped_to_vocab"],
-    ))
-    meta.path = target_path
-    meta.filename = target_file
-    meta.path_confidence = max(meta.path_confidence, _SNAPPED_CONFIDENCE)
-    _append_flag(meta, "code.meta.snapped_to_vocab")
+    if not any(candidate.source == "vocab" and candidate.path == target_path
+               for candidate in meta.path_candidates):
+        meta.path_candidates.append(PathCandidate(
+            path=target_path,
+            filename=target_file,
+            language=meta.language,
+            source="vocab",
+            confidence=_SNAPPED_CONFIDENCE,
+            raw_text=original,
+            flags=["code.meta.path_candidate_review"],
+        ))
+    _append_flag(meta, "code.meta.path_candidate_review")
 
 
 def _append_flag(meta: IDEMeta, flag: str) -> None:

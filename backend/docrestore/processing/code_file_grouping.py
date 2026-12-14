@@ -19,14 +19,10 @@
 同源文件内按行号排序拼接（重叠去重）。
 
 **核心算法**：
-  1. 跨张 path/filename canonical 标准化：
-     - fuzzy filename 用 ``lower()`` 容忍 OCR 大小写错识（BUILD/BUiLD/BUlLD）
-     - dir 用 "去 / 后" 后缀兼容判定，把 ``core/widget`` 与 ``app/core/widget``
-       识别为同 dir（短的是长的后缀，单图无 peer 时缺前缀场景由此兜底）
-     - 同组内 canonical filename = 字符长度+频次最大；canonical dir = 段数最多
-  2. 按 (canonical_dir, canonical_filename) 二级分组
-  3. 同文件内按行号排序，line_no 重复取首次（多张图重叠区域去重）
-  4. 行号 gap（OCR 漏识 / 拍照漏页）→ flag ``code.line_gap`` + 占位
+  1. 按本栏直接观察到的完整路径分组，近似路径和内容只生成待复核提示。
+  2. 缺少独立路径证据的栏单独保留，不借其他栏的目录认定其身份。
+  3. 同文件内按行号排序；来源文本有分歧时记录全部候选。
+  4. 行号 gap（OCR 漏识 / 拍照漏页）标记并输出占位。
 
 **约束**（用户决策 #3）：
   同图不同栏 ≠ 同文件 → 跨栏只通过 (path, filename) 配对，不靠"内容相邻"
@@ -36,7 +32,8 @@
 
 from __future__ import annotations
 
-import logging
+import math
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
@@ -47,9 +44,6 @@ if TYPE_CHECKING:
     from docrestore.processing.code_line_ledger import LineEntry, LineLedger
     from docrestore.processing.ide_meta_extract import IDEMeta, PathCandidate
 
-logger = logging.getLogger(__name__)
-
-
 @dataclass
 class PageColumn:
     """跨张归类的输入：一张图的一栏"""
@@ -58,6 +52,8 @@ class PageColumn:
     column_index: int
     meta: IDEMeta
     column: CodeColumn
+    #: 仅在隐私检查完成后填充；顺序与 column.lines 对应。
+    reviewed_lines: list[str] | None = None
 
 
 @dataclass
@@ -89,6 +85,12 @@ class SourceFile:
     flags: list[str] = field(default_factory=list)
     #: 行号 -> 贡献该行最终文本的来源页 stem（S3 可溯源；多页分歧时记胜出页）。
     line_provenance: dict[int, str] = field(default_factory=dict)
+    #: 归并时实际胜出的来源对象和栏内行索引；不存放额外原文。
+    line_selection: dict[int, tuple[PageColumn, int]] = field(default_factory=dict)
+    #: 分歧行的暂选依据；只保存固定原因和数值，不保存来源文字。
+    line_selection_evidence: dict[int, dict[str, str | float]] = field(
+        default_factory=dict,
+    )
     #: #5 行映射：按**精修后**正文行序（0-based）索引、值为该行对应的「原 OCR line_no」
     #: （= sidecar bbox 的键），None = rewrite/repair 新增行（无原图对应行→不放大）。
     #: 空 = 精修未改行数（identity，前端按 displayLineNumber 直接查表，零回归）。
@@ -133,7 +135,7 @@ def group_into_files(
     ledgers: dict[tuple[str, int], LineLedger] | None = None,
     config: GroupingConfig | None = None,
 ) -> list[SourceFile]:
-    """跨张归类入口（S2：行号锚定 + 跨桶救援）
+    """按本栏观察到的精确路径归类，证据不足时独立保留。
 
     ``ledgers`` 为 S0 产出的 ``{(page_stem, column_index): LineLedger}``，供
     行号重合区内容一致性裁决；缺省（空）时退回纯文件名/路径归类（向后兼容）。
@@ -144,36 +146,38 @@ def group_into_files(
     cfg = config or GroupingConfig()
     ledger_map = ledgers or {}
 
-    # 1. fuzzy filename 一级聚类
-    by_filename: dict[str, list[PageColumn]] = {}
-    no_filename: list[PageColumn] = []
+    by_path: dict[str, list[PageColumn]] = {}
+    uncertain: list[PageColumn] = []
     for pc in page_columns:
-        if not pc.meta.filename:
-            no_filename.append(pc)
-            continue
-        key = _fuzzy_filename_key(pc.meta.filename)
-        by_filename.setdefault(key, []).append(pc)
+        observed = _observed_path(pc)
+        if observed is None:
+            uncertain.append(pc)
+        else:
+            by_path.setdefault(observed, []).append(pc)
 
-    # 2. 每个 filename 组内按 dir 兼容性二级聚类
     files: list[SourceFile] = []
-    for group in by_filename.values():
-        for sub_group in _split_by_compatible_dir(group):
-            # 决策 #3 硬约束：同 page_stem 不同 column_index 必须拆开
-            # （AGE-45 偶发把同图两栏识别为同 file，这里兜底拒绝合并）
-            for one_page_group in _enforce_one_page_one_file(sub_group):
-                files.append(_build_source_file(one_page_group))
+    for path, group in by_path.items():
+        for one_page_group in _enforce_one_page_one_file(group):
+            source = _build_source_file(one_page_group, ledgers=ledger_map)
+            source.path = path
+            source.filename = path.rsplit("/", 1)[-1]
+            if any("code.meta.path_candidate_review" in pc.meta.flags
+                   for pc in one_page_group):
+                _add_flag(source, "code.group.identity_unconfirmed")
+            files.append(source)
 
-    # 3. 处理 filename 缺失的（quality 信号 + 单独成组）
-    for pc in no_filename:
-        files.append(_build_source_file(
-            [pc], extra_flags=["code.grouping.no_filename"],
-        ))
+    for pc in uncertain:
+        flags = ["code.group.identity_unconfirmed"]
+        if not pc.meta.filename:
+            flags.append("code.grouping.no_filename")
+        source = _build_source_file([pc], extra_flags=flags, ledgers=ledger_map)
+        if pc.meta.filename:
+            source.path = pc.meta.filename
+            source.filename = pc.meta.filename
+        files.append(source)
 
-    # 4. 同 dir 下 filename 极相似（OCR 字符噪声 / 截断）→ 小组并入大组
-    files = _merge_near_duplicate_filenames(files)
-
-    # 4.1 跨桶救援：文件名 garbage 的小碎片，靠行号重合区内容一致性归位
-    files = _cross_bucket_rescue(files, ledger_map, cfg)
+    _flag_path_candidates(files)
+    _flag_cross_bucket_candidates(files, ledger_map, cfg)
 
     # 对最终页组重新裁决，避免救援后仍沿用救援前的确认标记。
     _annotate_overlap_status(files, ledger_map, cfg)
@@ -184,6 +188,90 @@ def group_into_files(
 
     files.sort(key=lambda f: f.path)
     return files
+
+
+def _observed_path(pc: PageColumn) -> str | None:
+    """优先使用本栏 breadcrumb 的原始路径，不把词表或同栏推断当观察值。"""
+    meta = pc.meta
+    if "code.meta.cross_column_unresolved" in meta.flags:
+        return None
+    repeated = [candidate for candidate in meta.path_candidates
+                if candidate.source == "anchor_ocr"
+                and "code.meta.anchor_ocr_selected" in candidate.flags]
+    if repeated:
+        return repeated[0].path
+    # 补全是同栏 tab 的推测。原面包屑已知缺前缀，两者都不能证明文件身份。
+    if any("code.filename_completed_from_tab" in c.flags for c in meta.path_candidates):
+        return None
+    observed = [candidate for candidate in meta.path_candidates
+                if candidate.source == "breadcrumb"]
+    if observed:
+        return observed[0].path
+    if any(flag in meta.flags for flag in (
+        "code.path_inferred_from_peer", "code.path_segments_recovered",
+        "code.meta.snapped_to_vocab",
+    )):
+        return None
+    return meta.path
+
+
+def line_conflict_observations(
+    source: SourceFile,
+) -> dict[int, list[tuple[PageColumn, int]]]:
+    """返回每个未决行的全部来源及其在栏中的索引。"""
+    observations: dict[int, list[tuple[PageColumn, int]]] = {}
+    for page in source.pages:
+        for index, line in enumerate(page.column.lines):
+            observations.setdefault(line.line_no, []).append((page, index))
+    return {
+        number: rows for number, rows in observations.items()
+        if len({" " * page.column.lines[index].indent + page.column.lines[index].text
+                for page, index in rows}) > 1
+    }
+
+
+def _flag_path_candidates(files: list[SourceFile]) -> None:
+    """近名只提示复核，不能按组大小或编辑距离合并。"""
+    for index, first in enumerate(files):
+        for second in files[index + 1:]:
+            if first.path == second.path:
+                continue
+            first_dir = first.path.rpartition("/")[0]
+            second_dir = second.path.rpartition("/")[0]
+            same_name_suffix = first.filename == second.filename and (
+                first_dir.endswith("/" + second_dir)
+                or second_dir.endswith("/" + first_dir)
+            )
+            near_name = first_dir == second_dir and (
+                _is_near_duplicate(first, second)
+                or _is_near_duplicate(second, first)
+            )
+            if same_name_suffix or near_name:
+                _add_flag(first, "code.group.identity_unconfirmed")
+                _add_flag(second, "code.group.identity_unconfirmed")
+
+
+def _flag_cross_bucket_candidates(
+    files: list[SourceFile], ledger_map: dict[tuple[str, int], LineLedger],
+    cfg: GroupingConfig,
+) -> None:
+    """共享代码只能提示可能重拍，不据此更改文件归属。"""
+    if not ledger_map:
+        return
+    runs = [
+        source for source in files if len(source.pages) > cfg.rescue_max_orphan_pages
+    ]
+    for orphan in files:
+        if len(orphan.pages) > cfg.rescue_max_orphan_pages:
+            continue
+        candidates = [run for run in runs if run is not orphan
+                      and _orphan_matches_run(orphan, run, ledger_map, cfg)[1] > 0]
+        if runs:
+            _add_flag(orphan, "code.group.orphan_unrescued")
+        if candidates:
+            _add_flag(orphan, "code.group.identity_unconfirmed")
+        if len(candidates) > 1:
+            _add_flag(orphan, "code.group.orphan_ambiguous")
 
 
 def _add_flag(src: SourceFile, flag: str) -> None:
@@ -341,177 +429,16 @@ def _orphan_matches_run(
     return best
 
 
-def _cross_bucket_rescue(
-    files: list[SourceFile],
-    ledger_map: dict[tuple[str, int], LineLedger],
-    cfg: GroupingConfig,
-) -> list[SourceFile]:
-    """文件名 garbage 的小碎片，靠行号重合区内容一致性归并进对应 run。
-
-    高相似候选或 weak+行号桥接时考虑救援；多个候选时保留孤页并告警。
-    无 ledger 时跳过（无内容证据，向后兼容）。
-    """
-    if not ledger_map or len(files) < 2:
-        return files
-    runs = [f for f in files if len(f.pages) > cfg.rescue_max_orphan_pages]
-    orphans = [f for f in files if len(f.pages) <= cfg.rescue_max_orphan_pages]
-    if not runs or not orphans:
-        return files
-    assignment = _assign_orphans_to_runs(orphans, runs, ledger_map, cfg)
-    if not assignment:
-        return files
-    return _apply_rescue(files, orphans, assignment)
-
-
-def _assign_orphans_to_runs(
-    orphans: list[SourceFile],
-    runs: list[SourceFile],
-    ledger_map: dict[tuple[str, int], LineLedger],
-    cfg: GroupingConfig,
-) -> dict[int, tuple[SourceFile, int]]:
-    """每个 orphan 仅在候选唯一时救援；竞争归属保留并告警。
-
-    返回 ``{id(orphan): (目标 run, tier)}``，tier 2=高相似 / 1=weak+桥接。
-    """
-    assignment: dict[int, tuple[SourceFile, int]] = {}
-    for orphan in orphans:
-        candidates: list[tuple[SourceFile, tuple[int, int, float]]] = []
-        for run in runs:
-            score = _orphan_matches_run(orphan, run, ledger_map, cfg)
-            if score[1] > 0:
-                candidates.append((run, score))
-        if len(candidates) == 1 and candidates[0][1][0] > 0:
-            run, score = candidates[0]
-            assignment[id(orphan)] = (run, score[0])
-        else:
-            _add_flag(orphan, "code.group.orphan_unrescued")
-            if len(candidates) > 1:
-                _add_flag(orphan, "code.group.orphan_ambiguous")
-    return assignment
-
-
-def _apply_rescue(
-    files: list[SourceFile],
-    orphans: list[SourceFile],
-    assignment: dict[int, tuple[SourceFile, int]],
-) -> list[SourceFile]:
-    """把已分配的 orphan 页并入目标 run，重建受影响 run，丢弃被并 orphan。"""
-    extra_pages: dict[int, list[PageColumn]] = {}
-    weak_targets: set[int] = set()
-    for orphan in orphans:
-        entry = assignment.get(id(orphan))
-        if entry is None:
-            continue
-        target, tier = entry
-        extra_pages.setdefault(id(target), []).extend(orphan.pages)
-        if tier == 1:
-            weak_targets.add(id(target))
-    result: list[SourceFile] = []
-    for src in files:
-        if id(src) in assignment:
-            continue  # 该 orphan 已并入 run
-        gained = extra_pages.get(id(src))
-        if gained:
-            extra_flags = ["code.group.cross_bucket_rescued"]
-            if id(src) in weak_targets:
-                extra_flags.append("code.group.cross_bucket_rescued_weak")
-            result.append(_build_source_file(
-                [*src.pages, *gained], extra_flags=extra_flags,
-            ))
-        else:
-            result.append(src)
-    return result
-
-
-#: 小组并入大组时，小组 page 数占两组之和的最大比例。超过此比例视为
-#: "两份真实不同的文件"，不合并。0.1 = 10% —— 经验值，page06873 typo
-#: 案例里 typo 组占 1/(1+255)=0.39%，远低于阈值。
-_NEAR_DUP_MAX_RATIO = 0.10
-
-#: filename 编辑距离阈值（≤ 视为同一份文件）。OCR 单字符多/少识/
-#: 误识在阈值内，全新文件名一般差距 > 2。
+#: 近似文件名只用于提示人工复核。
 _NEAR_DUP_MAX_EDIT_DISTANCE = 2
-
-
-def _merge_near_duplicate_filenames(  # noqa: C901 — 同步保护多条件 + 合并分支
-    files: list[SourceFile],
-) -> list[SourceFile]:
-    """同 dir 下 filename 仅差 1-2 字符（OCR 噪声）或一方是另一方后缀
-    （前缀截断）→ 小组并入大组（保留大组的 canonical 名称）。
-
-    保护：
-      - 必须同扩展名（``.cc`` 与 ``.h`` 永不合）
-      - 必须 dir 兼容（``_compact_dir`` 等价或互为后缀）
-      - 小组占比 ≤ ``_NEAR_DUP_MAX_RATIO``，否则视为真实独立文件
-    """
-    if len(files) < 2:
-        return files
-
-    # 按 (canonical_dir_compact, ext) 分桶：同桶内才尝试合并
-    buckets: dict[tuple[str, str], list[int]] = {}
-    for i, src in enumerate(files):
-        ext = src.filename.rsplit(".", 1)[-1].lower() if "." in src.filename else ""
-        dir_compact = (
-            src.path.rsplit("/", 1)[0].replace("/", "")
-            if "/" in src.path else ""
-        )
-        buckets.setdefault((dir_compact, ext), []).append(i)
-
-    merged_into: dict[int, int] = {}  # small_idx -> big_idx
-    for indices in buckets.values():
-        if len(indices) < 2:
-            continue
-        # 大组优先（page 数多）
-        sorted_idx = sorted(indices, key=lambda i: -len(files[i].pages))
-        for k, big_idx in enumerate(sorted_idx):
-            big = files[big_idx]
-            if big_idx in merged_into:
-                continue
-            for small_idx in sorted_idx[k + 1:]:
-                if small_idx in merged_into:
-                    continue
-                small = files[small_idx]
-                if not _is_near_duplicate(big, small):
-                    continue
-                ratio = len(small.pages) / max(
-                    1, len(big.pages) + len(small.pages),
-                )
-                if ratio > _NEAR_DUP_MAX_RATIO:
-                    continue
-                merged_into[small_idx] = big_idx
-
-    if not merged_into:
-        return files
-
-    # 把 merged-in 的 pages 加到 big，重新构建 SourceFile
-    for small_idx, big_idx in merged_into.items():
-        big = files[big_idx]
-        small = files[small_idx]
-        big.pages.extend(small.pages)
-        if "code.grouping.merged_near_duplicate" not in big.flags:
-            big.flags.append("code.grouping.merged_near_duplicate")
-        logger.debug(
-            "near-dup merge: %r ← %r (%d pages)",
-            big.filename, small.filename, len(small.pages),
-        )
-
-    # 重建合并后的 SourceFile（重新合 text、行号 gap、flags）
-    rebuilt: list[SourceFile] = []
-    for i, src in enumerate(files):
-        if i in merged_into:
-            continue
-        if any(small_big[1] == i for small_big in merged_into.items()):
-            # 大组：用最新 pages 重建
-            rebuilt.append(_rebuild_source_file(src))
-        else:
-            rebuilt.append(src)
-    return rebuilt
 
 
 def _is_near_duplicate(big: SourceFile, small: SourceFile) -> bool:
     """两个 SourceFile 是否近重复：filename 编辑距离 ≤ 2 或一方是另一方后缀。"""
     big_name = big.filename.lower()
     small_name = small.filename.lower()
+    if big_name.rpartition(".")[2] != small_name.rpartition(".")[2]:
+        return False
     if big_name == small_name:
         return True
     # suffix 关系：``_decode_accelerator.cc`` 是 ``widget_video_decode_
@@ -549,35 +476,6 @@ def _edit_distance_within(a: str, b: str, threshold: int) -> bool:
             return False
         prev = curr
     return prev[-1] <= threshold
-
-
-def _rebuild_source_file(merged: SourceFile) -> SourceFile:
-    """合并后用 merged.pages 重新计算 merged_text / line_no_range / flags。"""
-    pages = merged.pages
-    merged_text, line_no_range, gap_flags, provenance = (
-        _merge_columns_by_line_no(pages, language=merged.language)
-    )
-    flags = [f for f in merged.flags if not f.startswith((
-        "code.grouping.missing_line_nos=",
-        "code.grouping.large_gap_collapsed",
-        "code.merge.line_disagreement=",
-    ))]
-    flags.extend(gap_flags)
-    sorted_pages = sorted(
-        pages, key=lambda pc: _column_line_no_start(pc.column),
-    )
-    line_count = merged_text.count("\n") + 1 if merged_text else 0
-    return SourceFile(
-        path=merged.path,
-        filename=merged.filename,
-        language=merged.language,
-        pages=sorted_pages,
-        merged_text=merged_text,
-        line_count=line_count,
-        line_no_range=line_no_range,
-        flags=flags,
-        line_provenance=provenance,
-    )
 
 
 def _disambiguate_duplicate_paths(files: list[SourceFile]) -> None:
@@ -626,21 +524,6 @@ def _path_with_suffix(
     return new_path, new_filename
 
 
-def _fuzzy_filename_key(name: str) -> str:
-    """OCR 视觉混淆容错的 filename 归一 key
-
-    把 ``I/l/1/|`` 都映射到同字符、``O/0`` 映射到同字符，让
-    ``BUILD.gn`` / ``BUiLD.gn`` / ``BUlLD.gn`` / ``BUlLD.gn`` 等 OCR 字符
-    级噪声变体落在同一桶里。
-    """
-    s = name.lower()
-    for ch in ("i", "l", "1", "|"):
-        s = s.replace(ch, "*")
-    for ch in ("o", "0"):
-        s = s.replace(ch, "@")
-    return s
-
-
 def _enforce_one_page_one_file(
     group: list[PageColumn],
 ) -> list[list[PageColumn]]:
@@ -669,58 +552,11 @@ def _enforce_one_page_one_file(
     return [g for g in sub_groups if g]
 
 
-def _split_by_compatible_dir(
-    group: list[PageColumn],
-) -> list[list[PageColumn]]:
-    """同 filename 内，按 dir 兼容性细分子组
-
-    兼容性：``dir1.replace('/', '') == dir2.replace('/', '')``（OCR 漏分隔
-    符）或 一方是另一方的后缀（如 ``core/widget`` ⊆ ``app/core/widget``）。
-    """
-    if len(group) <= 1:
-        return [group]
-
-    compacts = [_compact_dir(pc.meta.path) for pc in group]
-    sub_groups: list[set[int]] = []
-    for i, c1 in enumerate(compacts):
-        placed = False
-        # 单连接（与子组内任一成员兼容即可并入）：兼容关系非传递且空目录与
-        # 任意目录兼容，理论上单张 path=filename（无 dir）的 PC 可把 ``a/x``
-        # 与 ``b/x`` 两个不同目录桥接到一组。但实测主导回归是 OCR 把分隔符
-        # ``/`` 误识为 ``7`` 等噪声把同源 dir 拆成多变体——若改全连接堵桥接，
-        # ``media/gpu/openmax`` 与 ``media7gpu7openmax`` 的同名文件就会被
-        # 拆 7 个孤立桶丢给下游 audit/repair 触发截断 + 编译失败，损害远大于
-        # 边缘的 a/x↔b/x 误并风险。保持单连接，让空 dir 桥接吸收 OCR 噪声。
-        for sg in sub_groups:
-            if any(_dirs_compatible(c1, compacts[j]) for j in sg):
-                sg.add(i)
-                placed = True
-                break
-        if not placed:
-            sub_groups.append({i})
-    return [[group[i] for i in sg] for sg in sub_groups]
-
-
-def _compact_dir(path: str | None) -> str:
-    """从 ``app/core/widget/foo.cc`` 提 ``appcorewidget``（去 / 大小写不变）"""
-    if not path or "/" not in path:
-        return ""
-    return path.rsplit("/", 1)[0].replace("/", "")
-
-
-def _dirs_compatible(c1: str, c2: str) -> bool:
-    """两个 compact dir 是否兼容：相等 / 一方是另一方后缀 / 任一方为空"""
-    if c1 == c2:
-        return True
-    if not c1 or not c2:
-        return True
-    return c1.endswith(c2) or c2.endswith(c1)
-
-
 def _build_source_file(
     group: list[PageColumn],
     *,
     extra_flags: list[str] | None = None,
+    ledgers: dict[tuple[str, int], LineLedger] | None = None,
 ) -> SourceFile:
     """从同文件多 PageColumn 构造 SourceFile"""
     # canonical path/filename：run 级加权共识（分段投票 + 段内字符共识，
@@ -737,8 +573,8 @@ def _build_source_file(
             break
 
     # 按行号合并代码（language 用于决定大 gap 占位注释前缀）
-    merged_text, line_no_range, gap_flags, provenance = (
-        _merge_columns_by_line_no(group, language=language)
+    merged_text, line_no_range, gap_flags, provenance, selections, evidence = (
+        _merge_columns_by_line_no(group, language=language, ledgers=ledgers)
     )
 
     flags: list[str] = list(extra_flags or [])
@@ -769,6 +605,8 @@ def _build_source_file(
         line_no_range=line_no_range,
         flags=flags,
         line_provenance=provenance,
+        line_selection=selections,
+        line_selection_evidence=evidence,
     )
 
 
@@ -937,11 +775,122 @@ def _format_gap_marker(missing_count: int, language: str | None) -> str:
     return f"{prefix}... ({missing_count} lines missing, see flags) ..."
 
 
+_NUMERIC_TOKEN = re.compile(
+    r"[-+]?(?:0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|"
+    r"(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][-+]?\d[\d_]*)?)"
+)
+_QUOTED_TOKEN = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''', re.X)
+_MIN_DIRECT_CONFIDENCE = 0.8
+_MIN_CONFIDENCE_GAP = 0.05
+_LineObservation = tuple[str, str, PageColumn, int]
+
+
+def _line_entry_for_observation(
+    observation: _LineObservation, number: int,
+    ledgers: dict[tuple[str, int], LineLedger],
+) -> LineEntry | None:
+    """只采用仍与该栏实际行对应、分数有效的账本项。"""
+    _, _, page, index = observation
+    line = page.column.lines[index]
+    ledger = ledgers.get((page.page_stem, page.column_index))
+    entry = ledger.entries.get(number) if ledger is not None else None
+    if (ledger is None or ledger.page_stem != page.page_stem
+            or ledger.column_index != page.column_index
+            or entry is None or entry.line_no != number or entry.text != line.text
+            or entry.indent != line.indent or not math.isfinite(entry.confidence)
+            or entry.bbox != line.bbox
+            or not 0 <= entry.confidence <= 1
+            or (entry.anchor_trustable
+                and (line.is_inferred_line_no or line.bbox is None))):
+        return None
+    return entry
+
+
+def _safe_for_confidence_choice(first: str, second: str) -> bool:
+    """分数不能决定数值、字符串或单纯缩进差异。"""
+    # 单行无法可靠区分嵌套模板、插值、转义与跨行原始字符串。
+    if "`" in first or "`" in second:
+        return False
+    if "".join(first.split()) == "".join(second.split()):
+        return False
+    if _NUMERIC_TOKEN.findall(first) != _NUMERIC_TOKEN.findall(second):
+        return False
+    if _QUOTED_TOKEN.findall(first) != _QUOTED_TOKEN.findall(second):
+        return False
+    return not any(
+        char in _QUOTED_TOKEN.sub("", text) for text in (first, second)
+        for char in "\"'"
+    )
+
+
+def _prefer_tied_observation(
+    observations: list[_LineObservation], number: int,
+    ledgers: dict[tuple[str, int], LineLedger], *, allow_scores: bool,
+) -> tuple[_LineObservation, dict[str, str | float]] | None:
+    """只对两份不同观测给出暂选依据；所有差异仍须报告。"""
+    if (len(observations) != 2 or observations[0][0] == observations[1][0]
+            or any(not item[0].strip() for item in observations)):
+        # 空占位可能是漏识，也可能是正常空行；屏摄光标还能被识别为字符。
+        return None
+    first, second = (
+        _line_entry_for_observation(item, number, ledgers) for item in observations
+    )
+    if first is None or second is None:
+        return None
+    if first.anchor_trustable != second.anchor_trustable:
+        index = 0 if first.anchor_trustable else 1
+        chosen = first if index == 0 else second
+        if chosen.confidence >= _MIN_DIRECT_CONFIDENCE:
+            return observations[index], {
+                "method": "trusted_anchor", "selected_confidence": chosen.confidence,
+            }
+        return None
+    gap = round(abs(first.confidence - second.confidence), 4)
+    if (allow_scores and first.anchor_trustable and second.anchor_trustable
+            and gap >= _MIN_CONFIDENCE_GAP
+            and max(first.confidence, second.confidence) >= _MIN_DIRECT_CONFIDENCE
+            and _safe_for_confidence_choice(observations[0][0], observations[1][0])):
+        index = 0 if first.confidence > second.confidence else 1
+        chosen = first if index == 0 else second
+        return observations[index], {
+            "method": "ocr_confidence", "selected_confidence": chosen.confidence,
+            "confidence_gap": round(gap, 4),
+        }
+    return None
+
+
+def _select_line_observation(
+    observations: list[_LineObservation], number: int,
+    ledgers: dict[tuple[str, int], LineLedger], *, allow_scores: bool,
+) -> tuple[_LineObservation, dict[str, str | float] | None]:
+    """选择一条实际观测；分歧时附上有限的选择依据。"""
+    counts = Counter(text for text, _, _, _ in observations)
+    if len(counts) == 1:
+        return observations[0], None
+    preferred = _prefer_tied_observation(
+        observations, number, ledgers, allow_scores=allow_scores,
+    )
+    if preferred is not None:
+        return preferred
+    text, stem = _consensus_line([(text, stem) for text, stem, _, _ in observations])
+    chosen = next(item for item in observations if (item[0], item[1]) == (text, stem))
+    top = max(counts.values())
+    method = (
+        "majority" if list(counts.values()).count(top) == 1 else "first_observation"
+    )
+    return chosen, {"method": method}
+
+
 def _merge_columns_by_line_no(
     group: list[PageColumn],
     *,
     language: str | None = None,
-) -> tuple[str, tuple[int, int], list[str], dict[int, str]]:
+    ledgers: dict[tuple[str, int], LineLedger] | None = None,
+) -> tuple[
+    str, tuple[int, int], list[str], dict[int, str],
+    dict[int, tuple[PageColumn, int]],
+    dict[int, dict[str, str | float]],
+]:
     """按 line_no 合并多个 column，同行号多页取多数共识（S3）。
 
     替换旧「保留首次」：同一 line_no 多页给出不同文本时按多数投票（并列取
@@ -950,25 +899,36 @@ def _merge_columns_by_line_no(
     空行；大 gap 单行注释占位。``language`` 控制注释前缀。
     """
     # line_no -> [(渲染行, 来源页 stem)]，保留出现顺序
-    observations: dict[int, list[tuple[str, str]]] = {}
+    observations: dict[int, list[tuple[str, str, PageColumn, int]]] = {}
     for pc in group:
-        for line in pc.column.lines:
+        for index, line in enumerate(pc.column.lines):
             rendered = " " * line.indent + line.text
             observations.setdefault(line.line_no, []).append(
-                (rendered, pc.page_stem),
+                (rendered, pc.page_stem, pc, index),
             )
     if not observations:
-        return "", (0, 0), [], {}
+        return "", (0, 0), [], {}, {}, {}
 
     by_line_no: dict[int, str] = {}
     provenance: dict[int, str] = {}
+    selections: dict[int, tuple[PageColumn, int]] = {}
+    selection_evidence: dict[int, dict[str, str | float]] = {}
     disagreements = 0
+    # 不成对的反引号可能跨页。内行本身无引号，缺行时也无法可靠推断结束位置。
+    allow_scores = not any(
+        line.text.count("`") % 2 or "\\`" in line.text
+        for pc in group for line in pc.column.lines
+    )
     for line_no, obs in observations.items():
-        if len({text for text, _ in obs}) > 1:
-            disagreements += 1
-        text, stem = _consensus_line(obs)
+        (text, stem, page, index), evidence = _select_line_observation(
+            obs, line_no, ledgers or {}, allow_scores=allow_scores,
+        )
         by_line_no[line_no] = text
         provenance[line_no] = stem
+        selections[line_no] = (page, index)
+        if evidence is not None:
+            disagreements += 1
+            selection_evidence[line_no] = evidence
 
     sorted_nos = sorted(by_line_no)
     lo, hi = sorted_nos[0], sorted_nos[-1]
@@ -985,7 +945,7 @@ def _merge_columns_by_line_no(
     )
     if saw_large_gap:
         flags.append("code.grouping.large_gap_collapsed")
-    return merged_text, (lo, hi), flags, provenance
+    return merged_text, (lo, hi), flags, provenance, selections, selection_evidence
 
 
 def _render_with_gaps(

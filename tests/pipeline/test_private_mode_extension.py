@@ -51,7 +51,7 @@ from docrestore.processing.ide_meta_extract import PathCandidate
 from tests.pipeline.test_code_pii_header import _build_source
 from tests.pipeline.test_code_crop_geometry import _BasicLineEngine
 from tests.pipeline.test_pii_early_window import _make_page, _review_pipeline
-from docrestore.models import LayoutRegion, PageOCR
+from docrestore.models import LayoutRegion, PageOCR, TextLine
 from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE, load_doc_meta
 from docrestore.llm.egress_gate import (
     CloudEgressBlockedError, CloudEgressPolicy, egress_checked_code_request,
@@ -908,14 +908,54 @@ async def test_cancel_keeps_private_directory_until_worker_exits(
         await asyncio.gather(task, return_exceptions=True)
 
 
+class _PrivateRetryEngine(_BasicLineEngine):
+    def __init__(
+        self, worker: PaddleOCREngine, retry_kind: str, size: tuple[int, int],
+    ) -> None:
+        super().__init__()
+        self.worker = worker
+        self.retry_kind = retry_kind
+        self.size = size
+
+    async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR:
+        is_retry = (
+            ".code_column_ocr" in output_dir.parts
+            or output_dir.name.startswith(".code-meta-ocr-")
+        )
+        if is_retry:
+            await self.worker._send_command({
+                "cmd": "ocr", "output_dir": str(output_dir),
+            })
+            if self.retry_kind == "metadata":
+                return PageOCR(image_path, (100, 100), "")
+        if self.retry_kind == "metadata":
+            lines = [TextLine(
+                (30, 30, 360, 55),
+                "src > left.cc > symbol  src > right.h", 0.99,
+            )]
+            for line_no in range(1, 7):
+                y = 80 + (line_no - 1) * 20
+                lines.extend((
+                    TextLine((40, y, 55, y + 10), str(line_no), 0.99),
+                    TextLine((80, y, 170, y + 10), "left();", 0.99),
+                    TextLine((220, y, 235, y + 10), str(line_no), 0.99),
+                    TextLine((260, y, 350, y + 10), "right();", 0.99),
+                ))
+            return PageOCR(image_path, self.size, "", text_lines=lines)
+        return await super().ocr(image_path, output_dir)
+
+
 @pytest.mark.parametrize("termination_failed", [False, True])
+@pytest.mark.parametrize("retry_kind", ["column", "metadata"])
 async def test_private_code_secondary_ocr_owns_late_worker_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, termination_failed: bool,
+    retry_kind: str,
 ) -> None:
-    """二次列 OCR 取消后，写者退出或确认存活前不能销毁工作区。"""
+    """代码复识取消后，写者退出或确认存活前不能销毁工作区。"""
     images = tmp_path / "images"
     images.mkdir()
-    Image.new("RGB", (80, 40), "white").save(images / "page.png")
+    size = (400, 200) if retry_kind == "metadata" else (80, 40)
+    Image.new("RGB", size, "white").save(images / "page.png")
     monkeypatch.setattr(private_canvas, "gettempdir", lambda: str(tmp_path))
     script = (
         "import json, pathlib, sys, time\n"
@@ -944,20 +984,14 @@ async def test_private_code_secondary_ocr_owns_late_worker_write(
 
     monkeypatch.setattr(worker, "_restart_worker", cannot_terminate)
 
-    class Engine(_BasicLineEngine):
-        async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR:
-            if ".code_column_ocr" in output_dir.parts:
-                await worker._send_command({
-                    "cmd": "ocr", "output_dir": str(output_dir),
-                })
-            return await super().ocr(image_path, output_dir)
-
     pipe = Pipeline(PipelineConfig(debug=False, llm=LLMConfig(model="")))
-    pipe.set_ocr_engine(Engine())
+    pipe.set_ocr_engine(_PrivateRetryEngine(worker, retry_kind, size))
     output = tmp_path / "out"
     task = asyncio.create_task(pipe.process_many(
         images, output, pii=PIIConfig(enable=True, ner_backend="none"),
-        code=CodeRestoreConfig(enable=True, secondary_column_ocr=True),
+        code=CodeRestoreConfig(
+            enable=True, secondary_column_ocr=retry_kind == "column",
+        ),
     ))
     try:
         async with asyncio.timeout(5):
@@ -972,6 +1006,8 @@ async def test_private_code_secondary_ocr_owns_late_worker_write(
         assert task not in done
         assert work.stat().st_ino == identity
         assert list(work.glob(".ocr-writer-*"))
+        if retry_kind == "metadata":
+            assert list(work.glob(".code-meta-ocr-*"))
         if termination_failed:
             with pytest.raises(ProcessTerminationError):
                 await task

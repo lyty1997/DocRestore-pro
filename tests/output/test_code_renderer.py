@@ -31,7 +31,9 @@ from docrestore.processing.code_diagnostics import (
     CodeDiagnosticRunner,
     CommandRunResult,
 )
-from docrestore.processing.code_file_grouping import PageColumn, SourceFile
+from docrestore.processing.code_file_grouping import (
+    PageColumn, SourceFile, group_into_files,
+)
 from docrestore.processing.ide_meta_extract import IDEMeta, PathCandidate
 
 
@@ -88,6 +90,81 @@ def _make_source(
 
 # ---------- 单元测试 ----------
 
+@pytest.mark.asyncio
+async def test_conflicting_lines_deliver_each_source_candidate(tmp_path: Path) -> None:
+    """归并正文有选中值时，索引仍须交付每个未决候选和来源。"""
+    path = "src/example.cc"
+    first = _make_source(path, "int value = 10;", page_stems=["first"]).pages[0]
+    second = _make_source(path, "int value = 11;", page_stems=["second"]).pages[0]
+    first.column.lines[0].indent = 2
+    second.column.lines[0].indent = 4
+    sources = group_into_files([first, second])
+    result = await render_code_files(sources, tmp_path)
+    index = json.loads(result.index_path.read_text("utf-8"))
+    conflicts = index[0]["line_conflicts"]
+    assert len(conflicts) == 1
+    assert conflicts[0]["line_no"] == 1
+    assert {(item["page"], item["column"], item["text"])
+            for item in conflicts[0]["alternatives"]} == {
+        ("first", 0, "  int value = 10;"),
+        ("second", 0, "    int value = 11;"),
+    }
+    assert sum(item["selected_by_merge"] for item in conflicts[0]["alternatives"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_private_renderer_refuses_unchecked_conflict_candidates(
+    tmp_path: Path,
+) -> None:
+    """调用者未完成候选检查时，私有渲染不能写入候选或源码。"""
+    path = "src/example.cc"
+    first = _make_source(path, "// Author: Cedar Ridge", page_stems=["first"]).pages[0]
+    second = _make_source(path, "// Author: Maple Vale", page_stems=["second"]).pages[0]
+    sources = group_into_files([first, second])
+    with pytest.raises(ValueError, match="候选缺少已检查"):
+        await render_code_files(sources, tmp_path, private=True)
+    assert not (tmp_path / "files-index.json").exists()
+    assert not (tmp_path / "document.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_conflict_marks_only_actual_winner_for_repeated_line_on_one_page(
+    tmp_path: Path,
+) -> None:
+    """同页重复行号时，来源页相同不能让两个不同候选都标为选中。"""
+    path = "src/example.cc"
+    first = _make_source(path, "minority", page_stems=["first"]).pages[0]
+    first.column.lines.append(CodeLine(line_no=1, text="majority", indent=0))
+    second = _make_source(path, "majority", page_stems=["second"]).pages[0]
+    sources = group_into_files([first, second])
+    result = await render_code_files(sources, tmp_path)
+    index = json.loads(result.index_path.read_text("utf-8"))
+    alternatives = index[0]["line_conflicts"][0]["alternatives"]
+    selected = [item for item in alternatives if item["selected_by_merge"]]
+    assert [(item["page"], item["text"]) for item in selected] == [
+        ("first", "majority"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_conflict_selection_survives_source_page_sort(tmp_path: Path) -> None:
+    """归并按输入顺序平票，来源页按起始行排序后不得重选胜出者。"""
+    path = "src/example.cc"
+    first = _make_source(path, "winner", page_stems=["first"]).pages[0]
+    second = _make_source(path, "earlier", page_stems=["second"]).pages[0]
+    first.column.lines = [CodeLine(line_no=10, text="winner", indent=0)]
+    second.column.lines = [
+        CodeLine(line_no=1, text="earlier", indent=0),
+        CodeLine(line_no=10, text="other", indent=0),
+    ]
+    sources = group_into_files([first, second])
+    assert [page.page_stem for page in sources[0].pages] == ["second", "first"]
+    result = await render_code_files(sources, tmp_path)
+    index = json.loads(result.index_path.read_text("utf-8"))
+    alternatives = index[0]["line_conflicts"][0]["alternatives"]
+    assert [(item["page"], item["text"]) for item in alternatives
+            if item["selected_by_merge"]] == [("first", "winner")]
+
 class TestBasicRender:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("flag", "code"), [
@@ -98,6 +175,8 @@ class TestBasicRender:
         ("code.group.overlap_weak", "code.group.overlap_weak"),
         ("code.group.overlap_conflict", "code.group.overlap_conflict"),
         ("code.group.orphan_ambiguous", "code.group.orphan_ambiguous"),
+        ("code.group.identity_unconfirmed", "code.group.identity_unconfirmed"),
+        ("code.assembly.suspect_line_number=1", "code.assembly.suspect_line_number"),
     ])
     async def test_unresolved_source_risks_are_warnings_in_index(
         self, tmp_path: Path, flag: str, code: str,

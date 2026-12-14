@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,6 +24,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from docrestore.processing.code_assembly import CodeColumn, CodeLine
 from docrestore.processing.code_file_grouping import (
     GroupingConfig,
@@ -25,6 +34,7 @@ from docrestore.processing.code_file_grouping import (
     recover_canonical_path,
 )
 from docrestore.processing.ide_meta_extract import IDEMeta
+from docrestore.processing.code_line_ledger import LineEntry, LineLedger
 
 
 def _pc(
@@ -79,6 +89,116 @@ def test_consensus_merge_majority_and_provenance() -> None:
     assert any(f.startswith("code.merge.line_disagreement=") for f in src.flags)
     assert src.line_provenance[5] in {"p", "q"}  # 记录胜出页
     assert src.line_provenance[1] == "p"
+
+
+def _pair_with_ledgers(
+    first: str, second: str, *, trusted: tuple[bool, bool] = (True, True),
+    scores: tuple[float, float] = (0.7, 0.99),
+) -> tuple[list[PageColumn], dict[tuple[str, int], LineLedger]]:
+    pcs = [_pcl("first", "src/sample.cc", {7: first}),
+           _pcl("second", "src/sample.cc", {7: second})]
+    ledgers: dict[tuple[str, int], LineLedger] = {}
+    for pc, is_trusted, score in zip(pcs, trusted, scores, strict=True):
+        line = pc.column.lines[0]
+        line.bbox = (5, 10, 75, 20)
+        line.is_inferred_line_no = not is_trusted
+        ledgers[(pc.page_stem, 0)] = LineLedger(
+            page_stem=pc.page_stem, column_index=0,
+            entries={
+                7: LineEntry(7, line.text, line.indent, is_trusted, score, line.bbox),
+            },
+        )
+    return pcs, ledgers
+
+
+def test_two_way_tie_prefers_direct_anchor_over_inferred_observation() -> None:
+    pcs, ledgers = _pair_with_ledgers("inferred_wrong();", "observed_line();",
+                                     trusted=(False, True), scores=(0.99, 0.9))
+    source, = group_into_files(pcs, ledgers)
+    assert source.merged_text == "observed_line();"
+    assert source.line_provenance[7] == "second"
+    assert source.line_selection[7] == (pcs[1], 0)
+    assert source.line_selection_evidence[7]["method"] == "trusted_anchor"
+    assert "code.merge.line_disagreement=1" in source.flags
+    assert "code.group.overlap_confirmed" not in source.flags
+
+
+@pytest.mark.parametrize("observed", ["X", "界", "recovered();", "}"])
+def test_empty_placeholder_conflict_keeps_first_and_reports_alternative(
+    observed: str,
+) -> None:
+    """空占位不能证明内容缺失；单独鼠标光标也可能被识别为字符。"""
+    pcs, ledgers = _pair_with_ledgers(
+        "", observed, trusted=(False, True), scores=(0.0, 0.99),
+    )
+    pcs[0].column.lines[0].bbox = None
+    ledgers[("first", 0)].entries[7].bbox = None
+    source, = group_into_files(pcs, ledgers)
+    assert source.merged_text == ""
+    assert source.line_provenance[7] == "first"
+    assert source.line_selection_evidence[7]["method"] == "first_observation"
+    assert "code.merge.line_disagreement=1" in source.flags
+
+
+def test_two_way_tie_uses_larger_ocr_score_gap_only_as_provisional_evidence() -> None:
+    pcs, ledgers = _pair_with_ledgers("render_o();", "render_a();")
+    source, = group_into_files(pcs, ledgers)
+    assert source.merged_text == "render_a();"
+    assert source.line_selection_evidence[7]["method"] == "ocr_confidence"
+    assert source.line_selection_evidence[7]["confidence_gap"] == pytest.approx(0.29)
+    assert "code.merge.line_disagreement=1" in source.flags
+
+
+@pytest.mark.parametrize(("first", "second", "scores"), [
+    ("value = 0x10;", "value = 0x20;", (0.7, 0.99)),
+    ("value = -1;", "value = +1;", (0.7, 0.99)),
+    ('print("alpha");', 'print("bravo");', (0.7, 0.99)),
+    ("const x = `red`;", "const x = `blue`;", (0.7, 0.99)),
+    ("x := `red", "x := `blue", (0.7, 0.99)),
+    ("tag`a${`red`}`", "tag`a${`blue`}`", (0.7, 0.99)),
+    ("  render();", "render();", (0.7, 0.99)),
+    ("render_o();", "render_a();", (0.95, 0.99)),
+    ("render_o();", "render_a();", (0.70, 0.79)),
+    ("render_o();", "render_a();", (float("nan"), 0.99)),
+])
+def test_two_way_tie_keeps_first_when_score_is_not_sufficient(
+    first: str, second: str, scores: tuple[float, float],
+) -> None:
+    pcs, ledgers = _pair_with_ledgers(first, second, scores=scores)
+    source, = group_into_files(pcs, ledgers)
+    assert source.merged_text == first
+    assert source.line_selection_evidence[7]["method"] == "first_observation"
+
+
+def test_multiline_backticks_protect_interior_conflicts() -> None:
+    values = ("red", "blue")
+    pcs, ledgers = _pair_with_ledgers(*values)
+    for pc in pcs:
+        pc.meta.language = "javascript"
+        pc.column.lines.insert(0, CodeLine(6, "const x = `", 0, None))
+        pc.column.lines.append(CodeLine(8, "`;", 0, None))
+    source, = group_into_files(pcs, ledgers)
+    assert source.merged_text.splitlines()[1] == values[0]
+    assert source.line_selection_evidence[7]["method"] == "first_observation"
+
+
+def test_majority_and_missing_ledger_do_not_use_tie_evidence() -> None:
+    pcs, ledgers = _pair_with_ledgers("render_o();", "render_a();")
+    assert group_into_files(pcs)[0].merged_text == "render_o();"
+    third = _pcl("third", "src/sample.cc", {7: "render_o();"})
+    source, = group_into_files([*pcs, third], ledgers)
+    assert source.merged_text == "render_o();"
+    assert source.line_selection_evidence[7]["method"] == "majority"
+
+
+def test_score_gap_boundary_and_stale_ledger_box() -> None:
+    pcs, ledgers = _pair_with_ledgers("render_o();", "render_a();", scores=(0.90, 0.95))
+    source, = group_into_files(pcs, ledgers)
+    assert source.merged_text == "render_a();"
+    ledgers[("second", 0)].entries[7].bbox = (10, 20, 80, 30)
+    source, = group_into_files(pcs, ledgers)
+    assert source.merged_text == "render_o();"
+    assert source.line_selection_evidence[7]["method"] == "first_observation"
 
 
 # ---------- run 级命名共识 ----------
@@ -143,10 +263,9 @@ def test_recover_low_confidence_split() -> None:
     assert conf < 0.6
 
 
-def test_consensus_low_flag_on_split_group() -> None:
-    """同 fuzzy-key 但 filename 分裂的组 → 文件标 code.name.consensus_low。"""
-    # lib.cc / 1ib.cc 视觉混淆 → 同 fuzzy key 进同组，但 filename 投票 50/50
+def test_confusable_filenames_remain_separate() -> None:
+    """视觉易混淆的文件名也可能对应两个真实文件。"""
     pcs = [_pc("a/lib.cc", stem="p"), _pc("a/1ib.cc", stem="q")]
     sources = group_into_files(pcs, {}, GroupingConfig())
-    assert len(sources) == 1
-    assert "code.name.consensus_low" in sources[0].flags
+    assert len(sources) == 2
+    assert all("code.group.identity_unconfirmed" in source.flags for source in sources)

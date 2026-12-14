@@ -102,6 +102,8 @@ async def render_code_files(
     safe_sources: list[tuple[SourceFile, str, Path]] = []
     index_entries: list[dict[str, object]] = []
     document_chunks: list[str] = []
+    # 在写入任何源码之前检查私有候选，避免缺少检查结果时留下部分交付。
+    conflicts = {id(src): _line_conflicts(src, private=private) for src in sources}
 
     used_rel: set[str] = set()
     for src in sources:
@@ -190,6 +192,7 @@ async def render_code_files(
             "source_segments": [
                 asdict(segment_from_page_column(p)) for p in src.pages
             ],
+            "line_conflicts": conflicts[id(src)],
             "quality": _quality_summary(flags, diagnostic),
         }
         if diagnostic is not None:
@@ -214,6 +217,43 @@ async def render_code_files(
         skipped=skipped,
         diagnostics=diagnostics,
     )
+
+
+def _line_conflicts(src: SourceFile, *, private: bool) -> list[dict[str, object]]:
+    """输出所有分歧候选；私有任务只读取已完成检查的逐行文本。"""
+    from docrestore.processing.code_file_grouping import line_conflict_observations
+
+    result: list[dict[str, object]] = []
+    for number, rows in sorted(line_conflict_observations(src).items()):
+        alternatives: list[dict[str, object]] = []
+        winner = src.line_selection.get(number)
+        for page, index in rows:
+            line = page.column.lines[index]
+            raw_text = " " * line.indent + line.text
+            if private:
+                if page.reviewed_lines is None or len(page.reviewed_lines) != len(
+                    page.column.lines,
+                ):
+                    raise ValueError("私有代码候选缺少已检查的逐行来源")
+                text = page.reviewed_lines[index]
+            else:
+                text = raw_text
+            is_selected = (
+                winner is not None and page is winner[0] and index == winner[1]
+            )
+            alternatives.append({
+                "page": page.page_stem,
+                "column": page.column_index,
+                "bbox": list(line.bbox) if line.bbox is not None else None,
+                "text": text,
+                "selected_by_merge": is_selected,
+            })
+        result.append({
+            "line_no": number,
+            "alternatives": alternatives,
+            "selection_evidence": src.line_selection_evidence.get(number, {}),
+        })
+    return result
 
 
 def _safe_relative_path(raw_path: str) -> tuple[str, str | None]:
@@ -340,6 +380,7 @@ def _quality_summary(
 
 
 _WARN_RISK_CODES: frozenset[str] = frozenset({
+    "code.line.repeat_review",
     "code.column_ocr.difference",
     "code.column_ocr.empty",
     "code.column_ocr.unavailable",
@@ -347,12 +388,14 @@ _WARN_RISK_CODES: frozenset[str] = frozenset({
     "code.group.overlap_weak",
     "code.group.overlap_conflict",
     "code.group.orphan_ambiguous",
+    "code.group.identity_unconfirmed",
     "code.refine.truncated",
     "code.grouping.large_gap_collapsed",
     "code.grouping.no_filename",
     "code.grouping.path_safety",
     "code.assembly.no_char_width",
     "code.assembly.no_line_height",
+    "code.assembly.suspect_line_number",
     "code.diagnostic.syntax_dirty",
     "code.diagnostic.failed",
     "code.repair.truncated",
@@ -366,6 +409,7 @@ _COUNTED_RISK_PREFIXES: tuple[tuple[str, str], ...] = (
     ("code.grouping.missing_line_nos=", "code.grouping.missing_line_nos"),
     ("code.line_gap_count=", "code.assembly.line_gap_count"),
     ("code.assembly.unpaired_codes=", "code.assembly.unpaired_codes"),
+    ("code.assembly.suspect_line_number=", "code.assembly.suspect_line_number"),
 )
 
 

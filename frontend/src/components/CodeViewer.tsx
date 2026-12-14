@@ -60,7 +60,7 @@ import {
   type SourceImageListItem,
   imageNameToPageKey,
 } from "../features/task/sourceImagePreview";
-import { useTranslation } from "../i18n";
+import { type TranslationFn, useTranslation } from "../i18n";
 import { CodeSourceMagnifier } from "./CodeSourceMagnifier";
 import { SourceImageList } from "./SourceImageList";
 
@@ -99,6 +99,26 @@ function stemFromImageName(imageName: string): string {
   const base = basename(imageName);
   const dotIdx = base.lastIndexOf(".");
   return dotIdx > 0 ? base.slice(0, dotIdx) : base;
+}
+
+function selectionReason(method: string | undefined, t: TranslationFn): string | undefined {
+  switch (method) {
+    case "trusted_anchor": {
+      return t("codeViewer.selectionDirectAnchor");
+    }
+    case "ocr_confidence": {
+      return t("codeViewer.selectionConfidence");
+    }
+    case "majority": {
+      return t("codeViewer.selectionMajority");
+    }
+    case "first_observation": {
+      return t("codeViewer.selectionFirst");
+    }
+    default: {
+      return undefined;
+    }
+  }
 }
 
 /**
@@ -866,6 +886,30 @@ export function CodeViewer({
               )}
             </div>
           </div>
+        )}
+        {selectedEntry !== undefined && (selectedEntry.line_conflicts?.length ?? 0) > 0 && (
+          <details className="code-conflicts">
+            <summary>
+              {t("codeViewer.lineConflicts", { count: selectedEntry.line_conflicts?.length ?? 0 })}
+            </summary>
+            {selectedEntry.line_conflicts?.map((conflict) => (
+              <section key={conflict.line_no}>
+                <strong>{t("codeViewer.conflictLine", { line: conflict.line_no })}</strong>
+                {selectionReason(conflict.selection_evidence?.method, t) !== undefined && (
+                  <p>{selectionReason(conflict.selection_evidence?.method, t)}</p>
+                )}
+                {conflict.alternatives.map((alternative, index) => (
+                  <div key={`${alternative.page}-${String(alternative.column)}-${String(index)}`}>
+                    <span>
+                      {alternative.page}.col{alternative.column}
+                      {alternative.selected_by_merge ? ` · ${t("codeViewer.mergeSelection")}` : ""}
+                    </span>
+                    <pre>{alternative.text}</pre>
+                  </div>
+                ))}
+              </section>
+            ))}
+          </details>
         )}
         {selectedEntry !== undefined && (
           <CodeSourceMagnifier

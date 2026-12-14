@@ -307,6 +307,9 @@ _SAFE_CODE_REPORT_ISSUES = {
     "cleaner.paragraph_repeat_review": (
         "cleaner", "warn", "相邻同文段落已保留，请核对来源",
     ),
+    "llm.repeat_review_skipped": (
+        "llm_segment", "warn", "长重复未确认，已跳过受影响的模型处理",
+    ),
     "render.source_image_missing": ("render", "warn", "已引用的源插图文件缺失"),
 }
 
@@ -676,6 +679,11 @@ async def _record_source_flag_issues(
             issue_metadata["count"] = len(locations)
             if report.include_document_excerpts:
                 issue_metadata["locations"] = locations
+        elif code == "code.line.repeat_review":
+            locations = _code_repeat_locations(src)
+            issue_metadata["count"] = len(locations)
+            if report.include_document_excerpts:
+                issue_metadata["locations"] = locations
         elif code.startswith("code.column_ocr."):
             affected = [
                 {"page": page.page_stem, "column": page.column_index}
@@ -691,6 +699,23 @@ async def _record_source_flag_issues(
             message=risk.message.format(path=src.path),
             metadata=issue_metadata,
         ))
+
+
+def _code_repeat_locations(src: SourceFile) -> list[dict[str, object]]:
+    """定位代码行重复线索，仅输出坐标，不复制候选文字。"""
+    from docrestore.processing.cleaner import OCRCleaner
+
+    checker = OCRCleaner()
+    return [
+        {
+            "page": page.page_stem,
+            "column": page.column_index,
+            "line_no": line.line_no,
+            "bbox": list(line.bbox) if line.bbox is not None else None,
+        }
+        for page in src.pages for line in page.column.lines
+        if checker.has_suspected_degenerate_run(line.text)
+    ]
 
 
 def _code_disagreement_locations(src: SourceFile) -> list[dict[str, object]]:
@@ -750,6 +775,12 @@ class _CodeFlagRisk:
 
 
 _CODE_FLAG_RISKS: dict[str, _CodeFlagRisk] = {
+    "code.line.repeat_review": _CodeFlagRisk(
+        code="code.line.repeat_review",
+        stage="code_assembly",
+        severity="warn",
+        message="代码文件 {path} 存在超长重复行，已保留并待核对来源",
+    ),
     "code.column_ocr.difference": _CodeFlagRisk(
         code="code.column_ocr.difference",
         stage="code_assembly",
@@ -792,6 +823,12 @@ _CODE_FLAG_RISKS: dict[str, _CodeFlagRisk] = {
         severity="warn",
         message="代码文件 {path} 存在多个可能的归属，已独立保留并待复核",
     ),
+    "code.group.identity_unconfirmed": _CodeFlagRisk(
+        code="code.group.identity_unconfirmed",
+        stage="code_grouping",
+        severity="warn",
+        message="代码文件 {path} 的来源身份尚未确认，已独立保留并待复核",
+    ),
     "code.refine.truncated": _CodeFlagRisk(
         code="code.refine.truncated",
         stage="code_refine",
@@ -827,6 +864,12 @@ _CODE_FLAG_RISKS: dict[str, _CodeFlagRisk] = {
         stage="code_assembly",
         severity="info",
         message="代码文件 {path} 的来源 column 存在行号缺口",
+    ),
+    "code.assembly.suspect_line_number": _CodeFlagRisk(
+        code="code.assembly.suspect_line_number",
+        stage="code_assembly",
+        severity="warn",
+        message="代码文件 {path} 有孤立低置信数字未作为行号，需复核原图",
     ),
     "code.assembly.no_char_width": _CodeFlagRisk(
         code="code.assembly.no_char_width",
@@ -973,6 +1016,7 @@ _CODE_FLAG_PREFIX_RISKS: tuple[tuple[str, str], ...] = (
     ("code.grouping.missing_line_nos=", "code.grouping.missing_line_nos"),
     ("code.assembly.unpaired_codes=", "code.assembly.unpaired_codes"),
     ("code.line_gap_count=", "code.assembly.line_gap_count"),
+    ("code.assembly.suspect_line_number=", "code.assembly.suspect_line_number"),
     ("code.noise.filtered_ui_lines=", "code.noise.filtered_ui_lines"),
     ("code.noise.filtered_ocr_glyphs=", "code.noise.filtered_ocr_glyphs"),
     ("code.repair.truncated", "code.repair.truncated"),

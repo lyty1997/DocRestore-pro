@@ -187,6 +187,7 @@ from docrestore.processing.cleaner import OCRCleaner
 from docrestore.source_formats import PHOTO_SUFFIXES as _IMAGE_EXTS
 from docrestore.source_formats import scan_images as scan_images
 from docrestore.processing.dedup import (
+    AdjacentSourceReview,
     IncrementalMerger,
     PageDeduplicator,
     retain_field_context,
@@ -196,6 +197,10 @@ from docrestore.processing.dedup import (
 
 #: 流式 Pipeline 延迟 PII 实体检测的页面阈值（见 streaming-pipeline §6）。
 _PII_DETECT_THRESHOLD = 5
+
+
+class _RepeatReviewRequired(RuntimeError):
+    """重识别出现未确认的长重复，不能送入补缺模型。"""
 
 
 def _private_llm_cache_path(output_dir: Path, pii_cfg: PIIConfig) -> Path:
@@ -232,6 +237,38 @@ class ReportFn(Protocol):
 
 
 _JOIN_SPACE = " \t\r\n"
+
+
+def _ppt_extended_text_count(page: PageOCR, ratio: float) -> int:
+    """估计透视矫正顶部上抬区域中的文字，供来源复核。"""
+    width, height = page.image_size
+    if (ratio <= 0 or width <= 0 or height <= 0
+            or page.coordinate_space != "input" or page.geometry_sha256 is None
+            or page.geometry_image_path != page.ocr_input_path):
+        return 0
+    boundary = height * ratio / (1 + ratio)
+    return sum(
+        bool(region.content.strip())
+        and 0 <= region.bbox[0] < region.bbox[2] <= width
+        and 0 <= region.bbox[1] < region.bbox[3] <= boundary
+        for region in page.layout_regions
+    )
+
+
+async def _report_unmerged_exact_overlap(
+    page: PageOCR, quality: QualityReport | None,
+) -> None:
+    """在实际归并完成后报告仍被保留的精确来源候选。"""
+    candidate, page.source_exact_overlap_review = page.source_exact_overlap_review, None
+    if quality is not None and candidate is not None and not page.source_overlap_before:
+        await quality.add(QualityIssue(
+            stage="merger", code="merger.overlap_review", severity="warn",
+            page=page.image_path.name,
+            message="相邻来源存在未确认重叠，已保留并待核对",
+            metadata=candidate,
+        ))
+
+
 async def _write_incomplete_code_notice(path: Path) -> str:
     """保留源码块，并在独立 Markdown 的首段标记交付边界。"""
     async with aiofiles.open(path, encoding="utf-8") as file:
@@ -3803,7 +3840,7 @@ class Pipeline:
                 result = await self._code_pipeline(
                     page_queue, pages_ref, output_dir,
                     llm, pii_cfg, _report, ocr_effective, code_cfg,
-                    quality=quality,
+                    quality=quality, gpu_lock=gpu_lock,
                 )
             elif ppt_cfg.enable:
                 # PPT 模式：透视矫正在 producer 逐页完成，本分支逐页出队
@@ -3952,6 +3989,11 @@ class Pipeline:
         result.warnings = [
             *result.warnings, *self._engine_degraded_warnings(captured_reason),
         ]
+        if any(issue.code == "llm.repeat_review_skipped" for issue in quality.issues):
+            result.warnings.append(PipelineWarning("repeat_review_skipped"))
+        elif any(issue.code in {"cleaner.repeat_review", "code.line.repeat_review"}
+                 for issue in quality.issues):
+            result.warnings.append(PipelineWarning("repeat_review_required"))
         if pii_cfg.enable and self._config.profiling_enable:
             result.warnings.append(PipelineWarning("pii_profiling_disabled"))
         # JSON 导出 #5：doc/ppt 落文档语义 sidecar（代码模式内部跳过，不产 JSON）。
@@ -4107,7 +4149,15 @@ class Pipeline:
                     output_dir, f"{ordered_pages[bi].artifact_stem}_cleaned.md",
                     guard.redact_for_cloud(bodies[bi], entity_lexicon),
                 )
-            if refining:
+            repeat_skip = refining and ordered_pages[bi].repeat_review_required
+            if repeat_skip and quality is not None:
+                await quality.add(QualityIssue(
+                    stage="llm_segment", code="llm.repeat_review_skipped",
+                    severity="warn", page=ordered_pages[bi].image_path.name,
+                    message="本页含未确认长重复，已保留来源并跳过精修",
+                ))
+            page_refining = refining and not repeat_skip
+            if page_refining:
                 # slide_mode：用 SLIDE_REFINE_SYSTEM_PROMPT，只修格式不跨页去重
                 result, _used = await self._refine_segment_with_cache(
                     refiner, bodies[bi], bi, total, cache, llm_cfg, quality,
@@ -4118,13 +4168,13 @@ class Pipeline:
                 bodies[bi] = result.markdown
             # 进度文案区分是否真精修：关精修时只是逐页组装，不报"精修"误导用户
             report_fn(
-                "ppt_refine" if refining else "ppt_page", bi + 1, total,
+                "ppt_refine" if page_refining else "ppt_page", bi + 1, total,
                 (
-                    f"PPT 模式：精修第 {bi + 1}/{total} 页" if refining
+                    f"PPT 模式：精修第 {bi + 1}/{total} 页" if page_refining
                     else f"PPT 模式：处理第 {bi + 1}/{total} 页"
                 ),
                 message_key=(
-                    "progress.pptPage" if refining
+                    "progress.pptPage" if page_refining
                     else "progress.pptPagePlain"
                 ),
                 message_params={"current": str(bi + 1), "total": str(total)},
@@ -4555,6 +4605,7 @@ class Pipeline:
         ocr_cfg: OCRConfig | None,
         code_cfg: CodeRestoreConfig,
         quality: QualityReport | None = None,
+        gpu_lock: asyncio.Lock | None = None,
     ) -> PipelineResult:
         """AGE-8 代码模式分支：OCR 收齐 → 代码链 → render_code_files。
 
@@ -4577,6 +4628,10 @@ class Pipeline:
         from docrestore.processing.code_line_ledger import (
             LineLedger,
             build_line_ledger,
+        )
+        from docrestore.processing.code_metadata_ocr import (
+            crossed_metadata_columns,
+            retry_crossed_metadata,
         )
         from docrestore.processing.code_path_reconcile import (
             ReconcileConfig,
@@ -4607,6 +4662,7 @@ class Pipeline:
         all_pcs: list[PageColumn] = []
         ledgers: dict[tuple[str, int], LineLedger] = {}
         missing_line_pages: list[str] = []
+        repeat_checker = OCRCleaner()
         for i, page in enumerate(pages_ref):
             text_lines = page.text_lines
             if not text_lines:
@@ -4620,24 +4676,32 @@ class Pipeline:
             # image_path 已恢复为原图，仅可作为来源标识，不能再据其尺寸分析布局。
             layout = analyze_layout(text_lines, page.image_size)
             if code_cfg.secondary_column_ocr:
-                secondary_ocr_engine = await self._resolve_ocr_engine(
-                    ocr_cfg, report_fn,
-                )
-                with private_ocr_write_scope(pii_cfg.enable, workspace=output_dir):
-                    layout = await rerun_column_ocr(
-                        page,
-                        layout,
-                        secondary_ocr_engine,
-                        output_dir,
-                        ColumnOCRConfig(
-                            enabled=True,
-                            scale=code_cfg.secondary_column_ocr_scale,
-                            padding_px=code_cfg.secondary_column_ocr_padding_px,
-                            contrast=code_cfg.secondary_column_ocr_contrast,
-                            sharpness=code_cfg.secondary_column_ocr_sharpness,
-                        ),
-                    )
+                async with self._locked_code_ocr_engine(
+                    ocr_cfg, report_fn, gpu_lock,
+                ) as secondary_ocr_engine:
+                    with private_ocr_write_scope(pii_cfg.enable, workspace=output_dir):
+                        layout = await rerun_column_ocr(
+                            page,
+                            layout,
+                            secondary_ocr_engine,
+                            output_dir,
+                            ColumnOCRConfig(
+                                enabled=True,
+                                scale=code_cfg.secondary_column_ocr_scale,
+                                padding_px=code_cfg.secondary_column_ocr_padding_px,
+                                contrast=code_cfg.secondary_column_ocr_contrast,
+                                sharpness=code_cfg.secondary_column_ocr_sharpness,
+                            ),
+                        )
             metas = extract_ide_metas(layout)
+            if crossed_metadata_columns(layout):
+                async with self._locked_code_ocr_engine(
+                    ocr_cfg, report_fn, gpu_lock,
+                ) as metadata_ocr_engine:
+                    with private_ocr_write_scope(pii_cfg.enable, workspace=output_dir):
+                        await retry_crossed_metadata(
+                            page, layout, metas, metadata_ocr_engine, output_dir,
+                        )
             if context_provider is not None:
                 # search_paths 首次会 rglob 整个参考源码树 + 逐文件 stat/读取，
                 # 是阻塞 IO，放到线程里跑避免阻塞事件循环（B7 S3）。
@@ -4649,6 +4713,11 @@ class Pipeline:
             for col, meta, col_lines in zip(
                 columns, metas, layout.columns, strict=True,
             ):
+                # 代码组装消费 text_lines，而非清洗后的 page.text；必须检查实际
+                # 组装行。重复可能是合法字符串，只有线索，不改写源码。
+                if any(repeat_checker.has_suspected_degenerate_run(line.text)
+                       for line in col.lines):
+                    col.flags.append("code.line.repeat_review")
                 # Stage 0：行账本完整性校验（AGE-79）。用该栏的源 text_lines
                 # （而非整页，兼容二次 column OCR）回查行号↔文本配对，把列级风险
                 # flag 并入 col.flags，经 quality_report / code_renderer 暴露。
@@ -4686,8 +4755,7 @@ class Pipeline:
                 msg = "代码模式已获得行级 OCR 输出，但未识别出可组装的代码列。"
             raise RuntimeError(msg)
 
-        # 3. Stage 1：批量文件名/路径归一（AGE-80）。全 batch 建权威词表，把
-        # 少数派噪声 path 碎片 snap 回权威值，就地改写 meta，再交给归类。
+        # 3. Stage 1：全 batch 建词表，只保留近似路径候选，不改写来源身份。
         reconcile_cfg = ReconcileConfig(
             support_threshold=code_cfg.vocab_support_threshold,
             min_frequency=code_cfg.vocab_min_frequency,
@@ -4700,7 +4768,7 @@ class Pipeline:
         )
         reconcile_paths(all_pcs, vocab, reconcile_cfg)
 
-        # 4. 跨张归类 + 落盘（S2：行号锚定 + 跨桶救援，传入 S0 行账本）
+        # 4. 按独立观察路径归类；行账本用于标注重叠及待复核候选。
         grouping_cfg = GroupingConfig(
             overlap_min_lines=code_cfg.overlap_min_lines,
             overlap_confirm_ratio=code_cfg.overlap_confirm_ratio,
@@ -4730,7 +4798,17 @@ class Pipeline:
         # 影响（否则"关精修 + 开脱敏"会把代码头的人名/邮箱/公司名检测一并关掉）。
         # 是否做精修单独看 llm_cfg.enable_refine。
         llm_cfg = llm if llm is not None else self._config.llm
-        refine_on = llm_cfg.enable_refine
+        repeat_skip = any(
+            "code.line.repeat_review" in pc.column.flags for pc in all_pcs
+        )
+        refine_on = llm_cfg.enable_refine and not repeat_skip
+        if (llm_cfg.enable_refine and llm_cfg.model and repeat_skip
+                and sources and quality is not None):
+            await quality.add(QualityIssue(
+                stage="llm_segment", code="llm.repeat_review_skipped",
+                severity="warn",
+                message="代码含未确认长重复，已保留来源并跳过整批精修和审计",
+            ))
         base_refiner = (
             self._get_refiner(llm, for_refine=False)
             if (llm_cfg.model and sources and (refine_on or pii_cfg.enable))
@@ -5034,6 +5112,8 @@ class Pipeline:
         if not sources:
             return False, None
 
+        from docrestore.processing.code_file_grouping import line_conflict_observations
+
         guard = PIIGuard(pii_cfg)
         incomplete: list[bool] = []
         for src in sources:
@@ -5042,10 +5122,57 @@ class Pipeline:
                 incomplete=incomplete,
             )
             register_checked_code_source(src.merged_text)
+            # 候选从原始栏取得，须在完整栏上下文中独立检查，不能复用胜出行的脱敏结果。
+            pages = {
+                id(page): page
+                for rows in line_conflict_observations(src).values()
+                for page, _ in rows
+            }
+            for page in pages.values():
+                lines = [" " * line.indent + line.text for line in page.column.lines]
+                if any("\n" in line or "\r" in line for line in lines):
+                    incomplete.append(True)
+                    page.reviewed_lines = ["[脱敏检查未完成]"] * len(lines)
+                    continue
+                before = len(incomplete)
+                checked = await asyncio.to_thread(
+                    _project_code, "\n".join(lines), guard, None, None,
+                    incomplete=incomplete,
+                )
+                projected = checked.split("\n")
+                if len(projected) != len(lines) or len(incomplete) != before:
+                    if len(incomplete) == before:
+                        incomplete.append(True)
+                    page.reviewed_lines = ["[脱敏检查未完成]"] * len(lines)
+                else:
+                    page.reviewed_lines = [display_aliases(line) for line in projected]
         if incomplete and incomplete_sink is not None:
             incomplete_sink.append(True)
         lexicon = None if incomplete else EntityLexicon((), ())
         return bool(incomplete and guard.block_missing_entity_lexicon), lexicon
+
+    @contextlib.asynccontextmanager
+    async def _locked_code_ocr_engine(
+        self,
+        ocr: OCRConfig | None,
+        report_fn: ReportFn,
+        gpu_lock: asyncio.Lock | None,
+    ) -> AsyncIterator[OCREngine]:
+        """代码复识与引擎切换共用锁，等待期间换过引擎则重新获取。"""
+        manager = self._engine_manager
+        lock = gpu_lock if gpu_lock is not None else (
+            manager.gpu_lock if manager else None
+        )
+        if lock is None:
+            yield await self._resolve_ocr_engine(ocr, report_fn)
+            return
+        while True:
+            engine = await self._resolve_ocr_engine(ocr, report_fn)
+            async with lock:
+                if manager is not None and manager.engine is not engine:
+                    continue
+                yield engine
+                return
 
     async def _resolve_ocr_engine(
         self,
@@ -5165,11 +5292,14 @@ class Pipeline:
         canvas_run: CanvasRun | None = None,
         review_source_hashes: Mapping[Path, str] | None = None,
         preserve_page_boundaries: bool = False,
+        overlap_review: AdjacentSourceReview | None = None,
+        ppt_top_extend_ratio: float | None = None,
     ) -> None:
         """清洗单页 OCR 结果，入队并上报进度。"""
         # 归并决定只属于本次任务，复用 OCR 对象时不能继承旧任务的页边界。
         page.source_join = None
         page.source_overlap_before = None
+        page.source_exact_overlap_review = None
         if preserve_page_boundaries:
             page.source_join = "\n\n"
             page.source_overlap_before = 0
@@ -5308,6 +5438,23 @@ class Pipeline:
                 )
         if ocr_input != original_image:
             page.image_path = original_image
+        if (quality is not None and not page.raw_text.strip()
+                and (not input_geometry_references
+                     or not any(line.text.strip() for line in page.text_lines))):
+            await quality.add(QualityIssue(
+                stage="ocr", code="ocr.empty_page", severity="warn",
+                page=original_image.name,
+                message="本页未识别到文字，请核对原页是否为空白或有遗漏",
+            ))
+        if quality is not None and ppt_top_extend_ratio is not None:
+            top_region_count = _ppt_extended_text_count(page, ppt_top_extend_ratio)
+            if top_region_count:
+                await quality.add(QualityIssue(
+                    stage="ocr", code="ppt.rectified_top_review", severity="warn",
+                    page=original_image.name,
+                    message="PPT 顶部可能含上扩文字，请核对标题与编辑界面",
+                    metadata={"regions": top_region_count},
+                ))
         raw_before_clean = page.raw_text
         profiler = current_profiler()
         with profiler.stage("cleaner.page", stem=page.image_path.stem):
@@ -5336,6 +5483,20 @@ class Pipeline:
                         },
                     ))
 
+            from docrestore.processing.numbered_order import repair_numbered_order
+
+            corrected, unresolved = repair_numbered_order(page)
+            if quality is not None and (corrected or unresolved):
+                await quality.add(QualityIssue(
+                    stage="cleaner",
+                    code="cleaner.numbered_order",
+                    severity="warn" if unresolved else "info",
+                    page=original_image.name,
+                    message="已检查编号顺序；未能唯一定位的候选保留复核",
+                    metadata={"corrected": corrected, "unresolved": unresolved},
+                ))
+
+        page.repeat_review_required = cleaner.has_suspected_degenerate_run(page.text)
         if quality is not None:
             await detect_cleaner_quality(
                 quality,
@@ -5351,7 +5512,7 @@ class Pipeline:
                     message="相邻同文段落已保留，请核对是否来自独立区域",
                     metadata={"count": repeated},
                 ))
-            if cleaner.has_suspected_degenerate_run(page.text):
+            if page.repeat_review_required:
                 await quality.add(QualityIssue(
                     stage="cleaner", code="cleaner.repeat_review", severity="warn",
                     page=page.image_path.name,
@@ -5359,13 +5520,59 @@ class Pipeline:
                 ))
 
         if sidebar is not None:
-            regions, removed = sidebar.clean(page)
+            from docrestore.processing.sidebar import outline_evidence_needed
+
+            outline_evidence = []
+            if canvas_run is not None and outline_evidence_needed(page):
+                from docrestore.pipeline.canvas_ocr import confirmed_canvas_outline
+
+                outline_evidence = await asyncio.to_thread(
+                    confirmed_canvas_outline, canvas_run, original_image, page,
+                )
+            regions, removed = sidebar.clean(page, outline_evidence=outline_evidence)
             if quality is not None and regions:
                 await quality.add(QualityIssue(
                     stage="cleaner", code="cleaner.sidebar_navigation", severity="info",
                     page=page.image_path.name,
                     message=f"侧栏导航已对齐移除 {removed} 行",
                     metadata={"region_indices": regions, "removed_lines": removed},
+                ))
+            if quality is not None and sidebar.unverified_outline_lines:
+                await quality.add(QualityIssue(
+                    stage="cleaner", code="cleaner.sidebar_navigation_review",
+                    severity="warn", page=page.image_path.name,
+                    message="大纲候选含未获前置文字支持的行，已保留待核对",
+                    metadata={"unverified_lines": sidebar.unverified_outline_lines},
+                ))
+
+        # 只能在结构化遮盖与实体投影之前比较紧邻原页；告警不复制正文。
+        if overlap_review is not None and quality is not None:
+            candidate = overlap_review.advance(page.text)
+            exact = overlap_review.exact_candidate
+            if exact is not None:
+                page.source_exact_overlap_review = {
+                    "previous_page_number": current - 1,
+                    "page_number": current,
+                    "previous_start_line": exact.previous_start_line,
+                    "previous_end_line": exact.previous_end_line,
+                    "following_start_line": exact.following_start_line,
+                    "following_end_line": exact.following_end_line,
+                    "matched_lines": exact.matched_lines,
+                }
+            if candidate is not None:
+                await quality.add(QualityIssue(
+                    stage="merger", code="merger.overlap_review", severity="warn",
+                    page=page.image_path.name,
+                    message="相邻来源存在未确认重叠，已保留并待核对",
+                    metadata={
+                        "previous_page_number": current - 1,
+                        "page_number": current,
+                        "previous_start_line": candidate.previous_start_line,
+                        "previous_end_line": candidate.previous_end_line,
+                        "following_start_line": candidate.following_start_line,
+                        "following_end_line": candidate.following_end_line,
+                        "matched_lines": candidate.matched_lines,
+                    },
                 ))
 
         controller.record_ocr(time.perf_counter() - started_at, chars=len(page.text))
@@ -5466,6 +5673,12 @@ class Pipeline:
         try:
             cleaner = OCRCleaner()
             sidebar = SidebarFilter() if clean_screen_navigation else None
+            overlap_review = (
+                AdjacentSourceReview(PageDeduplicator(self._config.dedup))
+                if clean_screen_navigation and not preserve_page_boundaries
+                and not input_geometry_references and not (ppt and ppt.enable)
+                else None
+            )
             ranges = references.request_ranges if references is not None else None
             guard = (PIIGuard(pii_cfg, reference_ranges=ranges)
                      if pii_cfg.enable else None)
@@ -5524,6 +5737,14 @@ class Pipeline:
                     batch, pages, strict=True,
                 ):
                     page.asset_directory_key = asset_keys.get(original)
+                    ppt_top_ratio = (
+                        ppt.rectify_top_extend_ratio
+                        if ppt is not None and ppt.enable and ppt.rectify
+                        and (overrides is None or original not in overrides.crop_boxes)
+                        and input_path != original
+                        and input_path.parent == page_root / ppt.rectify_debug_dir
+                        else None
+                    )
                     await _finish_before_cancel(self._publish_ocr_page(
                         page=page,
                         original_image=original,
@@ -5551,6 +5772,8 @@ class Pipeline:
                         canvas_run=canvas_run,
                         review_source_hashes=review_source_hashes,
                         preserve_page_boundaries=preserve_page_boundaries,
+                        overlap_review=overlap_review,
+                        ppt_top_extend_ratio=ppt_top_ratio,
                     ))
             if page_buffer is not None:
                 for last in await asyncio.to_thread(page_buffer.finish):
@@ -5601,6 +5824,7 @@ class Pipeline:
                     merger.add_page(
                         page, ocr_dirname=directory, source_join=page.source_join,
                     )
+                    await _report_unmerged_exact_overlap(page, quality)
                 local_incomplete = local_incomplete or (
                     pii_cfg.enable
                     and any(page.pii_check_incomplete for page in pages_ref)
@@ -5636,12 +5860,21 @@ class Pipeline:
         # fail-closed：实体检测失败且 block_cloud_on_detect_failure 为真时，停用
         # 云端精修（refiner→None：后续段/尾段/终结化一律退原文，不外发人名/机构名）。
         pii_block_cloud = False
+        repeat_fallback = False
 
         with profiler.stage("stream.consume"):
             while True:
                 page = await page_queue.get()
                 if page is None:
                     break
+                if page.repeat_review_required and not repeat_fallback:
+                    repeat_fallback = True
+                    if quality is not None:
+                        await quality.add(QualityIssue(
+                            stage="llm_segment", code="llm.repeat_review_skipped",
+                            severity="warn", page=page.image_path.name,
+                            message="含未确认长重复，已保留整篇来源并跳过后续精修",
+                        ))
                 name, directory = references.register(page)
                 page_digest = references.source_check_digest(page.text)
                 if guard is not None and page.pii_checked_sha256 != page_digest:
@@ -5670,6 +5903,7 @@ class Pipeline:
                 start = len(merger.get_markdown())
                 merger.add_page(page, page_name=name, ocr_dirname=directory,
                                 source_join=page.source_join)
+                await _report_unmerged_exact_overlap(page, quality)
                 if references.private:
                     added = references.request_ranges(merger.get_markdown(), start)
                     extractor.register_ranges(added)
@@ -5695,7 +5929,9 @@ class Pipeline:
 
                 # 早窗口防泄漏：要求实体脱敏时，词表就绪前只攒页不送云端精修，
                 # 避免人名/机构名在检测完成前外发；词表就绪后下一次调用一次性追平。
-                if pii_entity_done or not delay_first_segments:
+                if not repeat_fallback and (
+                    pii_entity_done or not delay_first_segments
+                ):
                     segmented_offset, segment_index = (
                         await self._try_extract_and_refine(
                             merger, extractor, refiner, controller,
@@ -5728,7 +5964,7 @@ class Pipeline:
 
         # 早窗口推迟的分段：词表就绪后在此一次性追平（短文档 / 检测后才首次精修）。
         # ≥阈值文档循环内已追平，此处 try_extract 直接返回 None，幂等无副作用。
-        if delay_first_segments:
+        if delay_first_segments and not repeat_fallback:
             segmented_offset, segment_index = (
                 await self._try_extract_and_refine(
                     merger, extractor, refiner, controller,
@@ -5742,7 +5978,7 @@ class Pipeline:
 
         # 处理剩余文本（最后一段）
         md = merger.get_markdown()
-        if segmented_offset < len(md):
+        if segmented_offset < len(md) and not repeat_fallback:
             remaining, _ = extractor.extract_remaining(
                 md, segmented_offset,
             )
@@ -5807,6 +6043,7 @@ class Pipeline:
             references=references,
             local_document=False,
             pii_incomplete=pii_incomplete,
+            repeat_fallback=repeat_fallback,
         )
 
     async def _try_extract_and_refine(
@@ -5917,6 +6154,7 @@ class Pipeline:
         block_cloud: bool = False,
         references: PageReferences | None = None,
         pii_incomplete: bool = False,
+        repeat_fallback: bool = False,
     ) -> PipelineResult:
         """单文档终结化：reassemble → gap fill → final refine → render。
 
@@ -5931,8 +6169,12 @@ class Pipeline:
         profiler = current_profiler()
 
         source_markdown = _protect_reply_source(merger.get_markdown())
+        if repeat_fallback:
+            # 已精修的前段不能与后续来源混拼，否则长行和页边界可能被改变。
+            refined_results = []
+            all_gaps = []
         base = MergedDocument(
-            markdown=source_markdown if local_document else "",
+            markdown=source_markdown if local_document or repeat_fallback else "",
             images=merger.get_all_images(),
             gaps=[],
         )
@@ -5956,7 +6198,7 @@ class Pipeline:
         truncated = False
         # fail-closed：实体检测失败时跳过 gap fill 与 final refine 两处云端调用，
         # 仅保留本地组装/去重/polish/render，避免人名/机构名外发到云端。
-        if not block_cloud and not local_document:
+        if not block_cloud and not local_document and not repeat_fallback:
             with profiler.stage(
                 "llm.gap_fill_phase", num_gaps=len(all_gaps),
             ):
@@ -5965,6 +6207,7 @@ class Pipeline:
                     llm, gpu_lock, report_fn, entity_lexicon,
                     pii_cfg=pii_cfg,
                     references=references,
+                    quality=quality,
                 )
             with profiler.stage("llm.final_refine"):
                 doc, truncated = await self._do_final_refine(
@@ -5975,7 +6218,7 @@ class Pipeline:
         # 出云闸口 N1 源头双保险（#67）：fail-closed（block_cloud）时不发起 dup-H2
         # 重试——此处从源头消除「重试在 block_cloud 守卫外」的物理缺陷；闸口层
         # 另在 _call_llm 兜底拒发，两层缺一仍安全。
-        if not truncated and not block_cloud and not local_document:
+        if not (truncated or block_cloud or local_document or repeat_fallback):
             doc, truncated = await self._maybe_retry_final_refine_on_dup_h2(
                 doc, output_dir, llm, report_fn, cache, llm_cfg,
                 quality, initial_truncated=truncated,
@@ -5985,8 +6228,10 @@ class Pipeline:
         # 程序化 HTML 表格去重：LLM 对长表（200+ 字符 HTML）跨段去重不稳定，
         # 实测 U-Boot 两轮都有 4-8 对完全相同的 23 行表残留。这里 0 LLM 成本
         # 兜底删重复，比让 LLM 重做更可靠。
-        new_md, removed = ((doc.markdown, []) if pii_cfg.enable or local_document
-                           else dedup_html_tables(doc.markdown))
+        new_md, removed = (
+            (doc.markdown, []) if pii_cfg.enable or local_document or repeat_fallback
+            else dedup_html_tables(doc.markdown)
+        )
         if (removed and table_signature_counts(source_markdown)
                 - table_signature_counts(new_md)):
             # 最终稿不能因为相似度而丢失归并后来源中仍存在的表格记录。
@@ -6019,8 +6264,10 @@ class Pipeline:
         # 程序化 H2 章节去重：signal 4 LLM retry 还是有 1-3 个残留（实测
         # 4/6 doc）。双轨判定：near_identical (ratio≥0.98 + 末尾匹配) 或
         # truncated_prefix (短的是长的截断版)。同名但内容差异大的章节不动。
-        new_md, removed_h2 = ((doc.markdown, []) if pii_cfg.enable or local_document
-                              else dedup_h2_sections(doc.markdown))
+        new_md, removed_h2 = (
+            (doc.markdown, []) if pii_cfg.enable or local_document or repeat_fallback
+            else dedup_h2_sections(doc.markdown)
+        )
         if (removed_h2 and rendered_heading_counts(source_markdown, level=2)
                 - rendered_heading_counts(new_md, level=2)):
             # 同名章节即便内容相近，也不能删除仍在来源中出现的章节。
@@ -7057,6 +7304,7 @@ class Pipeline:
         *,
         pii_cfg: PIIConfig,
         references: PageReferences | None = None,
+        quality: QualityReport | None = None,
     ) -> MergedDocument:
         """条件检查后调用 _fill_gaps，不满足条件直接返回原文档。
 
@@ -7096,7 +7344,7 @@ class Pipeline:
         doc, filled_count = await self._fill_gaps(
             doc, gaps, page_map, page_order,
             gpu_lock, refiner, report_fn, entity_lexicon,
-            pii_cfg=pii_cfg, references=references,
+            pii_cfg=pii_cfg, references=references, quality=quality,
         )
         if filled_count > 0:
             await self._save_debug(
@@ -7117,6 +7365,7 @@ class Pipeline:
         *,
         pii_cfg: PIIConfig,
         references: PageReferences | None = None,
+        quality: QualityReport | None = None,
     ) -> tuple[MergedDocument, int]:
         """遍历 gap 列表，re-OCR + LLM 提取缺失内容并插入文档。
 
@@ -7169,6 +7418,14 @@ class Pipeline:
                         entity_lexicon,
                         pii_guard=pii_guard,
                     )
+            except _RepeatReviewRequired:
+                if quality is not None:
+                    await quality.add(QualityIssue(
+                        stage="llm_gap_fill", code="llm.repeat_review_skipped",
+                        severity="warn", page=name,
+                        message="重识别含未确认长重复，缺口保留待复核",
+                    ))
+                continue
             except Exception:
                 if pii_guard is not None:
                     logger.warning("缺口补充失败，跳过")
@@ -7218,6 +7475,10 @@ class Pipeline:
         脱敏，必须在送 fill_gap 云端前补脱；None 表示未开 PII。
         """
         del entity_lexicon
+        if any(OCRCleaner().has_suspected_degenerate_run(text) for text in (
+            gap.context_before, gap.context_after,
+        )):
+            raise _RepeatReviewRequired("缺口上下文存在未经确认的长重复")
         # re-OCR 当前页
         current_text = await self._reocr_cached(
             gap.after_image, page_map, reocr_cache, gpu_lock,
@@ -7274,8 +7535,12 @@ class Pipeline:
         gpu_lock: asyncio.Lock | None,
     ) -> str:
         """带缓存的 re-OCR，同一页只跑一次。"""
+        text: str
         if page_name in cache:
-            return cache[page_name]
+            text = cache[page_name]
+            if OCRCleaner().has_suspected_degenerate_run(text):
+                raise _RepeatReviewRequired("重识别存在未经确认的长重复")
+            return text
 
         image_path = page_map[page_name]
         active_engine = (
@@ -7285,13 +7550,14 @@ class Pipeline:
         )
         if gpu_lock is not None:
             async with gpu_lock:
-                text: str = await active_engine.reocr_page(image_path)  # type: ignore[union-attr]
+                text = await active_engine.reocr_page(image_path)  # type: ignore[union-attr]
         else:
             text = await active_engine.reocr_page(image_path)  # type: ignore[union-attr]
 
-        # reocr_page 直接返回识别文字，跳过了生产者的逐页 cleaner。
-        text = OCRCleaner().collapse_degenerate_runs(text)
+        # reocr_page 绕过逐页清洗；不能在无来源证据时折叠或将长循环送入模型。
         cache[page_name] = text
+        if OCRCleaner().has_suspected_degenerate_run(text):
+            raise _RepeatReviewRequired("重识别存在未经确认的长重复")
         return text
 
     @staticmethod

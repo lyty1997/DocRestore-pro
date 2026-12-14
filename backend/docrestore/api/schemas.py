@@ -129,6 +129,7 @@ class PowerPointRestoreConfigRequest(BaseModel):
     enable: bool | None = None
     rectify: bool | None = None
     rectify_save_debug: bool | None = None
+    rectify_top_extend_ratio: float | None = Field(default=None, ge=0, le=0.5)
 
 
 class CropBox(BaseModel):

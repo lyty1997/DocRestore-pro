@@ -348,6 +348,24 @@ export type DiagnoseCodeFileResponse = z.infer<
   typeof DiagnoseCodeFileResponseSchema
 >;
 
+export const CodeLineAlternativeSchema = z.object({
+  page: z.string(),
+  column: z.number(),
+  bbox: z.tuple([z.number(), z.number(), z.number(), z.number()]).nullable(),
+  text: z.string(),
+  selected_by_merge: z.boolean(),
+});
+
+export const CodeLineConflictSchema = z.object({
+  line_no: z.number(),
+  alternatives: z.array(CodeLineAlternativeSchema),
+  selection_evidence: z.object({
+    method: z.string().optional(),
+    selected_confidence: z.number().optional(),
+    confidence_gap: z.number().optional(),
+  }).optional(),
+});
+
 export const FilesIndexEntrySchema = z.object({
   path: z.string(),
   filename: z.string(),
@@ -357,6 +375,7 @@ export const FilesIndexEntrySchema = z.object({
   line_count: z.number().default(0),
   line_no_range: z.array(z.number()).default([]),
   flags: z.array(z.string()).default([]),
+  line_conflicts: z.array(CodeLineConflictSchema).optional(),
   /** 由 scripts/age8_compile_check.py 写入；可缺省 */
   compile_status: z
     .enum(["passed", "failed", "skipped"])

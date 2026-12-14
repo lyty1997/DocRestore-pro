@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -97,7 +104,9 @@ class PathCandidate:
     path: str | None
     filename: str | None
     language: str | None
-    source: Literal["breadcrumb", "tab", "peer", "reference", "content", "vocab"]
+    source: Literal[
+        "breadcrumb", "tab", "peer", "reference", "content", "vocab", "anchor_ocr",
+    ]
     confidence: float
     raw_text: str = ""
     flags: list[str] = field(default_factory=list)

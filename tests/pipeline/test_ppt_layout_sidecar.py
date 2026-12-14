@@ -47,7 +47,7 @@ from docrestore.models import (
 )
 from docrestore.output.ppt_layout import load_ppt_layout
 from docrestore.pipeline.config import (
-    LLMConfig, PIIConfig, PipelineConfig, PowerPointRestoreConfig,
+    LLMConfig, OCRConfig, PIIConfig, PipelineConfig, PowerPointRestoreConfig,
 )
 from docrestore.pipeline.pipeline import Pipeline
 from tests.pipeline.test_code_crop_geometry import _BasicLineEngine
@@ -228,6 +228,52 @@ async def test_ppt_cleaning_preserves_same_text_in_separate_regions_and_pages(
                if item["code"] == "cleaner.paragraph_repeat_review"]
     assert len(reviews) == 2
     assert all(item["metadata"]["count"] == 1 for item in reviews)
+    assert phrase not in json.dumps(report)
+
+
+@pytest.mark.parametrize(("ratio", "manual", "expected"), [
+    (0.2, False, 1),
+    (0.0, False, 0),
+    (0.2, True, 0),
+])
+@pytest.mark.parametrize("private", [False, True])
+async def test_ppt_extended_text_is_preserved_and_reported(
+    tmp_path: Path, *, ratio: float, manual: bool, expected: int, private: bool,
+) -> None:
+    """上扩区有文字时只提示；关闭上扩和手动裁框都不误报。"""
+    phrase = "top-region-sensitive-content"
+
+    class Engine(_BasicLineEngine):
+        async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR:
+            del output_dir
+            with Image.open(image_path) as image:
+                size = image.size
+            return PageOCR(
+                image_path=image_path, image_size=size, raw_text=f"{phrase}\n\nbody",
+                layout_regions=[LayoutRegion((1, 1, 40, 5), "text", phrase)],
+                coordinate_space="input", geometry_image_path=image_path,
+                geometry_sha256=hashlib.sha256(image_path.read_bytes()).hexdigest(),
+            )
+
+    images = tmp_path / "images"
+    images.mkdir()
+    Image.new("RGB", (100, 100), "white").save(images / "slide.png")
+    output = tmp_path / "output"
+    pipeline = Pipeline(_cfg())
+    pipeline.set_ocr_engine(Engine())
+    await pipeline.process_many(
+        images, output,
+        ocr=OCRConfig(crop_boxes={"slide.png": (5, 5, 95, 95)} if manual else {}),
+        ppt=PowerPointRestoreConfig(enable=True, rectify_top_extend_ratio=ratio),
+        pii=PIIConfig(enable=private, redact_person_name=False, redact_org_name=False),
+    )
+    assert phrase in (output / "document.md").read_text("utf-8")
+    report = json.loads((output / ".quality_report.json").read_text("utf-8"))
+    reviews = [item for item in report["issues"]
+               if item["code"] == "ppt.rectified_top_review"]
+    assert len(reviews) == expected
+    if expected:
+        assert reviews[0]["metadata"] == {"regions": 1}
     assert phrase not in json.dumps(report)
 
 

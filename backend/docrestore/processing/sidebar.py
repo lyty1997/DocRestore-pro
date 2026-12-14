@@ -9,7 +9,7 @@ import re
 from collections import Counter
 from collections.abc import Iterator
 
-from docrestore.models import LayoutRegion, PageOCR
+from docrestore.models import LayoutRegion, PageOCR, TextLine
 from docrestore.output.exporters.html_table import TABLE_RE, parse_one_table
 
 _TREE = re.compile(r"^(?:[✓✔➜▶▼▸›>🔓]+\s*)")
@@ -411,9 +411,13 @@ class SidebarFilter:
     def __init__(self) -> None:
         self._left: set[tuple[str, ...]] = set()
         self._right: set[tuple[str, ...]] = set()
+        self.unverified_outline_lines = 0
 
-    def clean(self, page: PageOCR) -> tuple[list[int], int]:
+    def clean(
+        self, page: PageOCR, *, outline_evidence: list[TextLine] | None = None,
+    ) -> tuple[list[int], int]:
         """返回证据 region 序号和移除行数，仅更改有唯一对应关系的成稿行。"""
+        self.unverified_outline_lines = 0
         w, h = page.image_size
         if w <= 0 or h <= 0:
             return [], 0
@@ -442,12 +446,91 @@ class SidebarFilter:
                 known.update(sequences)
                 if not right:
                     paired_ui = True
+        confirmed = _verified_outline_regions(page, outline_evidence or [])
+        self.unverified_outline_lines = sum(
+            1 for index, supported in confirmed.items()
+            for line in regions[index].content.splitlines()
+            if line.strip() and _key(line) not in supported
+        )
+        selected.update(confirmed)
         if not selected:
             return [], 0
-        text, count = _remove_matched(page.text, regions, selected)
+        text, count = _remove_matched(
+            page.text, regions, selected, confirmed_outline=confirmed,
+        )
         if count:
             page.cleaned_text = text
         return sorted(selected), count
+
+
+def outline_evidence_needed(page: PageOCR) -> bool:
+    """只有可能命中独立右侧大纲的页才读取同轮画布证据。"""
+    return bool(_outline_regions(page))
+
+
+def _outline_regions(page: PageOCR) -> list[int]:
+    width, height = page.image_size
+    if width <= 0 or height <= 0:
+        return []
+    result: list[int] = []
+    for index, region in enumerate(page.layout_regions):
+        if region.label not in {"text", "algorithm"}:
+            continue
+        entries = _entries(region)
+        if (len(set(_labels(entries))) < 8 or not entries
+                or not re.match(r"^(?:大纲|outline)(?:\W|$)", entries[0], re.I)):
+            continue
+        x0, y0, x1, y1 = region.bbox
+        if not (0.72 * width <= x0 < x1 <= width and 0 <= y0 < y1 <= height
+                and x1 - x0 <= 0.22 * width and x1 >= 0.87 * width
+                and y1 - y0 >= 0.3 * height):
+            continue
+        if index not in _independent_boxes({index}, page.layout_regions):
+            continue
+        if not any(
+            other.label in {"text", "algorithm", "table", "image"}
+            and other.bbox[2] <= x0 and other.bbox[2] - other.bbox[0] >= 0.23 * width
+            and other.bbox[1] < y1 and other.bbox[3] > y0
+            for other in page.layout_regions
+        ):
+            continue
+        result.append(index)
+    return result
+
+
+def _verified_outline_regions(
+    page: PageOCR, evidence: list[TextLine],
+) -> dict[int, set[LineKey]]:
+    """要求同轮 PP 逐行文字及位置同时支持 VL 整块大纲。"""
+    if not evidence:
+        return {}
+    selected: dict[int, set[LineKey]] = {}
+    for index in _outline_regions(page):
+        region = page.layout_regions[index]
+        x0, y0, x1, y1 = region.bbox
+        inside = [
+            line.text for line in evidence
+            if x0 <= (line.bbox[0] + line.bbox[2]) / 2 <= x1
+            and y0 <= (line.bbox[1] + line.bbox[3]) / 2 <= y1
+        ]
+        if not any(re.match(r"^(?:大纲|outline)(?:\W|$)", x.strip(), re.I)
+                   for x in inside):
+            continue
+        entries = _entries(region)
+        labels = _labels(entries)
+        values = set(labels)
+        matches = values & set(_labels(inside))
+        if len(matches) >= 8 and len(matches) * 2 >= len(values):
+            # 块里可能混入 PP 未识别的正文：只移除逐行匹配及已确认标题。
+            heading = labels[0]
+            if (_PAIRED_OUTLINE.fullmatch(heading) or _PACKED_OUTLINE.fullmatch(heading)
+                    or re.fullmatch(r"(?:大纲|outline)\s*□□", heading)):
+                matches.add(heading)
+            selected[index] = {
+                _key(entry) for entry, label in zip(entries, labels, strict=True)
+                if label in matches
+            }
+    return selected
 
 
 def _plain_lines(lines: list[str]) -> Iterator[tuple[int, LineKey]]:
@@ -493,7 +576,8 @@ def _plain_multiline_tables(lines: list[str]) -> Iterator[tuple[int, int, LineKe
 
 
 def _remove_matched(
-    text: str, regions: list[LayoutRegion], selected: set[int],
+    text: str, regions: list[LayoutRegion], selected: set[int], *,
+    confirmed_outline: dict[int, set[LineKey]] | None = None,
 ) -> tuple[str, int]:
     """保护同名正文。某行同时属于正文或在 Markdown 多出一次，就保留所有对应行。"""
     target: Counter[LineKey] = Counter()
@@ -503,6 +587,8 @@ def _remove_matched(
         keys = ([_key(content)] if TABLE_RE.fullmatch(content)
                 else [_key(s) for s in r.content.splitlines() if s.strip()])
         if i in selected:
+            if confirmed_outline is not None and i in confirmed_outline:
+                keys = [key for key in keys if key in confirmed_outline[i]]
             target.update(keys)
         else:
             others.update(keys)

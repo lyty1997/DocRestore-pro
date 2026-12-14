@@ -1,3 +1,12 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modified this file after 2026-07-03.
+ */
+
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +18,7 @@ import {
   getTaskCodeLayout,
   updateCodeFileContent,
 } from "../../src/api/client";
-import type { FilesIndex } from "../../src/api/schemas";
+import { FilesIndexSchema, type FilesIndex } from "../../src/api/schemas";
 import { CodeViewer } from "../../src/components/CodeViewer";
 import { LanguageProvider } from "../../src/i18n";
 
@@ -89,6 +98,33 @@ describe("CodeViewer", () => {
 
   afterEach(() => {
     cleanup();
+  });
+
+  it("保留并展示同一行的各来源候选及归并选择", async () => {
+    const first = "  value = 10";
+    const second = "    value = 11";
+    const index = FilesIndexSchema.parse([{
+      path: "src/foo.cc",
+      filename: "foo.cc",
+      source_pages: ["page1.col0", "page2.col0"],
+      line_conflicts: [{
+        line_no: 7,
+        selection_evidence: { method: "trusted_anchor", selected_confidence: 0.94 },
+        alternatives: [
+          { page: "page1", column: 0, bbox: [1, 2, 30, 4], text: first, selected_by_merge: true },
+          { page: "page2", column: 0, bbox: [1, 3, 30, 5], text: second, selected_by_merge: false },
+        ],
+      }],
+    }]);
+    renderViewer(index);
+    await screen.findByText("src/foo.cc");
+    const summary = screen.getByText(/1 行来源有分歧/);
+    await userEvent.click(summary);
+    expect(screen.getByText("原始行号 7")).not.toBeNull();
+    expect(screen.getByText("暂选依据：直接识别的行号，请核对原图")).not.toBeNull();
+    expect(screen.getByText("page1.col0 · 归并时选中")).not.toBeNull();
+    const alternatives = document.querySelectorAll(".code-conflicts pre");
+    expect([...alternatives].map((node) => node.textContent)).toEqual([first, second]);
   });
 
   it("源图缩略图按来源页解析出正确原图（data-page 落在 .source-image-cell）", async () => {

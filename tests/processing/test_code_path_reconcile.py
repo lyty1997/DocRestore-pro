@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -75,34 +82,37 @@ def test_vocabulary_authoritative_by_freq_or_support() -> None:
 
 
 def test_snap_dir_missing_char() -> None:
-    """目录漏一个字符（cor vs core）→ snap 回权威 dir。"""
+    """近似目录只产生建议，不能改写本栏观察值。"""
     frag = _pc("app/cor/widget.cc", conf=0.48, stem="frag")
     pcs = [frag, *_many("app/core/widget.cc", 5)]
     _reconcile(pcs)
-    assert frag.meta.path == "app/core/widget.cc"
-    assert "code.meta.snapped_to_vocab" in frag.meta.flags
-    # 原值留痕到 path_candidates（可溯源）
-    assert any(c.source == "vocab" and c.raw_text == "app/cor/widget.cc"
+    assert frag.meta.path == "app/cor/widget.cc"
+    assert "code.meta.path_candidate_review" in frag.meta.flags
+    assert any(c.source == "vocab" and c.path == "app/core/widget.cc"
+               and c.raw_text == "app/cor/widget.cc"
                for c in frag.meta.path_candidates)
 
 
 def test_snap_spurious_directory_segment() -> None:
-    """虚假单字符目录段（图标 C 误识成 c/）→ 被淘汰，snap 回真路径。"""
+    """单字符目录段也可能真实存在，保留原路径与建议。"""
     frag = _pc("app/core/c/header.h", conf=0.95, stem="frag")
     pcs = [frag, *_many("app/core/header.h", 6)]
     _reconcile(pcs)
-    assert frag.meta.path == "app/core/header.h"
-    assert "code.meta.snapped_to_vocab" in frag.meta.flags
+    assert frag.meta.path == "app/core/c/header.h"
+    assert any(c.source == "vocab" and c.path == "app/core/header.h"
+               for c in frag.meta.path_candidates)
 
 
 def test_snap_double_underscore_filename() -> None:
-    """文件名多一个下划线（少数派，体量约 1/4）→ snap 回主名。"""
+    """少数派近名仍可能是独立文件。"""
     variant = [_pc("a/b/render__view.h", stem="v0"),
                _pc("a/b/render__view.h", stem="v1")]
     pcs = [*variant, *_many("a/b/render_view.h", 6)]
     _reconcile(pcs)
     for pc in variant:
-        assert pc.meta.path == "a/b/render_view.h"
+        assert pc.meta.path == "a/b/render__view.h"
+        assert any(c.source == "vocab" and c.path == "a/b/render_view.h"
+                   for c in pc.meta.path_candidates)
 
 
 def test_garbage_filename_not_snapped() -> None:
@@ -111,7 +121,7 @@ def test_garbage_filename_not_snapped() -> None:
     pcs = [frag, *_many("ui/gl/surface_render_target.cc", 6)]
     _reconcile(pcs)
     assert frag.meta.path == "ui/gl/giesz.cc"
-    assert "code.meta.snapped_to_vocab" not in frag.meta.flags
+    assert "code.meta.path_candidate_review" not in frag.meta.flags
 
 
 def test_cross_extension_never_snapped() -> None:
@@ -155,7 +165,7 @@ def test_equidistant_targets_marked_ambiguous() -> None:
     _reconcile(pcs)
     assert frag.meta.path == "a/foo.cc"
     assert "code.meta.snap_ambiguous" in frag.meta.flags
-    assert "code.meta.snapped_to_vocab" not in frag.meta.flags
+    assert "code.meta.path_candidate_review" not in frag.meta.flags
 
 
 def test_empty_vocabulary_is_noop() -> None:
@@ -171,18 +181,16 @@ def test_empty_vocabulary_is_noop() -> None:
 
 
 def test_transitive_canonical_resolution() -> None:
-    """typo + 虚假目录段同时出现的碎片 → 经 canonical 传递解析落到根，不卡中间变体。
-
-    a/b/c/headerr.h（typo 多 r + 虚假 c/）应越过中间的 a/b/c/header.h
-    （7 页，自身也是 a/b/header.h 的少数派变体）直达 a/b/header.h（主名）。
-    """
+    """传递候选仍可指向主要路径，但不得改写任一来源。"""
     root = _many("a/b/header.h", 8)
     mid = _many("a/b/c/header.h", 3)          # 虚假 c/ 的少数派权威变体
     frag = _pc("a/b/c/headerr.h", conf=0.48, stem="frag")
     pcs = [*root, *mid, frag]
     _reconcile(pcs)
-    assert all(pc.meta.path == "a/b/header.h" for pc in mid)
-    assert frag.meta.path == "a/b/header.h"   # 传递解析到根，不停在 c/header.h
+    assert all(pc.meta.path == "a/b/c/header.h" for pc in mid)
+    assert frag.meta.path == "a/b/c/headerr.h"
+    assert any(c.source == "vocab" and c.path == "a/b/header.h"
+               for c in frag.meta.path_candidates)
 
 
 def test_dominant_path_unchanged() -> None:

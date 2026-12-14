@@ -403,7 +403,7 @@ class TestPipelineOCRBatch:
 async def test_identifier_loop_respects_code_context_in_final_document(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fenced: bool,
 ) -> None:
-    """正文循环可折叠；代码围栏原样保留且报告线索，逐页原始 OCR 不改变。"""
+    """正文和代码围栏的未经确认循环均保留并报告，逐页原始 OCR 不改变。"""
     unit = "_node_link"
     repeated = unit * 200
     fragment = (f"~~~c\nint record{repeated}(void);\n~~~"
@@ -457,14 +457,8 @@ async def test_identifier_loop_respects_code_context_in_final_document(
     finally:
         await pipeline.shutdown()
     assert not result.error
-    if fenced:
-        assert repeated in result.markdown
-        report = json.loads((output_dir / ".quality_report.json").read_text())
-        assert any(
-            issue["code"] == "cleaner.repeat_review" for issue in report["issues"]
-        )
-    else:
-        assert repeated not in result.markdown
-        assert f"退化重复折叠 {len(repeated)}字符" in result.markdown
+    assert repeated in result.markdown
+    report = json.loads((output_dir / ".quality_report.json").read_text())
+    assert any(issue["code"] == "cleaner.repeat_review" for issue in report["issues"])
     assert "保留的正文。" in result.markdown
     assert (output_dir / "page_OCR" / OCR_RESULT_FILENAME).read_text() == raw

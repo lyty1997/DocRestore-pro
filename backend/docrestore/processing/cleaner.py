@@ -69,6 +69,10 @@ DEGENERATE_RUN_MIN_CHARS = 60
 #: 纯分隔符单元集合：单元仅由这些字符构成的重复不折叠，保护 markdown 下划线
 #: （``====``）、代码 banner（``####``）、分隔线（``----``）、表格边框等结构。
 DEGENERATE_DIVIDER_CHARS = frozenset("-=*#_~|+. \t")
+_NON_DIVIDER_RE = re.compile(r"[^\-=*#_~|+. \t]")
+_NEAR_RUN_WINDOW = 128
+_NEAR_RUN_MAX_PERIOD = 16
+_NEAR_RUN_MAX_MISMATCHES = 16
 
 #: 短单元（1–4 字符）重复 ≥9 次（含首项）的游程。真正阈值由
 #: ``DEGENERATE_RUN_MIN_CHARS`` 在回调里按字符数把关；此处量词压低以统一覆盖
@@ -238,6 +242,9 @@ def _degenerate_match(
     run, unit = match.group(0), match.group(1)
     if len(run) < min_chars or "|" in unit:
         return False
+    if protect_context and unit.isdigit():
+        # 长数字也可能是完整数值、编号或表格单元格；只能作为复核线索。
+        return False
     if match.re is not _TOKEN_RUN_RE:
         return not all(ch in DEGENERATE_DIVIDER_CHARS for ch in unit)
     technical = bool(_TECHNICAL_TOKEN_RE.search(unescape(unescape(unit * 3))))
@@ -249,6 +256,29 @@ def _degenerate_match(
              or not _in_literal_or_link(match.string, match.start()))
     )
     return len(run) >= _TOKEN_RUN_MIN_CHARS and (technical or identifier)
+
+
+def _has_near_degenerate_run(text: str) -> bool:
+    """按固定窗口查找近似短周期；只提供线索，不推断来源是否重复。"""
+    for line in text.splitlines():
+        if len(line) <= _NEAR_RUN_WINDOW or not _NON_DIVIDER_RE.search(line):
+            continue
+        for period in range(1, min(_NEAR_RUN_MAX_PERIOD,
+                                   len(line) - _NEAR_RUN_WINDOW) + 1):
+            mismatches = sum(
+                line[i] != line[i - period]
+                for i in range(period, period + _NEAR_RUN_WINDOW)
+            )
+            for end in range(period + _NEAR_RUN_WINDOW, len(line) + 1):
+                start = end - _NEAR_RUN_WINDOW - period
+                if (0 < mismatches <= _NEAR_RUN_MAX_MISMATCHES
+                        and _NON_DIVIDER_RE.search(line, start, end)):
+                    return True
+                if end < len(line):
+                    mismatches += (line[end] != line[end - period])
+                    i = end - _NEAR_RUN_WINDOW
+                    mismatches -= (line[i] != line[i - period])
+    return False
 
 
 class OCRCleaner:
@@ -284,15 +314,11 @@ class OCRCleaner:
     async def clean(self, page: PageOCR, *, private: bool = False) -> PageOCR:
         """读取 OCR 结果文件并清洗，填充 cleaned_text。
 
-        步骤：collapse_degenerate_runs → remove_ui_noise → remove_garbage
-        → normalize_whitespace。返回同一个 PageOCR 对象。
-
-        折叠放最前：先把退化超长行收缩掉，避免它撑爆下游 LLM 精修 / 吞尾页。
-        相邻同文段落缺少区域证据时保留，由调用方报告复核线索。
+        步骤：remove_ui_noise → remove_garbage → normalize_whitespace。
+        未经来源确认的长重复及相邻同文段落保留，由调用方报告复核线索。
         """
         text = await self._read_text(page, private=private)
 
-        text = self.collapse_degenerate_runs(text)
         # 用唯一占位符保留代码、链接等片段后，对整篇执行清洗。逐片清洗会让
         # 标签两侧的空行或同一行上的 UI 文本失去上下文，造成格式破坏和误删。
         prefix = f"DRPROTECTED{uuid4().hex}I"
@@ -328,13 +354,13 @@ class OCRCleaner:
     def collapse_degenerate_runs(
         self, text: str, min_run_chars: int = DEGENERATE_RUN_MIN_CHARS,
     ) -> str:
-        """折叠页内精确的超长游程，包括字节、路径、格式串和类型片段。
+        """显式折叠页内精确的超长游程；调用方须先取得独立来源确认。
 
         典型来源：GDB 内存 dump（``pui8Src=0x... "..."``）里不可读的字节串被
         OCR 识别成 ``wm``/``nt``/``mu``/``00`` 这类 1–4 字符单元重复成百上千次的
         超长单行（实测单行 8000+ 字符）。这类行：
 
-          - 不是正文、无信息量；
+          - 可能是 OCR 幻觉，也可能是合法原文，不能仅凭形状判断；
           - 喂给云端 LLM 精修会让模型陷入同款重复生成直到 finish_reason=length
             截断，触发二分递归重试 → token 爆炸（实测单任务 28M+）；
           - 截断会吞掉段内后续 page marker，导致文档尾页整段消失。
@@ -389,6 +415,8 @@ class OCRCleaner:
                                          protect_context=False)
                        for m in pattern.finditer(part)):
                     return True
+            if _has_near_degenerate_run(part):
+                return True
         return False
 
     def remove_ui_noise(self, text: str) -> str:

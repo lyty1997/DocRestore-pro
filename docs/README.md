@@ -67,6 +67,7 @@ DocRestore 不运营中继，后续远程接入只使用用户自管基础设施
 - 暂搁 Android 开发，[单用户 Wiki、主题标签检索与逐字校对](zh/wiki-rag.md)首版已定稿，
   [#171](https://github.com/lyty1997/DocRestore-pro/issues/171) 跟踪[分期验收](zh/wiki-rag.md#9-交付与验收)，
   详见[各工作包详细设计与验收总表](zh/wiki-rag-verification.md)，可试用[离线原型](zh/wiki-rag-prototype.html)。
+  另见 [#150 来源归并验收](zh/issue-150-acceptance.md)。
 - 当前实现文档以 `docs/zh/` 为主；开发前优先查看 `architecture.md` 和对应模块文档。
 - `docs/zh/personal-library-product.md` 定义已确认的目标产品与路线，不代表其中能力已经实现。
 - `docs/zh/mobile-connectivity.md` 定义局域网配对/传输安全及未来用户自管远程接入边界。
@@ -116,6 +117,7 @@ docs/
     ├── wiki-rag-retrieval.md
     ├── wiki-rag-integration.md
     ├── wiki-rag-verification.md
+    ├── issue-150-acceptance.md
     ├── mobile-connectivity.md
     ├── managed-local-llm-roadmap.md
     ├── managed-local-llm-design.md

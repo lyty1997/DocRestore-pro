@@ -106,7 +106,7 @@ class TestFillGaps:
     ) -> None:
         """缺口的两页来源名保留，重识别只读选中像素，缓存文本仍走脱敏。"""
         pipeline = _make_pipeline()
-        unit, email = "/demo_path", "sensor@example.org"
+        unit, email = "/demo_path/item", "sensor@example.org"
         crop = tmp_path / "crop.png"
         pages = [
             PageOCR(tmp_path / "first.jpg", (800, 600), "", ocr_input_path=crop),
@@ -114,7 +114,7 @@ class TestFillGaps:
         ]
         texts = {
             pages[0].image_path: "原图菜单",
-            crop: f"正文 {unit * 320}。联系 {email}",
+            crop: f"正文 {unit}。联系 {email}",
             pages[1].image_path: "下一页的说明",
         }
         engine = _make_mock_ocr_engine()
@@ -137,8 +137,7 @@ class TestFillGaps:
         ]
         _, current, following, name = refiner.fill_gap.await_args.args
         assert "正文" in current
-        assert unit * 320 not in current
-        assert str(len(unit) * 320) in current
+        assert unit in current
         assert email not in current
         assert pii.email_placeholder in current
         assert name == names[1]

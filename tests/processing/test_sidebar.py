@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 from PIL import Image
 
-from docrestore.models import LayoutRegion, PageOCR
+from docrestore.models import LayoutRegion, PageOCR, TextLine
 from docrestore.pipeline.config import LLMConfig, OCRConfig, PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
 from docrestore.processing.sidebar import SidebarFilter
@@ -131,6 +131,56 @@ def test_packed_algorithm_outline_requires_paired_controls() -> None:
     assert "正文和代码保留。" in page.text
 
 
+def _cropped_outline_with_pp_evidence() -> tuple[PageOCR, list[TextLine]]:
+    """裁图内只剩独立正文和大纲，左侧菜单已由同轮画布核对。"""
+    page = _packed_right_outline()
+    page.layout_regions = page.layout_regions[-2:]
+    page.raw_text = "\n\n".join(region.content for region in page.layout_regions)
+    evidence = [TextLine((800, 160, 900, 180), "大纲", 0.99)]
+    evidence.extend(
+        TextLine((800, 200 + 50 * i, 920, 225 + 50 * i), f"导航章节 {i}", 0.99)
+        for i in range(10)
+    )
+    return page, evidence
+
+
+def test_cropped_outline_requires_same_page_text_and_position_evidence() -> None:
+    page, evidence = _cropped_outline_with_pp_evidence()
+    original = page.raw_text
+    assert SidebarFilter().clean(page) == ([], 0)
+    assert page.text == original
+    selected, count = SidebarFilter().clean(page, outline_evidence=evidence)
+    assert selected == [1]
+    assert count == 11
+    assert "正文和代码保留。" in page.text
+    assert "导航章节 0" not in page.text
+
+
+@pytest.mark.parametrize("failure", ["too_few", "wrong_position", "overlap"])
+def test_cropped_outline_keeps_ambiguous_content(failure: str) -> None:
+    page, evidence = _cropped_outline_with_pp_evidence()
+    if failure == "too_few":
+        evidence = evidence[:7]
+    elif failure == "wrong_position":
+        evidence = [
+            TextLine((10, 10, 20, 20), line.text, line.score) for line in evidence
+        ]
+    else:
+        page.layout_regions.append(LayoutRegion((760, 100, 980, 900), "image", ""))
+    assert SidebarFilter().clean(page, outline_evidence=evidence) == ([], 0)
+    assert page.text == page.raw_text
+
+
+def test_cropped_outline_preserves_same_text_in_body() -> None:
+    page, evidence = _cropped_outline_with_pp_evidence()
+    page.layout_regions.append(LayoutRegion((330, 400, 650, 430), "text", "导航章节 0"))
+    page.raw_text += "\n\n导航章节 0"
+    selected, count = SidebarFilter().clean(page, outline_evidence=evidence)
+    assert selected == [1]
+    assert count == 10
+    assert page.text.count("导航章节 0") == 2
+
+
 @pytest.mark.parametrize(
     "case", ["no_controls", "code", "unknown_icons", "repeated_label"],
 )
@@ -185,6 +235,32 @@ def test_merged_ui_controls_seed_navigation_without_removing_body() -> None:
     assert removed > 0
     assert page.text == f"{expected_body}\n\n{expected_table}"
     assert page.raw_text == original
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_outline_title_with_extra_text_needs_full_line_support(confirmed: bool) -> None:
+    page, evidence = _cropped_outline_with_pp_evidence()
+    heading = "大纲 实验剂量 5mg"
+    region = page.layout_regions[-1]
+    region.content = heading + "\n" + region.content.split("\n", 1)[1]
+    page.raw_text = "\n\n".join(r.content for r in page.layout_regions)
+    if confirmed:
+        evidence[0] = TextLine(evidence[0].bbox, heading, 0.99)
+    sidebar = SidebarFilter()
+    assert sidebar.clean(page, outline_evidence=evidence) == ([1], 10 + int(confirmed))
+    assert (heading in page.text) is not confirmed
+    assert sidebar.unverified_outline_lines == int(not confirmed)
+
+
+def test_cropped_outline_keeps_lines_not_supported_by_pp() -> None:
+    """整块大纲中的额外短文本不能只因多数标签匹配而被删除。"""
+    page, evidence = _cropped_outline_with_pp_evidence()
+    page.layout_regions[-1].content += "\n测量值 123"
+    page.raw_text = "\n\n".join(region.content for region in page.layout_regions)
+    selected, count = SidebarFilter().clean(page, outline_evidence=evidence)
+    assert selected == [1]
+    assert count == 11
+    assert "测量值 123" in page.text
 
 
 def test_merged_table_with_data_is_not_a_navigation_control() -> None:

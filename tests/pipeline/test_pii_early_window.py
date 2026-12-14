@@ -737,8 +737,11 @@ async def test_streaming_refine_preserves_alias_and_image(
 ) -> None:
     """默认分段长度遇到长行，成功回显和精修失败都能交付完整代号及其插图。"""
     word, code = "Project Orchid", "[图组]"
-    intro = " ".join(["introductory"] * 110)
-    line = "abcde " * 247 + "abcd" + word + " lorem" * 480
+    intro = "".join(f"p{i:05d} " for i in range(200))
+    line = (
+        "".join(f"{i:05x} " for i in range(247)) + "abcd" + word
+        + "".join(f" {i:05x}" for i in range(480))
+    )
     caption = f"![{word}](images/0.png)"
     source = "\n\n".join([intro, line, caption])
     out = tmp_path / "out"
@@ -3894,16 +3897,18 @@ async def test_page_entity_hit_is_not_lost_when_window_ner_differs(
 
 @pytest.mark.parametrize("ppt", [False, True])
 @pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.parametrize("has_repeat", [False, True])
 async def test_review_image_identity_across_delivery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api_client: AsyncClient, *,
-    ppt: bool, refine: bool,
+    ppt: bool, refine: bool, has_repeat: bool,
 ) -> None:
     """验证发布文件、真实压缩包、正文和定位索引共同指向原裁图。"""
     out = tmp_path / "out"
     word, code = "Orchid", "Flower"
     crop_source = "images/71.png"
     page = _make_page(out, word, f"# {word} overview\n\n![drawing]({crop_source})")
-    page.raw_text += "\n" + "wm" * 6000
+    if has_repeat:
+        page.raw_text += "\n" + "wm" * 6000
     with Image.new("RGB", page.image_size, "white") as original:
         original.save(page.image_path)
     page.geometry_image_path = page.image_path
@@ -3934,7 +3939,9 @@ async def test_review_image_identity_across_delivery(
     assert word not in md
     assert code in md
     assert (out / ref[1]).read_bytes() == figure.read_bytes()
-    assert len(sent) == int(refine)
+    assert len(sent) == int(refine and not has_repeat)
+    if has_repeat:
+        assert "wm" * 6000 in md
     assert all(word not in part for pair in sent for part in pair)
     if ppt:
         slides = load_ppt_layout(out)
@@ -3961,7 +3968,8 @@ async def test_review_image_identity_across_delivery(
         assert page_ids == {page_id}
         assert not exported["unreferenced_assets"]
         report = json.loads(archive.read(".quality_report.json"))
-        assert any(issue["page"] for issue in report["issues"])
+        if has_repeat:
+            assert any(issue["page"] for issue in report["issues"])
         assert word not in json.dumps(report)
 
     manager = routes._get_manager()
@@ -3997,10 +4005,14 @@ async def test_review_cut_inside_generated_image_path(
 ) -> None:
     out = tmp_path / "out"
     phone = "13812345678"
-    intro = "initial paragraph " * 80
+    intro = "".join(f"p{i:05d} " for i in range(200))
     # 第一次自然切到长行边界，第二次在图片目录或后缀附近硬切。
-    long_line = "abcde " * 245 + "x" * (11 + delta) + "![](images/0.png)"
-    page = _make_page(out, phone, intro + "\n\n" + long_line + " trailing" * 300)
+    long_line = (
+        "".join(f"{i:05x} " for i in range(245))
+        + "x" * (11 + delta) + "![](images/0.png)"
+    )
+    tail = "".join(f" {i:07x}" for i in range(300))
+    page = _make_page(out, phone, intro + "\n\n" + long_line + tail)
     assert page.output_dir is not None
     figure = page.output_dir / "images/0.png"
     figure.write_bytes(b"figure bytes")
@@ -4211,7 +4223,8 @@ async def test_registered_figure_reference_survives_body_redaction(
     display = "drawing"
     index = "0" if word == "figure" else "13812345678"
     raw = f"images/{index}.png"
-    page = _make_page(out, "source", "prefix " * 180 + f"![{word}]({raw}) end")
+    prefix = "".join(f"p{i:05d} " for i in range(180))
+    page = _make_page(out, "source", prefix + f"![{word}]({raw}) end")
     assert page.output_dir
     crop = page.output_dir / raw
     crop.write_bytes(b"registered crop")
@@ -4254,7 +4267,7 @@ async def test_refined_paragraph_and_word_boundaries(
 
     out = tmp_path / "out"
     left, right = "first clause ends", "second clause starts"
-    body = "prefix " * 180 + left + separator + right
+    body = "".join(f"p{i:05d} " for i in range(180)) + left + separator + right
     page = _make_page(out, "page", body)
 
     def trim(text: str) -> str:

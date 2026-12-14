@@ -29,6 +29,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from heapq import merge
 
@@ -44,6 +45,18 @@ from docrestore.pipeline.config import DedupConfig
 logger = logging.getLogger(__name__)
 _RECORD_FIELD = re.compile(r"^\s*([^:：|<>]{1,32})\s*[:：]\s*(\S.{0,200})\s*$")
 _FIELD_CONTEXT_LINES = 32
+_REVIEW_BOUNDARY_LINES = 80
+
+
+@dataclass(frozen=True)
+class SourceOverlapCandidate:
+    """相邻清洗页中的未确认重叠，行号均从 1 开始。"""
+
+    previous_start_line: int
+    previous_end_line: int
+    following_start_line: int
+    following_end_line: int
+    matched_lines: int
 
 
 def rewrite_image_refs_to_ocr_dir(page: PageOCR, ocr_dirname: str | None = None) -> str:
@@ -228,6 +241,60 @@ class PageDeduplicator:
             return 0
         return overlap
 
+    def find_overlap_review_candidate(
+        self, previous: str, following: str,
+    ) -> SourceOverlapCandidate | None:
+        """发现非精确的相邻页首尾候选；不把文字相似当成来源证明。"""
+        previous_lines = previous.splitlines()
+        following_lines = following.splitlines()
+        exact = self._find_suffix_prefix_overlap(previous_lines, following_lines)
+        if exact and not _nearby_field_conflict(previous_lines, following_lines, exact):
+            return None
+        left = [(i, line) for i, line in enumerate(previous_lines) if line.strip()]
+        right = [(i, line) for i, line in enumerate(following_lines) if line.strip()]
+        left = left[-_REVIEW_BOUNDARY_LINES:]
+        right = right[:_REVIEW_BOUNDARY_LINES]
+        blocks = [
+            block for block in SequenceMatcher(
+                None, [line for _, line in left], [line for _, line in right],
+                autojunk=False,
+            ).get_matching_blocks() if block.size
+        ]
+        if not blocks:
+            return None
+        first, last = blocks[0], blocks[-1]
+        matched = sum(block.size for block in blocks)
+        distinct = {
+            left[index][1]
+            for block in blocks for index in range(block.a, block.a + block.size)
+        }
+        if (matched < 3 or len(distinct) < 3
+                or sum(len(line.strip()) for line in distinct) < 40
+                or first.b > 2 or len(left) - last.a - last.size > 2):
+            return None
+        return SourceOverlapCandidate(
+            previous_start_line=left[first.a][0] + 1,
+            previous_end_line=len(previous_lines),
+            following_start_line=1,
+            following_end_line=right[last.b + last.size - 1][0] + 1,
+            matched_lines=matched,
+        )
+
+    def find_exact_overlap_review_candidate(
+        self, previous: str, following: str,
+    ) -> SourceOverlapCandidate | None:
+        """记录精确的相邻来源候选，是否保留须以实际归并结果为准。"""
+        left, right = previous.splitlines(), following.splitlines()
+        overlap = self._find_suffix_prefix_overlap(left, right)
+        if not overlap:
+            return None
+        return SourceOverlapCandidate(
+            previous_start_line=len(left) - overlap + 1,
+            previous_end_line=len(left), following_start_line=1,
+            following_end_line=overlap,
+            matched_lines=sum(bool(line.strip()) for line in right[:overlap]),
+        )
+
     def _match_overlap(
         self, a_content_lines: list[str], b_content_lines: list[str],
     ) -> tuple[int, float]:
@@ -378,6 +445,27 @@ class PageDeduplicator:
     def _rewrite_image_refs(self, page: PageOCR) -> str:
         """重写图片引用：委托模块级 ``rewrite_image_refs_to_ocr_dir``。"""
         return rewrite_image_refs_to_ocr_dir(page)
+
+
+class AdjacentSourceReview:
+    """只暂存紧邻来源页，供脱敏前发现未确认的重叠。"""
+
+    def __init__(self, dedup: PageDeduplicator) -> None:
+        self._dedup = dedup
+        self._previous: str | None = None
+        self.exact_candidate: SourceOverlapCandidate | None = None
+
+    def advance(self, text: str) -> SourceOverlapCandidate | None:
+        previous, self._previous = self._previous, text
+        self.exact_candidate = None
+        if previous is None:
+            return None
+        self.exact_candidate = self._dedup.find_exact_overlap_review_candidate(
+            previous, text,
+        )
+        if self.exact_candidate is not None:
+            return None
+        return self._dedup.find_overlap_review_candidate(previous, text)
 
 
 class IncrementalMerger:

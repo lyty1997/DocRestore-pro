@@ -477,6 +477,25 @@ export function DocCodePreview({
     );
   };
 
+  const renderWarnings = (): React.JSX.Element | undefined => {
+    if (selectedDoc === undefined || selectedDocFailed || selectedDoc.warnings.length === 0) {
+      return undefined;
+    }
+    return (
+      <div className="doc-warning-banner" role="alert">
+        <span className="doc-warning-icon" aria-hidden="true">⚠</span>
+        <ul className="doc-warning-list">
+          {selectedDoc.warnings.map((w, i) => (
+            // 同一 code 可能多次出现，索引保证每条提示均有独立 key。
+            <li key={`${String(i)}-${w.code}`}>
+              {t(`taskDetail.warnings.${w.code}`, w.params)}
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
+  };
+
   const renderBody = (): React.JSX.Element => {
     if (codeAvailable && viewMode === "code") {
       return (
@@ -493,22 +512,6 @@ export function DocCodePreview({
     }
     return (
       <>
-        {/* #96：非致命软降级（VL 退本地 / PDF 缺页 / 段截断），文档可用但有降级 */}
-        {!selectedDocFailed && selectedDoc.warnings.length > 0 && (
-          <div className="doc-warning-banner" role="alert">
-            <span className="doc-warning-icon" aria-hidden="true">⚠</span>
-            <ul className="doc-warning-list">
-              {selectedDoc.warnings.map((w, i) => (
-                // key 带 index：同一 code 可能重复出现（如多个缺口），纯用 code 会
-                // React key 冲突而丢重复项。legacy（旧任务原中文串）走 warnings.legacy
-                // = "{text}" 模板，统一由 t() 渲染，组件内不直接索引 params。
-                <li key={`${String(i)}-${w.code}`}>
-                  {t(`taskDetail.warnings.${w.code}`, w.params)}
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
         <div className="preview-split">
           <SourceImagePanel
             ref={(el) => { setLeftScrollEl(el ?? undefined); }}
@@ -574,6 +577,7 @@ export function DocCodePreview({
       {renderHeader()}
       {renderDocSummary()}
       {renderDocTabs()}
+      {renderWarnings()}
       {renderBody()}
     </>
   );

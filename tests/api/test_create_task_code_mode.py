@@ -15,16 +15,23 @@ from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
+from pydantic import ValidationError
 
 from docrestore.api import routes
 from docrestore.api.schemas import (
     CodeRestoreConfigRequest,
     CreateTaskRequest,
     OCRConfigRequest,
+    PowerPointRestoreConfigRequest,
 )
 
 
 class TestCreateTaskRequestSchema:
+    @pytest.mark.parametrize("ratio", [-0.1, 0.6])
+    def test_ppt_top_extension_rejects_out_of_range(self, ratio: float) -> None:
+        with pytest.raises(ValidationError):
+            PowerPointRestoreConfigRequest(rectify_top_extend_ratio=ratio)
+
     def test_code_field_default_none(self) -> None:
         req = CreateTaskRequest(image_dir="/var/data/x")
         assert req.code is None
@@ -190,7 +197,9 @@ class TestCreateTaskCodeFlowsToManager:
             json={
                 "image_dir": str(img_dir),
                 "output_dir": str(tmp_path / "ppt_out"),
-                "ppt": {"enable": True, "rectify": False},
+                "ppt": {
+                    "enable": True, "rectify": False, "rectify_top_extend_ratio": 0,
+                },
             },
         )
         assert resp.status_code == 200
@@ -201,3 +210,4 @@ class TestCreateTaskCodeFlowsToManager:
         assert task.ppt is not None
         assert task.ppt.enable is True
         assert task.ppt.rectify is False
+        assert task.ppt.rectify_top_extend_ratio == 0

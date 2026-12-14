@@ -29,7 +29,9 @@ import pytest
 
 from docrestore.models import PageOCR, Region
 from docrestore.pipeline.config import DedupConfig
-from docrestore.processing.dedup import PageDeduplicator, retain_field_context
+from docrestore.processing.dedup import (
+    AdjacentSourceReview, PageDeduplicator, retain_field_context,
+)
 
 
 def _make_dedup(
@@ -54,6 +56,40 @@ def test_retained_field_context_is_bounded_and_drops_other_text() -> None:
     context = retain_field_context(context, "后续正文\n" * 32, separate_next=False)
     assert len(context) == 32
     assert set(context) == {""}
+
+
+def test_inexact_overlap_is_reported_without_changing_the_merge() -> None:
+    """空行差异不能静默漏报，也不能仅因相似而删除任一来源。"""
+    shared = ["alpha operation", "beta operation", "gamma operation", "delta operation"]
+    first = "\n".join(["first unique", *shared])
+    following = "\n".join([shared[0], "", *shared[1:], "second unique"])
+    dedup = _make_dedup()
+    candidate = dedup.find_overlap_review_candidate(first, following)
+    assert candidate is not None
+    assert candidate.matched_lines == 4
+    assert (candidate.previous_start_line, candidate.previous_end_line) == (2, 5)
+    assert (candidate.following_start_line, candidate.following_end_line) == (1, 5)
+    merged = dedup.merge_two_pages(first, following)
+    assert merged.overlap_lines == 0
+    assert first in merged.text
+    assert following in merged.text
+
+
+def test_exact_overlap_does_not_need_an_inexact_review_candidate() -> None:
+    shared = ["alpha operation", "beta operation", "gamma operation"]
+    first = "\n".join(["first unique", *shared])
+    following = "\n".join([*shared, "second unique"])
+    assert _make_dedup().find_overlap_review_candidate(first, following) is None
+
+
+def test_overlap_review_only_compares_adjacent_sources() -> None:
+    review = AdjacentSourceReview(_make_dedup())
+    shared = ["alpha operation", "beta operation", "gamma operation", "delta operation"]
+    first = "\n".join(["first unique", *shared])
+    following = "\n".join([shared[0], "", *shared[1:], "third unique"])
+    assert review.advance(first) is None
+    assert review.advance("entirely unrelated intermediate page") is None
+    assert review.advance(following) is None
 
 
 class TestMergeTwoPages:

@@ -205,6 +205,42 @@ class TestNormalizeWhitespace:
 class TestCollapseDegenerateRuns:
     """退化重复折叠测试（OCR 撞二进制 / 内存 dump 产生的短单元超长重复行）。"""
 
+    async def test_near_loop_is_preserved_and_reported(
+        self, cleaner: OCRCleaner,
+    ) -> None:
+        """非精确长循环只是线索，不能据相似性删除原文。"""
+        units = ["xyxy" if i % 4 else "xyxz" for i in range(48)]
+        raw = "正文：" + "".join(units) + "\n下一行"
+        page = PageOCR(Path("input.jpg"), (100, 100), raw)
+        assert (await cleaner.clean(page)).text == raw
+        assert cleaner.has_suspected_degenerate_run(page.text)
+
+    def test_near_loop_ignores_dividers_and_protected_link_targets(
+        self, cleaner: OCRCleaner,
+    ) -> None:
+        """纯结构分隔符和链接目标不产生新的循环线索。"""
+        near = "".join("xyxy" if i % 4 else "xyxz" for i in range(48))
+        assert not cleaner.has_suspected_degenerate_run("-" * 160 + "=" * 20)
+        assert not cleaner.has_suspected_degenerate_run(
+            f"[link](https://example.invalid/{near})",
+        )
+
+    @pytest.mark.parametrize(("prefix", "suffix"), [
+        ("", ""),
+        ("样品编号：", ""),
+        ("测量值：", " mg"),
+        ("0x", ""),
+        ("<table><tr><td>", "</td></tr></table>"),
+    ])
+    async def test_long_numeric_repeat_is_preserved_for_review(
+        self, cleaner: OCRCleaner, prefix: str, suffix: str,
+    ) -> None:
+        """数字、编号和表格值即使重复也不能只凭形状截断。"""
+        raw = f"{prefix}{'0' * 200}{suffix}"
+        page = PageOCR(Path("input.jpg"), (100, 100), raw)
+        assert (await cleaner.clean(page)).text == raw
+        assert cleaner.has_suspected_degenerate_run(page.text)
+
     def test_collapses_long_two_char_run(
         self, cleaner: OCRCleaner
     ) -> None:
@@ -222,14 +258,14 @@ class TestCollapseDegenerateRuns:
         # 留下可见折叠标记
         assert "折叠" in result
 
-    def test_collapses_hex_zero_dump(
+    def test_numeric_zero_dump_is_retained_for_review(
         self, cleaner: OCRCleaner
     ) -> None:
-        """单字符（``0``）超长重复（内存 dump 常见）被折叠。"""
+        """零序列可能是数值，不能仅凭形状认定为内存 dump 幻觉。"""
         line = "0" * 200
         result = cleaner.collapse_degenerate_runs(line)
-        assert len(result) < len(line)
-        assert "折叠" in result
+        assert result == line
+        assert cleaner.has_suspected_degenerate_run(result)
 
     def test_short_repeat_below_threshold_kept(
         self, cleaner: OCRCleaner
@@ -248,29 +284,29 @@ class TestCollapseDegenerateRuns:
     @pytest.mark.parametrize("unit", [
         " %04x", "/demo_bus", " *device_handle_t", ", std::vector<FrameDecoderContext",
     ])
-    async def test_collapses_long_token_loops(
+    async def test_preserves_long_token_loops_for_review(
         self, unit: str, cleaner: OCRCleaner,
     ) -> None:
-        """页内清洗保留前后技术信息、邻行和可追溯的折叠字数。"""
+        """未经来源确认的技术片段必须完整保留。"""
         prefix, suffix = "代码上下文：", "。附加说明"
         raw = f"{prefix}{unit * 300}{suffix}\n下一段"
         page = PageOCR(Path("input.jpg"), (1400, 800), raw)
         cleaned = (await cleaner.clean(page)).text
-        expected = f"{prefix}{unit * 3}…[退化重复折叠 {len(unit) * 300}字符]{suffix}"
-        assert cleaned == raw.replace(prefix + unit * 300 + suffix, expected)
+        assert cleaned == raw
+        assert cleaner.has_suspected_degenerate_run(cleaned)
 
     @pytest.mark.asyncio
-    async def test_collapses_extreme_identifier_loop_without_losing_context(
+    async def test_preserves_extreme_identifier_loop_without_losing_context(
         self, cleaner: OCRCleaner,
     ) -> None:
-        """未加引号的超长标识符循环折叠，原始 OCR 和相邻内容保留。"""
+        """未加引号的超长标识符也不能仅凭形状折叠。"""
         unit = "_node_link"
         repeated = unit * 200
         raw = f"int record{repeated}(void);\n下一行\n![图](images/a.jpg)"
         page = PageOCR(Path("input.jpg"), (1400, 800), raw)
         cleaned = (await cleaner.clean(page)).text
-        marker = f"…[退化重复折叠 {len(repeated)}字符]"
-        assert cleaned == raw.replace(repeated, unit * 3 + marker)
+        assert cleaned == raw
+        assert cleaner.has_suspected_degenerate_run(cleaned)
         assert page.raw_text == raw
 
     @pytest.mark.parametrize("unit", ["%08x, ", "wm"])
@@ -390,10 +426,10 @@ class TestCollapseDegenerateRuns:
         assert len(result.splitlines()) == 3
 
     @pytest.mark.asyncio
-    async def test_clean_collapses_degenerate_page(
+    async def test_clean_preserves_degenerate_page_for_review(
         self, cleaner: OCRCleaner
     ) -> None:
-        """clean() 端到端：含退化重复行的页被折叠，正文与图片引用保留。"""
+        """clean() 保留未经确认的重复，正文与图片引用保持可核对。"""
         prefix = 'pui8Src=0x3fcc792000 "'
         raw = (
             "## 调试 backtrace\n\n"
@@ -409,10 +445,8 @@ class TestCollapseDegenerateRuns:
         result = await cleaner.clean(page)
         cleaned = result.cleaned_text
         assert cleaned is not None
-        # 退化游程消失
-        assert "wm" * 5000 not in cleaned
-        # 整页清洗后长度被极大压缩（原始 1 万+ → 数百）
-        assert len(cleaned) < 500
+        assert "wm" * 5000 in cleaned
+        assert cleaner.has_suspected_degenerate_run(cleaned)
         # 正文标题、dump 上下文、图片引用都保留
         assert "调试 backtrace" in cleaned
         assert "pui8Src=0x3fcc792000" in cleaned
