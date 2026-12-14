@@ -75,8 +75,10 @@ function App(): React.JSX.Element {
   /** 选中历史任务 */
   const handleSelectTask = useCallback((tid: string) => {
     navigate(false);
+    // 刚完成的任务也会出现在侧栏。沿原入口返回，避免把同一份草稿换成历史预览。
+    if (libraryOpen && selectedTaskId === undefined && tid === taskId && status === "completed") return;
     setSelectedTaskId(tid);
-  }, [navigate]);
+  }, [navigate, libraryOpen, selectedTaskId, taskId, status]);
 
   /** 刷新侧边栏任务列表 */
   const refreshTaskList = useCallback(() => {
@@ -153,14 +155,14 @@ function App(): React.JSX.Element {
         {libraryError !== undefined && (
           <p role="alert">{t("library.error", { reason: libraryError })}</p>
         )}
-        {libraryOpen && library !== undefined && (
-          <LibraryWorkbench key={library} libraryId={library}
+        {library !== undefined && (
+          <LibraryWorkbench key={library} libraryId={library} open={libraryOpen}
             taskId={selectedTaskId ?? (isTerminal ? taskId : undefined)} />
         )}
 
-        {/* 新建任务模式 */}
-        {!libraryOpen && isCreateMode && (
-          <>
+        {/* 资料库切换只隐藏当前任务，保留文档和源码编辑器的内存草稿。 */}
+        {isCreateMode ? (
+          <div hidden={libraryOpen}>
             <section className="section-form">
               <TaskForm onSubmit={startTask} disabled={isProcessing} />
             </section>
@@ -223,21 +225,20 @@ function App(): React.JSX.Element {
                 </button>
               </section>
             )}
-          </>
-        )}
-
-        {/* 查看历史任务详情 */}
-        {!libraryOpen && !isCreateMode && (
-          <TaskDetail
-            key={selectedTaskId}
-            taskId={selectedTaskId}
-            onDeleted={() => {
-              setSelectedTaskId(undefined);
-              refreshTaskList();
-            }}
-            onTaskListRefresh={refreshTaskList}
-            onSelectTask={handleSelectTask}
-          />
+          </div>
+        ) : (
+          <div hidden={libraryOpen}>
+            <TaskDetail
+              key={selectedTaskId}
+              taskId={selectedTaskId}
+              onDeleted={() => {
+                setSelectedTaskId(undefined);
+                refreshTaskList();
+              }}
+              onTaskListRefresh={refreshTaskList}
+              onSelectTask={handleSelectTask}
+            />
+          </div>
         )}
       </main>
 

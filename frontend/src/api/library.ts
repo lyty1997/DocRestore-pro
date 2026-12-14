@@ -31,6 +31,7 @@ export const recordSchema = z.object({
     "expired", "discarding", "deleted", "admitted", "dismissed"]),
   ordinal: z.number().optional(),
   reason: z.string().nullable().optional(),
+  retryable: z.boolean().optional(),
   stage_id: id.optional(),
   name: z.string().optional(),
   can_preview: z.boolean().optional(),
@@ -180,7 +181,16 @@ export async function downloadAsset(stage: string, assetId: string): Promise<voi
 
 /** UI 只展示稳定错误码，不把请求或校验异常直接呈现给用户。 */
 export function reason(error: unknown): string {
-  if (error instanceof ApiError) return error.code ?? ("HTTP " + String(error.httpStatus));
+  if (error instanceof ApiError) {
+    if (error.code) return error.code;
+    if (error.httpStatus !== undefined) return "HTTP " + String(error.httpStatus);
+    if (error.kind === "parse") return "INVALID_RESPONSE";
+  }
   if (error instanceof z.ZodError) return "INVALID_RESPONSE";
   return "NETWORK_ERROR";
+}
+
+export function canRetrySubmission(error: unknown): boolean {
+  if (!(error instanceof ApiError) || error.httpStatus === undefined) return true;
+  return error.httpStatus >= 500 || [408, 425, 429].includes(error.httpStatus);
 }

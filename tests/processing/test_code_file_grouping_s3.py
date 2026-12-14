@@ -152,6 +152,13 @@ def test_two_way_tie_uses_larger_ocr_score_gap_only_as_provisional_evidence() ->
 @pytest.mark.parametrize(("first", "second", "scores"), [
     ("value = 0x10;", "value = 0x20;", (0.7, 0.99)),
     ("value = -1;", "value = +1;", (0.7, 0.99)),
+    ("return - 273.15;", "return 273.15;", (0.7, 0.99)),
+    ("return 10ms;", "return 10s;", (0.7, 0.99)),
+    ("return 1.0e3f;", "return 1.0e3L;", (0.7, 0.99)),
+    ("return 0x10u;", "return 0x10L;", (0.7, 0.99)),
+    ("return 80µs;", "return 80ms;", (0.7, 0.99)),
+    ("value = +\t.25;", "value = - .25;", (0.7, 0.99)),
+    ("value = - (0x10);", "value = (0x10);", (0.7, 0.99)),
     ('print("alpha");', 'print("bravo");', (0.7, 0.99)),
     ("const x = `red`;", "const x = `blue`;", (0.7, 0.99)),
     ("x := `red", "x := `blue", (0.7, 0.99)),

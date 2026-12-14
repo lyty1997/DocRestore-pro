@@ -12,11 +12,11 @@ import pytest
 from fastapi import FastAPI
 from httpx import AsyncClient
 
-from docrestore.library.candidate import Unit
+from docrestore.library.candidate import Asset, Unit
 from docrestore.library.contracts import LibraryError, Principal, digest, new_id
 from docrestore.library.objects import Ref
 from docrestore.library.reading import parse_reading
-from docrestore.library.spans import Lines, Reading
+from docrestore.library.spans import Lines, Reading, ReadingBudget
 from docrestore.library.stage_views import load_stage
 from docrestore.library.store import Store
 from docrestore.output.exporters.html_table import build_grid, parse_one_table
@@ -34,6 +34,20 @@ def unit(text: str) -> Unit:
 
 def parse(text: str, fmt: Literal["markdown", "code"] = "markdown") -> Reading:
     return parse_reading(unit(text), text.encode(), fmt)
+
+
+def test_budget_counts_crlf_and_inline_anchors() -> None:
+    rows = ["first", "second"]
+    text = "\r\n".join(rows) + "\r\n"
+    reading = parse_reading(unit(text), text.encode(), "txt",
+                            budget=ReadingBudget(lines=2))
+    assert len(reading.blocks) == len(rows)
+    with pytest.raises(LibraryError, match="READING_LIMIT_EXCEEDED"):
+        parse_reading(unit(text), text.encode(), "txt", budget=ReadingBudget(blocks=1))
+    text = "a $x$ and $y$"
+    with pytest.raises(LibraryError, match="READING_LIMIT_EXCEEDED"):
+        parse_reading(unit(text), text.encode(), "markdown",
+                      budget=ReadingBudget(anchors=2))
 
 
 async def test_a_b_round_trip(
@@ -225,3 +239,45 @@ def test_inline_code_excludes_only_its_own_symbols() -> None:
     lines = Lines(text.encode())
     positions = [lines.read(a.span) for a in result.blocks[0].anchors[1:]]
     assert positions == [formula, note]
+
+
+@pytest.mark.parametrize("image", [
+    "![scan](images/scan.png)", '<img src="images/scan.png">', "![scan][photo]",
+])
+def test_attachment_after_multiline_literal(image: str) -> None:
+    name = "images/scan.png"
+    text = f"`example {image}\r\ncontinued` {image}\r\n\r\n[photo]: {name}\r\n"
+    src = unit(text)
+    src.assets.append(Asset(name=name, media_type="image/png", ref=Ref(
+        id=new_id(), role="attachment", size=3, sha256=digest(b"png"),
+    )))
+    reading = parse_reading(src, text.encode(), "markdown")
+    anchor, = [a for b in reading.blocks for a in b.anchors if a.kind == "attachment"]
+    assert anchor.span.first_line == anchor.span.last_line == 2
+    assert Lines(text.encode()).read(anchor.span) == text.splitlines()[1]
+
+
+@pytest.mark.parametrize(("first", "more"), [
+    ("- ", "  "), ("> ", "> "), ("> 1. ", ">    "),
+])
+def test_nested_table_and_inline_evidence(first: str, more: str) -> None:
+    rows = ["示例 $x$ [^a]", "", "| 头 | 值 |", "| --- | --- |", "| 甲 | 乙 |",
+            "", "`$not_math$` and $y$"]
+    text = first + ("\r\n" + more).join(rows)
+    reading = parse(text)
+    lines = Lines(text.encode())
+    grid, = [b.table for b in reading.blocks if b.table]
+    assert [lines.read(c.value) for c in grid.cells] == ["头", "值", "甲", "乙"]
+    assert grid.cells[-1].headers == [2]
+    assert [lines.read(a.span) for b in reading.blocks for a in b.anchors
+            if a.kind in ("formula", "footnote")] == ["$x$", "[^a]", "$y$"]
+    assert all(a.span.end <= b.span.start
+               for a, b in zip(reading.blocks, reading.blocks[1:], strict=False))
+
+
+def test_nested_ragged_table_keeps_reason() -> None:
+    text = "> | a | b |\n> |---|---|\n> | x |"
+    block, = parse(text).blocks
+    assert block.table is None
+    assert block.reason == "TABLE_UNALIGNED"
+    assert Lines(text.encode()).read(block.span) == text

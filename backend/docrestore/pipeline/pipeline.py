@@ -123,7 +123,7 @@ from docrestore.output.geometry_reference import (
 )
 from docrestore.output.markdown_refs import iter_page_markers, rendered_inline_text
 from docrestore.output.original import ORIGINAL_FILENAME, bind_original
-from docrestore.output.renderer import PageReferences, Renderer
+from docrestore.output.renderer import PPTX_IMAGES_FILENAME, PageReferences, Renderer
 from docrestore.output.doc_meta_sidecar import with_entity_check_notice
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
@@ -2244,8 +2244,9 @@ def _make_repair_progress(
 
 def _apply_pdf_missing_warnings(
     results: list[PipelineResult], missing_by_doc: dict[str, int],
+    truncated_by_doc: dict[str, int] | None = None,
 ) -> list[PipelineResult]:
-    """把 PDF 缺页数挂到对应文档结果的 warnings（#96，按 doc_dir 匹配，就地改）。
+    """按 doc_dir 记录 PDF 渲染失败和上限截断的页数（#96，就地修改）。
 
     单 PDF 落根=doc_dir ""、多 PDF=stem；坏页跳过后文档不完整但仍可用（任务仍
     COMPLETED，不翻 error），软降级 warning 让用户知道"缺了几页"。
@@ -2253,16 +2254,19 @@ def _apply_pdf_missing_warnings(
     返回实际追加了缺页 warning 的结果，供上层重写 ``.doc_meta.json``（#5 审查
     F2：该 warning 在 sidecar 首次落盘之后才追加，需重写以让 JSON 导出同步）。
     """
-    if not missing_by_doc:
-        return []
+    truncated_by_doc = truncated_by_doc or {}
     changed: list[PipelineResult] = []
     for r in results:
-        missing = missing_by_doc.get(r.doc_dir)
-        if missing:
-            r.warnings = [
-                *r.warnings,
-                PipelineWarning("pdf_pages_missing", {"count": missing}),
-            ]
+        notices = [
+            PipelineWarning(code, {"count": count})
+            for code, counts in (
+                ("pdf_pages_missing", missing_by_doc),
+                ("pdf_pages_truncated", truncated_by_doc),
+            )
+            if (count := counts.get(r.doc_dir, 0)) > 0
+        ]
+        if notices:
+            r.warnings = [*r.warnings, *notices]
             changed.append(r)
     return changed
 
@@ -2647,9 +2651,10 @@ class ImageOverrides:
         images = scan_images(directory)
         if render := self.renders.get(directory):
             names = {name for name, _ in render.pages}
+            previous = dict(render.previous_pages)
             images = [
-                p for p in images if p.name in names
-                or not re.fullmatch(r".+_page_\d+\.png", p.name)
+                p for p in images if p.name in names or p.name not in previous
+                or p.is_symlink() or _file_sha256(p) != previous[p.name]
             ]
             if names - {p.name for p in images}:
                 raise ValueError("本轮 PDF 渲染页缺失")
@@ -2749,6 +2754,7 @@ def _reset_geometry_run_state(
     root = output_dir.resolve(strict=False)
     for filename in (
         ".layout.json", ".ppt_layout.json", ".code_layout.json", ORIGINAL_FILENAME,
+        PPTX_IMAGES_FILENAME,
     ):
         sidecar = root / filename
         if sidecar.is_symlink():
@@ -2882,26 +2888,18 @@ def _scan_pptx(image_dir: Path) -> list[Path]:
     )
 
 
-#: 自产幻灯片渲染图命名尾巴：``{stem}_slide_0001.png``（见 render.pptx_slides）。
-_SLIDE_IMAGE_RE = re.compile(r"_slide_\d{4}\.png$")
-
-
 def _has_foreign_images(image_dir: Path) -> bool:
-    """image_dir 下是否存在「非本流程自产幻灯片渲染图」的图片。
+    """逐目录核对预览图。根目录已有旧预览时，仍须检查分册下的普通照片。"""
+    from docrestore.pipeline.render.pdf import verified_slide_images
 
-    PPTX 幻灯片预览会把渲染图写进 image_dir（见 ``_ingest_pptx`` / docs §8）；resume
-    二次运行若直接用 ``find_image_dirs`` 判定，会把上一轮自产的 ``*_slide_NNNN.png``
-    误判成「PPTX 与图片混合」而 fail-fast。这里排除自产命名，只在存在**真正外来图片**
-    时返回 True，其余交给 API 层的输入互斥闸做主防线。
-    """
-    for d in find_image_dirs(image_dir):
-        for p in d.iterdir():
-            if (
-                p.is_file()
-                and p.suffix.lower() in _IMAGE_EXTS
-                and not _SLIDE_IMAGE_RE.search(p.name)
-            ):
+    previews = verified_slide_images(image_dir)
+    for path in image_dir.iterdir():
+        if path.is_dir() and not path.is_symlink():
+            if _has_foreign_images(path):
                 return True
+        elif (path.suffix.lower() in _IMAGE_EXTS and path.is_file()
+              and path.name not in previews):
+            return True
     return False
 
 
@@ -3090,9 +3088,10 @@ class Pipeline:
             doc_dir = "" if single else stem
             out_dir = output_dir if single else output_dir / stem
             try:
-                parsed = await asyncio.to_thread(
+                # 取消协程不会终止写线程。等同一分册的正文、附件和原件绑定都退出。
+                parsed = await _finish_before_cancel(asyncio.to_thread(
                     pptx_to_markdown, pptx, out_dir, safe_stem=stem,
-                )
+                ))
             except Exception as exc:
                 logger.warning(
                     "PPTX 解析失败（记为部分失败）: %s: %s",
@@ -3141,10 +3140,10 @@ class Pipeline:
         )
 
         try:
-            await asyncio.to_thread(
+            await _finish_before_cancel(asyncio.to_thread(
                 render_pptx_to_dir,
                 pptx, slides_out, cfg=self._config.pdf, name_prefix=f"{stem}_",
-            )
+            ))
         except PptxSlideRenderUnavailable as exc:
             logger.warning(
                 "PPTX 幻灯片预览不可用（降级，左侧无预览）: %s: %s", pptx.name, exc,
@@ -3204,6 +3203,7 @@ class Pipeline:
                     cfg=cfg,
                     name_prefix=f"{stem}_",
                     cancelled=cancelled,
+                    preserve_inputs=True,
                 )
                 render = (
                     await _finish_before_cancel(operation, on_cancel=cancelled.set)
@@ -3329,7 +3329,14 @@ class Pipeline:
                         leaf_dirs, image_dir, output_dir, on_progress,
                         llm, gpu_lock, pii, ocr, code, ppt, overrides,
                     )
-                changed = _apply_pdf_missing_warnings(results, pdf_missing)
+                # 缓存命中仍有源页数和计划页数，独立于计划内渲染失败。
+                truncated = {
+                    ("" if directory == image_dir else directory.name):
+                    render.source_pages - render.expected
+                    for directory, render in renders.items()
+                    if render.source_pages > render.expected
+                }
+                changed = _apply_pdf_missing_warnings(results, pdf_missing, truncated)
                 await self._rewrite_doc_meta_for_pdf(
                     changed, output_dir, code_enabled=code_cfg.enable, private=private,
                 )
@@ -4028,12 +4035,18 @@ class Pipeline:
             result.warnings.append(PipelineWarning("repeat_review_required"))
         if pii_cfg.enable and self._config.profiling_enable:
             result.warnings.append(PipelineWarning("pii_profiling_disabled"))
+        render = overrides.renders.get(image_dir)
+        if render:
+            extra = {p.name for p in images}.difference(dict(render.pages))
+            if extra:
+                result.warnings.append(PipelineWarning("pdf_mixed_inputs", {
+                    "count": len(extra),
+                }))
         # JSON 导出 #5：doc/ppt 落文档语义 sidecar（代码模式内部跳过，不产 JSON）。
         # 此刻 warnings 已含引擎降级项，从最终 result 取 gaps/脱敏/warnings 落盘。
         await _finish_before_cancel(self._write_doc_meta_sidecar(
             output_dir, result, code_enabled=code_cfg.enable, private=pii_cfg.enable,
         ))
-        render = overrides.renders.get(image_dir)
         if render and not (pii_cfg.enable or code_cfg.enable or result.error):
             await _finish_before_cancel(asyncio.to_thread(
                 _bind_pdf_result, render, image_dir, pages_ref, output_dir,
@@ -4488,16 +4501,16 @@ class Pipeline:
     ) -> None:
         """PDF 缺页 warning 追加后重写受影响文档的 ``.doc_meta.json``（#5 审查 F2）。
 
-        ``pdf_pages_missing`` 是在 ``_stream_pipeline`` 首次落 sidecar **之后**才由
+        缺页和截断告警是在 ``_stream_pipeline`` 首次落 sidecar **之后**才由
         ``_apply_pdf_missing_warnings`` 追加的，若不重写，JSON 导出（只读磁盘
         sidecar）会漏掉缺页降级信号，与 DB/`/results` 的 warnings 分叉。按最终
         ``result.warnings`` 重写，保证两条读取路径一致。仅重写实际有变化的结果。
         """
         for r in changed:
             doc_dir = output_dir / r.doc_dir if r.doc_dir else output_dir
-            await self._write_doc_meta_sidecar(
+            await _finish_before_cancel(self._write_doc_meta_sidecar(
                 doc_dir, r, code_enabled=code_enabled, private=private,
-            )
+            ))
 
     async def _write_doc_layout_sidecar(  # noqa: C901
         self,
@@ -5051,16 +5064,12 @@ class Pipeline:
                 _check_code_missing_pages, missing_line_pages, PIIGuard(pii_cfg),
                 code_incomplete,
             )
-            written_names = [
-                path.relative_to(render_result.files_dir).as_posix()
-                for path in render_result.written_files
-            ]
-            if written_names != [src.path for src in sources]:
-                renamed_pages = max(renamed_pages, 1)
         # 落代码版面 sidecar（悬停行↔原图放大；失败仅告警不阻断）。
         if not renamed_pages:
             await _finish_before_cancel(
-                self._write_code_layout_sidecar(sources, output_dir),
+                self._write_code_layout_sidecar(
+                    render_result.delivered_sources, output_dir,
+                ),
             )
         if quality is not None:
             await detect_code_mode_quality(

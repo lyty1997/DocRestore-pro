@@ -412,6 +412,8 @@ class GPUListResponse(BaseModel):
   此页画布。两者都经过 PP、VL 和成稿核验。`ppt.rectify` 控制 PPT 透视矫正，`code.secondary_column_ocr` 控制代码栏识别增强。
 - 文档照片在质量报告写入本轮核验摘要、任务登记成功结果后开放正文、插图和导出。批量 ZIP 只收录可交付的分册。
   运行中可从 `/tasks/{id}/quality` 查看核验状态。核验已完成且仍有待复核线索时，成稿可读并附线索数量。
+  已登记分册后，质量接口只汇总本任务的分册报告，私有输出仍先核验全树。
+  PPTX 直解析的插图、ZIP 与资料库共用本轮抽取清单，旧图片即使仍在磁盘也不参与交付。
 
 请求示例：
 
@@ -506,6 +508,9 @@ class GPUListResponse(BaseModel):
 返回 `TaskResultsResponse`，`results` 中每项对应一个子文档（单文档任务长度为 1，`doc_title` / `doc_dir` 可能为空）。
 结果列表和下载各在一次请求中核对一次[输出归属](pipeline.md)，逐分册判断可读性。
 读取期间保留分册占用，拦住交叠写入。失去归属的分册不影响其他分册。
+单项读取从核验到取得完整内容都持有共享占用，包括代码索引、源码、诊断、版面和质量报告。
+文件响应持有至发送结束，依赖 [FastAPI 0.118 起的请求清理时序](https://fastapi.tiangolo.com/advanced/advanced-dependencies/)。
+临时写入冲突返回 409，归属查询不可用返回 503，可稍后重试。
 
 #### GET /api/v1/tasks/{task_id}/result.json — 机器可读结构化 JSON（#5）
 

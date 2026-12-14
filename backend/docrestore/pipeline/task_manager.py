@@ -29,7 +29,8 @@ import logging
 import os
 import traceback
 import uuid
-from collections.abc import AsyncIterator, Coroutine
+from collections import Counter
+from collections.abc import AsyncIterator, Coroutine, Iterable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -159,7 +160,7 @@ def _overlaps(first: str | None, second: str | None) -> bool:
     )
 
 
-def _occupied(prefix: str | None, held: set[str]) -> bool:
+def _occupied(prefix: str | None, held: Iterable[str]) -> bool:
     return any(_overlaps(prefix, other) for other in held)
 
 
@@ -293,6 +294,7 @@ class TaskManager:
         self._deleting_output_prefixes: set[str] = set()
         self._resuming_output_prefixes: set[str] = set()
         self._active_output_prefixes: set[str] = set()
+        self._output_readers: Counter[str] = Counter()
         self._subscribers: dict[str, set[asyncio.Queue[TaskProgress]]] = {}
         self._hydrated_from_db = False
         # 追踪所有 fire-and-forget 的后台协程（DB 持久化 / 进度广播 /
@@ -783,8 +785,20 @@ class TaskManager:
             raise OutputDirectoryDeletingError(output_dir)
         if _occupied(prefix, self._resuming_output_prefixes):
             raise OutputDirectoryBusyError(output_dir, "继续")
-        if _occupied(prefix, self._active_output_prefixes):
+        if self._in_use(prefix):
             raise OutputDirectoryBusyError(output_dir, "处理")
+
+    def _in_use(self, prefix: str | None) -> bool:
+        return (_occupied(prefix, self._active_output_prefixes)
+                or _occupied(prefix, self._output_readers))
+
+    def _pending_outputs(self) -> Iterable[str]:
+        """在锁内核对已登记、尚未进入 run_task 的写者。"""
+        for task in self._tasks.values():
+            if task.status is TaskStatus.PENDING and not task.registration_failed:
+                prefix = self._try_output_prefix(task.output_dir)
+                if prefix is not None:
+                    yield prefix
 
     async def _claim_output(self, task: Task, peers: _OutputPeers) -> None:
         """已持有工作区占用，先落实新旧归属，再允许转换写入。"""
@@ -1332,63 +1346,61 @@ class TaskManager:
 
     @asynccontextmanager
     async def hold_result_batch(
-        self, task: Task, root: str, leaves: set[str],
+        self, task: Task, root: str, leaves: set[str], *, write: bool = False,
     ) -> AsyncIterator[set[str]]:
-        """先占用可读分册，再对整批做一次归属核对。占用中的兄弟分册独立跳过。"""
+        """对未撤销的分册一次占用。读者共享，临时冲突整批重试。"""
         async with self._lock:
             busy = (self._active_output_prefixes | self._deleting_output_prefixes
                     | self._resuming_output_prefixes)
-            # 创建已完成、run_task 尚未启动的写者也有优先权，不能抢占后让它启动失败。
-            busy.update(
-                prefix for other in self._tasks.values()
-                if other.status is TaskStatus.PENDING and not other.registration_failed
-                and (prefix := self._try_output_prefix(other.output_dir)) is not None
-            )
+            busy.update(self._pending_outputs())
             held = {
                 leaf for leaf in leaves
                 if (leaf == root or leaf.startswith(root + "/"))
-                and not _occupied(leaf, busy)
                 and not _occupied(leaf, task.excluded_outputs)
             }
             if (not task.output_claimed or task.output_superseded
                     or self.get_task(task.task_id) is not task):
                 held.clear()
-            self._active_output_prefixes.update(held)
+            if write:
+                busy.update(self._output_readers)
+            if any(_occupied(leaf, busy) for leaf in held):
+                raise OutputDirectoryBusyError(task.output_dir, "处理")
+            if write:
+                self._active_output_prefixes.update(held)
+            else:
+                self._output_readers.update(held)
         try:
             newer = (await self._output_peers(task, root)).newer if held else set()
             yield {leaf for leaf in held if not _occupied(leaf, newer)}
         finally:
-            self._active_output_prefixes.difference_update(held)
+            # 与同步 create_task 共用事件循环。取消时也不可在释放前挂起。
+            if write:
+                self._active_output_prefixes.difference_update(held)
+            else:
+                for leaf in held:
+                    self._output_readers[leaf] -= 1
+                    if not self._output_readers[leaf]:
+                        del self._output_readers[leaf]
 
     @asynccontextmanager
     async def hold_delivery(
-        self, task: Task, directory: Path | None = None,
+        self, task: Task, directory: Path | None = None, *, write: bool = False,
     ) -> AsyncIterator[None]:
-        """在既有输出生命周期内独占一次已交付快照或编辑。"""
+        """读取已交付的快照，或独占编辑。失败任务仅允许访问成功分册。"""
         root = self._output_prefix(task.output_dir)
         prefix = self._output_prefix(str(directory)) if directory else root
-        async with self._lock:
-            if prefix != root and not prefix.startswith(root + "/"):
-                raise OutputDirectoryBusyError(task.output_dir, "复用")
-            if (
-                self.get_task(task.task_id) is not task
-                or task.status not in _TERMINAL_STATUSES
-                or (task.status == TaskStatus.FAILED and not any(
-                    not r.error
-                    and self._try_output_prefix(str(r.output_path.parent)) == prefix
-                    for r in task.results
-                ))
-            ):
-                raise OutputDirectoryBusyError(task.output_dir, "处理")
-            self._require_idle(task.output_dir, prefix)
-            self._active_output_prefixes.add(prefix)
-        try:
-            if await self.delivery_reused(task, prefix):
+        if task.status not in _TERMINAL_STATUSES or (
+            task.status == TaskStatus.FAILED and not any(
+                not r.error
+                and self._try_output_prefix(str(r.output_path.parent)) == prefix
+                for r in task.results
+            )
+        ):
+            raise OutputDirectoryBusyError(task.output_dir, "处理")
+        async with self.hold_result_batch(task, root, {prefix}, write=write) as owned:
+            if prefix not in owned:
                 raise OutputDirectoryBusyError(task.output_dir, "复用")
             yield
-        finally:
-            # 与 create_task 同一事件循环内的无等待操作，取消也不遗留占用。
-            self._active_output_prefixes.discard(prefix)
 
     async def update_result_markdown(
         self,
@@ -1458,7 +1470,7 @@ class TaskManager:
             result.markdown = markdown
 
         try:
-            async with self.hold_delivery(task, result.output_path.parent):
+            async with self.hold_delivery(task, result.output_path.parent, write=True):
                 await finish_before_cancel(save())
         except OutputOwnershipUnavailable:
             return "输出目录归属核对失败，请稍后重试"
@@ -1650,7 +1662,8 @@ class TaskManager:
                 return "任务正在删除，请稍后"
             if _occupied(output_prefix, self._resuming_output_prefixes):
                 return "任务正在继续，暂不能删除"
-            if _occupied(output_prefix, self._active_output_prefixes):
+            if (self._in_use(output_prefix)
+                    or _occupied(output_prefix, self._pending_outputs())):
                 return "任务仍在处理或收尾，暂不能删除"
             self._deleting_output_prefixes.add(output_prefix)
 
@@ -1988,7 +2001,7 @@ class TaskManager:
                 return "输出目录正在删除，请稍后再继续"
             if _occupied(output_prefix, self._resuming_output_prefixes):
                 return "该任务已有续跑任务在运行，请勿重复点击继续"
-            if _occupied(output_prefix, self._active_output_prefixes):
+            if self._in_use(output_prefix):
                 return "输出目录仍在处理或收尾，请稍后再继续"
             if any(
                 t.status in (TaskStatus.PENDING, TaskStatus.PROCESSING)
@@ -2031,7 +2044,7 @@ class TaskManager:
             async with self._lock:
                 if _occupied(output_prefix, self._deleting_output_prefixes):
                     return "输出目录正在删除，请稍后再继续"
-                if _occupied(output_prefix, self._active_output_prefixes):
+                if self._in_use(output_prefix):
                     return "输出目录仍在处理或收尾，请稍后再继续"
                 if any(
                     t.status in (TaskStatus.PENDING, TaskStatus.PROCESSING)
@@ -2079,28 +2092,19 @@ class TaskManager:
 
         # 重试和路由的 OCR 选项预检也会到这里。无归属的旧目录不得探测。
         try:
-            async with self._lock:
-                self._require_idle(task.output_dir, output_prefix)
-                self._active_output_prefixes.add(output_prefix)
+            async with self.hold_result_batch(
+                task, output_prefix, {output_prefix},
+            ) as owned:
+                # 不能用 local_workspace 物化一个已经不存在的旧目录。
+                if not owned or not await self._storage.list_keys(output_prefix):
+                    return None, None
+                async with self._storage.local_workspace(output_prefix) as workspace:
+                    code = self._retry_code_config(task, workspace)
+                    ppt = (self._retry_ppt_config(task, workspace)
+                           if code is None else None)
+                    return code, ppt
         except OutputDirectoryBusyError:
             return None, None
-        try:
-            if await self.delivery_reused(task, output_prefix):
-                return None, None
-            # 不能用 local_workspace 物化一个已经不存在的旧目录。
-            if not await self._storage.list_keys(output_prefix):
-                return None, None
-            async with self._storage.local_workspace(output_prefix) as output_workspace:
-                code = self._retry_code_config(task, output_workspace)
-                ppt = (
-                    self._retry_ppt_config(task, output_workspace)
-                    if code is None else None
-                )
-                return code, ppt
-        except OutputOwnershipUnavailable:
-            return None, None
-        finally:
-            self._active_output_prefixes.discard(output_prefix)
 
     @staticmethod
     def _retry_code_config(

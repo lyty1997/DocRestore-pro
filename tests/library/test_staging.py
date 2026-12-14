@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 
 from docrestore.api.library import Workspace, workspace
+from docrestore.library import code as code_reader
 from docrestore.library import preparation
 from docrestore.library.candidate import Candidate
 from docrestore.library.cleanup import sweep
@@ -247,6 +249,42 @@ async def test_expired_operation_and_failure(
     assert_unadmitted(store)
 
 
+@pytest.mark.parametrize("kind", ["txt", "upload", "code"])
+async def test_reading_limit_releases_unpublished_refs(
+    desk: AsyncClient, library_app: FastAPI, tmp_path: Path, store: Store, kind: str,
+) -> None:
+    body = ("x" * 23 + "\n") * 30_000
+    request: dict[str, object]
+    if kind == "code":
+        fx = await code_task(tmp_path)
+        library_app.state.task_manager = fx.manager
+        root = fx.sample.result.parent
+        # 单个文件均在限额内，整份源码合计超限，包括手工编辑后失去行框的源码。
+        index = root / "files-index.json"
+        entry = json.loads(index.read_bytes())[0]
+        paths = [entry["path"], "src/another.py"]
+        index.write_text(json.dumps([{**entry, "path": path} for path in paths]))
+        for path in paths:
+            (root / "files" / path).write_text(body[:len(body) // 2])
+        fx.task.results[0].warnings[0].params["files"] = len(paths)
+        request = fx.request().model_dump()
+    elif kind == "upload":
+        upload = await desk.post(
+            "staged-uploads", files={"file": ("note.txt", body.encode())},
+        )
+        request = {"kind": "upload", **upload.json()}
+    else:
+        request = {**pasted(body), "format": "txt"}
+    with patch.object(code_reader, "_layouts", wraps=code_reader._layouts) as layout:
+        failed = await prepare(desk, request, expected="failed")
+    layout.assert_not_called()
+    assert failed["reason"] == "READING_LIMIT_EXCEEDED"
+    assert not failed["retryable"]
+    assert not counts(store)["stages"]
+    assert not any(store.objects.usage().values())
+    assert_unadmitted(store)
+
+
 async def test_uploaded_and_code(
     desk: AsyncClient, library_app: FastAPI, tmp_path: Path, store: Store,
 ) -> None:
@@ -256,9 +294,15 @@ async def test_uploaded_and_code(
     upload = await desk.post(
         "staged-uploads", files={"file": (fx.sample.manual.name, content)},
     )
-    item = await prepare(desk, {"kind": "upload", **upload.json()})
+    request = {"kind": "upload", "batch_id": new_id(), **upload.json()}
+    key = new_id()
+    item = await prepare(desk, request, key=key)
     assert item["units"][0]["text"] == content.decode()
     assert counts(store)["uploads"] == 0
+    # 即使回执已被认领，重发同一请求也只取回原操作。
+    replay = await prepare(desk, request, key=key)
+    assert replay["operation_id"] == item["operation_id"]
+    assert counts(store)["stages"] == 1
     req = fx.request(2).model_dump()
     code = await prepare(desk, req)
     result = await desk.post(STAGES + code["stage_id"] + "/exports")

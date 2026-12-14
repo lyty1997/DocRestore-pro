@@ -19,6 +19,7 @@ from .candidate import Asset, Attempt, Candidate, Policy, Unit, decide
 from .contracts import Contract, LibraryError, Principal, new_id
 from .objects import LEASE_SECONDS, MAX_OBJECT, Holder, Ref, transfer
 from .schema import connect
+from .spans import ReadingBudget
 from .store import Store
 
 TextFormat = Literal["markdown", "txt"]
@@ -81,6 +82,7 @@ def decode(data: bytes, encoding: str | None) -> tuple[str, dict[str, JsonValue]
         raise LibraryError("ENCODING_REQUIRED", 422)
     if not raw.strip():
         raise LibraryError("EMPTY_DOCUMENT", 422)
+    ReadingBudget().take_lines(raw)
     positions: list[JsonValue] = []
     start = reading = 0
     original = bom

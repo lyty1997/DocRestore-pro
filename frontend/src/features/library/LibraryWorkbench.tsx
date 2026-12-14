@@ -6,12 +6,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
-  dismiss, groups, listStages, operation, reason, retryCleanup,
+  canRetrySubmission, dismiss, groups, listStages, operation, reason, retryCleanup, submitStage,
   type Group, type LibraryItem, type StagePage,
 } from "../../api/library";
 import type { Receipt, Target } from "../../api/revisions";
 import { useTranslation, type TranslationFn } from "../../i18n";
-import { AddMaterial } from "./AddMaterial";
+import { AddMaterial, type RegistrationFailure } from "./AddMaterial";
 import { Archive } from "./Archive";
 import { StageDetail } from "./StageDetail";
 
@@ -20,6 +20,7 @@ import "./library.css";
 interface Props {
   readonly libraryId: string;
   readonly taskId: string | undefined;
+  readonly open?: boolean;
 }
 
 interface View {
@@ -68,13 +69,48 @@ function StatusRow({ item, change }: {
         <strong>{t("library." + (cleanup ? "cleanup" : item.state))}</strong>
         {item.ordinal !== undefined && <span> · {t("library.unit", { n: item.ordinal + 1 })}</span>}
         <p className="lib-note">{item.operation_id} {item.reason}</p>
-        {failed && <p>{t("library.resubmit")}</p>}
+        {failed && <p>{t(item.reason === "READING_LIMIT_EXCEEDED"
+          ? "library.readingLimit" : "library.resubmit")}</p>}
         {cleanup && <p>{t("library.cleanupHint")}</p>}
         {error && <p role="alert">{t("library.error", { reason: error })}</p>}
       </div>
       {!pending && <button type="button" onClick={() => { void apply(); }}>
         {t(failed ? "library.dismiss" : "library.retryCleanup")}
       </button>}
+    </div>
+  );
+}
+
+function Unconfirmed({ item, update, remove }: {
+  readonly item: RegistrationFailure;
+  readonly update: (failure: RegistrationFailure) => void;
+  readonly remove: (id?: string) => void;
+}): React.JSX.Element {
+  const { t } = useTranslation();
+  const [working, setWorking] = useState(false);
+  async function retry(): Promise<void> {
+    setWorking(true);
+    try {
+      remove(await submitStage(item.request, item.key));
+    } catch (error_: unknown) {
+      update({ ...item, code: reason(error_), retryable: canRetrySubmission(error_) });
+      setWorking(false);
+    }
+  }
+  return (
+    <div className="lib-card lib-row">
+      <div role="alert">
+        <strong>{t("library.unconfirmed")} · {t("library.unit", { n: item.request.ordinal + 1 })}</strong>
+        <p className="lib-note">{item.request.task_id} · {item.code}</p>
+        <p>{t(item.retryable ? "library.retryItem" : "library.resubmit")}</p>
+      </div>
+      <div className="lib-row">
+        {item.retryable && <button type="button" disabled={working}
+          onClick={() => { void retry(); }}>{t("common.retry")}</button>}
+        <button type="button" disabled={working} onClick={() => { remove(); }}>
+          {t("library.dismiss")}
+        </button>
+      </div>
     </div>
   );
 }
@@ -138,7 +174,7 @@ function Inbox({ view, change, libraryId, admitted }: PanelProps): React.JSX.Ele
 
   useEffect(() => {
     if (group !== "preparing") return;
-    const ids = view.tracking ?? page?.items.filter((row) =>
+    const ids = view.tracking?.length ? view.tracking : page?.items.filter((row) =>
       row.state === "preparing").map((row) => row.operation_id);
     if (!ids?.length) return;
     let stopped = false;
@@ -252,12 +288,13 @@ function Inbox({ view, change, libraryId, admitted }: PanelProps): React.JSX.Ele
   );
 }
 
-export function LibraryWorkbench({ libraryId, taskId }: Props): React.JSX.Element {
+export function LibraryWorkbench({ libraryId, taskId, open = true }: Props): React.JSX.Element | undefined {
   const { t } = useTranslation();
   const [adding, setAdding] = useState(false);
   const [target, setTarget] = useState<Target | "first">();
   const archive = target !== undefined;
   const [message, setMessage] = useState("");
+  const [failures, setFailures] = useState<RegistrationFailure[]>([]);
   const [view, setView] = useState<View>({ group: "pending", revision: 0 });
   const change = useCallback((group: Group, note: string, stage?: string) => {
     setMessage(note);
@@ -265,8 +302,18 @@ export function LibraryWorkbench({ libraryId, taskId }: Props): React.JSX.Elemen
     setView((old) => ({ group, stage, revision: old.revision + 1 }));
   }, []);
 
+  function track(ids: string[]): void {
+    setTarget(undefined);
+    setView((old) => ({
+      group: "preparing", revision: old.revision + 1,
+      tracking: [...new Set([...(old.tracking ?? []), ...ids])],
+    }));
+  }
+
+  // 切到任务页时卸载清单和预览，未确认的提交只留在当前资料库的组件内存中。
+  if (!open && !adding && failures.length === 0) return undefined;
   return (
-    <section className="lib lib-stack">
+    <section className="lib lib-stack" hidden={!open}>
       <header className="lib-row">
         <div>
           <h1>{t("library.nav")}</h1>
@@ -283,19 +330,29 @@ export function LibraryWorkbench({ libraryId, taskId }: Props): React.JSX.Elemen
           </button>
         </div>}
       </header>
-      {message && <p className="lib-message" role="status">{message}</p>}
+      {message && <p className={view.group === "preparing" && !archive
+        ? "lib-warning" : "lib-message"} role="status">{message}</p>}
+      {!adding && failures.map((item) => (
+        <Unconfirmed key={item.key} item={item}
+          update={(next) => {
+            setFailures((old) => old.map((row) => row.key === next.key ? next : row));
+          }}
+          remove={(id) => {
+            setFailures((old) => old.filter((row) => row.key !== item.key));
+            setMessage("");
+            if (id) track([id]);
+          }} />
+      ))}
       {adding ? (
         <AddMaterial taskId={taskId} cancel={() => { setAdding(false); }}
           submitted={(ids, failed) => {
             setAdding(false);
-            setTarget(undefined);
-            setMessage(failed === 0 ? t("library.submitted", { n: ids.length })
-              : t("library.batchFail", { done: ids.length, failed }));
-            setView((old) => ({
-              group: "preparing", tracking: ids, revision: old.revision + 1,
-            }));
+            setFailures((old) => [...old, ...failed]);
+            setMessage(failed.length === 0 ? t("library.submitted", { n: ids.length })
+              : t("library.batchFail", { done: ids.length, failed: failed.length }));
+            track(ids);
           }} />
-      ) : (
+      ) : open && (
         archive ? <Archive key={view.revision} target={target} libraryId={libraryId}
           changed={(result) => {
             setTarget("first");

@@ -7,11 +7,35 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
+from dataclasses import dataclass
 from typing import Literal, Self
 
 from pydantic import Field, JsonValue, model_validator
 
 from .contracts import Contract, LibraryError
+
+
+@dataclass
+class ReadingBudget:
+    """仅在新建快照时按整份成稿计数。物理行包含空行，CRLF 计一次。"""
+
+    lines: int = 16_384
+    blocks: int = 16_384
+    anchors: int = 32_768
+
+    def take_lines(self, data: str | bytes) -> None:
+        if isinstance(data, str):
+            count = data.count("\n") + data.count("\r") - data.count("\r\n")
+            tail = not data.endswith(("\n", "\r"))
+        else:
+            count = data.count(b"\n") + data.count(b"\r") - data.count(b"\r\n")
+            tail = not data.endswith((b"\n", b"\r"))
+        self.lines -= count + int(tail)
+        self.check()
+
+    def check(self) -> None:
+        if min(self.lines, self.blocks, self.anchors) < 0:
+            raise LibraryError("READING_LIMIT_EXCEEDED", 413)
 
 
 class Span(Contract):

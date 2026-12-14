@@ -91,11 +91,12 @@ class SourceFile:
     line_selection_evidence: dict[int, dict[str, str | float]] = field(
         default_factory=dict,
     )
-    #: #5 行映射：按**精修后**正文行序（0-based）索引、值为该行对应的「原 OCR line_no」
-    #: （= sidecar bbox 的键），None = rewrite/repair 新增行（无原图对应行→不放大）。
+    #: 精修后行序 → 精修前显示行号（首行号加下标），新增或改写行为 None。
     #: 空 = 精修未改行数（identity，前端按 displayLineNumber 直接查表，零回归）。
     #: 仅 LLM refine/repair 回写阶段填充（grouping/rescue 不填）。
     refined_line_map: list[int | None] = field(default_factory=list)
+    #: 折叠大缺口时记录每个精修前显示行的实际 OCR 行号，占位行为 None。
+    source_line_numbers: list[int | None] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -573,7 +574,7 @@ def _build_source_file(
             break
 
     # 按行号合并代码（language 用于决定大 gap 占位注释前缀）
-    merged_text, line_no_range, gap_flags, provenance, selections, evidence = (
+    merged_text, line_no_range, gap_flags, provenance, selections, evidence, numbers = (
         _merge_columns_by_line_no(group, language=language, ledgers=ledgers)
     )
 
@@ -607,6 +608,7 @@ def _build_source_file(
         line_provenance=provenance,
         line_selection=selections,
         line_selection_evidence=evidence,
+        source_line_numbers=numbers,
     )
 
 
@@ -778,6 +780,10 @@ def _format_gap_marker(missing_count: int, language: str | None) -> str:
 _NUMERIC_TOKEN = re.compile(
     r"[-+]?(?:0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|"
     r"(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][-+]?\d[\d_]*)?)"
+    # 保留紧邻的单位、类型和用户自定义后缀，含 µ、中文单位及百分号等。
+    r"[\w%‰°℃℉]*"
+    # OCR 可能在符号、括号和数值之间插入空格。独立符号也按顺序比对。
+    r"|[-+−＋－]"
 )
 _QUOTED_TOKEN = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''', re.X)
 _MIN_DIRECT_CONFIDENCE = 0.8
@@ -906,6 +912,7 @@ def _merge_columns_by_line_no(
     str, tuple[int, int], list[str], dict[int, str],
     dict[int, tuple[PageColumn, int]],
     dict[int, dict[str, str | float]],
+    list[int | None],
 ]:
     """按 line_no 合并多个 column，同行号多页取多数共识（S3）。
 
@@ -923,7 +930,7 @@ def _merge_columns_by_line_no(
                 (rendered, pc.page_stem, pc, index),
             )
     if not observations:
-        return "", (0, 0), [], {}, {}, {}
+        return "", (0, 0), [], {}, {}, {}, []
 
     by_line_no: dict[int, str] = {}
     provenance: dict[int, str] = {}
@@ -948,39 +955,44 @@ def _merge_columns_by_line_no(
     lo, hi = sorted_nos[0], sorted_nos[-1]
 
     flags: list[str] = []
-    missing = set(range(lo, hi + 1)) - set(sorted_nos)
+    missing = hi - lo + 1 - len(sorted_nos)
     if missing:
-        flags.append(f"code.grouping.missing_line_nos={len(missing)}")
+        flags.append(f"code.grouping.missing_line_nos={missing}")
     if disagreements:
         flags.append(f"code.merge.line_disagreement={disagreements}")
 
-    merged_text, saw_large_gap = _render_with_gaps(
+    merged_text, numbers = _render_with_gaps(
         by_line_no, sorted_nos, language,
     )
-    if saw_large_gap:
+    if numbers:
         flags.append("code.grouping.large_gap_collapsed")
-    return merged_text, (lo, hi), flags, provenance, selections, selection_evidence
+    return (merged_text, (lo, hi), flags, provenance, selections,
+            selection_evidence, numbers)
 
 
 def _render_with_gaps(
     by_line_no: dict[int, str],
     sorted_nos: list[int],
     language: str | None,
-) -> tuple[str, bool]:
-    """按行号拼接，小 gap 填空行、大 gap 单行注释占位。返回 ``(文本, 见过大gap)``。"""
+) -> tuple[str, list[int | None]]:
+    """占位、正文和行号同步生成。未折叠时仍使用连续行号。"""
     parts: list[str] = []
+    numbers: list[int | None] = []
     prev_no = sorted_nos[0] - 1
     saw_large_gap = False
     for no in sorted_nos:
         gap = no - prev_no - 1
         if gap > _GAP_FILL_THRESHOLD:
             parts.append(_format_gap_marker(gap, language))
+            numbers.append(None)
             saw_large_gap = True
         elif gap > 0:
             parts.extend([""] * gap)
+            numbers.extend([None] * gap)
         parts.append(by_line_no[no])
+        numbers.append(no)
         prev_no = no
-    return "\n".join(parts), saw_large_gap
+    return "\n".join(parts), numbers if saw_large_gap else []
 
 
 def _consensus_line(obs: list[tuple[str, str]]) -> tuple[str, str]:

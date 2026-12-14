@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 import pytest
 from fastapi import FastAPI
@@ -18,6 +18,10 @@ from docrestore.library.journal import history
 from docrestore.library.schema import check_integrity, connect
 from docrestore.library.store import Store
 from docrestore.output.doc_meta_sidecar import DocMeta, write_doc_meta
+from docrestore.output.exporters.json_exporter import build_document_json
+from docrestore.pipeline.render import pdf
+from tests.pipeline.test_pdf_ingest import _build_pipeline
+from tests.support.pdf_fixtures import make_pdf
 
 from .admit_support import (
     admit, approve, choice, compare, read, stage_url, submit, url,
@@ -137,6 +141,59 @@ async def test_photo(
         assert photo.status_code == 404
         assert ref["sha256"] not in str(page)
         assert ref["id"].encode() not in store.path.read_bytes()
+
+
+async def test_pdf_limit_survives_cache_stage_and_revision(
+    desk: AsyncClient, tmp_path: Path, store: Store, library_app: FastAPI,
+) -> None:
+    fx = fixture_task(tmp_path)
+    library_app.state.task_manager = fx.manager
+    root = tmp_path / "pdf"
+    root.mkdir()
+    path = root / "scan.pdf"
+    fx.task.image_dir = str(root)
+    output = fx.sample.result.parent
+    pipe = _build_pipeline()
+    pipe.config.pdf.max_pages = 1
+    make_pdf(path, ["first", "last"])
+    payload = fx.request().model_dump()
+    for cached in (False, True):
+        with patch.object(pdf, "_save_pdf_page", wraps=pdf._save_pdf_page) as save:
+            fx.task.results = await pipe.process_tree(root, output)
+        assert save.call_count == (0 if cached else 1)
+        notice = {"code": "pdf_pages_truncated", "params": {"count": 1}}
+        assert notice in [w.to_dict() for w in fx.task.results[0].warnings]
+        exported = build_document_json(
+            fx.sample.result, output / "images", detail="full",
+        )
+        warnings = exported["warnings"]
+        assert isinstance(warnings, list)
+        assert notice in warnings
+        item = await prepare(desk, payload)
+        assert notice in item["quality"]["warnings"]
+        assert not item["units"][0]["assets"]
+        if not cached:
+            first = await admit(desk, store, item)
+            stored = await read(desk, first)
+            assert notice in stored["metadata"]["quality"]["warnings"]
+    make_pdf(path, ["first", "second", "last"])
+    fx.task.results = await pipe.process_tree(root, output)
+    later = await prepare(desk, payload)
+    assert later["units"][0]["text"] == item["units"][0]["text"]
+    changes = await compare(desk, later, choice(store, later, first))
+    assert "quality" in changes["changed"]
+    assert not changes["reuse"]
+
+    # 计划的两页中一页损坏，另有两页未计划，两个原因须各自计数。
+    make_pdf(path, ["first", "second", "third", "last"])
+    pipe.config.pdf.max_pages = 2
+    with patch.object(pdf, "_save_pdf_page", wraps=pdf._save_pdf_page,
+                      side_effect=[DEFAULT, OSError("bad page")]):
+        fx.task.results = await pipe.process_tree(root, output)
+    partial = await prepare(desk, payload)
+    warnings = partial["quality"]["warnings"]
+    assert {"code": "pdf_pages_truncated", "params": {"count": 2}} in warnings
+    assert {"code": "pdf_pages_missing", "params": {"count": 1}} in warnings
 
 
 async def test_changed_warning_and_stale_base(

@@ -131,8 +131,13 @@ def markdown_table(
     for token in tokens:
         if token.type == "tr_open" and token.map:
             span = lines.rows(*token.map)
-            base = span.start
-            values = _columns(lines.data[span.start:span.end])
+            # 容器前缀不属于首个单元格。按实际原文后缀复核，保留 UTF-8 字节坐标。
+            row = token.meta.get("source_row")
+            if not isinstance(row, str) or not lines.read(span).endswith(row):
+                raise AmbiguousTable
+            raw_row = row.encode()
+            base = span.end - len(raw_row)
+            values = _columns(raw_row)
             rows.append([])
             cells.append([])
         elif token.type == "inline":

@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import sqlite3
+import zipfile
+from collections.abc import Awaitable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,7 +20,7 @@ from docrestore.api.errors import ApiBusinessError
 from docrestore.api.schemas import CropBox, CropFigureRequest
 from docrestore.library.candidate import Attempt
 from docrestore.library.contracts import LibraryError, Principal, new_id
-from docrestore.library.delivery import TaskInput, prepare_task
+from docrestore.library.delivery import TaskInput, current_delivery, prepare_task
 from docrestore.library.store import Store
 from docrestore.models import PipelineResult
 from docrestore.persistence.database import TaskDatabase
@@ -28,7 +31,139 @@ from docrestore.pipeline.task_manager import (
 )
 from tests.pipeline.test_pdf_ingest import _build_pipeline
 
+from .code_support import code_task
 from .task_support import fixture_task
+
+
+@pytest.mark.parametrize("entry", ["index", "file", "quality", "layout"])
+async def test_read_holds_output_until_bytes_are_acquired(
+    tmp_path: Path, entry: str,
+) -> None:
+    fx = await code_task(tmp_path)
+    manager, task = fx.manager, fx.task
+    root = Path(task.output_dir)
+    (root / ".quality_report.json").write_text('{"summary":{},"issues":[]}')
+    storage = manager.storage
+    read, exists = storage.get_bytes, storage.exists
+    blocked: list[str] = []
+
+    def reuse(key: str) -> None:
+        with pytest.raises(OutputDirectoryBusyError):
+            manager.create_task(task.image_dir, task.output_dir)
+        blocked.append(key)
+
+    async def read_during_reuse(key: str) -> bytes:
+        reuse(key)
+        return await read(key)
+
+    async def probe_during_reuse(key: str) -> bool:
+        reuse(key)
+        return await exists(key)
+
+    with (
+        patch.object(routes, "_get_manager", return_value=manager),
+        patch.object(storage, "get_bytes", side_effect=read_during_reuse),
+        patch.object(storage, "exists", side_effect=probe_during_reuse),
+    ):
+        if entry == "index":
+            assert await routes.get_task_files_index(task.task_id)
+        elif entry == "file":
+            response = await routes.get_task_code_file(task.task_id, "src/m.py")
+            assert response.body == (root / "files/src/m.py").read_bytes()
+            assert blocked[-1].endswith("src/m.py")
+        elif entry == "quality":
+            await routes.get_task_quality_report(task.task_id)
+        else:
+            assert await routes.get_task_code_layout(task.task_id)
+    assert blocked
+    assert manager.create_task(task.image_dir, task.output_dir)
+
+
+async def test_parallel_preview_snapshot_and_download_are_complete(
+    tmp_path: Path, store: Store,
+) -> None:
+    fx = await code_task(tmp_path)
+    task, manager = fx.task, fx.manager
+    task.results.pop(0)
+    root = manager._output_prefix(task.output_dir)
+    leaves = {f"{root}/{r.doc_dir}" for r in task.results}
+    with patch.object(routes, "_get_manager", return_value=manager):
+        async with manager.hold_result_batch(task, root, leaves):
+            results = await routes.get_results(task.task_id)
+            assert not any(r.error for r in results.results)
+            with pytest.raises(OutputDirectoryBusyError):
+                manager.create_task(task.image_dir, task.output_dir)
+        async with current_delivery(store, manager, fx.request()):
+            reply = await routes.download_task_result(task.task_id)
+            with zipfile.ZipFile(io.BytesIO(bytes(reply.body))) as archive:
+                for result in task.results:
+                    assert f"{result.doc_dir}/files/src/m.py" in archive.namelist()
+            assert await manager.delete_task(task.task_id)
+            assert await manager.update_result_markdown(task.task_id, 0, "edit")
+        async with manager.hold_delivery(
+            task, task.results[0].output_path.parent, write=True,
+        ):
+            with pytest.raises(ApiBusinessError) as busy:
+                await routes.download_task_result(task.task_id)
+            assert busy.value.status_code == 409
+
+
+async def test_cancelled_read_waits_for_source_and_releases_claim(
+    tmp_path: Path,
+) -> None:
+    fx = await code_task(tmp_path)
+    manager, task = fx.manager, fx.task
+    reading, release = asyncio.Event(), asyncio.Event()
+    original = manager.storage.get_bytes
+
+    async def delayed(key: str) -> bytes:
+        if key.endswith("src/m.py"):
+            reading.set()
+            await asyncio.wait_for(release.wait(), 5)
+        return await original(key)
+
+    with (
+        patch.object(routes, "_get_manager", return_value=manager),
+        patch.object(manager.storage, "get_bytes", side_effect=delayed),
+    ):
+        get = asyncio.create_task(routes.get_task_code_file(task.task_id, "src/m.py"))
+        try:
+            await asyncio.wait_for(reading.wait(), 5)
+            get.cancel()
+            await asyncio.sleep(0)
+            with pytest.raises(OutputDirectoryBusyError):
+                manager.create_task(task.image_dir, task.output_dir)
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await get
+        assert manager.create_task(task.image_dir, task.output_dir)
+
+
+@pytest.mark.parametrize("action", ["edit", "probe", "delete"])
+async def test_pending_writer_starts_before_other_operations(
+    tmp_path: Path, action: str,
+) -> None:
+    fx = fixture_task(tmp_path)
+    manager, old = fx.manager, fx.task
+    new = manager.create_task(old.image_dir, old.output_dir)
+    with patch.object(
+        manager.pipeline, "process_tree", return_value=old.results,
+    ) as run:
+        attempt: Awaitable[object]
+        if action == "probe":
+            attempt = manager.recovery_modes(old)
+        elif action == "delete":
+            attempt = manager.delete_task(old.task_id)
+        else:
+            attempt = manager.update_result_markdown(old.task_id, 0, "stale")
+        result, _ = await asyncio.gather(attempt, manager.run_task(new.task_id))
+        assert new.status is TaskStatus.COMPLETED
+        if action == "probe":
+            assert result == (None, None)
+        else:
+            assert result
+        run.assert_awaited_once()
 
 
 @pytest.mark.parametrize("initial", [True, False, None])
@@ -175,10 +310,11 @@ async def test_batch_reader_yields_to_registered_writer(tmp_path: Path) -> None:
     with patch.object(
         fx.manager.pipeline, "process_tree", return_value=fx.task.results,
     ):
-        async with fx.manager.hold_result_batch(fx.task, prefix, {prefix}) as ready:
-            assert not ready
-            await fx.manager.run_task(task.task_id)
-            assert task.status is TaskStatus.COMPLETED
+        with pytest.raises(OutputDirectoryBusyError):
+            async with fx.manager.hold_result_batch(fx.task, prefix, {prefix}):
+                pytest.fail("登记写者须优先")
+        await fx.manager.run_task(task.task_id)
+        assert task.status is TaskStatus.COMPLETED
 
 
 async def test_pending_in_memory_task_cannot_read_owner_report(tmp_path: Path) -> None:

@@ -50,6 +50,7 @@
 .lib textarea { resize: vertical; line-height: 1.65; }
 .lib-row { display: flex; justify-content: space-between; gap: .8rem; align-items: center; flex-wrap: wrap; }
 .lib-stack { display: flex; flex-direction: column; gap: 1.15rem; min-width: 0; }
+.lib[hidden] { display: none; }
 .lib-card {
   border-radius: 13px;
   border: 1px solid var(--color-border);

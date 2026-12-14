@@ -20,8 +20,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any  # python-pptx 运行期对象无类型存根，边界处集中使用 Any。
 
+from docrestore.output.doc_meta_sidecar import DOC_META_FILENAME
+from docrestore.output.layout_sidecar import DOC_LAYOUT_FILENAME
 from docrestore.output.original import bind_original
-from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME, strip_page_markers
+from docrestore.output.ppt_layout import PPT_LAYOUT_FILENAME
+from docrestore.output.renderer import (
+    ANCHORED_DOCUMENT_FILENAME, PPTX_IMAGES_FILENAME, PUBLISHED_IMAGES_FILENAME,
+    strip_page_markers, write_image_manifest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -271,6 +277,7 @@ def _slide_markdown(
     slide_index: int,
     safe_stem: str,
     images_dir: Path,
+    published: set[str],
 ) -> tuple[str, str]:
     """单 slide → (标题, Markdown 正文)。"""
     title = _slide_title(slide, slide_index)
@@ -296,6 +303,7 @@ def _slide_markdown(
             )
             image_index += 1
             if rel is not None:
+                published.add(rel)
                 parts.append(f"![slide {slide_index} image {image_index - 1}]({rel})")
             continue
         lines = _text_lines(shape)
@@ -325,6 +333,7 @@ def pptx_to_markdown(
         original = hashlib.sha256(stream.getbuffer()).hexdigest()
         prs = Presentation(stream)
     pages: list[str] = []
+    published: set[str] = set()
     first_title = stem
     for idx, slide in enumerate(prs.slides, start=1):
         title, body = _slide_markdown(
@@ -332,6 +341,7 @@ def pptx_to_markdown(
             slide_index=idx,
             safe_stem=stem,
             images_dir=images_dir,
+            published=published,
         )
         if idx == 1:
             first_title = title
@@ -347,6 +357,11 @@ def pptx_to_markdown(
 
     anchored = "\n\n---\n\n".join(pages).strip() + "\n"
     markdown = strip_page_markers(anchored)
+    # 直解析不经过 OCR 发布流程，不能继承复用目录中上一版的告警和坐标。
+    for name in (DOC_META_FILENAME, ".quality_report.json", PUBLISHED_IMAGES_FILENAME,
+                 DOC_LAYOUT_FILENAME, PPT_LAYOUT_FILENAME):
+        (out_dir / name).unlink(missing_ok=True)
+    write_image_manifest(out_dir / PPTX_IMAGES_FILENAME, published)
     doc_path = out_dir / "document.md"
     doc_path.write_text(markdown, encoding="utf-8")
     (out_dir / ANCHORED_DOCUMENT_FILENAME).write_text(anchored, encoding="utf-8")

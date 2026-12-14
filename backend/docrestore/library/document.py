@@ -27,10 +27,11 @@ from docrestore.output.ppt_layout import PPT_LAYOUT_FILENAME
 from docrestore.output.renderer import published_images, strip_page_markers
 from docrestore.pipeline.render import safe_pdf_stem, safe_pptx_stem
 from docrestore.pipeline.render.pdf import RenderManifest
+from docrestore.source_formats import is_page_filename
 
 from .contracts import LibraryError, digest
 from .delivery import Delivery, Material, Notice, ReadingUnit
-from .objects import Role
+from .objects import MAX_OBJECT, Role
 
 
 class _Body(BaseModel):
@@ -53,17 +54,22 @@ class _Export(BaseModel):
     pages: list[dict[str, JsonValue]]
 
 
-def _image(data: bytes, name: str, role: Role) -> Material:
+def _image(data: bytes, name: str, role: Role, path: Path) -> Material:
     try:
         with Image.open(io.BytesIO(data)) as image:
             media_type = Image.MIME.get(image.format or "", "")
+            if media_type not in {"image/jpeg", "image/png", "image/webp",
+                                  "image/tiff", "image/bmp", "image/gif"}:
+                raise LibraryError("ASSET_INVALID", 422)
+            if image.width * image.height > MAX_OBJECT // 4:
+                raise LibraryError("LIBRARY_FILE_TOO_LARGE", 413)
             image.verify()
+        # verify 检查容器后须重新打开。JPEG 只有实际读取像素时才会报告截断。
+        with Image.open(io.BytesIO(data)) as decoded:
+            decoded.load()
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         raise LibraryError("ASSET_INVALID", 422) from None
-    if media_type not in {"image/jpeg", "image/png", "image/webp",
-                          "image/tiff", "image/bmp", "image/gif"}:
-        raise LibraryError("ASSET_INVALID", 422)
-    return Material(name, media_type, role, data)
+    return Material(name, media_type, role, path)
 
 
 def _attachments(
@@ -82,11 +88,12 @@ def _attachments(
         ):
             unit.missing.append("ATTACHMENT_NOT_AVAILABLE")
             continue
-        data = delivery.files.read(delivery.directory / relative)
+        path = delivery.directory / relative
+        data = delivery.files.read(path)
         if data is None:
             unit.missing.append("ATTACHMENT_NOT_AVAILABLE")
             continue
-        unit.assets.append(_image(data, name, "attachment"))
+        unit.assets.append(_image(data, name, "attachment", path))
 
 
 def _presentation(data: bytes) -> str:
@@ -99,19 +106,29 @@ def _presentation(data: bytes) -> str:
     return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 
 
-def _bound_digest(
-    delivery: Delivery, root: Path, stem: str, ppt: bool, body: bytes, anchored: bytes,
-) -> str | None:
-    """分册名只用于找候选。可变的输入渲染记录和固定交付摘要须同时成立。"""
+def _binding(
+    delivery: Delivery, body: bytes, anchored: bytes,
+) -> OriginalBinding | None:
+    """输入类型取决于本轮交付证明，原件移动或损坏不改变成稿格式。"""
     raw = delivery.files.optional(delivery.directory / ORIGINAL_FILENAME)
     if not raw:
         return None
     try:
         binding = OriginalBinding.model_validate_json(raw, strict=True)
-        if (binding.kind != ("pptx" if ppt else "pdf")
-                or binding.body != digest(body)
-                or binding.anchored != digest(anchored)):
+        if binding.body != digest(body) or binding.anchored != digest(anchored):
             return None
+        return binding
+    except ValidationError:
+        return None
+
+
+def _bound_digest(
+    delivery: Delivery, root: Path, stem: str, ppt: bool, binding: OriginalBinding,
+) -> str | None:
+    """PDF 还需核对可变的输入渲染记录。"""
+    if binding.kind != ("pptx" if ppt else "pdf"):
+        return None
+    try:
         if not ppt:
             sentinel = root / delivery.result.doc_dir / ".render_done.json"
             marker = delivery.files.optional(sentinel)
@@ -130,16 +147,11 @@ def _bound_digest(
 
 
 def _document_original(
-    delivery: Delivery, pages: list[JsonValue],
-    body: bytes, anchored: bytes,
+    delivery: Delivery, root: Path, paths: list[Path], names: list[str],
+    binding: OriginalBinding,
 ) -> Material | None:
     """只识别实际输入的 PDF/PPTX，分册去重与管线顺序一致。"""
-    root = delivery.source_root
-    if not pages or root is None or not root.is_dir() or root.resolve() != root:
-        return None
-    paths = sorted(p for p in root.iterdir()
-                   if p.suffix.lower() in {".pdf", ".pptx"} and p.is_file())
-    if len({p.suffix.lower() for p in paths}) > 1:
+    if not names or len({p.suffix.lower() for p in paths}) > 1:
         return None
     used: set[str] = set()
     for path in paths:
@@ -153,63 +165,80 @@ def _document_original(
             continue
         kind = "slide" if ppt else "page"
         pattern = re.compile(rf"{re.escape(stem)}_{kind}_\d+\.png")
-        if not all(isinstance(p, dict) and pattern.fullmatch(str(p["page"]))
-                   for p in pages):
+        if not all(pattern.fullmatch(name) for name in names):
             return None
-        expected = _bound_digest(delivery, root, stem, ppt, body, anchored)
+        expected = _bound_digest(delivery, root, stem, ppt, binding)
         data = delivery.files.original(path, root) if expected else None
         if not data or digest(data) != expected:
             return None
         media = "application/pdf"
         if ppt:
             media = _presentation(data)
-            delivery.format = "ppt"
         elif not data.startswith(b"%PDF-"):
             raise LibraryError("ASSET_INVALID", 422)
-        return Material(path.name, media, "original", data)
+        return Material(path.name, media, "original", path)
     return None
 
 
-def _page_candidates(body: str, anchored: str) -> list[JsonValue]:
-    """仅原文逐字对齐的独立页标可成为页候选，不借用全局模糊命中。"""
+def _page_candidates(body: str, anchored: str) -> tuple[list[JsonValue], list[str]]:
+    """已核对的独立页标都可核验原件，只有非空区间可定位正文。"""
     if not anchored or body == anchored or strip_page_markers(anchored) != body:
-        return []
+        return [], []
     markers = list(iter_page_markers(anchored))
     pages: list[JsonValue] = []
+    names: list[str] = []
     if not markers:
-        return []
+        return [], []
     prefix = re.sub(r"\n{3,}", "\n\n", anchored[:markers[0].start()]).strip()
     if not body.startswith(prefix):
-        return []
+        return [], []
     cursor = len(prefix)
     byte_cursor = len(prefix.encode())
     for i, marker in enumerate(markers):
         end = markers[i + 1].start() if i + 1 < len(markers) else len(anchored)
         section = re.sub(r"\n{3,}", "\n\n", anchored[marker.end():end]).strip()
         page = marker[1].strip()
+        valid = is_page_filename(page) and not page.startswith(".")
+        if valid:
+            names.append(page)
         if not section:
             continue
         pos = cursor
         while pos < len(body) and body[pos].isspace():
             pos += 1
         if not body.startswith(section, pos):
-            return []
+            return [], []
         start = byte_cursor + len(body[cursor:pos].encode())
         cursor = pos + len(section)
         byte_cursor = start + len(section.encode())
-        if not page or page.startswith(".") or Path(page).name != page or "\\" in page:
+        if not valid:
             continue
         pages.append({
             "page": page, "start": start, "end": byte_cursor, "precision": "candidate",
         })
-    return pages
+    return pages, names
+
+
+def _rendered_pages(delivery: Delivery, root: Path) -> set[str] | None:
+    """返回已知派生的页名。整份来自直接文档或来源存疑时不从照片补原件。"""
+    if delivery.files.optional(delivery.directory / ORIGINAL_FILENAME) is not None:
+        return None
+    if delivery.codes.intersection({"pdf_pages_truncated", "pdf_pages_missing"}):
+        return None
+    directory = root / delivery.result.doc_dir
+    marker = delivery.files.optional(directory / ".render_done.json")
+    if marker is None:
+        return set()
+    try:
+        return set(RenderManifest.model_validate_json(marker, strict=True).pages)
+    except ValidationError:
+        return None
 
 
 def _photo_original(delivery: Delivery, name: str) -> bytes | None:
     """页标只确定候选。OCR 使用原图时还须核验该页记录的原图摘要。"""
     root = delivery.source_root
-    if (root is None or re.search(r"_(?:page|slide)_\d+\.png$", name, re.I)
-            or Path(name).suffix.lower() not in Image.registered_extensions()):
+    if root is None or Path(name).suffix.lower() not in Image.registered_extensions():
         return None
     expected = None
     try:
@@ -240,37 +269,61 @@ def _original_error(exc: LibraryError) -> str:
 
 
 def _originals(
-    delivery: Delivery, unit: ReadingUnit, pages: list[JsonValue],
+    delivery: Delivery, unit: ReadingUnit, names: list[str],
     body: bytes, anchored: bytes,
 ) -> None:
     if delivery.private:
         unit.missing.append("ORIGINAL_RESTRICTED")
         return
     try:
-        original = _document_original(delivery, pages, body, anchored)
+        binding = _binding(delivery, body, anchored)
     except LibraryError as exc:
         unit.missing.append(_original_error(exc))
         return
-    if original:
-        unit.assets.append(original)
+    if binding and binding.kind == "pptx":
+        delivery.format = "ppt"
+    root = delivery.source_root
+    if root is None or not root.is_dir() or root.resolve() != root:
+        unit.missing.append("ORIGINAL_MISSING")
         return
-    seen: set[str] = set()
-    for entry in pages:
-        if not isinstance(entry, dict):
-            continue
-        name = str(entry["page"])
-        if name in seen:
-            continue
-        seen.add(name)
+    paths = sorted(p for p in root.iterdir()
+                   if p.suffix.lower() in {".pdf", ".pptx"} and p.is_file())
+    try:
+        if paths:
+            original = (
+                _document_original(delivery, root, paths, names, binding)
+                if binding else None
+            )
+            if original:
+                unit.assets.append(original)
+            else:
+                unit.missing.append("ORIGINAL_MISSING")
+            return
+        rendered = _rendered_pages(delivery, root)
+    except LibraryError as exc:
+        unit.missing.append(_original_error(exc))
+        return
+    if rendered is None:
+        unit.missing.append("ORIGINAL_MISSING")
+        return
+    _add_photos(delivery, unit, names, rendered, root)
+
+
+def _add_photos(
+    delivery: Delivery, unit: ReadingUnit, names: list[str], rendered: set[str],
+    root: Path,
+) -> None:
+    for name in dict.fromkeys(names):
         try:
-            data = _photo_original(delivery, name)
+            data = None if name in rendered else _photo_original(delivery, name)
             if data is not None:
-                unit.assets.append(_image(data, name, "original"))
+                path = root / delivery.result.doc_dir / name
+                unit.assets.append(_image(data, name, "original", path))
             else:
                 unit.missing.append("ORIGINAL_MISSING")
         except LibraryError as exc:
             unit.missing.append(_original_error(exc))
-    if not seen:
+    if not names:
         unit.missing.append("ORIGINAL_MISSING")
 
 
@@ -303,12 +356,12 @@ def inspect_document(
     if not markdown.strip():
         raise LibraryError("RESULT_NOT_DELIVERED")
     delivery.texts.append(markdown)
-    pages = _page_candidates(markdown, (anchored or b"").decode("utf-8"))
+    pages, names = _page_candidates(markdown, (anchored or b"").decode("utf-8"))
     unit = ReadingUnit("document.md", markdown.encode(), {
         "pages": pages, "precision": "candidate" if pages else "text",
         "aligned_body": digest(markdown.encode()) if pages else None,
     })
     if not delivery.decision().isolated:
         _attachments(delivery, unit, payload)
-        _originals(delivery, unit, pages, body, anchored or b"")
+        _originals(delivery, unit, names, body, anchored or b"")
     delivery.units.append(unit)

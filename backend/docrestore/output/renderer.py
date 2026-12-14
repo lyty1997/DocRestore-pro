@@ -54,6 +54,7 @@ logger = logging.getLogger(__name__)
 #: dot 前缀=内部文件，不进下载 zip（zip 只收 document.md + images/）。
 ANCHORED_DOCUMENT_FILENAME = ".document.anchored.md"
 PUBLISHED_IMAGES_FILENAME = ".published_images"
+PPTX_IMAGES_FILENAME = ".pptx_images"
 PAGE_MARKER_RE = re.compile(r"<!--\s*page:\s*(.+?)\s*-->")
 
 # 和实际复制使用同一组源引用，保护路径和定界符，保留可编辑的替代文字。
@@ -260,30 +261,48 @@ class PageReferences:
             for region in page.layout_regions:
                 if region.image_ref:
                     self.copy_image(key, region.image_ref, output)
-        manifest = output / PUBLISHED_IMAGES_FILENAME
         if self.private:
-            with NamedTemporaryFile(dir=output, mode="w", encoding="utf-8",
-                                    delete=False) as temporary:
-                temporary.writelines(path + "\n" for path in sorted(self._published))
-            Path(temporary.name).replace(manifest)
+            write_image_manifest(output / PUBLISHED_IMAGES_FILENAME, self._published)
         else:
-            manifest.unlink(missing_ok=True)
+            (output / PUBLISHED_IMAGES_FILENAME).unlink(missing_ok=True)
+
+
+def write_image_manifest(manifest: Path, names: Collection[str]) -> None:
+    """只登记本轮成功写入的插图，单独发布空清单也能排除旧图。"""
+    temporary = NamedTemporaryFile(
+        dir=manifest.parent, mode="w", encoding="utf-8", delete=False,
+    )
+    try:
+        with temporary:
+            temporary.writelines(path + "\n" for path in sorted(names))
+        Path(temporary.name).replace(manifest)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)
+
+
+def _image_manifest(directory: Path) -> Path:
+    private = directory / PUBLISHED_IMAGES_FILENAME
+    if private.exists() or private.is_symlink():
+        return private
+    return directory / PPTX_IMAGES_FILENAME
 
 
 def published_images(directory: Path, root: Path) -> frozenset[str] | None:
     """读取该交付文档的插图清单。空清单也是完整发布结果。"""
-    manifest = directory / PUBLISHED_IMAGES_FILENAME
+    manifest = _image_manifest(directory)
     if manifest.is_symlink():
-        raise ValueError("脱敏插图清单不可读取")
+        raise ValueError("插图清单不可读取")
     try:
         resolved = manifest.resolve(strict=True)
     except FileNotFoundError:
         return None
     if not resolved.is_relative_to(root.resolve()) or not resolved.is_file():
-        raise ValueError("脱敏插图清单不可读取")
+        raise ValueError("插图清单不可读取")
     names = frozenset(resolved.read_text("utf-8").splitlines())
-    if not all(re.fullmatch(r"images/[\w-]+\.\w+", p) for p in names):
-        raise ValueError("脱敏插图清单格式无效")
+    pattern = (r"images/[\w-][\w.-]*\.\w+" if manifest.name == PPTX_IMAGES_FILENAME
+               else r"images/[\w-]+\.\w+")
+    if not all(re.fullmatch(pattern, p) for p in names):
+        raise ValueError("插图清单格式无效")
     return names
 
 
@@ -292,7 +311,7 @@ def publish_manual_image(directory: Path, name: str) -> None:
     if not re.fullmatch(r"manual_\d+\.jpg", name):
         raise ValueError("无效的手动裁图名")
     try:
-        fd = os.open(directory / PUBLISHED_IMAGES_FILENAME,
+        fd = os.open(_image_manifest(directory),
                      os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
         return

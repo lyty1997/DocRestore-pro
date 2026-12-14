@@ -11,6 +11,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from markdown_it import MarkdownIt
+from markdown_it.rules_block import StateBlock
+from markdown_it.rules_block.table import getLine, table as parse_table
 from markdown_it.token import Token
 from pydantic import JsonValue
 
@@ -18,11 +20,23 @@ from docrestore.output.markdown_refs import rendered_images, rendered_tables
 
 from .candidate import Candidate, Format, Unit
 from .contracts import LibraryError, digest
-from .spans import Anchor, Block, Lines, Reading, Span, Table
+from .spans import Anchor, Block, Lines, Reading, ReadingBudget, Span, Table
 from .store import Store
 from .tables import AmbiguousTable, html_table, markdown_table
 
+def _table_with_rows(state: StateBlock, start: int, end: int, silent: bool) -> bool:
+    """在列表、引用的缩进信息被还原前，记录解析器实际使用的每一行。"""
+    first = len(state.tokens)
+    matched = parse_table(state, start, end, silent)
+    if matched and not silent:
+        for token in state.tokens[first:]:
+            if token.type == "tr_open" and token.map:
+                token.meta["source_row"] = getLine(state, token.map[0])
+    return matched
+
+
 _MARKDOWN = MarkdownIt("commonmark").enable("table")
+_MARKDOWN.block.ruler.at("table", _table_with_rows, {"alt": ["paragraph", "reference"]})
 _FOOTNOTE = re.compile(rb"^[ \t]{0,3}\[\^[^\]\r\n]+\]:")
 _INLINE = re.compile(
     rb"(?<!\\)(?:\$\$[\s\S]+?\$\$|\$[^$\r\n]+\$|"
@@ -76,12 +90,12 @@ def _part(lines: Lines, span: Span, tokens: list[Token], index: int) -> Part:
     raw = lines.data[span.start:span.end]
     kind = token.type.removesuffix("_open")
     if kind == "heading":
-        return Part(span, kind, int(token.tag[1:]))
+        return Part(span, kind, int(token.tag[1:]) if token.level == 0 else 0)
     if kind == "table":
         end = next((k for k in range(index + 1, len(tokens))
                     if tokens[k].type == "table_close"), len(tokens))
         return Part(span, "markdown_table", tokens=tokens[index:end])
-    if kind == "html_block" and _TAG.match(lines.read(span)):
+    if kind == "html_block" and _TAG.match(token.content):
         return Part(span, "html_table")
     if kind == "paragraph":
         return Part(span, _special(raw))
@@ -94,7 +108,11 @@ def _markdown_parts(lines: Lines) -> Iterator[Part]:
     tables = _html_ranges(text, lines)
     first = 0
     for index, token in enumerate(tokens):
-        if token.level != 0 or not token.map:
+        # 容器本身与子节点行范围重叠。按叶块消费原文，表格仍一次消费整张表。
+        if not token.map or token.type in {
+            "blockquote_open", "ordered_list_open", "bullet_list_open",
+            "list_item_open", "inline",
+        }:
             continue
         start, stop = token.map
         if stop <= first:
@@ -182,7 +200,8 @@ class Mapping:
         attachments = {a.name for a in unit.assets if a.ref.role == "attachment"}
         if attachments:
             for index, path in rendered_images(lines.data.decode()):
-                if path in attachments and index < len(lines.starts):
+                if (path in attachments and index is not None
+                        and index < len(lines.starts)):
                     self.by_line.setdefault(index + 1, []).append(Anchor(
                         kind="attachment", span=lines.rows(index, index + 1),
                         detail={"name": path},
@@ -221,7 +240,7 @@ class Mapping:
         if part.kind in ("formula", "footnote"):
             yield Anchor(kind="footnote" if part.kind == "footnote" else "formula",
                          span=span)
-        elif part.kind == "paragraph":
+        elif part.kind in ("paragraph", "heading"):
             raw = self.lines.data[span.start:span.end]
             for start, stop in _outside_code(raw):
                 for match in _INLINE.finditer(raw, start, stop):
@@ -243,20 +262,32 @@ def _table(lines: Lines, part: Part) -> tuple[Table | None, str | None]:
     return None, None
 
 
-def parse_reading(unit: Unit, data: bytes, fmt: Format) -> Reading:
+def parse_reading(
+    unit: Unit, data: bytes, fmt: Format, *, budget: ReadingBudget | None = None,
+) -> Reading:
     if digest(data) != unit.body.sha256 or len(data) != unit.body.size:
         raise LibraryError("OBJECT_DIGEST_MISMATCH")
+    budget = budget or ReadingBudget()
+    budget.take_lines(data)
     lines = Lines(data)
     mapping = Mapping(unit, lines)
     headings: list[tuple[int, int]] = []
     blocks: list[Block] = []
     for i, part in enumerate(_parts(lines, fmt)):
+        budget.blocks -= 1
+        budget.check()
         if part.level:
             while headings and headings[-1][0] >= part.level:
                 headings.pop()
         table, reason = _table(lines, part)
-        anchors = list(mapping.for_part(part))
+        anchors = []
+        for anchor in mapping.for_part(part):
+            budget.anchors -= 1
+            budget.check()
+            anchors.append(anchor)
         if table:
+            budget.anchors -= len(table.cells)
+            budget.check()
             anchors.extend(
                 Anchor(kind="cell", span=cell.value, detail={"number": cell.number})
                 for cell in table.cells
@@ -278,8 +309,9 @@ def freeze_readings(store: Store, item: Candidate) -> Candidate:
     if item.decision.isolated:
         return item
     units = []
+    budget = ReadingBudget()
     for unit in item.units:
         data = store.objects.read(item.attempt.holder, unit.body)
-        reading = parse_reading(unit, data, item.format)
+        reading = parse_reading(unit, data, item.format, budget=budget)
         units.append(unit.model_copy(update={"reading": reading}))
     return item.model_copy(update={"units": units})

@@ -17,7 +17,7 @@ from docrestore.models import PipelineResult
 from docrestore.output.code_renderer import CODE_MODE_MARKER_FILENAME
 from docrestore.output.doc_meta_sidecar import DOC_META_FILENAME
 from docrestore.output.renderer import (
-    ANCHORED_DOCUMENT_FILENAME, PUBLISHED_IMAGES_FILENAME,
+    ANCHORED_DOCUMENT_FILENAME, PPTX_IMAGES_FILENAME, PUBLISHED_IMAGES_FILENAME,
 )
 from docrestore.pipeline.quality_report import document_delivery_ready
 from docrestore.pipeline.task_manager import (
@@ -159,7 +159,8 @@ class Material:
     name: str
     media_type: str
     role: Role
-    data: bytes
+    # 仅内联生成的小型对照材料。受监视文件在发布时逐件复读，路径不进入清单。
+    data: bytes | Path
     comparison_kind: Literal["native", "reviewed", "ocr"] | None = None
 
 
@@ -236,6 +237,7 @@ class Delivery:
         self.ready()
         warnings = self.inspect_quality()
         self.files.read(self.directory / PUBLISHED_IMAGES_FILENAME)
+        self.files.read(self.directory / PPTX_IMAGES_FILENAME)
         body = self.files.read(self.directory / "document.md")
         anchored = self.files.read(self.directory / ANCHORED_DOCUMENT_FILENAME)
         self.texts = [self.result.markdown]
@@ -267,7 +269,16 @@ class Delivery:
     def save(self, store: Store, attempt: Attempt) -> Candidate:
         owned: list[Ref] = []
 
-        def put(role: Role, data: bytes) -> Ref:
+        def put(role: Role, data: bytes | Path) -> Ref:
+            if isinstance(data, Path):
+                payload = (
+                    self.files.original(data, self.source_root)
+                    if role == "original" and self.source_root
+                    else self.files.read(data)
+                )
+                if payload is None:
+                    raise LibraryError("SNAPSHOT_CHANGED")
+                data = payload
             ref = store.objects.put(attempt.holder, role, data)
             owned.append(ref)
             return ref

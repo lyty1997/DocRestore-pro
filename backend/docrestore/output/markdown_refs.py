@@ -6,15 +6,35 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections import Counter
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from html.parser import HTMLParser
 from urllib.parse import unquote
 from uuid import uuid4
 
 from markdown_it import MarkdownIt
+from markdown_it.rules_inline import StateInline, html_inline, image
+from markdown_it.token import Token
+
+
+def _with_start(
+    rule: Callable[[StateInline, bool], bool],
+) -> Callable[[StateInline, bool], bool]:
+    """语法识别成功时记下起点，避免行内代码等节点吞掉的换行造成后续漂移。"""
+    def tracked(state: StateInline, silent: bool) -> bool:
+        start = state.pos
+        matched = rule(state, silent)
+        if matched and not silent:
+            state.tokens[-1].meta["source_start"] = start
+        return matched
+
+    return tracked
+
 
 _PARSER = MarkdownIt("commonmark").enable("table")
+_PARSER.inline.ruler.at("image", _with_start(image))
+_PARSER.inline.ruler.at("html_inline", _with_start(html_inline))
 TABLE_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.DOTALL | re.IGNORECASE)
 _NEWLINE = re.compile(r"\r\n?|\n")
 _TABLE_BOUNDARY = re.compile(r"<table(?=[\s>/])|</table>", re.I)
@@ -141,27 +161,44 @@ class _HTMLImages(HTMLParser):
             self.images.append((self.getpos()[0] - 1, unquote(src)))
 
 
-def rendered_images(text: str) -> Iterator[tuple[int, str]]:
-    """按阅读序返回实际图片的原文行号和本地路径，同时支持引用式图片。"""
+def _image_offsets(block: Token) -> Iterator[tuple[int, str]]:
+    """在解析器保留的块内定位 Markdown 图片或 HTML 标签起始行。"""
+    starts = [0, *(m.end() for m in _NEWLINE.finditer(block.content))]
+    for token in block.children or [block]:
+        if token.type not in {"image", "html_inline", "html_block"}:
+            continue
+        start = token.meta.get("source_start", 0)
+        row = bisect_right(starts, start) - 1
+        if token.type == "image":
+            src = token.attrGet("src")
+            if isinstance(src, str) and local_image_reference(src):
+                yield row, unquote(src)
+        else:
+            html = _HTMLImages()
+            html.feed(token.content)
+            html.close()
+            for offset, src in html.images:
+                yield row + offset, src
+
+
+def rendered_images(text: str) -> Iterator[tuple[int | None, str]]:
+    """按阅读序返回实际图片和本地路径。找不到对应原文行时只保留关联。"""
     if "images/" not in text:
         return
+    rows = _NEWLINE.split(text)
     for block in _PARSER.parse(text):
-        if block.map is None:
+        if block.type not in {"inline", "html_block"}:
             continue
-        row = block.map[0]
-        for token in block.children or [block]:
-            if token.type == "image":
-                src = token.attrGet("src")
-                if isinstance(src, str) and local_image_reference(src):
-                    yield row, unquote(src)
-            elif token.type in {"html_inline", "html_block"}:
-                html = _HTMLImages()
-                html.feed(token.content)
-                html.close()
-                for offset, src in html.images:
-                    yield row + offset, src
-            if token.type in {"softbreak", "hardbreak"}:
-                row += 1
+        source = _NEWLINE.split(block.content)
+        for offset, src in _image_offsets(block):
+            index = None
+            if block.map and 0 <= offset < len(source):
+                row = block.map[0] + offset
+                fragment = source[offset].strip()
+                if (row < min(block.map[1], len(rows))
+                        and fragment and fragment in rows[row]):
+                    index = row
+            yield index, src
 
 
 def local_image_reference(src: str, *, include_ocr: bool = False) -> bool:

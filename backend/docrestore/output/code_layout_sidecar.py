@@ -126,9 +126,19 @@ def _file_layout_from_source(src: SourceFile) -> CodeFileLayout:
                 )
     lines = [box for box, _ in best.values()]
     lines.sort(key=lambda b: b.line_no)
-    # line_map 在 LLM 精修回写处算好挂到 src（空=守恒/未精修，identity）。
+    mapping = list(src.refined_line_map)
+    if "code.grouping.large_gap_collapsed" in src.flags:
+        # 精修先对齐到原稿显示行，再由归并时的实际行号序列翻译到 OCR 行。
+        numbers = src.source_line_numbers
+        if not numbers or len(numbers) != src.line_count:
+            return CodeFileLayout(path=src.path)
+        base = src.line_no_range[0]
+        mapping = [
+            numbers[n - base] if n is not None and 0 <= n - base < len(numbers)
+            else None for n in mapping
+        ] if mapping else list(numbers)
     return CodeFileLayout(
-        path=src.path, lines=lines, line_map=list(src.refined_line_map),
+        path=src.path, lines=lines, line_map=mapping,
     )
 
 
@@ -147,10 +157,10 @@ def build_code_layout(sources: list[SourceFile]) -> CodeLayout | None:
 def build_refined_line_map(
     original: str, refined: str, base_line_no: int,
 ) -> list[int | None]:
-    """求「精修后行序 → 原 OCR line_no」映射（#5，供 pipeline 在精修回写处调用）。
+    """求「精修后行序 → 精修前显示行号」映射，实际 OCR 行号在构造版面时换算。
 
     用 ``difflib`` 对 ``original`` / ``refined`` 逐行对齐：仅 ``equal`` 段（未改动行，
-    与原文逐字相同）精确映回其原 OCR line_no（``base_line_no + 原行下标``）；
+    与原文逐字相同）精确映回其原显示行号（``base_line_no + 原行下标``）；
     ``replace`` / ``insert``（被 LLM 改写 / 新增的行）一律置 None——按本放大镜既定的
     「不放大优于错放邻行」原则，改过的行宁可不放大也不指向可能错位的源图行。
 

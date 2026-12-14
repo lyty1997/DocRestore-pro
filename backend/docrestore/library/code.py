@@ -10,8 +10,11 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
 
+from docrestore.output.code_renderer import code_file_path
+
 from .contracts import LibraryError, canonical, digest
 from .delivery import Delivery, Material, Notice, ReadingUnit
+from .spans import ReadingBudget
 
 _INDEX = TypeAdapter(list[dict[str, JsonValue]])
 
@@ -24,6 +27,7 @@ class Entry(BaseModel):
     line_conflicts: list[dict[str, JsonValue]] = Field(default_factory=list)
     line_count: int | None = None
     line_no_range: list[int] = Field(default_factory=list)
+    line_map_basis: str | None = None
     quality: dict[str, JsonValue] = Field(default_factory=dict)
     flags: list[str] = Field(default_factory=list)
 
@@ -59,13 +63,8 @@ def _layouts(raw: bytes | None) -> dict[str, Geometry]:
 
 
 def _path(path: str) -> PurePosixPath:
-    name = PurePosixPath(path)
-    if (
-        not name.parts or name.as_posix() != path or name.is_absolute()
-        or any(p.startswith(".") for p in name.parts)
-        or "\\" in path or ":" in path
-        or any(ord(c) < 32 or ord(c) == 127 for c in path)
-    ):
+    name = code_file_path(path)
+    if name is None:
         raise LibraryError("CODE_PATH_AMBIGUOUS", 422)
     return name
 
@@ -108,6 +107,8 @@ def _line_boxes(
         digest(canonical(layout.model_dump(exclude_unset=True)))
         != entry.source_binding.get("layout")
         or len(entry.line_no_range) != 2
+        or ("code.grouping.large_gap_collapsed" in entry.flags
+            and (entry.line_map_basis != "ocr_numbers" or not layout.line_map))
     ):
         return []
     base, limit = entry.line_no_range
@@ -140,14 +141,19 @@ def _line_boxes(
     return boxes
 
 
-def _inspect_file(
-    delivery: Delivery, entry: Entry, raw: dict[str, JsonValue],
-    geometry: Geometry | None,
-) -> ReadingUnit:
+def _read_source(delivery: Delivery, entry: Entry, budget: ReadingBudget) -> bytes:
     path = _path(entry.path)
     body = delivery.files.read(delivery.directory / "files" / path)
     if body is None:
         raise LibraryError("CODE_FILE_MISSING", 422)
+    budget.take_lines(body)
+    return body
+
+
+def _inspect_file(
+    delivery: Delivery, entry: Entry, raw: dict[str, JsonValue],
+    geometry: Geometry | None, body: bytes,
+) -> ReadingUnit:
     text = body.decode("utf-8")
     if "\0" in text:
         raise LibraryError("CODE_FILE_INVALID", 422)
@@ -212,10 +218,13 @@ def inspect_code(
                 raise LibraryError("CODE_INDEX_INCOMPLETE", 422)
     if len({entry.path for entry in entries}) != len(entries):
         raise LibraryError("CODE_PATH_AMBIGUOUS", 422)
+    # 先按所有文件的实际字节核对总行数，避免超限后仍解析整份行框或相信旧索引。
+    budget = ReadingBudget()
+    sources = [_read_source(delivery, entry, budget) for entry in entries]
     geometries = _layouts(layout)
     delivery.units = [
-        _inspect_file(delivery, entry, row, geometries.get(entry.path))
-        for entry, row in zip(entries, fields, strict=True)
+        _inspect_file(delivery, entry, row, geometries.get(entry.path), source)
+        for entry, row, source in zip(entries, fields, sources, strict=True)
     ]
     if delivery.decision().isolated:
         _partial(delivery, body)

@@ -32,7 +32,7 @@ import json
 import logging
 import re
 from dataclasses import asdict, dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 import aiofiles
@@ -68,6 +68,7 @@ class CodeRenderResult:
     # ↑ (canonical_path, reason) 路径被拒/降级的记录
     diagnostics: list[CodeDiagnostic] = field(default_factory=list)
     # ↑ AGE-65 多语言语法诊断结果
+    delivered_sources: list[SourceFile] = field(default_factory=list)
 
 
 async def render_code_files(
@@ -107,9 +108,13 @@ async def render_code_files(
     # 在写入任何源码之前检查私有候选，避免缺少检查结果时留下部分交付。
     conflicts = {id(src): _line_conflicts(src, private=private) for src in sources}
 
-    used_rel: set[str] = set()
-    for src in sources:
-        rel_path, reason = _safe_relative_path(src.path)
+    paths = [(src, *_safe_relative_path(src.path)) for src in sources]
+    # 先保留每个目录名，防止 .config 映射成 _config 后与 _config/init.py 互相遮挡。
+    used_rel = {
+        parent.as_posix() for _, path, _ in paths
+        for parent in PurePosixPath(path).parents if parent.parts
+    }
+    for src, rel_path, reason in paths:
         if reason:
             skipped.append((src.path, reason))
         # 同 rel_path（降级后同 basename、或上游消歧未尽）会互相覆盖丢文件，
@@ -153,6 +158,7 @@ async def render_code_files(
                 ]) for item in diagnostics
             ]
     diagnostics_by_path = {item.path: item for item in diagnostics}
+    delivered: list[SourceFile] = []
 
     for src, rel_path, _target in safe_sources:
         flags = _collect_code_flags(src)
@@ -199,7 +205,10 @@ async def render_code_files(
         }
         if diagnostic is not None:
             entry.update(_diagnostic_index_fields(diagnostic))
-        entry["source_binding"] = source_binding(src, entry)
+        _record_source(entry, src, rel_path, private)
+        published = replace(src, path=rel_path, filename=Path(rel_path).name)
+        delivered.append(published)
+        entry["source_binding"] = source_binding(published, entry)
         index_entries.append(entry)
 
         document_chunks.append(_render_document_chunk(rel_path, src))
@@ -219,7 +228,20 @@ async def render_code_files(
         written_files=written,
         skipped=skipped,
         diagnostics=diagnostics,
+        delivered_sources=delivered,
     )
+
+
+def _record_source(
+    entry: dict[str, object], src: SourceFile, rel_path: str, private: bool,
+) -> None:
+    """将实际的行号依据和允许保留的原始路径一起纳入索引摘要。"""
+    if src.source_line_numbers:
+        entry["line_map_basis"] = "ocr_numbers"
+    if (src.path != rel_path and not private and _path_rejection(src.path) is None
+            and "\\" not in src.path and ":" not in src.path
+            and not _ILLEGAL_CHARS_RE.search(src.path)):
+        entry["original_path"] = src.path
 
 
 def _line_conflicts(src: SourceFile, *, private: bool) -> list[dict[str, object]]:
@@ -259,6 +281,27 @@ def _line_conflicts(src: SourceFile, *, private: bool) -> list[dict[str, object]
     return result
 
 
+def code_file_path(path: str) -> PurePosixPath | None:
+    """源码、索引与资料库只接受同一规范相对路径，禁止隐藏路径段。"""
+    name = PurePosixPath(path)
+    if (not name.parts or name.as_posix() != path or name.is_absolute()
+            or any(p.startswith(".") for p in name.parts)
+            or "\\" in path or ":" in path or _ILLEGAL_CHARS_RE.search(path)):
+        return None
+    return name
+
+
+def _path_rejection(raw_path: str) -> str | None:
+    path = Path(raw_path)
+    if not path.parts or not raw_path.strip():
+        return "empty"
+    if path.is_absolute():
+        return "absolute"
+    if ".." in path.parts:
+        return "traversal"
+    return None
+
+
 def _safe_relative_path(raw_path: str) -> tuple[str, str | None]:
     """把 SourceFile.path 规范化为安全的相对路径。
 
@@ -267,24 +310,13 @@ def _safe_relative_path(raw_path: str) -> tuple[str, str | None]:
       - reason="absolute" / "traversal" / "empty"：触发降级，路径放到
         ``_unknown/<sanitized>``
     """
-    if not raw_path or not raw_path.strip():
-        return f"{_UNKNOWN_DIR}/_empty", "empty"
-
     p = Path(raw_path)
-    if p.is_absolute():
-        return f"{_UNKNOWN_DIR}/{_sanitize_segment(p.name)}", "absolute"
-
-    # 拒绝任何 .. 段（即使在中间）
-    parts = list(p.parts)
-    if any(seg == ".." for seg in parts):
-        return f"{_UNKNOWN_DIR}/{_sanitize_segment(p.name)}", "traversal"
-
-    # 过滤空段、当前目录段，并清洗各段非法字符
-    cleaned = [_sanitize_segment(seg) for seg in parts if seg and seg != "."]
-    if not cleaned:
+    reason = _path_rejection(raw_path)
+    if reason == "empty":
         return f"{_UNKNOWN_DIR}/_empty", "empty"
-
-    return "/".join(cleaned), None
+    if reason:
+        return f"{_UNKNOWN_DIR}/{_sanitize_segment(p.name)}", reason
+    return "/".join(_sanitize_segment(seg) for seg in p.parts), None
 
 
 # 文件名非法字符（NUL / 控制符）会让 mkdir/open 抛 ValueError 中断整批渲染，
@@ -295,6 +327,9 @@ _ILLEGAL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 def _sanitize_segment(seg: str) -> str:
     """清洗单个路径段的非法字符；全非法/空白则回退为 ``_``。"""
     cleaned = _ILLEGAL_CHARS_RE.sub("_", seg).strip()
+    cleaned = cleaned.replace("\\", "_").replace(":", "_")
+    if cleaned.startswith("."):
+        return "_" + cleaned[1:]
     return cleaned or "_"
 
 

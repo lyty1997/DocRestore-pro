@@ -114,16 +114,26 @@ class RenderManifest(BaseModel):
     naming: str
     pdfium: str
     pages: dict[str, str]
+    previous_pages: dict[str, str] = Field(default_factory=dict)
+
+
+def _manifest(directory: Path) -> RenderManifest | None:
+    try:
+        return RenderManifest.model_validate_json(
+            (directory / _SENTINEL_NAME).read_bytes(), strict=True,
+        )
+    except (OSError, ValueError):
+        return None
 
 
 def _read_sentinel(
-    out_dir: Path, digest: str, cfg: PdfRenderConfig, prefix: str, word: str,
+    saved: RenderManifest | None, out_dir: Path, digest: str, cfg: PdfRenderConfig,
+    prefix: str, word: str,
 ) -> RenderManifest | None:
     """只复用当前参数下的完整渲染。页名从请求推导，不能使用文件提供的路径。"""
     try:
-        saved = RenderManifest.model_validate_json(
-            (out_dir / _SENTINEL_NAME).read_bytes(), strict=True,
-        )
+        if saved is None:
+            return None
         limit = min(saved.source_pages, cfg.max_pages)
         if (saved.pdf_sha256 != digest or saved.name_prefix != prefix
                 or saved.dpi != cfg.dpi or saved.max_long_side != cfg.max_long_side
@@ -149,6 +159,7 @@ def _write_sentinel(
     *,
     source_pages: int,
     pages: dict[str, str],
+    previous_pages: dict[str, str],
     expected_pages: int,
     width: int,
     cfg: PdfRenderConfig,
@@ -164,6 +175,7 @@ def _write_sentinel(
     payload = RenderManifest(
         pdf_sha256=digest, source_pages=source_pages, rendered=len(pages),
         pages=pages, expected_pages=expected_pages,
+        previous_pages=previous_pages,
         dpi=cfg.dpi, max_long_side=cfg.max_long_side, width=width,
         name_prefix=name_prefix, naming=f"{name_prefix}{page_word}_{{N:0{width}d}}.png",
         pdfium=_pdfium_version(),
@@ -213,6 +225,66 @@ class PdfRenderResult(NamedTuple):
     pdf_sha256: str = ""
     pages: tuple[tuple[str, str], ...] = ()
     source_pages: int = 0
+    previous_pages: tuple[tuple[str, str], ...] = ()
+
+
+def _previous_pages(
+    directory: Path, previous: RenderManifest | None, pages: dict[str, str], word: str,
+) -> dict[str, str]:
+    """只登记仍在磁盘的已知派生页。选图时再复核字节，包括缓存命中。"""
+    if previous is None:
+        return {}
+    known = previous.previous_pages | previous.pages
+    pattern = re.compile(rf".*{re.escape(word)}_\d+\.png")
+    return {
+        p.name: known[p.name] for p in directory.iterdir()
+        if p.name not in pages and p.name in known
+        and pattern.fullmatch(p.name)
+        and not p.is_symlink() and p.is_file() and _file_sha256(p) == known[p.name]
+    }
+
+
+def verified_slide_images(directory: Path) -> set[str]:
+    """只有能核实来源的预览图才可在续跑时被忽略或重绘。"""
+    return set(_previous_pages(directory, _manifest(directory), {}, "slide"))
+
+
+def _input_prefix(
+    directory: Path, prefix: str, word: str, previous: RenderManifest | None,
+) -> str:
+    """输入目录没有专用缓存边界。只可覆盖历史渲染记录与当前摘要都匹配的页。"""
+    known = previous.previous_pages | previous.pages if previous else {}
+    pattern = re.compile(
+        rf"({re.escape(prefix)}(?:_\d+_)?){re.escape(word)}_\d+\.png", re.I,
+    )
+    occupied: set[str] = set()
+    for path in directory.iterdir():
+        match = pattern.fullmatch(path.name)
+        if not match:
+            continue
+        if (path.name in known and not path.is_symlink() and path.is_file()
+                and _file_sha256(path) == known[path.name]):
+            continue
+        occupied.add(match[1].casefold())
+    candidate, suffix = prefix, 2
+    while candidate.casefold() in occupied:
+        candidate, suffix = f"{prefix}_{suffix}_", suffix + 1
+    return candidate
+
+
+def _render_target(
+    previous: RenderManifest | None, directory: Path, digest: str,
+    cfg: PdfRenderConfig, prefix: str, word: str, preserve_inputs: bool,
+) -> tuple[str, RenderManifest | None]:
+    """完整缓存直接复用。输入树内重绘前检查占名，改名前缀也可再次命中。"""
+    cached = _read_sentinel(previous, directory, digest, cfg, prefix, word)
+    if cached is None and preserve_inputs:
+        chosen = _input_prefix(directory, prefix, word, previous)
+        if chosen != prefix:
+            return chosen, _read_sentinel(
+                previous, directory, digest, cfg, chosen, word,
+            )
+    return prefix, cached
 
 
 def render_pdf_to_dir(
@@ -223,6 +295,7 @@ def render_pdf_to_dir(
     name_prefix: str = "",
     page_word: str = "page",
     cancelled: Event | None = None,
+    preserve_inputs: bool = False,
 ) -> PdfRenderResult:
     """把单个 PDF 逐页渲染成 RGB PNG 落 ``out_dir``，返回成功/预期页数（#96）。
 
@@ -246,7 +319,10 @@ def render_pdf_to_dir(
     digest = _file_sha256(pdf_path)
     check_cancelled()
 
-    cached = _read_sentinel(out_dir, digest, cfg, name_prefix, page_word)
+    previous = _manifest(out_dir)
+    name_prefix, cached = _render_target(
+        previous, out_dir, digest, cfg, name_prefix, page_word, preserve_inputs,
+    )
     if cached is not None:
         logger.info(
             "PDF 渲染幂等命中，跳过: %s (%d 页)", pdf_path.name, cached.rendered,
@@ -256,6 +332,7 @@ def render_pdf_to_dir(
         return PdfRenderResult(
             cached.rendered, cached.expected_pages, digest,
             tuple(cached.pages.items()), cached.source_pages,
+            tuple(cached.previous_pages.items()),
         )
 
     doc = pdfium.PdfDocument(str(pdf_path))
@@ -306,9 +383,14 @@ def render_pdf_to_dir(
     check_cancelled()
     if _file_sha256(pdf_path) != digest:
         raise ValueError("PDF 在渲染期间发生变化")
+    history = _previous_pages(out_dir, previous, pages, page_word)
     _write_sentinel(
         out_dir, digest, source_pages=source_pages, pages=pages,
+        previous_pages=history,
         expected_pages=limit, width=width, cfg=cfg, name_prefix=name_prefix,
         page_word=page_word,
     )
-    return PdfRenderResult(rendered, limit, digest, tuple(pages.items()), source_pages)
+    return PdfRenderResult(
+        rendered, limit, digest, tuple(pages.items()), source_pages,
+        tuple(history.items()),
+    )

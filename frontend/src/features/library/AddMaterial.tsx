@@ -6,14 +6,28 @@
 import { useEffect, useRef, useState } from "react";
 
 import { getTaskResults, listTasks } from "../../api/client";
-import { newKey, reason, submitFile, submitStage } from "../../api/library";
+import { canRetrySubmission, newKey, reason, submitFile, submitStage } from "../../api/library";
 import type { TaskListItem, TaskResultResponse } from "../../api/schemas";
 import { useTranslation } from "../../i18n";
 
 interface Props {
   readonly taskId: string | undefined;
   readonly cancel: () => void;
-  readonly submitted: (ids: string[], failed: number) => void;
+  readonly submitted: (ids: string[], failed: RegistrationFailure[]) => void;
+}
+
+export interface RegistrationFailure {
+  readonly key: string;
+  readonly request: {
+    readonly kind: "task_result";
+    readonly task_id: string;
+    readonly result_index: number;
+    readonly ordinal: number;
+    readonly batch_id: string;
+    readonly retention_days: number;
+  };
+  readonly code: string;
+  readonly retryable: boolean;
 }
 
 type Mode = "paste" | "file" | "result";
@@ -73,6 +87,7 @@ function TaskPicker({ current, choose, indices, select }: TaskProps): React.JSX.
           ))}
         </select>
       </label>
+      <p className="lib-note">{t("library.savedOnly")}</p>
       {more && <button type="button" onClick={() => { setPage(page + 1); }}>{t("library.more")}</button>}
       {failure !== undefined && <p role="alert">{t("library.error", { reason: failure })}</p>}
       {results.length > 0 && (
@@ -110,6 +125,13 @@ export function AddMaterial({ taskId, cancel, submitted }: Props): React.JSX.Ele
   const [error, setError] = useState<string>();
   const file = useRef<HTMLInputElement>(null);
   const busy = useRef(false);
+  // 仅保存在表单生命周期内。服务端可能已认领上传，即使客户端没收到操作 ID。
+  const pending = useRef<{ request: object; key: string } | undefined>(undefined);
+
+  function resetRequest(): void {
+    pending.current = undefined;
+    setError(undefined);
+  }
 
   async function submit(): Promise<void> {
     if (busy.current) return;
@@ -126,28 +148,37 @@ export function AddMaterial({ taskId, cancel, submitted }: Props): React.JSX.Ele
     setError(undefined);
     setWorking(true);
     try {
-      const options = { retention_days: retention, batch_id: newKey() };
-      if (mode === "result") {
+      if (mode === "result" && selected) {
+        const batch = newKey();
         const ids: string[] = [];
-        let failure: unknown;
+        const failures: RegistrationFailure[] = [];
         // 同一输出前缀逐项处理。每项有独立回执，失败项不重交成功的兄弟项。
         for (const index of indices) {
+          const key = newKey();
+          const request: RegistrationFailure["request"] = {
+            retention_days: retention, batch_id: batch, kind: "task_result",
+            task_id: selected, result_index: index, ordinal: index,
+          };
           try {
-            ids.push(await submitStage({
-              ...options, kind: "task_result", task_id: selected,
-              result_index: index, ordinal: index,
-            }, newKey()));
+            ids.push(await submitStage(request, key));
           } catch (error_: unknown) {
-            failure = error_;
+            failures.push({ request, key, code: reason(error_), retryable: canRetrySubmission(error_) });
           }
         }
-        if (ids.length === 0) throw failure;
-        submitted(ids, indices.length - ids.length);
+        submitted(ids, failures);
       } else {
-        const item = mode === "file" && input
-          ? { kind: "upload", ...await submitFile(input, encoding) }
-          : { kind: "text", format, body, name: name.trim() || t("library.note") };
-        submitted([await submitStage({ ...options, ...item }, newKey())], 0);
+        if (!pending.current) {
+          const item = mode === "file" && input
+            ? { kind: "upload", ...await submitFile(input, encoding) }
+            : { kind: "text", format, body, name: name.trim() || t("library.note") };
+          pending.current = {
+            key: newKey(), request: { ...item, retention_days: retention, batch_id: newKey() },
+          };
+        }
+        const { request, key } = pending.current;
+        const id = await submitStage(request, key);
+        pending.current = undefined;
+        submitted([id], []);
       }
     } catch (error_: unknown) {
       setError(t("library.error", { reason: reason(error_) }));
@@ -158,7 +189,7 @@ export function AddMaterial({ taskId, cancel, submitted }: Props): React.JSX.Ele
   }
 
   return (
-    <form className="lib-card lib-add" onSubmit={(event) => {
+    <form className="lib-card lib-add" onChange={resetRequest} onSubmit={(event) => {
       event.preventDefault();
       void submit();
     }}>
@@ -170,7 +201,7 @@ export function AddMaterial({ taskId, cancel, submitted }: Props): React.JSX.Ele
         <div className="lib-segment">
           {(["paste", "file", "result"] as const).map((key) => (
             <button type="button" key={key} aria-pressed={key === mode}
-              onClick={() => { setMode(key); setError(undefined); }}>
+              onClick={() => { if (key !== mode) { resetRequest(); setMode(key); } }}>
               {t("library." + key)}
             </button>
           ))}

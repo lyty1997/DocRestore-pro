@@ -50,7 +50,11 @@ def _summary(row: sqlite3.Row, principal: Principal, now: float) -> dict[str, ob
         "batch_id": row["batch"], "state": row["status"],
     }
     if group == "preparing":
-        item.update(reason=row["reason"], retryable=row["status"] == "failed")
+        item.update(
+            reason=row["reason"],
+            retryable=(row["status"] == "failed"
+                       and row["reason"] != "READING_LIMIT_EXCEEDED"),
+        )
         return item
     item.update(
         stage_id=row["id"], state=group, state_version=row["version"],

@@ -108,7 +108,8 @@ PPTX 是输入类型，和文档/代码/PPT 三种处理模式正交。但因为
 - pipeline 集成测试：单 PPTX 落根、多 PPTX 分目录、损坏 PPTX 转 `PipelineResult.error`。
 - API 测试：上传/服务器 stage 允许 `.pptx`；图片/PDF/PPTX 混选拒绝。
 - **幻灯片渲染单元测试**：soffice 可用时 `render_pptx_to_dir` 产出 `{stem}_slide_0001.png`（`shutil.which("soffice") is None` 时 `skip`）；soffice 不可用路径（monkeypatch）→ 抛 `PptxSlideRenderUnavailable`、`_ingest_pptx` 挂 `pptx_slides_unavailable` warning 且不失败整篇。
-- **resume 守卫测试**：`image_dir` 已存在上一轮 `*_slide_*.png` 时，`_ingest_pptx` 不误判「PPTX 与图片混合」。
+- **续跑检查**　保留有渲染记录且摘要一致的幻灯片预览，验证缩页后仍可续跑。
+  若同名照片没有记录或摘要已变化，在写入前按混合输入拒绝，保留照片字节。
 - 前端测试：多文档源图按 `{stem}_slide_NNNN.png` marker 过滤到对应子文档；无图片时降级提示。
 
 ## 8. 幻灯片预览渲染（#6 增补）
@@ -149,4 +150,5 @@ stop
 
 - soffice 缺失 / 转换失败 / 页数与幻灯片数不符：**不阻断** Markdown 产出；渲染图缺失时左侧该页不显示。
 - 关键降级挂 `PipelineResult.warnings`（新 warning code `pptx_slides_unavailable`，三语 i18n），前端软提示「未生成幻灯片预览（LibreOffice 不可用）」，绝不静默。
-- resume/retry：`render_pdf_to_dir` sentinel 命中则跳过栅格化；`_ingest_pptx` 的输入互斥自检改用 `_has_foreign_images`（忽略自产 `*_slide_????.png`），避免二次运行误报混合输入。
+- 续跑与重试复用完整的渲染缓存。混合输入检查只豁免与本目录渲染记录逐件核对过的预览图，
+  包括缩页后仍在磁盘的旧页。无法核实的同名图片按混合输入处理，避免覆盖原照片。

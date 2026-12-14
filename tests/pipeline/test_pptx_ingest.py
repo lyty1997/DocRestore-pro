@@ -26,11 +26,15 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME
-from docrestore.pipeline.config import LLMConfig, PIIConfig, PipelineConfig
+from docrestore.pipeline.config import (
+    LLMConfig, PdfRenderConfig, PIIConfig, PipelineConfig,
+)
 from docrestore.pipeline.pipeline import Pipeline
-from docrestore.pipeline.render import pptx_slides, soffice_available
+from docrestore.pipeline.render import pptx_slides, render_pdf_to_dir, soffice_available
+from tests.support.pdf_fixtures import make_pdf
 from tests.support.pptx_fixtures import make_pptx
 
 
@@ -168,11 +172,42 @@ async def test_pptx_resume_ignores_self_rendered_slides(tmp_path: Path) -> None:
     output_dir = tmp_path / "out"
     image_dir.mkdir()
     make_pptx(image_dir / "deck.pptx", ["one"])
-    # 模拟上一轮渲染残留的自产幻灯片图（应被 _has_foreign_images 忽略）
-    (image_dir / "deck_slide_0001.png").write_bytes(b"\x89PNG stale")
+    # 复用实际栅格化入口，保留有渲染记录的旧页，包括缩页后多出的一张。
+    for titles in (["one", "two"], ["one"]):
+        pdf = tmp_path / "preview.pdf"
+        make_pdf(pdf, titles)
+        render_pdf_to_dir(
+            pdf, image_dir, cfg=PdfRenderConfig(),
+            name_prefix="deck_", page_word="slide",
+        )
+    assert (image_dir / "deck_slide_0002.png").exists()
 
     results = await _build_pipeline().process_tree(image_dir, output_dir)
 
     assert len(results) == 1
     assert results[0].error == ""
     assert "正文 one" in results[0].markdown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_preview", [False, True])
+async def test_pptx_never_overwrites_unverified_photo(
+    tmp_path: Path, replace_preview: bool,
+) -> None:
+    image_dir = tmp_path / "in"
+    image_dir.mkdir()
+    make_pptx(image_dir / "deck.pptx", ["one"])
+    if replace_preview:
+        pdf = tmp_path / "preview.pdf"
+        make_pdf(pdf, ["one"])
+        render_pdf_to_dir(
+            pdf, image_dir, cfg=PdfRenderConfig(),
+            name_prefix="deck_", page_word="slide",
+        )
+    photo = image_dir / "deck_slide_0001.png"
+    Image.new("RGB", (12, 16)).save(photo)
+    before = photo.read_bytes()
+    with pytest.raises(ValueError, match="PPTX 输入不能与图片或 PDF 混合"):
+        await _build_pipeline().process_tree(image_dir, tmp_path / "out")
+    assert photo.read_bytes() == before
+    assert not (tmp_path / "out" / "document.md").exists()

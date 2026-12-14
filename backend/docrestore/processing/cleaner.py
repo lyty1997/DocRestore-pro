@@ -271,8 +271,16 @@ def _has_near_degenerate_run(text: str) -> bool:
             )
             for end in range(period + _NEAR_RUN_WINDOW, len(line) + 1):
                 start = end - _NEAR_RUN_WINDOW - period
+                # 主体至少有一个非分隔字符在连续三个周期的同一位置出现。
+                # 注释前后缀或分隔线中的孤立字符不参与这种重复。
                 if (0 < mismatches <= _NEAR_RUN_MAX_MISMATCHES
-                        and _NON_DIVIDER_RE.search(line, start, end)):
+                        and any(
+                            line[m.start() - period] == m[0] == line[m.start() + period]
+                            for m in _NON_DIVIDER_RE.finditer(
+                                line, start + _NEAR_RUN_MAX_PERIOD,
+                                end - _NEAR_RUN_MAX_PERIOD,
+                            )
+                        )):
                     return True
                 if end < len(line):
                     mismatches += (line[end] != line[end - period])

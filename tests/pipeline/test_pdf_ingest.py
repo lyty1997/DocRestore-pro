@@ -411,8 +411,9 @@ async def test_pdf_independently_redacted_variants_can_complete(
     assert bool(refiner.refine_inputs) is refine
 
 
+@pytest.mark.parametrize("name", ["photo.png", "photo_page_2.png", "doc_page_0002.png"])
 async def test_pdf_render_directory_with_photo_keeps_uncertain_boundary(
-    tmp_path: Path,
+    tmp_path: Path, name: str,
 ) -> None:
     """目录级 PDF 标记覆盖混入照片时，边界仍应保留并提示。"""
     from PIL import Image
@@ -420,12 +421,13 @@ async def test_pdf_render_directory_with_photo_keeps_uncertain_boundary(
     image_dir = tmp_path / "in"
     image_dir.mkdir()
     make_pdf(image_dir / "doc.pdf", ["first", "second"])
-    Image.new("RGB", (100, 100), "white").save(image_dir / "photo.png")
+    Image.new("RGB", (100, 100), "white").save(image_dir / name)
+    original = (image_dir / name).read_bytes()
     shared = ["Shared heading on the page", "Shared line on the page"]
     engine = MagicMock()
 
     async def ocr(image_path: Path, _output: Path) -> PageOCR:
-        if image_path.name == "photo.png":
+        if image_path.name == name:
             body = "\n".join([*shared, "Photo page"])
         elif image_path.stem.endswith("0001"):
             body = "\n".join(["First page", *shared])
@@ -439,9 +441,19 @@ async def test_pdf_render_directory_with_photo_keeps_uncertain_boundary(
     pipeline.set_ocr_engine(engine)
     output = tmp_path / "out"
     results = await pipeline.process_tree(image_dir, output)
+    assert (image_dir / name).read_bytes() == original
     assert results[0].error == ""
     text = (output / "document.md").read_text("utf-8")
     assert all(text.count(line) == 3 for line in shared)
+    assert not (output / ".original.json").exists()
+    assert "pdf_mixed_inputs" in {w.code for w in results[0].warnings}
+    if name == "doc_page_0002.png":
+        marker = json.loads((image_dir / ".render_done.json").read_bytes())
+        assert name not in marker["pages"]
+        before = {p: p.stat().st_mtime_ns for p in image_dir.glob("*.png")}
+        again, = await pipeline.process_tree(image_dir, tmp_path / "again")
+        assert again.markdown == results[0].markdown
+        assert {p: p.stat().st_mtime_ns for p in image_dir.glob("*.png")} == before
     report = json.loads((output / ".quality_report.json").read_text("utf-8"))
     assert any(item["code"] == "merger.pdf_source_pages_preserved"
                for item in report["issues"])

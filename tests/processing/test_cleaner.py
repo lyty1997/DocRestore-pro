@@ -221,6 +221,11 @@ class TestCollapseDegenerateRuns:
         """纯结构分隔符和链接目标不产生新的循环线索。"""
         near = "".join("xyxy" if i % 4 else "xyxz" for i in range(48))
         assert not cleaner.has_suspected_degenerate_run("-" * 160 + "=" * 20)
+        assert not cleaner.has_suspected_degenerate_run("// " + "-" * 160)
+        assert not cleaner.has_suspected_degenerate_run("/// " + "-" * 160)
+        assert not cleaner.has_suspected_degenerate_run("/*" + "=" * 160 + "*/")
+        assert not cleaner.has_suspected_degenerate_run("-" * 80 + "a" + "-" * 80)
+        assert cleaner.has_suspected_degenerate_run("// " + near)
         assert not cleaner.has_suspected_degenerate_run(
             f"[link](https://example.invalid/{near})",
         )
