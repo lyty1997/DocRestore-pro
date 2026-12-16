@@ -11,5 +11,5 @@ DocRestore Pro modified this file after 2026-07-03.
 
 本仓未配置 Codex 工具事件 hook；此目录只提供导航，不代表自动执行检查。
 工作流见 [AGENTS.md](../../AGENTS.md)，检查命令见
-[质量门禁](../../codex-rules/rules/quality-gates.md)，Git hook 安装与 CI 验收见
-[Git 工作流](../../codex-rules/rules/git-workflow.md)。
+[质量门禁](../rules/quality-gates.md)，Git hook 安装与 CI 验收见
+[Git 工作流](../rules/git-workflow.md)。

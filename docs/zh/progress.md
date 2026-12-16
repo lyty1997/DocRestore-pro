@@ -9,6 +9,21 @@ DocRestore Pro modified this file after 2026-07-03.
 
 # 开发进度
 
+## 2026-12-16 · 仓库忽略规则
+
+按用途合并重复的缓存规则，根目录的临时 npm 清单改用根路径匹配，避免误忽略前端与移动端的包清单和锁文件。
+保留仓库技能、规则、检查说明和 `backend/docrestore/output/` 源码，排除本地 Issue 草稿与环境文件。
+
+## 2026-12-16 · 统一仓库辅助目录
+
+规则、技能和检查说明共 18 个文件集中到 [`.agents/`](../../.agents/topics.md)，根
+`AGENTS.md` 保留启动指令。原两个空目录中，`.agents/` 用作统一入口，Issue 草稿按需放入
+Git 忽略的 `.agents/issue-drafts/`。同步调整提交检查、拼写、密钥扫描和图表编译路径。
+
+本地 Codex 0.177.3 用独立配置从仓库根和 `docs/zh` 分别发现 3 个启用的仓库技能。
+23 张图编译通过，合成 16 位 TIFF 生成 1280×256 灰度预览。三个辅助脚本补齐公开基线
+来源声明后许可检查通过。核对原有 Issue 工作流内容未变，迁移前后文件一一对应。
+
 ## 2026-12-16 · 相对 main 的本地复核
 
 相对 `3535d26` 核对累计改动。[15 项反例](wiki-admission-acceptance.md#原件同版与交付归属)
@@ -191,7 +206,7 @@ PDF 交付侧改用第 2 版绑定，旧正文可读，重新转换后再核验�
 
 ## 2026-12-14 · 设计访谈技能
 
-新增项目级 [grilling](../../.codex/skills/grilling/SKILL.md)，由[主题路由](../../codex-rules/topics.md)
+新增项目级 [grilling](../../.agents/skills/grilling/SKILL.md)，由[主题路由](../../.agents/topics.md)
 按需加载。访谈先查证再按依赖追问，收束到可验收的决定。已定方案的执行与审查沿用原有流程。
 
 本机 Codex 在仓库根目录和 `docs/zh` 各发现一个启用的同名技能，仓库外对照目录未发现。
@@ -2844,8 +2859,8 @@ pre-commit 通过。未实现、下载或启动模型/runtime，未改变 Pipeli
 `#78 → #80 → #81 → #82 → #83 → #104 → #84 → #85 → #86 → #90 → #91 → #92 → #93 → #97 → #99 → #100 → #102 → #103`。
 所有 28 个相关节点当前均为 OPEN；#103 是 Linux 唯一终点，#101 是 Windows 支线终点。
 
-**规则沉淀**：新增 [`codex-rules/rules/github-issues.md`](../../codex-rules/rules/github-issues.md)，并接入
-根 `AGENTS.md` 与 `codex-rules/topics.md`。以后创建 Issue 必须在同一工作流建立并反查原生 Sub-issues/
+**规则沉淀**：新增 [`.agents/rules/github-issues.md`](../../.agents/rules/github-issues.md)，并接入
+根 `AGENTS.md` 与[主题路由](../../.agents/topics.md)。以后创建 Issue 必须在同一工作流建立并反查原生 Sub-issues/
 `blocked by`，对条件门建独立 gate，检查单一父归属、传递约简、环、关键路径和 PASS-only 收口；只写正文
 引用不得汇报为 DAG 已建立。相关经验同步到 [known-issues](known-issues.md)。
 

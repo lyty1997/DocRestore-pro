@@ -23,7 +23,7 @@
 
 # 扫描 docs/ 下所有含 ```plantuml``` 代码块的 Markdown 文件，逐个真实编译校验。
 #
-# 复用 .codex/skills/plantuml-in-markdown/scripts/extract_and_compile.sh 的提取
+# 复用 .agents/skills/plantuml-in-markdown/scripts/extract_and_compile.sh 的提取
 # /编译逻辑，本脚本只做"发现文件 + 汇总结果"这层薄封装。仓库里一个 plantuml 块
 # 都没有时直接 exit 0（没有东西要校验，不是失败）。
 #
@@ -34,7 +34,7 @@
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-EXTRACT_SCRIPT="$ROOT/.codex/skills/plantuml-in-markdown/scripts/extract_and_compile.sh"
+EXTRACT_SCRIPT="$ROOT/.agents/skills/plantuml-in-markdown/scripts/extract_and_compile.sh"
 OUT_ROOT="${TMPDIR:-/tmp}/docrestore_puml_check"
 
 if [ ! -f "$EXTRACT_SCRIPT" ]; then

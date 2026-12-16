@@ -59,8 +59,8 @@ fi
 
 if require_tool typos; then
   run_required typos \
-    backend tests scripts frontend mobile docs codex-rules legal LICENSE LICENSES \
-    .codex/hooks/README.md AGENTS.md CLAUDE.md COPYRIGHT.md \
+    backend tests scripts frontend mobile docs .agents legal LICENSE LICENSES \
+    AGENTS.md CLAUDE.md COPYRIGHT.md \
     OPEN_SOURCE_PROVENANCE.md README.md README.en.md \
     THIRD_PARTY_NOTICES.md TRADEMARKS.md pyproject.toml
 fi

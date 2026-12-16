@@ -225,7 +225,7 @@ class ProcessSupervisor(Protocol):
 | worker 父死收口 | 不设 | production worker 经 liveness watchdog 启动，开发入口不改 | **#46 收紧** |
 | `/proc` 扫描双规则 | `is_ppocr or (is_vllm and ppid==1)` | 两条 `StaleScanRule` 取并集 | 等价（同时命中两规则时按第一条计入，与现状 `or` 一致） |
 
-并发/资源纪律沿用 `codex-rules`：`stdout`/`stderr` 开了 PIPE 就必须有 drain 协程（drain 仍归调用方，因为 ppocr-server 的 stderr 在 ready 前后有独占读者切换，抽象层不该知道这件事）。
+并发/资源纪律沿用 [Python 与资源安全](../../../.agents/rules/python-coding-rules.md)：`stdout`/`stderr` 开了 PIPE 就必须有 drain 协程（drain 仍归调用方，因为 ppocr-server 的 stderr 在 ready 前后有独占读者切换，抽象层不该知道这件事）。
 
 ### 5.1 进程级状态的归属
 
