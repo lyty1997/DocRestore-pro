@@ -15,74 +15,60 @@
  * - html → md：turndown + GFM；自定义 page-anchor 块还原为 HTML 注释
  *
  * 设计要点：
- *   - 不重写图片 URL（编辑器内部展示靠 ``rewriteImageUrls`` 在加载时跑；
- *     保存时 turndown 输出原始路径，与后端 markdown.ts 约定一致）
+ *   - 拼好跨页内容再交给调用方映射图片，编辑器提交时还原原始路径
  *   - HTML 注释里 ``--`` 序列非法，所以 page 名称中的连字符用单个 ``-``
  */
-import { marked } from "marked";
+import { marked, Renderer, type Tokens } from "marked";
 import TurndownService from "turndown";
 import { gfm } from "turndown-plugin-gfm";
 
 import {
   MATH_DISPLAY_DATA,
   MATH_INLINE_DATA,
+  MATH_LATEX_DATA,
 } from "./mathNodes";
-import { transformOutsideCode } from "./protectedRegions";
-
-const PAGE_ANCHOR_RE = /<!--\s*page:\s*([^>]+?)\s*-->/g;
-
-/** 块级公式 `$$...$$`（可跨行，非贪婪）。 */
-const MATH_BLOCK_RE = /\$\$([\s\S]+?)\$\$/g;
-/** 行内公式 `$...$`（不跨行、非空、内部无 `$`）。 */
-const MATH_INLINE_RE = /\$([^$\n]+?)\$/g;
+import { prepareMarkdownBlocks, renderMath, replacePageAnchors } from "./protectedRegions";
 
 /** HTML 属性值转义（latex 进 data-latex 时；turndown 读出时 DOM 自动反转义）。 */
 function escapeHtmlAttr(s: string): string {
-  return s
-    .replaceAll("&", "&amp;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+  return escapeHtmlText(s).replaceAll('"', "&quot;");
 }
 
-/** HTML 文本内容转义（占位元素可见文本，避免 latex 里的 `<`/`&` 破坏结构）。 */
+/** 占位在 marked 解析前必须保持单行，公式内的空行会提前结束 HTML 块。 */
 function escapeHtmlText(s: string): string {
   return s
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+    .replaceAll(">", "&gt;")
+    .replaceAll("\r", "&#13;")
+    .replaceAll("\n", "&#10;");
 }
 
 /**
- * 把 markdown 里的 `$$...$$` / `$...$` 公式替换成占位元素，latex 存进
- * `data-latex` 属性（唯一真相），交给 marked / Tiptap 时不再被当 markdown 解析。
- *
- * - 先块级后行内：`$$` 先被消费，避免行内规则把 `$$` 拆成两个 `$`
- * - 占位元素带可见文本（= latex）保证非空，否则 turndown blank 检测会丢弃它
- *   （与 page-anchor 同坑）；Tiptap 是 atom 节点，只认 data-latex、忽略可见文本
- * - **只在代码区外替换**：`transformOutsideCode` 跳过围栏/行内代码，否则含成对
- *   `$` 的 shell/awk 代码（如 `if [ "$a" = "$b" ]`）会被注入占位 span，经
- *   turndown 回写后不可逆污染代码内容（#22）
+ * 按与预览相同的语法保护 LaTeX。代码、链接、页标等 HTML 属性里的美元符号仍是字面量。
+ * 占位元素用固定可见字符，避免 Turndown 丢弃空节点或 marked 把原文再解析成图片。
+ * Tiptap 和 Turndown 只从 data-latex 读原文。
  */
 function mathToPlaceholders(markdown: string): string {
-  return transformOutsideCode(markdown, (plain: string): string => {
-    const withBlock = plain.replaceAll(
-      MATH_BLOCK_RE,
-      (_m, tex: string): string => {
-        const body = tex.trim();
-        return (
-          `\n<div ${MATH_DISPLAY_DATA} data-latex="${escapeHtmlAttr(body)}">`
-          + `${escapeHtmlText(body)}</div>\n`
-        );
-      },
-    );
-    return withBlock.replaceAll(
-      MATH_INLINE_RE,
-      (_m, tex: string): string =>
-        `<span ${MATH_INLINE_DATA} data-latex="${escapeHtmlAttr(tex)}">`
-        + `${escapeHtmlText(tex)}</span>`,
-    );
+  return renderMath(markdown, (source, display) => {
+    const match = /^(\${1,2})(?!\$)([\s\S]+)\1[ \t]*$/u.exec(source);
+    if (!match?.[1] || !match[2]) return;
+    const body = display ? match[2].trim() : match[2];
+    const latex = escapeHtmlAttr(body);
+    // 块级令牌已经独占逻辑行。前面再补换行会把占位符移到引用或列表之外。
+    return display
+      ? `<div ${MATH_DISPLAY_DATA} data-latex="${latex}">∑</div>\n`
+      : `<span ${MATH_INLINE_DATA}="${match[1]}" data-latex="${latex}">∑</span>`;
   });
+}
+
+/** Tiptap 的列表项要求首个节点是段落，否则首块会被移出整个列表。 */
+class EditorRenderer extends Renderer {
+  override listitem(item: Tokens.ListItem): string {
+    return super.listitem(item).replace(
+      /^<li>(?=\s*<(?:table|pre|blockquote|ul|ol|hr|h[1-4]|div)\b)/iu, "<li><p></p>",
+    );
+  }
 }
 
 /**
@@ -92,23 +78,52 @@ function mathToPlaceholders(markdown: string): string {
  * - 同步模式（``async: false``）便于直接返回 string
  * - page anchor 注释转成自定义 div，让 Tiptap 当作 atom block 保留
  */
-export function markdownToHtml(markdown: string): string {
-  const withAnchorBlocks = markdown.replaceAll(
-    PAGE_ANCHOR_RE,
-    (_match, name: string) => {
-      const safe = name.trim().replaceAll('"', "&quot;");
+export function markdownToHtml(
+  markdown: string, pageNames?: readonly string[], mapImages?: (md: string) => string,
+): string {
+  const withAnchorBlocks = replacePageAnchors(
+    prepareMarkdownBlocks(markdown, pageNames),
+    (name) => {
+      const safe = escapeHtmlAttr(name);
       // div 必须含可见内容，否则 turndown 的 blank-detection 会把整个块
       // 当成空白丢掉，page-anchor rule 永远进不来。
       return `<div data-page-anchor data-page="${safe}">📄 ${safe}</div>\n`;
     },
+    pageNames,
   );
   // 公式 → 占位元素（latex 进 data-latex），放在 marked 前，避免 marked 把
   // 公式里的 `_` `*` `\` 当 markdown 解析破坏 LaTeX。
-  const withMath = mathToPlaceholders(withAnchorBlocks);
-  marked.setOptions({ gfm: true, breaks: false, async: false });
-  return marked.parse(withMath) as string;
+  const withMath = mathToPlaceholders(mapImages?.(withAnchorBlocks) ?? withAnchorBlocks);
+  return marked.parse(withMath, {
+    gfm: true, breaks: false, async: false, renderer: new EditorRenderer(),
+  });
 }
 
+
+/** 纯文本用默认代码块，真实图片和链接还要保留节点及相对地址。 */
+export function isMediaPre(node: HTMLElement): boolean {
+  return node.nodeName === "PRE" && node.querySelector("a[href], img[src]") !== null;
+}
+
+const FORMULA = `span[${MATH_INLINE_DATA}], div[${MATH_DISPLAY_DATA}]`;
+
+function formulaText(node: HTMLElement): string {
+  const source = node.getAttribute(MATH_LATEX_DATA) ?? "";
+  // Turndown 为列表续行添加缩进时只识别 LF。
+  const latex = node.closest("li") ? source.replaceAll(/\r(?!\n)/gu, "\n") : source;
+  if (node.hasAttribute(MATH_DISPLAY_DATA)) return `\n$$\n${latex}\n$$\n`;
+  const delimiter = node.getAttribute(MATH_INLINE_DATA) === "$$" ? "$$" : "$";
+  return delimiter + latex + delimiter;
+}
+
+/** GFM 原样保留无表头的表格，会跳过内部节点的替换结果。只向副本写入文字。 */
+function preservedBlock(node: HTMLElement): string {
+  const block = node.cloneNode(true) as HTMLElement;
+  for (const formula of block.querySelectorAll<HTMLElement>(FORMULA)) {
+    formula.replaceWith(formulaText(formula));
+  }
+  return "\n\n" + block.outerHTML + "\n\n";
+}
 
 /** turndown 单例（带 GFM + 自定义 page-anchor 还原规则）。 */
 let _turndown: TurndownService | undefined;
@@ -123,8 +138,23 @@ function getTurndown(): TurndownService {
     emDelimiter: "*",
     strongDelimiter: "**",
     linkStyle: "inlined",
+    keepReplacement: (_content, node) => preservedBlock(node),
   });
   td.use(gfm);
+  td.addRule("blockquote", {
+    filter: "blockquote",
+    replacement: (content) => {
+      // 只去掉 Turndown 包裹段落的换行。JS 的多行锚点还会切开 CRLF 和行内分隔符。
+      let end = content.length;
+      while (end > 0 && content[end - 1] === "\n") end--;
+      const body = content.slice(0, end).replace(/^\n+/u, "");
+      return "\n\n> " + body.replaceAll(/\r\n?|\n/gu, (eol) => eol + "> ") + "\n\n";
+    },
+  });
+  td.addRule("mediaPre", {
+    filter: isMediaPre,
+    replacement: (_content, node) => preservedBlock(node),
+  });
 
   // 自定义规则：page-anchor div → HTML 注释
   td.addRule("pageAnchor", {
@@ -149,17 +179,9 @@ function getTurndown(): TurndownService {
 
   // 数学公式节点 → 还原 `$...$` / `$$...$$`：只读 data-latex 原文，
   // 不 turndown 其内部（避免 KaTeX/源码文本被转义破坏 LaTeX）。
-  td.addRule("mathInline", {
-    filter: (node: HTMLElement): boolean =>
-      node.nodeName === "SPAN" && node.dataset["mathInline"] !== undefined,
-    replacement: (_content: string, node: Node): string =>
-      `$${(node as HTMLElement).dataset["latex"] ?? ""}$`,
-  });
-  td.addRule("mathBlock", {
-    filter: (node: HTMLElement): boolean =>
-      node.nodeName === "DIV" && node.dataset["mathDisplay"] !== undefined,
-    replacement: (_content: string, node: Node): string =>
-      `\n$$\n${(node as HTMLElement).dataset["latex"] ?? ""}\n$$\n`,
+  td.addRule("math", {
+    filter: (node) => node.matches(FORMULA),
+    replacement: (_content, node) => formulaText(node),
   });
 
   _turndown = td;

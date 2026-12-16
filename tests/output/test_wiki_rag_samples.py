@@ -101,7 +101,7 @@ def test_partial_code_archive_has_no_private_mode_marker(tmp_path: Path) -> None
     sample = make_wiki_samples(tmp_path)
     out = sample.result.parent
     (out / CODE_MODE_MARKER_FILENAME).touch()
-    data = _build_result_zip_bytes(out, [], code_mode=True, incomplete_dirs=[""])
+    data = _build_result_zip_bytes(out, [], code_dirs=[""], incomplete_dirs=[""])
     with ZipFile(BytesIO(data)) as archive:
         assert archive.namelist() == [sample.result.name]
         text = archive.read(sample.result.name).decode()

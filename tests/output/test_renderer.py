@@ -32,6 +32,7 @@ from docrestore.output.renderer import (
     ANCHORED_DOCUMENT_FILENAME,
     PageReferences,
     Renderer,
+    aligned_preview,
     strip_page_markers,
 )
 from docrestore.pipeline.config import CustomWord, OutputConfig, PIIConfig
@@ -53,6 +54,58 @@ def test_strip_page_markers_removes_only_markers() -> None:
     assert "结尾段" in out
 
 
+@pytest.mark.parametrize(("start", "end"), [
+    ("<code>", "</code>"), ("<pre>", "</pre>"),
+    ("<table><tr><td>", "</td></tr></table>"),
+])
+async def test_page_marker_inside_html_needs_registration(
+    tmp_path: Path, start: str, end: str,
+) -> None:
+    marker = "<!-- page: b.png -->"
+    body = f"{start}\n\n{marker}\n\n{end}\n\n末段\n"
+    preview = "<!-- page: a.png -->\n" + body
+    path, _ = await Renderer.write_markdown(preview, tmp_path)
+    assert path.read_text() == body
+    path, _ = await Renderer.write_markdown(
+        preview, tmp_path, page_names={"a.png", "b.png"},
+    )
+    assert path.read_text() == body.replace(marker + "\n", "")
+
+
+def test_stale_preview_cannot_reintroduce_blank_lines_in_code() -> None:
+    body = "~~~md\nA\n\nB\n~~~\n"
+    stale = "<!-- page: a.png -->\n" + body.replace("\n\n", "\n\n\n")
+    assert aligned_preview(body, stale) == body
+    legacy = "<!-- page: a.png -->\nA\n\n<!-- page: b.png -->\n\nB\n"
+    assert aligned_preview("A\n\nB\n", legacy) == legacy
+
+
+def test_invalid_image_syntax_does_not_create_an_image(tmp_path: Path) -> None:
+    directory = tmp_path / "two words_OCR/images"
+    directory.mkdir(parents=True)
+    (directory / "0.png").write_bytes(b"image")
+    prose = "示例 ![](two words_OCR/images/0.png) 结束"
+    delivered, _ = Renderer.resolve_images(prose, tmp_path)
+    assert delivered == prose
+    assert not list((tmp_path / "images").iterdir())
+
+
+@pytest.mark.parametrize("snippet", [
+    "<table><tr><td>\n上\n\n\n\n下\n</td></tr></table>\n",
+    "文字 <code>\n上\n\n\n\n下\n</code> 结尾\n",
+    "    # 首行缩进\n    指令  \n", "~~~\nalpha\n\n\nbeta\n~~~\n",
+    "````md\n```\n\n\n\n```\n````\n", "    a\n\n\n    b\n",
+])
+async def test_write_markdown_preserves_literal_whitespace(
+    tmp_path: Path, snippet: str,
+) -> None:
+    anchored = "<!-- page: a.png -->\n" + snippet
+    path, preview = await Renderer.write_markdown(anchored, tmp_path)
+    assert preview == anchored
+    assert path.read_text() == snippet
+    assert strip_page_markers(anchored) == snippet
+
+
 @pytest.mark.parametrize("private", [True, False])
 def test_only_rendered_image_references_are_bound_and_copied(
     tmp_path: Path, private: bool,
@@ -72,6 +125,51 @@ def test_only_rendered_image_references_are_bound_and_copied(
     published, = (tmp_path / "images").iterdir()
     assert published.read_bytes() == b"image"
     assert final == text.replace(f"` {ref}\n", f"` ![](images/{published.name})\n")
+
+
+@pytest.mark.parametrize("private", [True, False])
+@pytest.mark.parametrize("markup", [
+    '![图](<images/7.jpg> "图题")', "![图](images/7.jpg '图题')",
+    "![图][figure]\n\n[figure]: images/7.jpg", "<img src=images/7.jpg>",
+    '![图](images/7.jpg)', '<img src="images/7.jpg">',
+    '![图[7]](images/7.jpg)', r'![图\]7](images/7.jpg)',
+    '![`]` 图](images/7.jpg)',
+    "> ![图](\n> images/7.jpg\n> )",
+    "> [图]:\n> images/7.jpg\n\n![图][图]",
+    '> 1. ![图](\n>    <images/7.jpg> "标题")',
+    "> > ![图](\r\n> > images/7.jpg\r\n> > )",
+    '> <img src="\n> images/7.jpg\n> ">',
+    '> <img\n> src=\n> "images/7.jpg">',
+    '> <img\n> src\n> = "images/7.jpg">',
+])
+def test_bind_rendered_crops_across_markdown_forms(
+    tmp_path: Path, markup: str, *, private: bool,
+) -> None:
+    example = "~~~md\n" + markup + "\n~~~\n\n"
+    directory = tmp_path / "p_OCR"
+    (directory / "images").mkdir(parents=True)
+    (directory / "images/7.jpg").write_bytes(b"crop")
+    page = PageOCR(Path("p.png"), (20, 10), example + markup, output_dir=directory)
+    refs = PageReferences(private=private)
+    _, key = refs.register(page)
+    merged = rewrite_image_refs_to_ocr_dir(page, key)
+    final, protected = Renderer.resolve_images(merged, tmp_path, references=refs)
+    published, = (tmp_path / "images").iterdir()
+    assert published.read_bytes() == b"crop"
+    assert final == example + markup.replace("images/7.jpg", f"images/{published.name}")
+    for start, stop in protected:
+        assert start >= len(example)
+        assert "图" not in final[start:stop]
+
+
+def test_duplicate_page_tokens_are_not_exempt_from_privacy_checks() -> None:
+    refs = PageReferences(private=True)
+    first = f"<!-- page: {refs.page_key('one.jpg')} -->"
+    second = f"<!-- page: {refs.page_key('two.jpg')} -->"
+    text = f"{first}\n正文\n{second}\n~~~\n{second}\n~~~"
+    assert refs.request_ranges(text) == ((0, len(first)),)
+    with pytest.raises(ValueError, match="无法区分"):
+        refs.original_markers(text)
 
 
 def test_published_regions_preserve_page_identity_and_exclude_missing(
@@ -223,6 +321,24 @@ class TestRenderer:
         assert "内容A" in content
         assert "重叠内容" in content
         assert "内容B" in content
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("markup", [
+        '<img src=" page1_OCR/images/0.jpg ">',
+        '<img src="page1_OCR/images/0.jpg" src="page2_OCR/images/0.jpg">',
+    ])
+    async def test_rewrites_visible_html_image(
+        self, renderer: Renderer, tmp_path: Path, markup: str,
+    ) -> None:
+        for page in ("page1", "page2"):
+            images = tmp_path / f"{page}_OCR" / "images"
+            images.mkdir(parents=True)
+            (images / "0.jpg").write_bytes(page.encode())
+        result, _ = await renderer.render(MergedDocument(markdown=markup), tmp_path)
+        expected = markup.replace("page1_OCR/images/0.jpg", "images/page1_0.jpg")
+        assert result.read_text(encoding="utf-8").strip() == expected
+        assert (tmp_path / "images/page1_0.jpg").read_bytes() == b"page1"
+        assert not (tmp_path / "images/page2_0.jpg").exists()
 
     @pytest.mark.asyncio
     async def test_rewrites_image_references(

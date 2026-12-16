@@ -60,7 +60,7 @@ import {
   type SourceImageListItem,
   imageNameToPageKey,
 } from "../features/task/sourceImagePreview";
-import { useTranslation } from "../i18n";
+import { type TranslationFn, useTranslation } from "../i18n";
 import { CodeSourceMagnifier } from "./CodeSourceMagnifier";
 import { SourceImageList } from "./SourceImageList";
 
@@ -101,19 +101,38 @@ function stemFromImageName(imageName: string): string {
   return dotIdx > 0 ? base.slice(0, dotIdx) : base;
 }
 
+function selectionReason(method: string | undefined, t: TranslationFn): string | undefined {
+  switch (method) {
+    case "trusted_anchor": {
+      return t("codeViewer.selectionDirectAnchor");
+    }
+    case "ocr_confidence": {
+      return t("codeViewer.selectionConfidence");
+    }
+    case "majority": {
+      return t("codeViewer.selectionMajority");
+    }
+    case "first_observation": {
+      return t("codeViewer.selectionFirst");
+    }
+    default: {
+      return undefined;
+    }
+  }
+}
+
 /**
  * 给定 SourceFile 的 source_pages，从任务级 allSourceImages 里找出
- * 实际存在的图片（按 stem 前缀匹配，大小写敏感系统下兼容 JPG/jpg 后缀）。
+ * 实际存在的图片。隔离页按完整文件名查表，旧键有歧义时关闭定位。
  */
 function resolveSourceImages(
   entry: FilesIndexEntry,
   allSourceImages: readonly string[],
 ): CodeSourceImage[] {
-  const imagesByStem = new Map<string, string>();
+  const imagesByStem = new Map<string, string | undefined>();
   for (const img of allSourceImages) {
-    const stem = stemFromImageName(img);
-    if (!imagesByStem.has(stem)) {
-      imagesByStem.set(stem, img);
+    for (const key of [stemFromImageName(img), `./${basename(img)}`]) {
+      imagesByStem.set(key, imagesByStem.has(key) ? undefined : img);
     }
   }
 
@@ -164,38 +183,36 @@ function resolveMagnifierTarget(
   return computeMagnifierRegion(fileLineIndex, mapped ?? displayLineNo);
 }
 
-function isCompileFailingLine(
-  entry: FilesIndexEntry,
-  lineIndex: number,
-): boolean {
-  const failingLines = entry.compile_failing_lines ?? [];
-  if (failingLines.length === 0) return false;
-  const localLineNo = lineIndex + 1;
-  const displayLineNo = displayLineNumber(entry, lineIndex);
-  return failingLines.includes(localLineNo) || failingLines.includes(displayLineNo);
-}
-
-function diagnosticItemsForLine(
-  entry: FilesIndexEntry,
-  lineIndex: number,
-  diagnostic: CodeDiagnostic | undefined = entry.diagnostic,
-): CodeDiagnosticItem[] {
-  const localLineNo = lineIndex + 1;
-  const displayLineNo = displayLineNumber(entry, lineIndex);
-  const items = diagnostic?.items.filter(
-    (item) => item.line === localLineNo || item.line === displayLineNo,
-  ) ?? [];
-  if (items.length > 0) return items;
-  if (!isCompileFailingLine(entry, lineIndex)) return [];
-  return [{
-    line: localLineNo,
-    column: 0,
-    severity: "error",
-    category: "syntax",
-    code: "legacy_compile_failure",
-    message: entry.compile_error ?? "diagnostic failed",
-    source: "",
-  }];
+/** 每份报告只能有一种行号坐标。只对整组在显示区间内且确实超出文件的旧记录作平移。 */
+function diagnosticsByLine(
+  entry: FilesIndexEntry | undefined,
+  count: number,
+  editing: boolean,
+  live: CodeDiagnostic | undefined,
+): Map<number, CodeDiagnosticItem[]> {
+  const result = new Map<number, CodeDiagnosticItem[]>();
+  if (entry === undefined) return result;
+  const items: CodeDiagnosticItem[] = editing
+    ? live?.items ?? []
+    : entry.diagnostic?.items ?? (entry.compile_failing_lines ?? []).map((line) => ({
+        line,
+        column: 0,
+        severity: "error",
+        category: "syntax",
+        code: "legacy_compile_failure",
+        message: entry.compile_error ?? "diagnostic failed",
+        source: "",
+      }));
+  const first = firstDisplayLine(entry);
+  const absolute = !editing && first > 1 && items.some(({ line }) => line > count)
+    && items.every(({ line }) => line >= first && line < first + count);
+  for (const item of items) {
+    const index = item.line - (absolute ? first : 1);
+    const group = result.get(index);
+    if (group === undefined) result.set(index, [item]);
+    else group.push(item);
+  }
+  return result;
 }
 
 function diagnosticClass(items: readonly CodeDiagnosticItem[]): string {
@@ -277,11 +294,11 @@ function visibleDiagnosticsForContent(
   taskId: string,
   path: string,
   acceptedKeys: ReadonlySet<string>,
-  diagnostic: CodeDiagnostic | undefined = entry.diagnostic,
+  diagnostics: ReadonlyMap<number, CodeDiagnosticItem[]>,
 ): VisibleDiagnosticItem[] {
   const visible: VisibleDiagnosticItem[] = [];
   for (const [lineIndex, lineText] of lines.entries()) {
-    const lineItems = diagnosticItemsForLine(entry, lineIndex, diagnostic);
+    const lineItems = diagnostics.get(lineIndex) ?? [];
     for (const item of lineItems) {
       const key = diagnosticKey(taskId, path, item, lineText);
       if (acceptedKeys.has(key)) continue;
@@ -313,7 +330,11 @@ const CODE_OVERSCAN = 8;
 /** 行高实测前的默认估值（font-size 0.85rem × line-height 1.55 ≈ 21px） */
 const DEFAULT_CODE_ROW_HEIGHT = 21;
 
-export function CodeViewer({
+export function CodeViewer(props: CodeViewerProps): React.JSX.Element {
+  return <TaskCodeViewer key={props.taskId} {...props} />;
+}
+
+function TaskCodeViewer({
   taskId,
   allSourceImages,
 }: CodeViewerProps): React.JSX.Element {
@@ -324,6 +345,9 @@ export function CodeViewer({
   const [indexLoading, setIndexLoading] = useState(true);
 
   const [selectedPath, setSelectedPath] = useState<string | undefined>();
+  const [loadedPath, setLoadedPath] = useState<string | undefined>();
+  const drafts = useRef(new Map<string, { base: string; text: string }>());
+  const [conflict, setConflict] = useState(false);
   const [content, setContent] = useState<string>("");
   const [draftContent, setDraftContent] = useState<string>("");
   const [editing, setEditing] = useState(false);
@@ -351,6 +375,8 @@ export function CodeViewer({
   const [codeLineMaps, setCodeLineMaps] = useState<CodeLineMaps | undefined>();
   // §14.1：手动裁剪任务行 bbox 在裁剪图坐标系 → 放大镜改显处理图对齐（与 index 同源）。
   const [codeLayoutProcessed, setCodeLayoutProcessed] = useState(false);
+  // 同一任务内换文件或早先发出的版面请求晚到，都不得重新启用已手改文件的旧行框。
+  const [editedPaths, setEditedPaths] = useState<ReadonlySet<string>>(new Set());
   const [activeLine, setActiveLine] = useState<
     { readonly path: string; readonly lineNo: number } | undefined
   >();
@@ -381,13 +407,34 @@ export function CodeViewer({
     void loadIndex();
   }, [loadIndex]);
 
+  const recordChangedFile = useCallback((path: string, text: string) => {
+    setEditedPaths((previous) => new Set(previous).add(path));
+    const count = lineCountForContent(text);
+    setIndex((prev) => prev?.map((entry) => {
+      if (entry.path !== path) return entry;
+      const first = firstDisplayLine(entry);
+      return {
+        ...entry,
+        line_count: count,
+        line_no_range: count === 0 ? [] : [first, first + count - 1],
+        diagnostic: undefined,
+        compile_status: undefined,
+        compile_error: undefined,
+        compile_failing_lines: undefined,
+        compile_skip_reason: undefined,
+      };
+    }));
+  }, []);
+
   useEffect(() => {
+    setLoadedPath(undefined);
+    setEditing(false);
+    setConflict(false);
+    setLiveDiagnostic(undefined);
+    setLiveDiagnosticError(undefined);
     if (selectedPath === undefined) {
       setContent("");
       setDraftContent("");
-      setEditing(false);
-      setLiveDiagnostic(undefined);
-      setLiveDiagnosticError(undefined);
       setAcceptedDiagnosticKeys(new Set<string>());
       return;
     }
@@ -398,11 +445,14 @@ export function CodeViewer({
     void getCodeFileContent(taskId, selectedPath)
       .then((text) => {
         if (!cancelled) {
+          const pending = drafts.current.get(selectedPath);
+          const changed = pending !== undefined && pending.base !== text;
+          if (changed) recordChangedFile(selectedPath, text);
+          setLoadedPath(selectedPath);
           setContent(text);
-          setDraftContent(text);
-          setEditing(false);
-          setLiveDiagnostic(undefined);
-          setLiveDiagnosticError(undefined);
+          setDraftContent(pending?.text ?? text);
+          setEditing(pending !== undefined);
+          setConflict(changed);
         }
       })
       .catch((error: unknown) => {
@@ -416,7 +466,7 @@ export function CodeViewer({
     return () => {
       cancelled = true;
     };
-  }, [taskId, selectedPath]);
+  }, [taskId, selectedPath, recordChangedFile]);
 
   useEffect(() => {
     if (selectedPath === undefined) {
@@ -427,9 +477,11 @@ export function CodeViewer({
   }, [selectedPath, taskId]);
 
   const selectedEntry = index?.find((e) => e.path === selectedPath);
+  const fileReady = loadedPath !== undefined && loadedPath === selectedPath
+    && !contentLoading && contentError === undefined;
 
   useEffect(() => {
-    if (!editing || selectedPath === undefined || selectedEntry === undefined) {
+    if (!fileReady || !editing || conflict || selectedEntry === undefined) {
       setLiveDiagnostic(undefined);
       setLiveDiagnosticError(undefined);
       setLiveDiagnosticLoading(false);
@@ -458,7 +510,7 @@ export function CodeViewer({
       cancelled = true;
       globalThis.clearTimeout(timeoutId);
     };
-  }, [draftContent, editing, selectedEntry, selectedPath, taskId]);
+  }, [conflict, draftContent, editing, fileReady, selectedEntry, selectedPath, taskId]);
 
   const selectedImages = useMemo(
     () =>
@@ -507,7 +559,11 @@ export function CodeViewer({
   );
 
   // 活动行 → 放大目标（仅当活动行属当前文件，避免切档串行号）。
-  const fileLineIndex = codeLayoutIndex?.get(selectedPath ?? "");
+  const dirty = editing && draftContent !== content;
+  const fileLineIndex =
+    selectedPath === undefined || !fileReady || dirty || editedPaths.has(selectedPath)
+      ? undefined
+      : codeLayoutIndex?.get(selectedPath);
   const fileLineMap = codeLineMaps?.get(selectedPath ?? "");
   // #5：先经行映射把显示行翻成原 OCR line_no 再查 bbox（守恒/旧 sidecar 走 identity）。
   const magnifierTarget = useMemo(
@@ -646,11 +702,11 @@ export function CodeViewer({
   const codeTopSpacer = codeWindow.start * codeRowH;
   const codeBottomSpacer = Math.max(0, (totalCodeLines - codeWindow.end) * codeRowH);
   const draftLines = splitEditorLines(draftContent);
-  const dirty = editing && draftContent !== content;
-  const activeDiagnostic = editing ? liveDiagnostic : selectedEntry?.diagnostic;
   const activeLines = editing ? draftLines : contentLines;
-  // B：visibleDiagnostics 只在编辑面板渲染，只读模式算它是 O(N·D) 空转。
-  // 仅编辑态才做整文件诊断扫描。
+  const diagnostics = useMemo(
+    () => diagnosticsByLine(selectedEntry, activeLines.length, editing, liveDiagnostic),
+    [selectedEntry, activeLines.length, editing, liveDiagnostic],
+  );
   const visibleDiagnostics =
     !editing || selectedEntry === undefined || selectedPath === undefined
       ? []
@@ -660,7 +716,7 @@ export function CodeViewer({
           taskId,
           selectedPath,
           acceptedDiagnosticKeys,
-          activeDiagnostic,
+          diagnostics,
         );
 
   const acceptDiagnostic = (key: string): void => {
@@ -681,43 +737,15 @@ export function CodeViewer({
   };
 
   const handleSaveCode = async (): Promise<void> => {
-    if (selectedPath === undefined || selectedEntry === undefined) return;
+    if (!fileReady || saving || !dirty || conflict || selectedEntry === undefined) return;
     setSaving(true);
     setSaveError(undefined);
     try {
       await updateCodeFileContent(taskId, selectedPath, draftContent);
+      drafts.current.delete(selectedPath);
+      recordChangedFile(selectedPath, draftContent);
       setContent(draftContent);
       setEditing(false);
-      setIndex((prev) =>
-        prev?.map((entry) =>
-          entry.path === selectedPath
-            ? {
-                ...entry,
-                line_count: lineCountForContent(draftContent),
-                line_no_range:
-                  draftContent === ""
-                    ? []
-                    : [
-                        firstDisplayLine(selectedEntry),
-                        firstDisplayLine(selectedEntry) +
-                          lineCountForContent(draftContent) -
-                          1,
-                      ],
-                ...(liveDiagnostic === undefined
-                  ? {}
-                  : {
-                      diagnostic: liveDiagnostic,
-                      compile_status:
-                        liveDiagnostic.status === "syntax_clean"
-                          ? "passed"
-                          : "failed",
-                      compile_failing_lines: liveDiagnostic.failing_lines,
-                      compile_error: liveDiagnostic.summary,
-                    }),
-              }
-            : entry,
-        ),
-      );
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error);
       setSaveError(msg);
@@ -777,6 +805,7 @@ export function CodeViewer({
                     (isPassed ? " compile-passed" : "") +
                     (isDependencyOnly ? " compile-dependency" : "")
                   }
+                  disabled={saving}
                   onClick={() => {
                     setSelectedPath(entry.path);
                   }}
@@ -835,8 +864,10 @@ export function CodeViewer({
                     className="code-editor-btn"
                     disabled={saving}
                     onClick={() => {
+                      if (selectedPath !== undefined) drafts.current.delete(selectedPath);
                       setDraftContent(content);
                       setEditing(false);
+                      setConflict(false);
                       setSaveError(undefined);
                     }}
                   >
@@ -845,7 +876,7 @@ export function CodeViewer({
                   <button
                     type="button"
                     className="code-editor-btn primary"
-                    disabled={saving || !dirty}
+                    disabled={saving || !dirty || !fileReady || conflict}
                     onClick={() => { void handleSaveCode(); }}
                   >
                     {saving ? t("common.saving") : t("common.save")}
@@ -855,6 +886,7 @@ export function CodeViewer({
                 <button
                   type="button"
                   className="code-editor-btn"
+                  disabled={!fileReady}
                   onClick={() => {
                     setDraftContent(content);
                     setEditing(true);
@@ -867,6 +899,30 @@ export function CodeViewer({
             </div>
           </div>
         )}
+        {selectedEntry !== undefined && (selectedEntry.line_conflicts?.length ?? 0) > 0 && (
+          <details className="code-conflicts">
+            <summary>
+              {t("codeViewer.lineConflicts", { count: selectedEntry.line_conflicts?.length ?? 0 })}
+            </summary>
+            {selectedEntry.line_conflicts?.map((conflict) => (
+              <section key={conflict.line_no}>
+                <strong>{t("codeViewer.conflictLine", { line: conflict.line_no })}</strong>
+                {selectionReason(conflict.selection_evidence?.method, t) !== undefined && (
+                  <p>{selectionReason(conflict.selection_evidence?.method, t)}</p>
+                )}
+                {conflict.alternatives.map((alternative, index) => (
+                  <div key={`${alternative.page}-${String(alternative.column)}-${String(index)}`}>
+                    <span>
+                      {alternative.page}.col{alternative.column}
+                      {alternative.selected_by_merge ? ` · ${t("codeViewer.mergeSelection")}` : ""}
+                    </span>
+                    <pre>{alternative.text}</pre>
+                  </div>
+                ))}
+              </section>
+            ))}
+          </details>
+        )}
         {selectedEntry !== undefined && (
           <CodeSourceMagnifier
             taskId={taskId}
@@ -875,6 +931,9 @@ export function CodeViewer({
             hint={t("codeViewer.magnifierHint")}
             processed={codeLayoutProcessed}
           />
+        )}
+        {conflict && (
+          <div className="code-save-error" role="alert">{t("codeViewer.draftConflict")}</div>
         )}
         {saveError !== undefined && (
           <div className="code-save-error">
@@ -891,7 +950,7 @@ export function CodeViewer({
             {t("codeViewer.fileError")}: {contentError}
           </div>
         )}
-        {!contentLoading && contentError === undefined && (
+        {fileReady && (
           <>
             {editing && selectedEntry !== undefined ? (
               <>
@@ -902,11 +961,7 @@ export function CodeViewer({
                     aria-hidden="true"
                   >
                     {draftLines.map((_, lineIndex) => {
-                      const rawLineItems = diagnosticItemsForLine(
-                        selectedEntry,
-                        lineIndex,
-                        liveDiagnostic,
-                      );
+                      const rawLineItems = diagnostics.get(lineIndex) ?? [];
                       const lineItems = filterAcceptedDiagnostics(
                         rawLineItems,
                         draftLines[lineIndex] ?? "",
@@ -920,8 +975,7 @@ export function CodeViewer({
                           className={
                             "code-line-number" +
                             diagnosticClass(lineItems) +
-                            (activeLine !== undefined &&
-                            activeLine.path === selectedPath &&
+                            (activeLine?.path === selectedPath &&
                             activeLine.lineNo ===
                               displayLineNumber(selectedEntry, lineIndex)
                               ? " current-line"
@@ -937,10 +991,15 @@ export function CodeViewer({
                   <textarea
                     className="code-editor-textarea"
                     value={draftContent}
+                    readOnly={saving || conflict}
                     spellCheck={false}
                     aria-label={t("codeViewer.editAreaLabel")}
                     onChange={(event) => {
-                      setDraftContent(event.currentTarget.value);
+                      const text = event.currentTarget.value;
+                      if (content === text) drafts.current.delete(selectedEntry.path);
+                      else drafts.current.set(selectedEntry.path, { base: content, text });
+                      setLiveDiagnostic(undefined);
+                      setDraftContent(text);
                     }}
                     onScroll={syncEditGutterScroll}
                     onSelect={handleEditorCaret}
@@ -1031,10 +1090,7 @@ export function CodeViewer({
                       .slice(codeWindow.start, codeWindow.end)
                       .map((line, offset) => {
                         const lineIndex = codeWindow.start + offset;
-                        const rawLineItems = diagnosticItemsForLine(
-                          selectedEntry,
-                          lineIndex,
-                        );
+                        const rawLineItems = diagnostics.get(lineIndex) ?? [];
                         const lineItems = filterAcceptedDiagnostics(
                           rawLineItems,
                           line,

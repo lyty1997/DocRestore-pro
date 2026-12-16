@@ -134,6 +134,7 @@ class _VLRegion(BaseModel):
     bbox: Box
     label: str
     text: str
+    crop_filtered: bool = False
 
 
 class _VLCoordinates(BaseModel):
@@ -143,6 +144,7 @@ class _VLCoordinates(BaseModel):
     image_size: tuple[PositiveInt, PositiveInt]
     input_sha256: str = Field(pattern=_HASH)
     result_sha256: str = Field(pattern=_HASH)
+    crop_sha256: dict[str, str] = Field(default_factory=dict)
     fingerprint: str
     coordinates: list[_VLRegion]
 
@@ -1017,6 +1019,8 @@ def _execute(  # noqa: C901 — 逐页证据验证、跨页消解和最终发布
             tables[names[index]].append(match[0])
     image_hashes: dict[str, list[str]] = {name: [] for name in names}
     for row, ref in rendered_images(anchored):
+        if row is None:
+            raise ValueError("无法将插图引用定位到原文页")
         index = bisect_right(body_starts, line_starts[row]) - 1
         if index >= 0:
             image_hashes[names[index]].append(_sha(_inside(final_snapshot.parent, ref)))

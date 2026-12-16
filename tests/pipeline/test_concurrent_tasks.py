@@ -220,7 +220,7 @@ class TestGapFillLockSequence:
             await asyncio.sleep(0.02)
 
         async def observer() -> None:
-            await reocr_entered.wait()
+            await asyncio.wait_for(reocr_entered.wait(), timeout=10)
             # 如果 pipeline 仍持有 sem，这里会超时
             await asyncio.wait_for(sem.acquire(), timeout=0.5)
             observer_acquired_sem.set()
@@ -268,7 +268,7 @@ class TestGapFillLockSequence:
         # 直接注入一个会汇报 gap 的 mock refiner（绕过 parse_gaps 依赖）
         refiner = MagicMock()
         refiner.refine = AsyncMock(return_value=MagicMock(
-            markdown="正文内容", gaps=[gap], truncated=False,
+            markdown="<!-- page: p.jpg -->\n正文内容", gaps=[gap], truncated=False,
         ))
         refiner.final_refine = AsyncMock(return_value=MagicMock(
             markdown="正文内容", gaps=[], truncated=False,
@@ -292,11 +292,13 @@ class TestGapFillLockSequence:
             new_callable=AsyncMock,
             side_effect=fake_acompletion,
         ):
-            await asyncio.gather(
+            result, _ = await asyncio.gather(
                 pipeline.process_many(img_dir, out_dir),
                 observer(),
             )
 
+        assert "filled content" in result.markdown
+        refiner.fill_gap.assert_awaited_once()
         assert observer_acquired_sem.is_set(), (
             "re-OCR 阶段未释放 llm_semaphore，observer 超时未拿到 sem"
         )

@@ -31,6 +31,7 @@ DocRestore Pro modified this file after 2026-07-03.
 [#171](https://github.com/lyty1997/DocRestore-pro/issues/171) 的[任务与验收总表](wiki-rag-verification.md)
 串起[暂存录入](wiki-rag-admission.md)、[阅读校对与主题](wiki-rag-reading.md)、
 [全文与图向量检索](wiki-rag-retrieval.md)、[Agent、输入、问答与草稿](wiki-rag-integration.md)。
+[#173 验收记录](wiki-admission-acceptance.md)列出桌面暂存与准入的实测范围。
 下述移动体验保留为长期方向。
 
 DocRestore 当前将连续拍摄的文档照片还原为格式化的 Markdown 文档（含插图）。目标产品已经调整为
@@ -72,6 +73,7 @@ docs/zh/
 ├── personal-library-product.md  # 个人移动图书馆目标产品、领域边界与路线
 ├── wiki-rag.md                  # 个人图书馆、主题检索、引用与 Agent 接入设计
 ├── wiki-rag-admission.md        # 暂存期限、原件、录入事务与合成验收样例
+├── issue-150-acceptance.md      # 多模式 OCR 清洗与来源归并验收拆分建议
 ├── mobile-connectivity.md       # 局域网连接与用户自托管远程接入边界
 ├── managed-local-llm-roadmap.md # 托管本地 LLM、模型生命周期与分期验收路线
 ├── managed-local-llm-design.md  # 托管本地 LLM L1 组件、事务、API 与恢复详细设计
@@ -175,6 +177,7 @@ docs/zh/
 - [CPU structure 内容级调优报告](issue-40-cpu-structure-report.md) - issue #40：CPU/GPU 联合参数、UVDoc 坐标真相源、多路线实测
 - [identity 几何缓存验收报告](issue-41-geometry-cache-acceptance.md) - issue #41：五页 bbox/正文非回归与零复制存储证据
 - [处理层](backend/processing.md) - 清洗与去重算法
+- [#150 来源归并验收](issue-150-acceptance.md) - 按样本和模式核对来源、修复、评测及放行
 - [LLM 层](backend/llm.md) - 精修接口与 prompt
 - [PII 脱敏层](backend/privacy.md) - PII 检测与脱敏总览
 - [Pipeline](backend/pipeline.md) - 流程编排与调度

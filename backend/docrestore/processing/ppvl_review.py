@@ -12,10 +12,12 @@ from dataclasses import dataclass
 from markdown_it import MarkdownIt
 
 from docrestore.models import LayoutRegion
+from docrestore.output.markdown_refs import configure_markdown, html_example_rows
 from docrestore.processing.ppvl_audit import AuditIssue
 from docrestore.processing.ppvl_evidence import PageEvidence
 from docrestore.processing.preocr_experiment import Box
 
+_PARSER = configure_markdown(MarkdownIt("commonmark").enable("table"))
 _PLAIN_LABELS = frozenset({"text", "doc_title", "paragraph_title", "figure_title"})
 _STRUCTURE = re.compile(r"[`|{}<>;]")
 _NUMBER = re.compile(r"[0-9]{1,4}\Z")
@@ -84,13 +86,15 @@ def _plain_region(page: ReviewPage, issue: AuditIssue) -> tuple[str, str] | None
 def _final_has_plain_block(markdown: str, text: str) -> bool:
     """完整段落或标题等于目标时才成立，排除代码和表格中的同一子串。"""
     in_table = False
+    examples = html_example_rows(markdown)
     matches = 0
-    for token in MarkdownIt("commonmark").enable("table").parse(markdown):
+    for token in _PARSER.parse(markdown):
         if token.type == "table_open":
             in_table = True
         elif token.type == "table_close":
             in_table = False
-        elif token.type == "inline" and not in_table and token.content == text:
+        elif (token.type == "inline" and not in_table and token.content == text
+              and token.map and token.map[0] not in examples):
             matches += 1
     return matches == 1
 

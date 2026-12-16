@@ -57,15 +57,38 @@ SPDX-License-Identifier: Apache-2.0
 **单一构建函数** `build_document_json(doc_md, assets_dir, *, detail="full", incomplete=False)`
 由 API 端点与导出器共用。三层在构建时重组，调用方须传递已知的实体检查未完成状态。
 
-1. **内容层**　`document.markdown` 取自 `document.md`。解析块时优先使用 `.document.anchored.md`，
-   缺失则使用 `document.md`，按实际存在的页标记记录所属页。块类型包括 heading、paragraph、code、
-   html_table 和 image。无页标记时没有直接页归属，仍可能有几何匹配结果。
+1. **内容层**　`document.markdown` 和块内容都取自 `document.md`。读取成稿和预览时保留
+   LF、CRLF、CR 的原始字节。分段时 CRLF 只算一个换行。ZIP 与资料库交付同一份阅读稿，
+   旧稿需要的实体检查说明只在首段补一次。预览 `.document.anchored.md`
+   剥除独立页标后须能还原成稿，才采用其页位置。先核对逐字相同的结果，再按成稿生成时
+   的首尾空行规则复核。不能把段内换行不同的旧预览套在新正文上。
+   围栏中可能同时有示例和真实跨页标记，
+   成稿保留的示例不参与定位。无法唯一还原时不采用预览定位。
+   任务接口、ZIP 和资料库按[分册登记](backend/data-models.md)核对正文及预览内的唯一页标。
+   [人工保存](backend/api.md)后仍分别使用带页标的预览与去页标的成稿。兼容两份文件
+   相同的旧编辑稿，在正文中定位，保留未登记的同形注释，登记损坏时不推断页标。
+   历史任务、独立文件导出没有分册登记且只有正文时，按顶层独立页标定位。
+   完整的 HTML 代码或表格即使含有空行，内部的示例注释也不能改变后续段落的页归属。
+   [代码围栏](https://spec.commonmark.org/0.31.2/#fenced-code-blocks)、缩进代码和真实 HTML
+   表格按 Markdown 语法划分，内部空行、代码示例、段落硬换行和表格前后同一行的正文均保留。
+   HTML 代码内即使含有空行和独立的 `#` 标题行，也保留示例原文，不用它确定文档标题。
+   块类型包括 heading、paragraph、code、
+   html_table 和 image。正文顶层以成对独占行 `$$` 包围的公式保持一个 paragraph，
+   保留内部空行并归起始页，后续正文用最新页界。公式中的插图或表格写法属于公式，
+   不加入图片清单或生成表格块。无页标记时没有直接页归属，仍可能有几何匹配结果。
 2. **几何层** ← 按模式选 `.layout.json`（doc）或 `.ppt_layout.json`（ppt）：逐页 bbox + label + raw文字/content + image_ref + image_size。
 3. **语义层** ← `.doc_meta.json`（§7）：gaps + redaction_summary + warnings。
 
 每个内容块按 §6 匹配几何。`pages` 从几何层逐页汇总，`assets` 取正文引用。
-脱敏任务的发布清单约束图片枚举和大小查询。所有块、页及版面使用同一套公开页编号，
-只有页锚点时也按编号导出。原图名由本地预览保留。
+图片块、图片清单与资料库共享 Markdown 和 HTML 语法及整篇文档的引用定义，包含[引用式图片](https://spec.commonmark.org/0.31.2/#images)
+与尖括号路径，忽略代码示例里的引用。只对实际出现的本地图片查验文件，外部引用不触发下载。
+HTML 图片按[属性解析规则](https://html.spec.whatwg.org/multipage/parsing.html#parse-error-duplicate-attribute)
+采用首次出现的 `src` 和 `alt`。判定目标时忽略[地址首尾的 ASCII 空白](https://url.spec.whatwg.org/#concept-basic-url-parser)，
+保留原文区间。OCR 裁图、预览、暂存与导出使用同一判定。
+按同一次解析得到的图片起点交给对应的段落、标题或 HTML 表格块。图片跨多行时保留
+整段原文与引用顺序，HTML 块里的 Markdown 字面示例不作为真实图片。
+各模式的发布清单约束图片枚举和大小查询。脱敏任务的块、页及版面使用同一套公开页编号，
+只有页锚点时也按编号导出。普通 OCR 和 PPTX 直解析保留本轮页名。
 
 **模式判别**（构建时从磁盘探测，写入顶层 `mode`）：
 - doc_dir 根有 `files-index.json` → **code** → JSON 不适用（端点报错 / zip 跳过）；
@@ -216,11 +239,14 @@ SPDX-License-Identifier: Apache-2.0
 - `JsonExporter` 注册进 `EXPORTERS`，后缀为 `json`。JSON API、独立导出和 ZIP
   共享 `build_document_json`。每次打包都读取当时的页锚点、版面、语义和发布清单。
   手动补图只更新图片和清单时也会反映在下一份 JSON 中。
-- **code doc_dir 跳过**：`_add_exports_to_zip` 捕获 `JsonExportNotAvailable` → `continue`（跳过该 doc_dir 的 json，`logger.info` 留痕），不使整包失败；其余格式/产物照常。
+- `_zip_json` 捕获 `JsonExportNotAvailable` 并记录原因。代码分册只跳过 JSON，其余格式和文件照常打包。
 
 ## 10. 向后兼容与旧任务降级
 
-- **旧任务无 `.doc_meta.json`**：`warnings/gaps/redaction_summary` 退化为空数组；不报错。端点与导出器统一只读磁盘 sidecar（不掺 `task.result` 内存态），保证同一 doc_dir 的 JSON 两条路径一致。
+- **旧任务无 `.doc_meta.json`**：`warnings/gaps/redaction_summary` 缺省为空数组。若任务登记或
+  正文首段能证明实体检查未完成，仍须补齐警告及首段提示。端点和 ZIP 传入同一分册的
+  检查状态与页标登记，其余信息读取交付文件。已有插图清单不唯一、损坏或页标文件不可读时
+  按[分册交付约定](backend/api.md)停止该册的 JSON 导出。
 - 缺少几何 sidecar 时，`pages=[]`，省略 `layout`。带已知页锚点的块使用 `page_only`，
   其余块的 `geometry` 为 `null`。两种情况下都保留正文。
 - **降级留痕**：`.doc_meta.json` 写失败 `logger.warning`；构建时任一子源缺失按上面退化并保持顶层稳定字段，不静默改变结构。

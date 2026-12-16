@@ -2917,7 +2917,7 @@ def _verify_paddle_environment_runtime(
 ) -> None:
     """在裁剪后隔离导入角色模块，并精确比对全部 installed metadata。"""
     modules_by_environment = {
-        "client": ("lxml", "paddle", "paddleocr", "paddlex"),
+        "client": ("lxml", "markdown_it", "paddle", "paddleocr", "paddlex"),
         "server": (
             "flash_attn",
             "numpy.testing",
@@ -2930,6 +2930,13 @@ def _verify_paddle_environment_runtime(
     }
     role_probe_by_environment = {
         "client": (
+            "from markdown_it import MarkdownIt;"
+            "from markdown_it.rules_block.fence import make_fence_rule;"
+            "assert callable(make_fence_rule("
+            "markers=('$',),min_markers=2,exact_match=True));"
+            "parser=MarkdownIt('commonmark').enable('table');"
+            "image='![](images/1.jpg)';"
+            "assert parser.render(image+' `'+image+'`').count('<img ')==1;"
             "from paddleocr import PaddleOCR,PPStructureV3,PaddleOCRVL;"
             "from paddlex.inference import load_pipeline_config;"
             "from paddlex.utils.deps import is_extra_available;"
@@ -3515,7 +3522,7 @@ def _validate_paddle_runtime_wheels(
             frozenset({"paddlepaddle", "paddlepaddle-gpu"}),
             label="Paddle client runtime 的 PaddlePaddle family",
         )
-        missing = {"paddleocr", "paddlex", "lxml"}.difference(names)
+        missing = {"paddleocr", "paddlex", "lxml", "markdown-it-py"}.difference(names)
         if missing:
             raise StagingError("Paddle client runtime 缺少必须 distribution")
         if "opencv-python-headless" in names:

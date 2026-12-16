@@ -226,6 +226,20 @@ class TestDetectLLMSegmentQuality:
 
 class TestDetectFinalRefineQuality:
     @pytest.mark.asyncio
+    async def test_examples_excluded_from_both_reports(self) -> None:
+        report = QualityReport()
+        md = "## 章节\n\n$$\n## 章节\nBash 复制代码\n$$\n\n▶ Python 复制代码"
+        await detect_llm_segment_quality(
+            report, segment_index=1, truncated=False, fallback_to_raw=False,
+            output_markdown=md,
+        )
+        await detect_final_refine_quality(report, md)
+        assert [(item.code, item.metadata) for item in report.issues] == [
+            ("llm.seg_ui_noise_residual", {"count": 1}),
+            ("llm.final_ui_noise_residual", {"count": 1}),
+        ]
+
+    @pytest.mark.asyncio
     async def test_ui_noise_residual(self) -> None:
         report = QualityReport()
         md = "## 章节\nBash 复制代码\ncode"

@@ -134,6 +134,53 @@ describe("FigureCropDialog", () => {
     expect(screen.queryByText(/自动选中/)).toBeNull();
   });
 
+  it("本册缺少目标页时不将邻册或下级同名页当成当前页", async () => {
+    listSourceImagesMock.mockResolvedValue({
+      task_id: "t1",
+      images: ["docA/p1.jpg", "docB/extra/p1.jpg", "docB/p2.jpg"],
+      files: [],
+    });
+    render(
+      <LanguageProvider>
+        <FigureCropDialog
+          taskId="t1"
+          docDir="docB"
+          cursorPage="p1.jpg"
+          onConfirm={vi.fn()}
+          onClose={vi.fn()}
+        />
+      </LanguageProvider>,
+    );
+    const select = await screen.findByRole("combobox");
+    expect((select as HTMLSelectElement).value).toBe("docB/p2.jpg");
+    expect(screen.queryByText(/自动选中/)).toBeNull();
+  });
+
+  it("有登记的分册缺图时只允许手动选择其他来源", async () => {
+    listSourceImagesMock.mockResolvedValue({
+      task_id: "t1", images: ["p1.jpg", "docB/p1.jpg", "other/p1.jpg"], files: [],
+    });
+    const { container } = render(
+      <LanguageProvider>
+        <FigureCropDialog
+          taskId="t1"
+          docDir="docB/leaf"
+          pageNames={["p1.jpg"]}
+          cursorPage="p1.jpg"
+          onConfirm={vi.fn()}
+          onClose={vi.fn()}
+        />
+      </LanguageProvider>,
+    );
+    const select = await screen.findByRole("combobox");
+    expect((select as HTMLSelectElement).value).toBe("");
+    expect(screen.queryByText(/自动选中/)).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    await userEvent.selectOptions(select, "other/p1.jpg");
+    expect((select as HTMLSelectElement).value).toBe("other/p1.jpg");
+    expect(container.querySelector("img")).not.toBeNull();
+  });
+
   it("源图加载后在缩放视口内渲染编辑器（无独立预览窗）", async () => {
     const { container } = render(
       <LanguageProvider>

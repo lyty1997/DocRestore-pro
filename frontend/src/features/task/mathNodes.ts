@@ -370,7 +370,7 @@ const DEFAULT_MATH_OPTIONS: MathNodeOptions = {
   visualLabel: "Visual editor",
 };
 
-/** 行内公式 `$...$`：inline atom + KaTeX NodeView。 */
+/** 行内公式保留双美元写法，改成单美元会让内部的美元或紧邻的数字改变配对。 */
 export const MathInline = TiptapNode.create<MathNodeOptions>({
   name: "mathInline",
   group: "inline",
@@ -383,22 +383,30 @@ export const MathInline = TiptapNode.create<MathNodeOptions>({
   },
 
   addAttributes() {
-    return latexAttribute();
+    return {
+      ...latexAttribute(),
+      doubleDollar: {
+        default: false,
+        parseHTML: (el: HTMLElement): boolean => el.getAttribute(MATH_INLINE_DATA) === "$$",
+        rendered: false,
+      },
+    };
   },
 
   parseHTML() {
     return [{ tag: `span[${MATH_INLINE_DATA}]` }];
   },
 
-  renderHTML({ HTMLAttributes }) {
+  renderHTML({ node, HTMLAttributes }) {
     const latex = String(HTMLAttributes[MATH_LATEX_DATA] ?? "");
+    const delimiter = node.attrs["doubleDollar"] === true ? "$$" : "$";
     return [
       "span",
       mergeAttributes(HTMLAttributes, {
-        [MATH_INLINE_DATA]: "",
+        [MATH_INLINE_DATA]: delimiter,
         class: "wysiwyg-math wysiwyg-math-inline",
       }),
-      `$${latex}$`,
+      delimiter + latex + delimiter,
     ];
   },
 

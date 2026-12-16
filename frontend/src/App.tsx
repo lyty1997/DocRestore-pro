@@ -13,7 +13,7 @@
  * 左侧边栏（任务列表） + 右侧内容区（新建/详情）布局
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { cancelTask } from "./api/client";
 import { BackToTopButton } from "./components/BackToTopButton";
@@ -26,19 +26,22 @@ import type { SidebarTaskListHandle } from "./components/SidebarTaskList";
 import { TaskDetail } from "./components/TaskDetail";
 import { TaskForm } from "./components/TaskForm";
 import { TaskProgress } from "./components/TaskProgress";
-import { TaskResult } from "./components/TaskResult";
 import { TokenSettings } from "./components/TokenSettings";
 import { useTaskRunner } from "./features/task/useTaskRunner";
+import { useLibrary } from "./features/library/useLibrary";
+import { LibraryWorkbench } from "./features/library/LibraryWorkbench";
 import "./App.css";
 
 function App(): React.JSX.Element {
   const [selectedTaskId, setSelectedTaskId] = useState<string | undefined>();
+  const [departedTaskId, setDepartedTaskId] = useState<string>();
   const [sidebarWidth, setSidebarWidth] = useState(220);
   const [showTokenSettings, setShowTokenSettings] = useState(false);
   const [cancelError, setCancelError] = useState<string | undefined>();
   const { theme, toggleTheme } = useTheme();
   const { t } = useTranslation();
   const authStatus = useAuthStatus();
+  const { id: library, open: libraryOpen, navigate, error: libraryError } = useLibrary(authStatus);
 
   const taskListRef = useRef<SidebarTaskListHandle>(null);
 
@@ -58,6 +61,8 @@ function App(): React.JSX.Element {
   } = useTaskRunner();
 
   const isProcessing = status === "pending" || status === "processing";
+  const latestTaskId = useRef(taskId);
+  useLayoutEffect(() => { latestTaskId.current = taskId; }, [taskId]);
 
   const handleWidthChange = useCallback((w: number) => {
     setSidebarWidth(w);
@@ -65,13 +70,17 @@ function App(): React.JSX.Element {
 
   /** 新建任务模式 */
   const handleNewTask = useCallback(() => {
+    navigate(false);
     setSelectedTaskId(undefined);
-  }, []);
+  }, [navigate]);
 
   /** 选中历史任务 */
   const handleSelectTask = useCallback((tid: string) => {
+    navigate(false);
+    // 离开后原始交付可能已被手工修改或被另一任务取代，返回时要重读。
+    if (tid !== taskId) setDepartedTaskId(taskId);
     setSelectedTaskId(tid);
-  }, []);
+  }, [navigate, taskId]);
 
   /** 刷新侧边栏任务列表 */
   const refreshTaskList = useCallback(() => {
@@ -88,10 +97,11 @@ function App(): React.JSX.Element {
     setCancelError(undefined);
     void cancelTask(taskId)
       .then(() => {
-        reset();
+        if (latestTaskId.current === taskId) reset();
         refreshTaskList();
       })
       .catch((error_: unknown) => {
+        if (latestTaskId.current !== taskId) return;
         console.error("取消任务失败", error_);
         setCancelError(t("taskDetail.cancelFailed"));
       });
@@ -100,7 +110,8 @@ function App(): React.JSX.Element {
   /** 侧边栏删除任务回调：若被删的是当前选中的任务，退回新建模式 */
   const handleTaskDeleted = useCallback((tid: string) => {
     setSelectedTaskId((current) => (current === tid ? undefined : current));
-  }, []);
+    if (latestTaskId.current === tid) reset();
+  }, [reset]);
 
   /** 任务完成/失败后刷新侧边栏 */
   const isTerminal = status === "completed" || status === "failed";
@@ -116,6 +127,7 @@ function App(): React.JSX.Element {
 
   /** 是否处于新建任务模式 */
   const isCreateMode = selectedTaskId === undefined;
+  const detailId = selectedTaskId ?? (status === "completed" ? taskId : undefined);
 
   return (
     <div
@@ -123,7 +135,9 @@ function App(): React.JSX.Element {
       style={{ "--sidebar-width": `${String(sidebarWidth)}px` } as React.CSSProperties}
     >
       <Sidebar
-        selectedTaskId={selectedTaskId}
+        selectedTaskId={libraryOpen ? undefined : selectedTaskId}
+        libraryOpen={libraryOpen}
+        onLibrary={library === undefined ? undefined : () => { navigate(true); }}
         onSelectTask={handleSelectTask}
         onNewTask={handleNewTask}
         onTaskDeleted={handleTaskDeleted}
@@ -143,87 +157,90 @@ function App(): React.JSX.Element {
           />
         )}
 
-        {/* 新建任务模式 */}
-        {isCreateMode && (
-          <>
-            <section className="section-form">
-              <TaskForm onSubmit={startTask} disabled={isProcessing} />
-            </section>
+        {libraryError !== undefined && (
+          <p role="alert">{t("library.error", { reason: libraryError })}</p>
+        )}
+        {library !== undefined && (
+          <LibraryWorkbench key={library} libraryId={library} open={libraryOpen}
+            taskId={selectedTaskId ?? (isTerminal ? taskId : undefined)} />
+        )}
 
-            {isProcessing && (
-              <section className="section-progress">
-                <TaskProgress
-                  taskId={taskId}
-                  progresses={progresses}
-                  wsState={wsState}
-                  pollingEnabled={pollingEnabled}
-                  llmUnavailable={llmUnavailable}
-                  refineEnabled={refineEnabled}
-                  mode={mode}
-                />
-                {taskId !== undefined && (
-                  <>
-                    <button
-                      type="button"
-                      className="cancel-btn"
-                      onClick={handleCancelTask}
-                    >
-                      {t("taskDetail.cancelTask")}
+        {/* 资料库切换只隐藏当前任务，保留文档和源码编辑器的内存草稿。 */}
+        <div hidden={libraryOpen}>
+          {isCreateMode && (
+            <>
+              <section className="section-form">
+                <TaskForm onSubmit={startTask} disabled={isProcessing} />
+              </section>
+
+              {isProcessing && (
+                <section className="section-progress">
+                  <TaskProgress
+                    taskId={taskId}
+                    progresses={progresses}
+                    wsState={wsState}
+                    pollingEnabled={pollingEnabled}
+                    llmUnavailable={llmUnavailable}
+                    refineEnabled={refineEnabled}
+                    mode={mode}
+                  />
+                  {taskId !== undefined && (
+                    <>
+                      <button
+                        type="button"
+                        className="cancel-btn"
+                        onClick={handleCancelTask}
+                      >
+                        {t("taskDetail.cancelTask")}
+                      </button>
+                      {cancelError !== undefined && (
+                        <p className="cancel-error" role="alert">
+                          {cancelError}
+                        </p>
+                      )}
+                    </>
+                  )}
+                </section>
+              )}
+
+              {status === "failed" && (
+                <section className="section-error">
+                  <div className="error-box">
+                    <h2>{t("app.processingFailed")}</h2>
+                    <p>
+                      {error === undefined
+                        ? t("app.unknownError")
+                        : renderLocalized(error, t)}
+                    </p>
+                    <button type="button" onClick={reset}>
+                      {t("taskResult.resetBtn")}
                     </button>
-                    {cancelError !== undefined && (
-                      <p className="cancel-error" role="alert">
-                        {cancelError}
-                      </p>
-                    )}
-                  </>
-                )}
-              </section>
-            )}
-
-            {status === "failed" && (
-              <section className="section-error">
-                <div className="error-box">
-                  <h2>{t("app.processingFailed")}</h2>
-                  <p>
-                    {error === undefined
-                      ? t("app.unknownError")
-                      : renderLocalized(error, t)}
-                  </p>
-                  <button type="button" onClick={reset}>
-                    {t("taskResult.resetBtn")}
-                  </button>
-                </div>
-              </section>
-            )}
-
-            {status === "completed" && taskId !== undefined && (
-              <section className="section-result">
-                <TaskResult key={taskId} taskId={taskId} results={allResults} />
-                <button
-                  type="button"
-                  className="reset-btn"
-                  onClick={reset}
-                >
-                  {t("taskResult.processNew")}
-                </button>
-              </section>
-            )}
-          </>
-        )}
-
-        {/* 查看历史任务详情 */}
-        {!isCreateMode && (
-          <TaskDetail
-            key={selectedTaskId}
-            taskId={selectedTaskId}
-            onDeleted={() => {
-              setSelectedTaskId(undefined);
-              refreshTaskList();
-            }}
-            onTaskListRefresh={refreshTaskList}
-            onSelectTask={handleSelectTask}
-          />
-        )}
+                  </div>
+                </section>
+              )}
+            </>
+          )}
+          {detailId !== undefined && (
+            <TaskDetail
+              key={detailId}
+              taskId={detailId}
+              recent={isCreateMode}
+              initialResults={status === "completed" && detailId === taskId && taskId !== departedTaskId
+                ? allResults : undefined}
+              active={!libraryOpen}
+              onDeleted={() => {
+                handleTaskDeleted(detailId);
+              }}
+              onTaskListRefresh={refreshTaskList}
+              onSelectTask={handleSelectTask}
+            />
+          )}
+          {isCreateMode && status === "completed" && (
+            <button type="button" className="reset-btn" onClick={reset}>
+              {t("taskResult.processNew")}
+            </button>
+          )}
+        </div>
       </main>
 
       {/* Token 设置弹窗：关闭时 refresh 鉴权状态，让横幅按新 token 即时隐藏 */}

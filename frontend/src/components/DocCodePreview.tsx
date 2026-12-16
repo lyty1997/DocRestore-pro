@@ -93,11 +93,13 @@ export function DocCodePreview({
 
   /* 代码模式探测 + 视图切换 */
   const [codeAvailable, setCodeAvailable] = useState(false);
+  const [codeOpened, setCodeOpened] = useState(false);
   const [viewMode, setViewMode] = useState<"doc" | "code">("doc");
 
   /* 编辑 */
   const [editMode, setEditMode] = useState(false);
-  const [editText, setEditText] = useState("");
+  // TaskDetail 与 TaskResult 按任务挂载，分册切换与预览共用同一份草稿。
+  const [drafts, setDrafts] = useState<ReadonlyMap<string | number, string>>(new Map());
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | undefined>();
 
@@ -117,7 +119,10 @@ export function DocCodePreview({
 
   /* Epic E：光标块 ↔ 原图 bbox 高亮（仅文档编辑模式）。
      layout = 该文档 .layout.json 载荷；cursorBlock = 编辑器上报的光标所在块。 */
-  const [layout, setLayout] = useState<LayoutPayload | undefined>();
+  const [loadedLayout, setLoadedLayout] = useState<{
+    key: string | number;
+    data: LayoutPayload;
+  }>();
   const [cursorBlock, setCursorBlock] = useState<CursorBlock | undefined>();
   /* E8：版面全览叠加层开关（默认关，仅有 layout 数据时显示 toggle）。 */
   const [showLayoutOverlay, setShowLayoutOverlay] = useState(false);
@@ -154,18 +159,24 @@ export function DocCodePreview({
     selectedDoc !== undefined && selectedDoc.error !== "";
   const failedDocs = results.filter((d) => d.error !== "");
   const completedDocCount = results.length - failedDocs.length;
-  const dirty =
-    editMode &&
-    selectedDoc !== undefined &&
-    editText !== selectedDoc.markdown;
-
-  const selectedMarkdown = selectedDoc?.markdown ?? "";
   const selectedDocDir = selectedDoc?.doc_dir;
-  const filteredImages = filterImagesForDoc(
-    allSourceImages,
-    selectedDocDir,
-    selectedMarkdown,
+  const pageNames = selectedDoc?.page_names ?? undefined;
+  const draftKey = selectedDocDir ?? selectedIdx;
+  const editText = drafts.get(draftKey) ?? selectedDoc?.markdown ?? "";
+  const dirty = selectedDoc !== undefined && editText !== selectedDoc.markdown;
+  const setEditText = useCallback((text?: string): void => {
+    setDrafts((current) => {
+      const next = new Map(current);
+      if (text === undefined || text === selectedDoc?.markdown) next.delete(draftKey);
+      else next.set(draftKey, text);
+      return next;
+    });
+  }, [draftKey, selectedDoc]);
+  const filteredImages = useMemo(
+    () => filterImagesForDoc(allSourceImages, selectedDocDir, editText, pageNames),
+    [allSourceImages, selectedDocDir, editText, pageNames],
   );
+  const layout = loadedLayout?.key === draftKey ? loadedLayout.data : undefined;
 
   /* Epic E：文档视图（预览或编辑）且选中文档正常时取版面、做高亮（E4 起
      去掉 editMode 约束，预览模式也启用）。 */
@@ -173,7 +184,6 @@ export function DocCodePreview({
     viewMode === "doc" &&
     !selectedDocFailed &&
     selectedDoc !== undefined;
-  const editDocDir = selectedDocDir;
 
   /* results 长度变化时收敛 selectedIdx */
   useEffect(() => {
@@ -222,19 +232,18 @@ export function DocCodePreview({
   /* Epic E：进入文档编辑模式时取该文档 .layout.json（懒加载）；离开 / 切文档时
      重置。无 sidecar（非 VL / 老任务）→ getTaskLayout 返回 undefined，不高亮。 */
   useEffect(() => {
+    setShowLayoutOverlay(false);
     if (!canHighlight) {
-      setLayout(undefined);
-      setCursorBlock(undefined);
-      setShowLayoutOverlay(false);
+      setLoadedLayout(undefined);
       return;
     }
     let cancelled = false;
-    getTaskLayout(taskId, editDocDir)
+    getTaskLayout(taskId, selectedDocDir)
       .then((res) => {
-        if (!cancelled) setLayout(res);
+        if (!cancelled) setLoadedLayout(res && { key: draftKey, data: res });
       })
       .catch((error_: unknown) => {
-        if (!cancelled) setLayout(undefined);
+        if (!cancelled) setLoadedLayout(undefined);
         // fetchOptionalLayout 已把 404（无 sidecar）映射为 undefined 走 then，
         // 落入 catch 的必是真实失败（500/网络/鉴权），留痕不静默失效高亮。
         logUnexpectedError("加载文档版面 sidecar 失败", error_);
@@ -242,7 +251,7 @@ export function DocCodePreview({
     return () => {
       cancelled = true;
     };
-  }, [taskId, canHighlight, editDocDir]);
+  }, [taskId, canHighlight, draftKey, selectedDocDir]);
 
   /* 光标块 → 命中页 bbox 高亮（纯计算，失配 → undefined 不高亮）。 */
   const highlight = useMemo<SourceImageHighlight | undefined>(
@@ -250,21 +259,16 @@ export function DocCodePreview({
     [layout, cursorBlock],
   );
 
-  /* E4：编辑 ↔ 预览互切时复位光标块，避免残留上一模式的高亮（新模式首次
-     交互前没有事件）。layout 不动（同文档共用）。 */
+  /* 切换分册或模式时复位光标和在途悬停，避免前一页的延迟高亮。 */
   useEffect(() => {
     setCursorBlock(undefined);
-  }, [editMode]);
-
-  /* E4：卸载时清掉 hover 防抖定时器。 */
-  useEffect(
-    () => () => {
+    return () => {
       if (previewHoverTimer.current !== undefined) {
         globalThis.clearTimeout(previewHoverTimer.current);
+        previewHoverTimer.current = undefined;
       }
-    },
-    [],
-  );
+    };
+  }, [draftKey, editMode, viewMode]);
 
   usePreviewScrollSync(
     leftScrollEl,
@@ -287,18 +291,14 @@ export function DocCodePreview({
           ? undefined
           : getCenterPagePosition(rightScrollEl),
       );
-      setEditText(selectedDoc.markdown);
       setEditMode(true);
       setSaveError(undefined);
     }
   }, [selectedDoc, rightScrollEl]);
 
-  /* 离开编辑。restore=true（预览/保存）时抓取编辑器当前位置，预览重挂后落回去；
-     restore=false（切文档 / 切代码视图，语境已变）则清空不保位。 */
-  const leaveEdit = useCallback((restore: boolean): void => {
-    setPreviewRestorePosition(
-      restore ? editorRef.current?.getPagePosition() : undefined,
-    );
+  /* 从编辑器返回预览时保留页位置，清除草稿须显式取消或保存成功。 */
+  const leaveEdit = useCallback((): void => {
+    setPreviewRestorePosition(editorRef.current?.getPagePosition());
     setEditMode(false);
   }, []);
 
@@ -307,12 +307,16 @@ export function DocCodePreview({
     setSaving(true);
     setSaveError(undefined);
     try {
-      await updateResultMarkdown(taskId, selectedIdx, editText);
+      const saved = await updateResultMarkdown(taskId, selectedIdx, editText);
+      if (saved.task_id !== taskId) throw new Error("保存回执与当前任务不符");
       const next: TaskResultResponse[] = results.map((doc, idx) =>
-        idx === selectedIdx ? { ...doc, markdown: editText } : doc,
+        idx === selectedIdx ? {
+          ...doc, markdown: saved.markdown ?? editText, page_names: saved.page_names ?? doc.page_names,
+        } : doc,
       );
       onResultsChange(next);
-      leaveEdit(true);
+      setEditText();
+      leaveEdit();
     } catch {
       setSaveError(t("common.saveFailed"));
     } finally {
@@ -320,7 +324,7 @@ export function DocCodePreview({
     }
   }, [
     editText, leaveEdit, onResultsChange, results, selectedDoc, selectedIdx,
-    taskId, t,
+    setEditText, taskId, t,
   ]);
 
   /* 离开编辑回到预览后，把预览滚回编辑时所在位置（双向保位的回程）。
@@ -355,18 +359,16 @@ export function DocCodePreview({
             <button
               type="button"
               className={`toggle-btn ${viewMode === "doc" ? "active" : ""}`}
-              onClick={() => {
-                if (editMode) leaveEdit(false);
-                setViewMode("doc");
-              }}
+              onClick={() => { setViewMode("doc"); }}
             >
               {t("taskDetail.viewModeDoc")}
             </button>
             <button
               type="button"
               className={`toggle-btn ${viewMode === "code" ? "active" : ""}`}
+              disabled={saving}
               onClick={() => {
-                if (editMode) leaveEdit(false);
+                setCodeOpened(true);
                 setViewMode("code");
               }}
             >
@@ -380,19 +382,35 @@ export function DocCodePreview({
               <button
                 type="button"
                 className={`toggle-btn ${editMode ? "" : "active"}`}
-                onClick={() => { leaveEdit(true); }}
+                disabled={saving}
+                onClick={leaveEdit}
               >
                 {t("common.preview")}
               </button>
               <button
                 type="button"
                 className={`toggle-btn ${editMode ? "active" : ""}`}
+                disabled={saving}
                 onClick={enterEdit}
               >
                 {t("common.edit")}
               </button>
             </div>
-            {editMode && (
+            {dirty && (
+              <button
+                type="button"
+                className="toggle-btn"
+                disabled={saving}
+                onClick={() => {
+                  setEditText();
+                  setSaveError(undefined);
+                  leaveEdit();
+                }}
+              >
+                {t("common.cancel")}
+              </button>
+            )}
+            {(editMode || dirty) && (
               <button
                 type="button"
                 className="save-btn"
@@ -460,8 +478,13 @@ export function DocCodePreview({
                 + (idx === selectedIdx ? "active " : "")
                 + (isFailed ? "doc-tab--failed" : "doc-tab--ok")
               }
+              disabled={saving}
               onClick={() => {
-                if (editMode) leaveEdit(false);
+                if (idx === selectedIdx) return;
+                setPreviewRestorePosition(undefined);
+                setEditStartPosition(undefined);
+                setSaveError(undefined);
+                setEditMode(drafts.has(doc.doc_dir ?? idx));
                 setSelectedIdx(idx);
               }}
               title={isFailed ? doc.error : ""}
@@ -477,15 +500,26 @@ export function DocCodePreview({
     );
   };
 
-  const renderBody = (): React.JSX.Element => {
-    if (codeAvailable && viewMode === "code") {
-      return (
-        <CodeViewer
-          taskId={taskId}
-          allSourceImages={allSourceImages}
-        />
-      );
+  const renderWarnings = (): React.JSX.Element | undefined => {
+    if (selectedDoc === undefined || selectedDocFailed || selectedDoc.warnings.length === 0) {
+      return undefined;
     }
+    return (
+      <div className="doc-warning-banner" role="alert">
+        <span className="doc-warning-icon" aria-hidden="true">⚠</span>
+        <ul className="doc-warning-list">
+          {selectedDoc.warnings.map((w, i) => (
+            // 同一 code 可能多次出现，索引保证每条提示均有独立 key。
+            <li key={`${String(i)}-${w.code}`}>
+              {t(`taskDetail.warnings.${w.code}`, w.params)}
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
+  };
+
+  const renderBody = (): React.JSX.Element => {
     if (selectedDoc === undefined) {
       return (
         <div className="task-detail-empty">{t("taskDetail.noResults")}</div>
@@ -493,30 +527,15 @@ export function DocCodePreview({
     }
     return (
       <>
-        {/* #96：非致命软降级（VL 退本地 / PDF 缺页 / 段截断），文档可用但有降级 */}
-        {!selectedDocFailed && selectedDoc.warnings.length > 0 && (
-          <div className="doc-warning-banner" role="alert">
-            <span className="doc-warning-icon" aria-hidden="true">⚠</span>
-            <ul className="doc-warning-list">
-              {selectedDoc.warnings.map((w, i) => (
-                // key 带 index：同一 code 可能重复出现（如多个缺口），纯用 code 会
-                // React key 冲突而丢重复项。legacy（旧任务原中文串）走 warnings.legacy
-                // = "{text}" 模板，统一由 t() 渲染，组件内不直接索引 params。
-                <li key={`${String(i)}-${w.code}`}>
-                  {t(`taskDetail.warnings.${w.code}`, w.params)}
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
         <div className="preview-split">
           <SourceImagePanel
+            key={draftKey}
             ref={(el) => { setLeftScrollEl(el ?? undefined); }}
             taskId={taskId}
             images={filteredImages}
             highlight={highlight}
             processed={layout?.processed ?? false}
-            docDir={editDocDir}
+            docDir={selectedDocDir}
             layoutPages={layout?.pages}
             showOverlay={showLayoutOverlay}
           />
@@ -530,13 +549,15 @@ export function DocCodePreview({
             </div>
           )}
           {!selectedDocFailed && editMode && (
-            <div className="markdown-editor">
+            <div className="markdown-editor" inert={saving}>
               <MarkdownWysiwygEditor
+                key={draftKey}
                 ref={editorRef}
                 value={editText}
                 onChange={setEditText}
                 taskId={taskId}
                 docDir={selectedDoc.doc_dir}
+                pageNames={pageNames}
                 initialPagePosition={editStartPosition}
                 onScrollContainerChange={setEditorScrollEl}
                 onCursorBlockChange={handleCursorBlock}
@@ -557,9 +578,10 @@ export function DocCodePreview({
                 rehypePlugins={PREVIEW_REHYPE_PLUGINS}
               >
                 {preprocessMarkdown(
-                  selectedDoc.markdown,
+                  editText,
                   taskId,
                   selectedDoc.doc_dir,
+                  pageNames,
                 )}
               </Markdown>
             </div>
@@ -574,7 +596,16 @@ export function DocCodePreview({
       {renderHeader()}
       {renderDocSummary()}
       {renderDocTabs()}
-      {renderBody()}
+      {renderWarnings()}
+      {codeAvailable && codeOpened && (
+        <div hidden={viewMode !== "code"}>
+          <CodeViewer
+            taskId={taskId}
+            allSourceImages={allSourceImages.filter((image) => !image.includes("/"))}
+          />
+        </div>
+      )}
+      {viewMode === "doc" && renderBody()}
     </>
   );
 }

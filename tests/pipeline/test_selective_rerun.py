@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """A-2 选择性重跑：UI 噪音残留 + 重复 H2 → 段级/final re-refine 测试。
 
 覆盖：
@@ -104,6 +111,22 @@ async def test_no_retry_when_output_clean() -> None:
     assert result.markdown == "## 标题\n干净正文\n"
     # 只 call 了第一次（手动调用），不应该再次 call
     assert len(refiner.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", [
+    "~~~\nBash 复制代码\n~~~", "$$\nBash 复制代码\n$$",
+    "<table><tr><td>\nBash 复制代码\n</td></tr></table>",
+    "正文中的 Bash 复制代码", "按钮示例\u2028Bash 复制代码",
+])
+async def test_example_cannot_trigger_ui_retry(source: str) -> None:
+    refiner = _FakeRefiner(["误删示例"])
+    first = RefinedResult(markdown=source)
+    result = await Pipeline._maybe_retry_refine_on_ui_noise(
+        _as_refiner(refiner), "raw", _ctx(), first, None,
+    )
+    assert result is first
+    assert not refiner.calls
 
 
 @pytest.mark.asyncio
@@ -437,6 +460,12 @@ def test_find_duplicate_h2_titles_none() -> None:
     assert find_duplicate_h2_titles(md) == []
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"])
+def test_only_real_section_headings_can_trigger_retry(newline: str) -> None:
+    md = "## 正文\n\n~~~\n## 正文\n~~~\n\n$$\n## 正文\n$$\n\n## 两次\n\n## 两次"
+    assert find_duplicate_h2_titles(md.replace("\n", newline)) == ["两次"]
+
+
 # ---------------- 信号 2: LLM 段截断 → 二分递归重试 ----------------
 
 
@@ -623,6 +652,21 @@ def test_split_in_half_keeps_overlap_zone_together() -> None:
         f"\nhalves[0] 末 100 字: {halves[0][-100:]!r}"
         f"\nhalves[1] 头 100 字: {halves[1][:100]!r}"
     )
+
+
+@pytest.mark.parametrize(("opening", "closing"), [
+    ("<pre>", "</pre>"), ("~~~", "~~~"), ("$$", "$$"),
+    ("<table><tr><td>", "</td></tr></table>"),
+])
+def test_retry_keeps_cross_page_overlap_in_block(opening: str, closing: str) -> None:
+    overlap = "重复行 A\n<!-- page: scan.jpg -->\n重复行 A"
+    text = (
+        opening + "\n" + "独立填充行\n" * 130 + overlap + "\n"
+        + "后续填充行\n" * 130 + closing
+    )
+    halves = Pipeline._split_segment_in_half(text)
+    assert halves is not None
+    assert any(overlap in part for part in halves)
 
 
 def test_split_in_half_falls_back_to_blank_line() -> None:

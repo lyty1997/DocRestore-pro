@@ -13,7 +13,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -49,6 +52,22 @@ class ColumnCrop:
     scale: int
 
 
+def verified_ocr_image(page: PageOCR) -> Image.Image | None:
+    """只解码通过首轮摘要校验的同一份字节，避免校验和二次打开之间换图。"""
+    if not page.geometry_sha256:
+        return None
+    try:
+        data = (page.ocr_input_path or page.image_path).read_bytes()
+        if hashlib.sha256(data).hexdigest() != page.geometry_sha256:
+            return None
+        with BytesIO(data) as stream, Image.open(stream) as image:
+            if image.size == page.image_size:
+                return image.copy()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+    return None
+
+
 async def rerun_column_ocr(
     page: PageOCR,
     layout: IDELayout,
@@ -64,18 +83,15 @@ async def rerun_column_ocr(
     if not config.enabled or not layout.anchors:
         return layout
 
-    crop_dir = output_dir / ".code_column_ocr" / page.image_path.stem
+    crop_dir = output_dir / ".code_column_ocr" / page.artifact_stem
     crop_dir.mkdir(parents=True, exist_ok=True)
     # 发布阶段会把 image_path 恢复为原图以保留来源标识；首轮 bbox 与
     # image_size 则仍属于实际 OCR 输入图（可能是任务级手动裁剪图）。
-    source_image_path = page.ocr_input_path or page.image_path
-    crops = create_column_crops(
-        source_image_path,
-        layout,
-        page.image_size,
-        crop_dir,
-        config,
-    )
+    image = await asyncio.to_thread(verified_ocr_image, page)
+    crops = []
+    if image is not None:
+        with image:
+            crops = _crop_columns(image, layout, page.image_size, crop_dir, config)
     flags = list(layout.flags)
     cropped_indices = {crop.column_index for crop in crops}
     for index in range(min(len(layout.anchors), len(layout.columns))):
@@ -142,24 +158,30 @@ def create_column_crops(
     config: ColumnOCRConfig,
 ) -> list[ColumnCrop]:
     """创建增强后的 per-column crop 图片。"""
+    with Image.open(image_path) as image:
+        return _crop_columns(image, layout, image_size, output_dir, config)
+
+
+def _crop_columns(
+    image: Image.Image, layout: IDELayout, image_size: tuple[int, int],
+    output_dir: Path, config: ColumnOCRConfig,
+) -> list[ColumnCrop]:
     boxes = compute_column_crop_boxes(layout, image_size, config.padding_px)
     crops: list[ColumnCrop] = []
     if not boxes:
         return crops
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    with Image.open(image_path) as image:
-        for column_index, bbox in boxes:
-            crop = image.crop(bbox)
-            crop = enhance_column_crop(crop, config)
-            path = output_dir / f"column_{column_index}.png"
+    for column_index, bbox in boxes:
+        path = output_dir / f"column_{column_index}.png"
+        with image.crop(bbox) as raw, enhance_column_crop(raw, config) as crop:
             crop.save(path)
-            crops.append(ColumnCrop(
-                column_index=column_index,
-                bbox=bbox,
-                path=path,
-                scale=max(1, config.scale),
-            ))
+        crops.append(ColumnCrop(
+            column_index=column_index,
+            bbox=bbox,
+            path=path,
+            scale=max(1, config.scale),
+        ))
     return crops
 
 

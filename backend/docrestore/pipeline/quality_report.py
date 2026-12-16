@@ -41,9 +41,10 @@ import asyncio
 import json
 import logging
 import os
-import re
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,6 +52,8 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
 from docrestore.privacy.aliases import active_aliases, display_aliases
+from docrestore.processing.cleaner import ui_button_lines
+from docrestore.processing.heading_dedup import h2_title_counts
 
 if TYPE_CHECKING:
     from docrestore.processing.code_diagnostics import CodeDiagnostic
@@ -58,6 +61,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+DOCUMENT_NOT_READY = "本轮文档尚未完成核验或发布"
 PRIVATE_OUTPUT_CONFLICT = "脱敏任务不能复用含原始证据或未确认脱敏报告的目录，请换目录"
 PRIVATE_LEGACY_CACHE_CONFLICT = (
     "脱敏任务不能复用含旧版未验证 LLM 缓存的目录；旧缓存未删除，请换目录"
@@ -152,6 +156,21 @@ def document_delivery_ready(
     if has_evidence or codes & completion:
         return registered and bool(codes & completion)
     return registered or not private
+
+
+_published_reports: ContextVar[tuple[Path, set[str]] | None] = ContextVar(
+    "published_reports", default=None,
+)
+
+
+@contextmanager
+def track_report_publications(root: Path, paths: set[str]) -> Iterator[None]:
+    """同一任务的并行分册共享发布记录，其他转换互不影响。"""
+    token = _published_reports.set((root, paths))
+    try:
+        yield
+    finally:
+        _published_reports.reset(token)
 
 
 def _publish_report(path: Path, content: str) -> None:
@@ -274,6 +293,12 @@ class QualityReport:
             report, ensure_ascii=False, indent=2,
         )
         await asyncio.to_thread(_publish_report, path, content)
+        publication = _published_reports.get()
+        if publication is not None:
+            root, paths = publication
+            # 脱敏临时目录不属于交付。最终副本沿用已发布待核验报告的位置。
+            if path.is_relative_to(root):
+                paths.add(path.relative_to(root).as_posix())
         if self.include_document_excerpts:
             logger.info(
                 "质量报告写入: %s (共 %d 条 issue)",
@@ -306,6 +331,9 @@ _SAFE_CODE_REPORT_ISSUES = {
     "cleaner.repeat_review": ("cleaner", "warn", "OCR 结果仍含超长重复，请核对来源"),
     "cleaner.paragraph_repeat_review": (
         "cleaner", "warn", "相邻同文段落已保留，请核对来源",
+    ),
+    "llm.repeat_review_skipped": (
+        "llm_segment", "warn", "长重复未确认，已跳过受影响的模型处理",
     ),
     "render.source_image_missing": ("render", "warn", "已引用的源插图文件缺失"),
 }
@@ -390,21 +418,20 @@ def report_has_issue(
 
 # --- 具体检测器：无状态函数，直接调用写入 report ---
 
-#: UI 噪音残留检测正则：final_refine 后仍出现的视觉 UI 元素。
-#: 与 cleaner.py 的 _UI_NOISE_LINE_RE 保持一致。
-#: 导出给 A-2 selective re-run 模块判定重试条件。
-UI_NOISE_RESIDUAL_RE = _UI_NOISE_RESIDUAL_RE = re.compile(
-    r"(?:Plain\s+Text|Bash|Shell|Python|Java|JavaScript|TypeScript|"
-    r"C\+\+|C#|Go|Rust|Ruby|PHP|SQL|JSON|YAML|XML|HTML|CSS|Markdown|"
-    r"Dockerfile|Makefile|Kotlin|Swift|C)\s*复制代码",
-    re.IGNORECASE,
-)
-
-#: 一级/二级标题匹配：用于检测 final_refine 后重复 H2。
-#: 导出给 A-2 selective re-run 模块判定重试条件。
-H2_LINE_RE = _H2_LINE_RE = re.compile(
-    r"^##\s+(.+)$", re.MULTILINE,
-)
+def find_ui_noise(markdown: str, *, streamed_source: str = "") -> list[str]:
+    """只报告示例外的独立语言按钮。切段时同名来源行留到整篇核对。"""
+    if "复制代码" not in markdown:
+        return []
+    pending = Counter(m[0].strip() for _, m, _ in ui_button_lines(streamed_source))
+    hits = []
+    for _, match, protected in ui_button_lines(markdown):
+        if not protected and match["language"]:
+            line = match[0].strip()
+            if pending[line]:
+                pending[line] -= 1
+            else:
+                hits.append(line)
+    return hits
 
 
 def find_duplicate_h2_titles(markdown: str) -> list[str]:
@@ -412,11 +439,9 @@ def find_duplicate_h2_titles(markdown: str) -> list[str]:
 
     A-2 信号 4 / final_refine 质量检测共用。
     """
-    titles = [
-        m.group(1).strip()
-        for m in H2_LINE_RE.finditer(markdown)
-    ]
-    return sorted({t for t, c in Counter(titles).items() if c >= 2})
+    if "##" not in markdown:
+        return []
+    return sorted(t for t, count in h2_title_counts(markdown).items() if count >= 2)
 
 
 async def detect_cleaner_quality(
@@ -507,6 +532,7 @@ async def detect_llm_segment_quality(
     truncated: bool,
     fallback_to_raw: bool,
     output_markdown: str,
+    streamed_source: str = "",
 ) -> None:
     """LLM 段级精修：截断 / 降级回退 / UI 噪音残留。"""
     if fallback_to_raw:
@@ -528,7 +554,7 @@ async def detect_llm_segment_quality(
             segment_index=segment_index,
         ))
 
-    residual_hits = _UI_NOISE_RESIDUAL_RE.findall(output_markdown)
+    residual_hits = find_ui_noise(output_markdown, streamed_source=streamed_source)
     if residual_hits:
         message = f"段 {segment_index} 输出仍含 UI 噪音 {len(residual_hits)} 处"
         if report.include_document_excerpts:
@@ -548,7 +574,7 @@ async def detect_final_refine_quality(
     output_markdown: str,
 ) -> None:
     """final_refine 阶段：UI 噪音残留 + 重复 H2 标题。"""
-    residual_hits = _UI_NOISE_RESIDUAL_RE.findall(output_markdown)
+    residual_hits = find_ui_noise(output_markdown)
     if residual_hits:
         await report.add(QualityIssue(
             stage="llm_final_refine",
@@ -676,6 +702,11 @@ async def _record_source_flag_issues(
             issue_metadata["count"] = len(locations)
             if report.include_document_excerpts:
                 issue_metadata["locations"] = locations
+        elif code == "code.line.repeat_review":
+            locations = _code_repeat_locations(src)
+            issue_metadata["count"] = len(locations)
+            if report.include_document_excerpts:
+                issue_metadata["locations"] = locations
         elif code.startswith("code.column_ocr."):
             affected = [
                 {"page": page.page_stem, "column": page.column_index}
@@ -691,6 +722,23 @@ async def _record_source_flag_issues(
             message=risk.message.format(path=src.path),
             metadata=issue_metadata,
         ))
+
+
+def _code_repeat_locations(src: SourceFile) -> list[dict[str, object]]:
+    """定位代码行重复线索，仅输出坐标，不复制候选文字。"""
+    from docrestore.processing.cleaner import OCRCleaner
+
+    checker = OCRCleaner()
+    return [
+        {
+            "page": page.page_stem,
+            "column": page.column_index,
+            "line_no": line.line_no,
+            "bbox": list(line.bbox) if line.bbox is not None else None,
+        }
+        for page in src.pages for line in page.column.lines
+        if checker.has_suspected_degenerate_run(line.text)
+    ]
 
 
 def _code_disagreement_locations(src: SourceFile) -> list[dict[str, object]]:
@@ -750,6 +798,12 @@ class _CodeFlagRisk:
 
 
 _CODE_FLAG_RISKS: dict[str, _CodeFlagRisk] = {
+    "code.line.repeat_review": _CodeFlagRisk(
+        code="code.line.repeat_review",
+        stage="code_assembly",
+        severity="warn",
+        message="代码文件 {path} 存在超长重复行，已保留并待核对来源",
+    ),
     "code.column_ocr.difference": _CodeFlagRisk(
         code="code.column_ocr.difference",
         stage="code_assembly",
@@ -792,6 +846,12 @@ _CODE_FLAG_RISKS: dict[str, _CodeFlagRisk] = {
         severity="warn",
         message="代码文件 {path} 存在多个可能的归属，已独立保留并待复核",
     ),
+    "code.group.identity_unconfirmed": _CodeFlagRisk(
+        code="code.group.identity_unconfirmed",
+        stage="code_grouping",
+        severity="warn",
+        message="代码文件 {path} 的来源身份尚未确认，已独立保留并待复核",
+    ),
     "code.refine.truncated": _CodeFlagRisk(
         code="code.refine.truncated",
         stage="code_refine",
@@ -827,6 +887,12 @@ _CODE_FLAG_RISKS: dict[str, _CodeFlagRisk] = {
         stage="code_assembly",
         severity="info",
         message="代码文件 {path} 的来源 column 存在行号缺口",
+    ),
+    "code.assembly.suspect_line_number": _CodeFlagRisk(
+        code="code.assembly.suspect_line_number",
+        stage="code_assembly",
+        severity="warn",
+        message="代码文件 {path} 有孤立低置信数字未作为行号，需复核原图",
     ),
     "code.assembly.no_char_width": _CodeFlagRisk(
         code="code.assembly.no_char_width",
@@ -973,6 +1039,7 @@ _CODE_FLAG_PREFIX_RISKS: tuple[tuple[str, str], ...] = (
     ("code.grouping.missing_line_nos=", "code.grouping.missing_line_nos"),
     ("code.assembly.unpaired_codes=", "code.assembly.unpaired_codes"),
     ("code.line_gap_count=", "code.assembly.line_gap_count"),
+    ("code.assembly.suspect_line_number=", "code.assembly.suspect_line_number"),
     ("code.noise.filtered_ui_lines=", "code.noise.filtered_ui_lines"),
     ("code.noise.filtered_ocr_glyphs=", "code.noise.filtered_ocr_glyphs"),
     ("code.repair.truncated", "code.repair.truncated"),

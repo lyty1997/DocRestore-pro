@@ -92,7 +92,7 @@ request → model_copy → Task 快照 → DB 列 → process_tree → process_m
    （phase-1 仅 `{docx, pdf}`；未知值 → `400 ApiBusinessError(EXPORT_FORMAT_UNSUPPORTED)`）。
    空 formats → 退化为现状（纯 markdown zip），**零行为变化**。
 3. **逐 doc_dir 导出**：对每个 `doc_dir`（单文档=根），对每个 fmt：
-   - 命中缓存（`.exports/{sha256(document.md)}.{ext}`）→ 复用；
+   - 命中[当前输入的缓存](#53-导出缓存-exports)时复用；
    - 否则 `asyncio.to_thread(exporter.export, document.md, images/, out_path)` 生成并落缓存。
    - 缺外部依赖（pandoc/weasyprint）→ `503 ApiBusinessError(*_UNAVAILABLE)`。
 4. **装配 zip**：原有 `_build_result_zip_bytes` 的 `document.md` + `images/` 不变，
@@ -146,12 +146,19 @@ class Exporter(Protocol):
 
 ### 5.3 导出缓存（`.exports/`）
 
-- 每个 `doc_dir` 下建 `.exports/` 子目录；产物名 = `{sha256(document.md 内容)[:16]}.{ext}`。
-- XLSX 的缓存文件名另加 `v2-` 前缀。带有脱敏未完成提示的表格工作簿以说明页开篇，
-  下载历史任务时也会重新生成旧版工作簿。
-- 缓存键只取 `document.md` 内容哈希（images 变化必然引起 markdown 内引用或 mtime 变化，
-  且导出仅嵌入被引用图；保守起见哈希可叠加 `images/` 列表+mtime，phase-1 先只哈希 md，
-  附 §10 回归用例守护）。
+- 每个 `doc_dir` 下建 `.exports/` 子目录，按导出输入摘要和扩展名复用。
+- XLSX 缓存文件名加 `v3-` 前缀，下载历史任务时重新生成未识别含空白结束标签的旧版工作簿。
+  带有脱敏未完成提示的表格工作簿仍以说明页开篇。
+- XLSX、PPTX 和 JSON 与资料库按首个非空段识别脱敏未完成提示，兼容 BOM、空行及前导空白。
+  含这条提示的工作簿和幻灯片重新计算缓存键，避免复用没有说明页的旧导出。后文引用提示
+  作为示例时不据此追加说明页。
+- DOCX 和 PDF 重新计算含 `$$` 的成稿的缓存键，防止旧缓存继续显示未排版的公式。
+  XLSX 和 PPTX 在出现公式定界符时也更新缓存键。两者与资料库共用公式范围，
+  公式内的图表写法不生成工作表和插图，幻灯片保留原始公式文字及其中的换行。
+- 含图格式将 Markdown、本轮插图的路径与[文件摘要](https://docs.python.org/3/library/hashlib.html#hashlib.file_digest)
+  一起计入缓存键，PPTX 还校验版面。同名换图、撤下图片或变更版面都会重新导出。
+  有交付清单的分册仅在临时目录提供本轮文件供[导出器寻图](https://pandoc.org/MANUAL.html#option--resource-path)，
+  避免重新嵌入复用目录中的旧图。JSON 仍按本轮文件即时生成。
 - `.exports/` **不进** asset 白名单（`_validate_asset_path` 不放行），**不**作为裸文件重打进 zip
   （只有被选中的产物以 `document.{ext}` 名进 zip）；避免缓存目录泄漏。
 - 复用 `path_guard` 语义：产物路径必须 `is_relative_to(output_dir)`（理论恒真，防御性断言）。
@@ -163,8 +170,12 @@ class Exporter(Protocol):
 - `subprocess.run`/`Popen` + `start_new_session=True`；`preexec_fn` 设 `RLIMIT_CPU/DATA/FSIZE`；
   `timeout` via `communicate()`；超时 `killpg(pgid)` → `kill()` fallback；`PIPE` 必 drain。
 - pandoc 是**二进制**：`shutil.which("pandoc")`，缺失抛 `ExportToolUnavailable("pandoc")`。
-- weasyprint 是**Python 库**：`import weasyprint` 失败（ImportError / 缺 cairo/pango 系统库的
-  OSError）→ `ExportToolUnavailable("weasyprint")`。
+- 用当前解释器在子进程执行 [WeasyPrint CLI](https://doc.courtbouillon.org/weasyprint/stable/api_reference.html#command-line-api)，
+  `--version` 探测和实际排版均受导出超时与资源限额约束。缺包或系统库时探测报
+  `ExportToolUnavailable("weasyprint")`。服务进程和测试收集阶段都不导入渲染库。
+  [WeasyPrint 70](https://github.com/Kozea/WeasyPrint/blob/v70.0/weasyprint/images.py#L22-L23)
+  导入时会改变 [Pillow 的截断图片开关](https://pillow.readthedocs.io/en/stable/reference/ImageFile.html#PIL.ImageFile.LOAD_TRUNCATED_IMAGES)，
+  进程隔离保证同时进行的原件核验仍使用严格解码。
 - exporter 只从**最终** `output_dir/{doc_dir}/document.md` + `images/` 读（renderer 已重写并解析，
   无 symlink 越界风险）；**不**碰 `{stem}_OCR/` 中间目录。
 
@@ -196,6 +207,18 @@ document.md --pandoc(-f gfm+tex_math_dollars -t html5 --mathml)--> 中间 HTML�
   （OMML 丢失、留下字面 `\(..\)`）；`--mathml` 产 `<math>`，HTML reader 原生识别 → **OMML**（Word 公式）。
 - `--resource-path=<doc_dir>`（两遍都带）：中间 HTML 落独立临时目录，靠 resource-path 定位
   `images/` 相对引用，两遍都能嵌图。
+- 第二遍前对临时 HTML 的本地图片应用[成稿的属性规则](json-export.md)。Pandoc 2.12 会
+  将地址两端的空格也编码进文件名。只规范化受影响的插图，保留文件名内部空格、
+  图片说明和代码示例，原 Markdown 不变。
+- DOCX 和 PDF 共用 Markdown 预处理。[Pandoc 的数学定界规则](https://pandoc.org/MANUAL.html#extension-tex_math_dollars)
+  不接受展示公式内部的空行。跨页归并会留下空行，所以只在排版用的临时副本中略去
+  顶层成对、独占行的 `$$` 之间的空行，保留公式各行、代码示例和公式外的段落。
+- 独立 HTML 表格后紧接正文时，按[阅读快照的表格边界](wiki-rag-admission.md)只给
+  Pandoc 的临时排版稿补段间空行。JSON、幻灯片、表格导出与阅读共用块边界，
+  不能把表后代码里的示例图或示例表当作实际内容。含表格的导出缓存随规则更新。
+  成稿、资料库字节定位和 JSON 均保留原文。
+- 若成稿使用单独的 CR 换行，Pandoc 会连写多行。仅在 DOCX 和 PDF 的临时副本中把
+  这些行边界改为 LF，再处理公式、表格与围栏。这两种格式遇到单独 CR 时不复用旧缓存。
 - pandoc 是外部二进制（~150MB）：`docs/zh/deployment.md` 写明安装；缺失 fail-closed（§5.4）。
 
 ### 6.1 验收（D2）
@@ -212,7 +235,7 @@ document.md --pandoc(-f gfm+tex_math_dollars -t html5 --mathml)--> 中间 HTML�
 ```text
 document.md --pandoc(-t html5 --mathjax, 保留 \(..\) TeX + <table>)--> HTML
 HTML --KaTeX(Node) 预渲染公式 span + 挂 katex.min.css--> 自包含 HTML
-自包含 HTML --weasyprint(base_url=doc_dir 解析 images/)--> document.pdf
+自包含 HTML --weasyprint(--base-url 传入文档目录的 file URI 解析 images/)--> document.pdf
 ```
 
 **为何 weasyprint 而非 pandoc→TeX**：我们的 `document.md` 同时含 **HTML 表格**（OCR 产出）
@@ -293,6 +316,7 @@ xlsx/pptx 同样是 `document.md` 的纯函数，与 docx/PDF 同架构、零 pi
 - 部分遮盖稿的工作簿打开时先显示“脱敏提示”，数据表仍从 A1 开始。工作表顺序见
   [openpyxl 工作簿文档](https://openpyxl.readthedocs.io/en/stable/tutorial.html#create-a-workbook)。
 - **无表退化**：文档无 `<table>` 时，落单 sheet `Document`，每非空 markdown 行一行（产物非空，便于派生断言）。
+  沿用归并与幻灯片的行边界，行内的 Unicode 分隔符保留在同一个单元格。含这类字符的旧工作簿重新生成。
 - 依赖 `openpyxl`（纯 Python，无系统库）：**懒导入** fail-closed（`ExportToolUnavailable("openpyxl")`），
   与 weasyprint 同范式（注册表启动导入 `xlsx.py`，顶层不 import openpyxl）。
 
@@ -309,6 +333,19 @@ xlsx/pptx 同样是 `document.md` 的纯函数，与 docx/PDF 同架构、零 pi
   现把一页拆成**有序块**：`<table>` → 复用 §9.1 同一解析层（`html_table.py`）渲染成**原生 pptx
   表格**（含合并区）；图片（`![]()` / `<img>`）→ 独立图片块；块之间的散文**剥掉 HTML 标签只留文本**
   （`<br>`/块级闭合 → 换行，其余标签删，实体解码）。
+  竖排导出按整篇文档的引用定义解析图片。原文起止位置由 Markdown 解析器确认，
+  文件名按本地路径解码，兼容嵌套替代文字、标题、括号、空格和 HTML 实体。
+  引用块中的跨行地址、标题和 HTML 属性按解析后的节点范围映射回各原文行，
+  避免把引用前缀拼入地址。图片定义不进入幻灯片正文，围栏及行内代码中的示例仍按源码显示。
+  切页、移除图片定义、定位源码与公式都采用 [Markdown 行边界](https://spec.commonmark.org/0.31.2/#lines)。
+  只用 CR、LF 和 CRLF 计行。Unicode 行分隔符保留在原行中，避免
+  [额外的分行](https://docs.python.org/3/library/stdtypes.html#str.splitlines)让定义或围栏覆盖正文。
+  独立图片和表格的引用或列表前缀不单独生成文本框。同行有正文时保留原有标记。
+  表格和 HTML 代码即使跨越空行，内部的横线和一级标题也不用于切页。页标题取自原文
+  完整标题节点，题内插图单独出图，保留两侧的标题文字。图片或表格之后才呈现的井号
+  留在正文。仅剥去解析器识别的 HTML 标签，保护比较运算符、公式和行内代码。
+  行内定界符只在同一段落或列表项内配对。原始 HTML 块保留反引号，`<pre>` 保留缩进。
+  更新幻灯片的缓存判据。
 - **每页一 slide**（blank 版式自绘）：首个标题→slide 标题框；正文/表格/图片**按文档顺序竖向堆叠**
   （游标式排版，剩余高度不足时给兜底高度、宁可轻微出血也不丢内容）；`$..$` 公式留 TeX 文本不渲染（lite 取舍）。
 - **公共解析层** `html_table.py`：从 `xlsx.py` 抽出 HTML 表解析（`parse_tables`/`parse_one_table`/

@@ -6,11 +6,17 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """下载 zip 在代码模式下需带上 ``files/`` + ``files-index.json`` 测试。
 
 回归用户实测：跑完代码模式任务，下载 zip 里只看到 document.md 没有源文件。
-``_build_result_zip_bytes`` 必须把 ``files/`` 整树和 ``files-index.json``
-也打进去；非代码模式（无这些产物）应静默跳过、不影响文档模式行为。
+``_build_result_zip_bytes`` 须打包本轮索引和索引列出的源码，跳过无关文件。
 """
 
 from __future__ import annotations
@@ -69,17 +75,19 @@ class TestZipCodeMode:
     def test_code_mode_zip_includes_files_and_index(
         self, tmp_path: Path,
     ) -> None:
-        """代码模式：files/ 整树 + files-index.json + .quality_report.json 入包。"""
+        """只打包当前索引内的源码和本轮报告。"""
         out = tmp_path / "code"
         _make_code_mode(out)
+        (out / "files" / "previous.py").write_text("previous")
 
-        data = _build_result_zip_bytes(out, [])
+        data = _build_result_zip_bytes(out, [], code_dirs=[""])
         names = set(zipfile.ZipFile(io.BytesIO(data)).namelist())
 
         assert "document.md" in names
         assert "images/p1.jpg" in names
         assert "files/media/gpu/foo.cc" in names
         assert "files/media/gpu/foo.h" in names
+        assert "files/previous.py" not in names
         assert "files-index.json" in names
         assert ".quality_report.json" in names
 
@@ -90,7 +98,7 @@ class TestZipCodeMode:
         out = tmp_path / "code2"
         _make_code_mode(out)
 
-        data = _build_result_zip_bytes(out, [])
+        data = _build_result_zip_bytes(out, [], code_dirs=[""])
         zf = zipfile.ZipFile(io.BytesIO(data))
         assert zf.read("files/media/gpu/foo.cc").decode("utf-8") == (
             "int main(){return 0;}\n"
@@ -110,7 +118,7 @@ class TestZipCodeMode:
         _make_code_mode(sub_a)
         _make_doc_only(sub_b)  # b 是非代码模式
 
-        data = _build_result_zip_bytes(out, ["a", "b"])
+        data = _build_result_zip_bytes(out, ["a", "b"], code_dirs=["a"])
         names = set(zipfile.ZipFile(io.BytesIO(data)).namelist())
 
         assert "a/document.md" in names

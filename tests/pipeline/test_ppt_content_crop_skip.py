@@ -26,7 +26,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import re
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -40,6 +39,7 @@ import numpy as np  # noqa: E402
 
 from docrestore.models import PageOCR  # noqa: E402
 from docrestore.output.geometry_reference import load_geometry_reference  # noqa: E402
+from docrestore.output.markdown_refs import rendered_images  # noqa: E402
 from docrestore.pipeline.config import (  # noqa: E402
     LLMConfig,
     OCRConfig,
@@ -48,7 +48,7 @@ from docrestore.pipeline.config import (  # noqa: E402
     PowerPointRestoreConfig,
     CodeRestoreConfig,
 )
-from docrestore.pipeline.pipeline import Pipeline  # noqa: E402
+from docrestore.pipeline.pipeline import ImageOverrides, Pipeline  # noqa: E402
 from docrestore.pipeline.quality_report import QualityReport  # noqa: E402
 from docrestore.pipeline.rate_controller import RateController  # noqa: E402
 
@@ -241,6 +241,7 @@ async def test_doc_mode_analyzes_same_photo_and_audits_output(tmp_path: Path) ->
     "second_name", [
         "page_content.png", "page.png", "page_cropped.png",
         "page_content.TIF", "page_content.TIFF", "page_content.BMP",
+        "pageX photo.png", "pageX(1).png", "pageX#1.png",
     ],
 )
 async def test_cropped_and_original_pages_keep_separate_ocr_and_figures(
@@ -283,7 +284,8 @@ async def test_cropped_and_original_pages_keep_separate_ocr_and_figures(
     finally:
         await pipeline.shutdown()
     assert len(set(caches)) == 2
-    refs = re.findall(r"!\[.*?\]\((images/[^)]+)\)", result.output_path.read_text())
+    refs = [path for _, path in rendered_images(result.output_path.read_text())]
+    assert all("#" not in path for path in refs)
     assert [(output / ref).read_bytes() for ref in refs] == list(inputs.values())
     assert len(refs) == 2
     saved = [p.read_text() for p in (output / "debug").glob("*_cleaned.md")]
@@ -334,7 +336,7 @@ async def test_single_page_tiff_and_excluded_multipage_selection(
     assert cv2.imwrite(str(single), page)
     assert cv2.imwritemulti(str(multiple), [page, 255 - page])
     selected = await _build_pipeline()._scan_task_images(
-        tmp_path, frozenset({multiple}),
+        tmp_path, ImageOverrides(frozenset({multiple}), {}),
     )
     assert selected == [single]
 

@@ -37,7 +37,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -78,8 +78,7 @@ def _make_manager(
 ) -> TaskManager:
     """构造不启动 Pipeline 的 TaskManager。"""
     pipeline = MagicMock()
-    # TaskManager 只在运行时读 pipeline.config.debug / process_tree，
-    # 这里 MagicMock 足以。
+    pipeline.config = PipelineConfig()
     return TaskManager(
         pipeline=pipeline, scheduler=None, db=db, storage=storage,
     )
@@ -293,6 +292,26 @@ class TestCreateTask:
         with pytest.raises(OutputDirectoryDeletingError):
             mgr.create_task(image_dir="/tmp/imgs", output_dir=str(alias))  # noqa: S108
 
+    def test_output_through_deleting_branch_cannot_be_registered(
+        self, tmp_path: Path,
+    ) -> None:
+        """新写者不能在清理核对完持有人后开始依赖即将移除的别名。"""
+        storage = _make_storage(tmp_path)
+        mgr = _make_manager(storage=storage)
+        root = tmp_path / "outputs"
+        branch = root / "branch"
+        branch.mkdir(parents=True)
+        (root / "data").mkdir()
+        (branch / "link").symlink_to("../data", target_is_directory=True)
+        alias = root / "through"
+        alias.symlink_to("branch/link", target_is_directory=True)
+        mgr._deleting_output_prefixes.add(
+            storage.key_for_path(StorageArea.OUTPUTS, branch),
+        )
+        with pytest.raises(OutputDirectoryDeletingError):
+            mgr.create_task(image_dir=str(tmp_path), output_dir=str(alias / "child"))
+        mgr.create_task(str(tmp_path), str(root / "data" / "child"))
+
 
 class TestGetTaskAsync:
     """get_task_async：内存优先 + DB fallback"""
@@ -428,6 +447,7 @@ class TestUpdateResultMarkdown:
         out_dir = tmp_path / "outputs" / "task"
         out_dir.mkdir(parents=True)
         out = out_dir / "document.md"
+        out.write_text("旧内容", encoding="utf-8")
         result = PipelineResult(output_path=out, markdown="旧内容")
         task = _make_completed_task("storage-edit", out_dir, [result])
         mgr._tasks[task.task_id] = task
@@ -438,8 +458,8 @@ class TestUpdateResultMarkdown:
 
         assert err is None
         assert storage.put_keys == [
-            "outputs/task/document.md",
             f"outputs/task/{ANCHORED_DOCUMENT_FILENAME}",
+            "outputs/task/document.md",
         ]
 
     @pytest.mark.asyncio
@@ -569,8 +589,7 @@ class TestCancelTask:
         err = await mgr.cancel_task(task.task_id)
         assert err == ""
 
-        # _broadcast_progress 为后台任务投递，等其把终结帧放进订阅队列
-        frame = await asyncio.wait_for(q.get(), timeout=1.0)
+        frame = q.get_nowait()
         assert frame.stage == "failed"
         assert frame.message_key == "progress.cancelled"
 
@@ -781,6 +800,36 @@ class TestTaskOutputStorage:
         assert task.status is TaskStatus.FAILED
         assert task.error == "任务取消"
         assert len(storage.absorbed) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("interrupted", [True, False])
+    async def test_absorb_keeps_claim_during_repeated_cancellation(
+        self, tmp_path: Path, interrupted: bool,
+    ) -> None:
+        storage = _BlockingAbsorbStorage(tmp_path)
+        pipeline = MagicMock()
+        pipeline.process_tree = AsyncMock(
+            side_effect=asyncio.CancelledError if interrupted else None,
+            return_value=[],
+        )
+        manager = TaskManager(pipeline=pipeline, storage=storage)
+        task = manager.create_task(str(tmp_path / "images"))
+        running = asyncio.create_task(manager.run_task(task.task_id))
+        try:
+            await asyncio.wait_for(storage.absorb_started.wait(), timeout=2)
+            running.cancel()
+            await asyncio.sleep(0)
+            running.cancel()
+            done, _ = await asyncio.wait({running}, timeout=0.1)
+            assert not done
+            with pytest.raises(OutputDirectoryBusyError):
+                manager.create_task(task.image_dir, task.output_dir)
+        finally:
+            storage.release_absorb.set()
+            await asyncio.gather(running, return_exceptions=True)
+            await manager.shutdown()
+        assert len(storage.absorbed) == 1
+        assert manager.create_task(task.image_dir, task.output_dir)
 
     @pytest.mark.asyncio
     async def test_cancel_waits_for_absorb_and_blocks_prefix_reuse(
@@ -1014,6 +1063,96 @@ class TestDeleteTask:
         assert mgr.get_task(first.task_id) is None
         assert mgr.get_task(second.task_id) is second
         assert storage.deleted_prefixes == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sibling", [False, True])
+    @pytest.mark.parametrize("via", ["direct", "indirect", "relative"])
+    async def test_nested_alias_keeps_access_until_last_delete(
+        self, tmp_path: Path, sibling: bool, via: str,
+    ) -> None:
+        """子任务通过父树内的别名读写，删父后别名和实际目录均仍须可用。"""
+        mgr = _make_manager(storage=_RecordingStorage(tmp_path))
+        root = tmp_path / "outputs" / "parent"
+        real = (root.parent if sibling else root) / "data" / "volume"
+        real.mkdir(parents=True)
+        alias = root / "links" / "alias"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(real.parent, target_is_directory=True)
+        if via == "indirect":
+            indirect = root.parent / "external"
+            indirect.symlink_to(
+                alias.relative_to(root.parent), target_is_directory=True,
+            )
+            alias = indirect
+        elif via == "relative":
+            transit = root / "extra"
+            transit.mkdir()
+            (transit / "private.md").write_text("private")
+            alias = transit / ".." / "links" / "alias"
+        shared = alias / real.name
+        private = root / "links" / "private.md"
+        private.write_text("private")
+        (real / "document.md").write_text("shared")
+        mgr._tasks["parent"] = _make_completed_task("parent", root, [])
+        mgr._tasks["child"] = _make_completed_task("child", shared, [])
+        assert await mgr.delete_task("parent") == ""
+        assert not private.exists()
+        assert not (root / "extra" / "private.md").exists()
+        assert (shared / "document.md").read_text() == "shared"
+        assert await mgr.delete_task("child") == ""
+        assert not (real / "document.md").exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("running", [False, True])
+    async def test_unclaimed_writer_keeps_its_route_to_another_branch(
+        self, tmp_path: Path, running: bool,
+    ) -> None:
+        """待启动和归属核对中的任务仍依赖其登记路径上的链接。"""
+        mgr = _make_manager(storage=_RecordingStorage(tmp_path))
+        root = tmp_path / "outputs" / "parent"
+        real = root.parent / "data" / "volume"
+        real.mkdir(parents=True)
+        root.mkdir()
+        alias = root / "through"
+        alias.symlink_to(real.parent, target_is_directory=True)
+        private = root / "private.md"
+        private.write_text("private")
+        mgr._tasks["parent"] = _make_completed_task("parent", root, [])
+        task = mgr.create_task(str(tmp_path), str(alias / real.name))
+        entered, release = asyncio.Event(), asyncio.Event()
+        lookup = mgr._output_peers
+
+        async def blocked(
+            other: Task, prefix: str, *, include_older: bool = False,
+        ) -> object:
+            if other is task:
+                entered.set()
+                await asyncio.wait_for(release.wait(), 5)
+            return await lookup(other, prefix, include_older=include_older)
+
+        process = AsyncMock(return_value=[])
+        with (
+            patch.object(mgr, "_output_peers", side_effect=blocked),
+            patch.object(mgr.pipeline, "process_tree", process),
+        ):
+            runner = (asyncio.create_task(mgr.run_task(task.task_id))
+                      if running else None)
+            try:
+                if runner:
+                    await asyncio.wait_for(entered.wait(), 5)
+                assert not task.output_claimed
+                assert await mgr.delete_task("parent") == ""
+                assert not private.exists()
+                assert Path(task.output_dir).resolve() == real
+            finally:
+                release.set()
+                if runner:
+                    await runner
+            if not runner:
+                await mgr.run_task(task.task_id)
+            process.assert_awaited_once()
+            assert process.await_args is not None
+            assert process.await_args.kwargs["output_dir"] == real
 
     @pytest.mark.asyncio
     async def test_cancelled_delete_keeps_marker_until_storage_finishes(
@@ -1655,13 +1794,7 @@ class TestProgressPubSub:
 
         mgr.publish_progress(task.task_id, p1)
         mgr.publish_progress(task.task_id, p2)
-        # 让后台广播 task 执行
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-
-        got = await q.get()
-        # 只保留最新
-        assert got.current in {1, 5}
+        assert q.get_nowait() is p2
         assert q.empty()
 
     @pytest.mark.asyncio
@@ -1766,8 +1899,7 @@ class TestShutdown:
             try:
                 await asyncio.Future()
             except asyncio.CancelledError:
-                # 模拟 run_task 取消分支经 publish_progress→spawn_background 派生
-                # 新广播 task（不在 shutdown 首轮快照内）
+                # 模拟取消时派生不在 shutdown 首轮快照内的新任务
                 spawned.append(mgr.spawn_background(_late_broadcast()))
                 raise
 
@@ -1795,7 +1927,7 @@ class TestLoadPersistedStorage:
         task_dir = tmp_path / "outputs" / "task"
         task_dir.mkdir(parents=True)
         document = task_dir / "document.md"
-        document.write_text("# 下载版", encoding="utf-8")
+        document.write_text("# 预览版\n", encoding="utf-8")
         sidecar = task_dir / ANCHORED_DOCUMENT_FILENAME
         sidecar.write_text(
             "<!-- page: p1.jpg -->\n# 预览版", encoding="utf-8",
@@ -1844,6 +1976,7 @@ class TestLoadPersistedStorage:
         assert task is not None
         assert "<!-- page: p1.jpg -->" in task.results[0].markdown
         assert storage.get_keys == [
+            "outputs/task/document.md",
             f"outputs/task/{ANCHORED_DOCUMENT_FILENAME}",
         ]
 
@@ -1892,19 +2025,33 @@ class TestHydrationMarkdown:
     """水合 markdown 读取：优先带 marker 的 sidecar，回退 document.md。"""
 
     @pytest.mark.asyncio
+    async def test_rejects_previous_delivery_preview(self, tmp_path: Path) -> None:
+        doc = tmp_path / "document.md"
+        doc.write_text("# 本轮正文\n", encoding="utf-8")
+        (tmp_path / ANCHORED_DOCUMENT_FILENAME).write_text(
+            "<!-- page: p1.jpg -->\n# 上轮正文\n", encoding="utf-8",
+        )
+        storage = _make_manager().storage
+        prefix = storage.key_for_path(StorageArea.OUTPUTS, tmp_path)
+        assert await _read_hydration_markdown(storage, doc, prefix) == (
+            doc.read_text(), False,
+        )
+
+    @pytest.mark.asyncio
     async def test_prefers_anchored_sidecar(self, tmp_path: Path) -> None:
         """有 sidecar 时读它——保住文档/PPT 左右同步滚动的 page 锚点。"""
         doc = tmp_path / "document.md"
-        doc.write_text("# 剥除版\n正文\n", encoding="utf-8")
+        doc.write_text("# 带锚点\n正文\n", encoding="utf-8")
         sidecar = tmp_path / ANCHORED_DOCUMENT_FILENAME
         sidecar.write_text(
             "<!-- page: p1.jpg -->\n# 带锚点\n正文\n", encoding="utf-8",
         )
         storage = _make_manager().storage
         prefix = storage.key_for_path(StorageArea.OUTPUTS, tmp_path)
-        out = await _read_hydration_markdown(
+        out, _ = await _read_hydration_markdown(
             storage, doc, prefix,
         )
+        assert out is not None
         assert "<!-- page: p1.jpg -->" in out
 
     @pytest.mark.asyncio
@@ -1916,9 +2063,10 @@ class TestHydrationMarkdown:
         doc.write_text("# 只有剥除版\n", encoding="utf-8")
         storage = _make_manager().storage
         prefix = storage.key_for_path(StorageArea.OUTPUTS, tmp_path)
-        out = await _read_hydration_markdown(
+        out, _ = await _read_hydration_markdown(
             storage, doc, prefix,
         )
+        assert out is not None
         assert "# 只有剥除版" in out
 
     @pytest.mark.asyncio
@@ -1931,9 +2079,10 @@ class TestHydrationMarkdown:
         )
         storage = _make_manager().storage
         prefix = storage.key_for_path(StorageArea.OUTPUTS, tmp_path)
-        out = await _read_hydration_markdown(
+        out, _ = await _read_hydration_markdown(
             storage, doc, prefix,
         )
+        assert out is not None
         assert "# 正文" in out
 
     @pytest.mark.asyncio
@@ -1950,13 +2099,13 @@ class TestHydrationMarkdown:
         stolen.write_text("# secret", encoding="utf-8")
         own_prefix = storage.key_for_path(StorageArea.OUTPUTS, own)
 
-        out = await _read_hydration_markdown(
+        out, _ = await _read_hydration_markdown(
             storage,
             stolen,
             own_prefix,
         )
 
-        assert out == ""
+        assert out is None
 
 
 async def test_get_task_async_refills_api_key_from_env(

@@ -191,6 +191,14 @@ def _assemble_one_column(
     paired, unpaired_codes = _pair_by_y(
         line_no_lines, code_lines, y_tolerance,
     )
+    accepted = [
+        line for line in line_no_lines
+        if not _isolated_unpaired_number(line, anchor, paired[id(line)])
+    ]
+    removed = len(line_no_lines) - len(accepted)
+    if removed:
+        flags.append(f"code.assembly.suspect_line_number={removed}")
+        line_no_lines = accepted
 
     # 5. 构造 CodeLine 列表（按物理 y 序，行号误读不重排——见 _ordered_line_numbers）
     assembled: list[CodeLine] = []
@@ -266,6 +274,20 @@ def _assemble_one_column(
         line_gaps=line_gaps,
         flags=flags,
     )
+
+
+def _isolated_unpaired_number(
+    line: TextLine, anchor: LineNumberAnchor, paired_codes: list[TextLine],
+) -> bool:
+    """只排除没有代码、位于本栏之外且远离可信范围的低置信数字。"""
+    if paired_codes or line.score >= 0.8:
+        return False
+    if not (line.bbox[3] < anchor.y_top or line.bbox[1] > anchor.y_bottom):
+        return False
+    number = int(line.text.strip())
+    low, high = anchor.num_range
+    margin = max(10, 2 * (high - low + 1))
+    return number < low - margin or number > high + margin
 
 
 def _split_line_numbers_and_code(

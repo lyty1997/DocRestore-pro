@@ -28,6 +28,20 @@ def _page(name: str, text: str, final: str, *, label: str = "text") -> ReviewPag
     )
 
 
+def test_resolution_uses_the_same_table_and_math_boundaries_as_delivery() -> None:
+    text = "specimen -10.5 mV remains stable"
+    current = _page("current.png", text, "")
+    table = "<table><tr><td>标题</td></tr></table>"
+    previous = _page("previous.png", text, f"{table}\n{text}")
+    assert resolve_document_issues([previous, current])[current.name]
+    for template in (
+        "$$\n\n{}\n\n$$", "<code>\n\n{}\n\n</code>",
+        "<table><tr><td>\n\n{}\n\n</td></tr></table>",
+    ):
+        example = replace(previous, final=template.format(text))
+        assert not resolve_document_issues([example, current]).get(current.name)
+
+
 def test_exact_retained_block_resolves_only_the_missing_content_signal() -> None:
     text = "specimen -10.5 mV remains stable"
     previous = _page("previous.png", text, text)

@@ -94,6 +94,7 @@ class TestTaskProgressWebSocket:
         ) as ws:
             msg1 = ws.receive_json()
             assert msg1["stage"] in {
+                "preprocess",
                 "ocr",
                 "clean",
                 "merge",
@@ -109,6 +110,7 @@ class TestTaskProgressWebSocket:
 
             msg2 = ws.receive_json()
             assert msg2["stage"] in {
+                "preprocess",
                 "ocr",
                 "clean",
                 "merge",

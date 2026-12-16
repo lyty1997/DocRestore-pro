@@ -22,6 +22,8 @@ SPDX-License-Identifier: Apache-2.0
 
 本仓任务使用以下仓库路径，避免再加载个人目录的同名实现。未触发时不读正文。
 
+- 用户要求追问方案，或定案前需要分轮厘清相互依赖的取舍时，用 [grilling](../.codex/skills/grilling/SKILL.md)。
+  现状问答、已定方案的实施与验收、排障和代码审查不自动触发。
 - 新增、修改或修复 PlantUML：[plantuml-in-markdown](../.codex/skills/plantuml-in-markdown/SKILL.md)。
 - 查看 TIFF、高位深、超大或解码失败的图像：[view-gel-image](../.codex/skills/view-gel-image/SKILL.md)。
 

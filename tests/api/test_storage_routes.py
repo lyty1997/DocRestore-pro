@@ -27,7 +27,7 @@ from docrestore.api.upload import (
     UploadSession,
     cleanup_expired_sessions,
 )
-from docrestore.models import PipelineResult
+from docrestore.models import PipelineResult, PipelineWarning
 from docrestore.output.code_layout_sidecar import (
     CodeFileLayout,
     CodeLayout,
@@ -200,6 +200,40 @@ def _write_code_outputs(output_dir: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_code_edit_retires_diagnostics_for_previous_bytes(
+    api_client: AsyncClient, tmp_path: Path,
+) -> None:
+    _, outputs = _install_storage(tmp_path)
+    folder = outputs / "code-task"
+    _write_code_outputs(folder)
+    _inject_task("edited", folder, results=[PipelineResult(
+        folder / "document.md", "",
+        warnings=[PipelineWarning("code_files_summary", {"files": 1})],
+    )])
+    index = folder / "files-index.json"
+    entry, = json.loads(index.read_bytes())
+    entry.update(
+        compile_status="failed", compile_error="old syntax", compile_failing_lines=[1],
+        compile_syntax_errors=1, diagnostic={"status": "syntax_dirty"},
+        flags=["code.merge.line_disagreement"],
+        quality={"severity": "warn", "risk_codes": ["code.diagnostic.syntax_dirty"]},
+    )
+    index.write_text(json.dumps([entry]))
+    base = "/api/v1/tasks/edited/"
+    saved = await api_client.put(
+        base + "files/src/main.py", json={"content": "print('new')\n"},
+    )
+    assert saved.status_code == 200
+    response = await api_client.get(base + "files-index")
+    assert response.status_code == 200
+    updated, = response.json()
+    assert updated == json.loads(index.read_bytes())[0]
+    assert not any(k == "diagnostic" or k.startswith("compile_") for k in updated)
+    assert updated["flags"] == entry["flags"]
+    assert "code.diagnostic.syntax_dirty" not in json.dumps(updated)
+
+
+@pytest.mark.asyncio
 async def test_object_and_workspace_routes_use_storage(
     api_client: AsyncClient,
     tmp_path: Path,
@@ -208,7 +242,10 @@ async def test_object_and_workspace_routes_use_storage(
     storage, outputs = _install_storage(tmp_path)
     output_dir = outputs / "code-task"
     _write_code_outputs(output_dir)
-    _inject_task("storage-code", output_dir)
+    _inject_task("storage-code", output_dir, results=[PipelineResult(
+        output_dir / "document.md", "",
+        warnings=[PipelineWarning("code_files_summary", {"files": 1})],
+    )])
     prefix = "outputs/code-task"
 
     storage.calls.clear()
@@ -225,6 +262,18 @@ async def test_object_and_workspace_routes_use_storage(
     _assert_call(storage, "exists", f"{prefix}/files/src/main.py")
     _assert_call(storage, "get_bytes", f"{prefix}/files/src/main.py")
 
+    previous = output_dir / "files" / "previous.py"
+    previous.write_text("previous")
+    stale_url = "/api/v1/tasks/storage-code/files/previous.py"
+    stale = await api_client.get(stale_url)
+    overwrite = await api_client.put(stale_url, json={"content": "other"})
+    draft = await api_client.post(
+        "/api/v1/tasks/storage-code/code-diagnostics",
+        json={"file_path": "previous.py", "content": "other"},
+    )
+    assert [r.status_code for r in (stale, overwrite, draft)] == [404, 404, 404]
+    assert previous.read_text() == "previous"
+
     storage.calls.clear()
     diagnostic = await api_client.post(
         "/api/v1/tasks/storage-code/code-diagnostics",
@@ -236,6 +285,11 @@ async def test_object_and_workspace_routes_use_storage(
     assert diagnostic.status_code == 200
     assert diagnostic.json()["language"] == "python"
     _assert_call(storage, "get_bytes", f"{prefix}/files-index.json")
+    _assert_call(storage, "local_workspace", prefix)
+
+    storage.calls.clear()
+    code_layout_url = "/api/v1/tasks/storage-code/code-layout"
+    assert (await api_client.get(code_layout_url)).status_code == 200
     _assert_call(storage, "local_workspace", prefix)
 
     storage.calls.clear()
@@ -264,10 +318,8 @@ async def test_object_and_workspace_routes_use_storage(
     _assert_call(storage, "local_workspace", prefix)
 
     storage.calls.clear()
-    code_layout = await api_client.get(
-        "/api/v1/tasks/storage-code/code-layout",
-    )
-    assert code_layout.status_code == 200
+    # 保存已替换正文，唯一一份旧行框失效。
+    assert (await api_client.get(code_layout_url)).status_code == 404
     _assert_call(storage, "local_workspace", prefix)
 
 

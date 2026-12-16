@@ -13,6 +13,7 @@
 
 import {
   ActionResponseSchema,
+  UpdateMarkdownResponseSchema,
   BrowseDirsResponseSchema,
   CreateTaskResponseSchema,
   SourceImagesResponseSchema,
@@ -47,6 +48,7 @@ import {
   type ApiTokenCreateResponse,
   type ApiTokenDeleteResponse,
   type ActionResponse,
+  type UpdateMarkdownResponse,
   type BrowseDirsResponse,
   type CreateTaskResponse,
   type SourceImagesResponse,
@@ -79,7 +81,7 @@ import { appendTokenToUrl, getAuthHeaders, loadApiToken } from "./auth";
 const API_BASE = "/api/v1";
 
 /** 创建任务请求体 */
-interface CreateTaskBody {
+export interface CreateTaskBody {
   image_dir: string;
   output_dir?: string | undefined;
   llm?: {
@@ -123,6 +125,8 @@ interface CreateTaskBody {
     enable: boolean;
     /** PPT 输入图自动透视矫正；任务级显式传值。 */
     rectify?: boolean | undefined;
+    /** 顶边扩展保留深色标题栏，显式传 0 可关闭。 */
+    rectify_top_extend_ratio?: number | undefined;
   } | undefined;
   /** 手动输入裁剪框（图名→框）：前端确认后填，建任务前预裁剪。 */
   crop_boxes?: Record<string, CropBox> | undefined;
@@ -248,7 +252,7 @@ function parseBusinessErrorBody(text: string): {
 }
 
 /** 统一错误处理 */
-async function handleResponse<T>(
+export async function handleResponse<T>(
   response: Response,
   schema: { parse: (data: unknown) => T },
 ): Promise<T> {
@@ -469,8 +473,13 @@ export function getDownloadUrl(
 }
 
 /** 构建 assets URL（附加 token 供 <img src> 直接使用） */
-export function getAssetUrl(taskId: string, assetPath: string): string {
-  return appendTokenToUrl(`${API_BASE}/tasks/${taskId}/assets/${assetPath}`);
+export function getAssetUrl(taskId: string, assetPath: string, docDir?: string): string {
+  // 分册是磁盘目录名，插图则已是 Markdown 中的相对网址。
+  const folder = docDir?.split("/").map((segment) =>
+    encodeURIComponent(segment).replaceAll("(", "%28").replaceAll(")", "%29").replaceAll("'", "%27"),
+  ).join("/");
+  const path = folder ? folder + "/" + assetPath : assetPath;
+  return appendTokenToUrl(`${API_BASE}/tasks/${taskId}/assets/${path}`);
 }
 
 /** 获取全部文档结果（多文档） */
@@ -488,7 +497,7 @@ export async function updateResultMarkdown(
   taskId: string,
   resultIndex: number,
   markdown: string,
-): Promise<ActionResponse> {
+): Promise<UpdateMarkdownResponse> {
   const response = await fetch(
     `${API_BASE}/tasks/${taskId}/results/${resultIndex.toString()}`,
     {
@@ -497,7 +506,7 @@ export async function updateResultMarkdown(
       body: JSON.stringify({ markdown }),
     },
   );
-  return handleResponse(response, ActionResponseSchema);
+  return handleResponse(response, UpdateMarkdownResponseSchema);
 }
 
 /** 获取代码模式 files-index.json；任务非代码模式 → 抛 HTTP 404 错误 */

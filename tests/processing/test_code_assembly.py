@@ -185,6 +185,38 @@ class TestGapDetection:
         assert 3 in col.line_gaps
 
 
+def test_unpaired_low_confidence_number_outside_column_is_not_anchor() -> None:
+    """跨栏顶部的低置信数字不制造千行缺口，有配对正文时不丢弃。"""
+    from docrestore.processing.code_assembly import assemble_columns
+    from docrestore.processing.ide_layout import LineNumberAnchor
+
+    anchor = LineNumberAnchor(
+        x1_center=100, x1_min=100, x2_max=130,
+        y_top=100, y_bottom=260, line_count=5,
+        num_range=(1138, 1142), monotonic_ratio=1.0,
+    )
+    noisy = _line((100, 70, 120, 80), "22", 0.5)
+    lines = [noisy]
+    for i in range(5):
+        y = 100 + i * 30
+        lines.extend([
+            _line((100, y, 130, y + 20), str(1138 + i)),
+            _line((200, y, 300, y + 20), f"code_{i}"),
+        ])
+    layout = IDELayout([anchor], [lines], [], [], [])
+    column = assemble_columns(layout)[0]
+    assert [line.line_no for line in column.lines] == list(range(1138, 1143))
+    assert not column.line_gaps
+    assert "code.assembly.suspect_line_number=1" in column.flags
+
+    lines.append(_line((200, 70, 300, 80), "keep_source_text"))
+    column = assemble_columns(layout)[0]
+    assert any(line.line_no == 22 and line.text == "keep_source_text"
+               for line in column.lines)
+    assert not any(flag.startswith("code.assembly.suspect_line_number")
+                   for flag in column.flags)
+
+
 def test_split_recovers_code_line_left_of_anchor_right_edge() -> None:
     """x1 落在行号列右缘左侧的非数字行应收录为代码，不被静默丢弃（B4 G2）。"""
     from docrestore.processing.code_assembly import _split_line_numbers_and_code

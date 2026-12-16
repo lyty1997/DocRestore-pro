@@ -40,7 +40,9 @@ import re
 from pathlib import Path
 from typing import TypeAlias
 
-from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE
+from docrestore.output.doc_meta_sidecar import (
+    INCOMPLETE_ENTITY_NOTICE, has_entity_check_notice,
+)
 from docrestore.output.exporters.base import (
     ExportFailed,
     ExportToolUnavailable,
@@ -48,6 +50,7 @@ from docrestore.output.exporters.base import (
 from docrestore.output.exporters.html_table import RawCell
 from docrestore.output.exporters.html_table import build_grid as _build_grid
 from docrestore.output.exporters.html_table import parse_tables as _parse_tables
+from docrestore.output.markdown_refs import markdown_lines
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +108,7 @@ class XlsxExporter:
             if default_sheet is not None:
                 workbook.remove(default_sheet)
             if tables:
-                if markdown.partition("\n")[0].rstrip("\r") == INCOMPLETE_ENTITY_NOTICE:
+                if has_entity_check_notice(markdown):
                     notice = workbook.create_sheet("脱敏提示")
                     notice["A1"] = INCOMPLETE_ENTITY_NOTICE
                     notice.column_dimensions["A"].width = 90
@@ -135,7 +138,7 @@ def _fill_text_sheet(sheet: object, markdown: str) -> None:
     """无表退化：每非空 markdown 行写入 A 列一行（产物非空）。"""
     row = 1
     truncated = False
-    for line in markdown.splitlines():
+    for line in markdown_lines(markdown):
         stripped = line.strip()
         if not stripped:
             continue

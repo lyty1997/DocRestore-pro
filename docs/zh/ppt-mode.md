@@ -41,6 +41,11 @@ DocRestore Pro modified this file after 2026-07-03.
 
 **矫正算法（S2，OpenCV）**：Otsu 取亮区 → 最大轮廓 → `approxPolyDP` 取 4 角 → `warpPerspective` 转正视图；顶边上抬 ~20% 补暗标题栏；失败回退原图不中断。
 
+顶边上抬既可能保留深色标题，也可能带入屏幕编辑器工具栏。自动矫正按上抬比例估计顶部范围，
+该范围识别到文字时质量报告提示核对原照，不自动删除内容；透视下该范围只是近似，没有提示也
+不能证明无界面噪音。任务可关闭顶边扩展并保留透视矫正；关闭前需确认深色标题不会因此裁掉。
+手动裁框与矫正失败回退不套用扩展区提示。
+
 ---
 
 ## 3. 架构定位
@@ -321,7 +326,7 @@ class PowerPointRestoreConfigRequest(BaseModel):
 - `CreateTaskRequest.ppt: PowerPointRestoreConfigRequest | None = None`
 - **合成优先级**：`req.ppt`（非空字段）> `defaults.ppt`，沿用 `model_copy(update=exclude_none)`（与 `code` 同机制，`routes.py:387`）。
 - **互斥校验**（`routes.py` 内）：`code.enable` 与 `ppt.enable` 同时为真 → 抛 `ApiBusinessError(code="mode.conflict", params={...})`（前端 `LocalizedError` 渲染，错误链路复用 `error_i18n_refactor`）。
-- 内部细粒度字段（`rectify_top_extend_ratio` / `images_dir` / `rectify_debug_dir` 等）**不透出请求级覆盖**，避免请求面过宽；需要时再加。
+- `rectify_top_extend_ratio` 可由任务请求覆盖（0–0.5）；其余内部细粒度字段不透出请求级覆盖。
 
 ---
 

@@ -14,10 +14,14 @@ from urllib.parse import unquote
 
 from markdown_it import MarkdownIt
 
-from docrestore.output.markdown_refs import local_image_reference, rendered_inline_text
+from docrestore.output.markdown_refs import (
+    configure_markdown, html_image_attributes, local_image_reference, markdown_lines,
+    page_marker_sections, rendered_inline_text,
+)
+from docrestore.processing.cleaner import ui_button_lines
 from docrestore.processing.table_dedup import HTMLTableRecords
 
-_PARSER = MarkdownIt("commonmark").enable("table")
+_PARSER = configure_markdown(MarkdownIt("commonmark").enable("table"))
 _VOID_TAGS = frozenset({"area", "base", "br", "embed", "hr", "img", "input", "link",
                         "meta", "param", "source", "track", "wbr"})
 _NON_TEXT_TAGS = frozenset({"script", "style", "template", "head", "title", "iframe"})
@@ -45,7 +49,7 @@ class _VisibleProse(HTMLParser):
             if tag == "br" and not any(hidden for _, hidden in self.stack):
                 self.parts.append(" ")
             return
-        self.stack.append((tag, self.hidden_tag(tag, dict(attrs))))
+        self.stack.append((tag, self.hidden_tag(tag, dict(reversed(attrs)))))
 
     def hidden_tag(self, tag: str, attributes: dict[str, str | None]) -> bool:
         return tag in _NON_TEXT_TAGS or (
@@ -71,7 +75,7 @@ class _VisibleProse(HTMLParser):
 
 
 def _paragraphs(markdown: str, *, output: bool) -> list[tuple[str, str, bool, int]]:
-    """只读取真实段落；标题、表格和代码块不能冒充正文。"""
+    """读取真实段落和展示公式，标题、表格和代码块不能冒充正文。"""
     env: dict[str, object] = {}
     tokens = _PARSER.parse(markdown, env)
     result: list[tuple[str, str, bool, int]] = []
@@ -80,8 +84,13 @@ def _paragraphs(markdown: str, *, output: bool) -> list[tuple[str, str, bool, in
     while index < len(tokens):
         token = tokens[index]
         parser.feed(_PARSER.renderer.render([token], _PARSER.options, env))
-        if (token.type == "paragraph_open" and index + 1 < len(tokens)
-                and tokens[index + 1].type == "inline"):
+        if token.type == "math_flow" and token.map:
+            # 完整公式算一条记录。内部图片或标题写法不能再作为独立证据。
+            raw = f"$$\n{token.content}$$"
+            available = not any(hidden for _, hidden in parser.stack)
+            result.append((raw, raw, available, token.map[0]))
+        elif (token.type == "paragraph_open" and index + 1 < len(tokens)
+              and tokens[index + 1].type == "inline"):
             index += 1
             raw = tokens[index].content
             available = not any(hidden for _, hidden in parser.stack)
@@ -140,7 +149,7 @@ def _sections(
         if (token.type != "heading_open" or (h2_only and token.tag != "h2")
                 or token.map is None
                 or tokens[index + 1].type != "inline"
-                or any(hidden for _, hidden in parser.stack)):
+                or any(hidden or tag == "table" for tag, hidden in parser.stack)):
             continue
         title = rendered_inline_text(tokens[index + 1].content, env=env)
         if not title or (titles is not None and title not in titles):
@@ -180,7 +189,7 @@ class _ReadingOrder(_VisibleProse):
         if tag in _HEADINGS or tag == "p":
             self.parts.clear()
         elif tag == "img":
-            attributes = dict(attrs)
+            attributes = html_image_attributes(attrs)
             src = attributes.get("src") or ""
             if (local_image_reference(src, include_ocr=True)
                     and not self.hidden_tag(tag, attributes)):
@@ -252,7 +261,7 @@ def _section_paragraphs(
 
 def _field_lines(raw: str) -> list[str]:
     """同一段落中，独占一行的字段标签可与下一行的值配对。"""
-    lines = [_visible_inline(line) for line in raw.splitlines()]
+    lines = [_visible_inline(line) for line in markdown_lines(raw)]
     return [
         f"{line} {lines[index + 1]}"
         if line.endswith((":", "：")) and index + 1 < len(lines)
@@ -351,9 +360,55 @@ def preserves_distinct_record_fields(source: str, output: str) -> bool:
     return True
 
 
+def _line_pages(parts: list[str]) -> dict[str, set[int]]:
+    """保留同形行的全部来源位置。行内加粗、链接等格式变化也能核对可见内容。"""
+    positions: dict[str, set[int]] = defaultdict(set)
+    for index, part in enumerate(parts):
+        for raw in markdown_lines(part):
+            line = raw.strip()
+            if not any(c.isalnum() for c in line):
+                continue
+            if any(mark in line for mark in "*_`[<&\\"):
+                line = rendered_inline_text(line) or line
+            positions[" ".join(line.split())].add(index)
+    return positions
+
+
+def preserves_page_positions(source: str, output: str) -> bool:
+    """核对完整页标序列和能在两份稿件中对照的正文行，允许同页内编辑。"""
+    if source == output:
+        return True
+    names, original = page_marker_sections(source)
+    proposed, revised = page_marker_sections(output)
+    if names != proposed:
+        return False
+    if not names:
+        return True
+    before = _line_pages(original)
+    return all(
+        text not in before or pages <= before[text]
+        for text, pages in _line_pages(revised).items()
+    )
+
+
+def preserves_ui_examples(source: str, output: str) -> bool:
+    """保留结构内复制按钮示例的次数和顺序，独立的同名按钮不能顶替示例。"""
+    if source == output or "复制代码" not in source:
+        return True
+    remaining = (
+        m[0].strip() for _, m, protected in ui_button_lines(output) if protected
+    )
+    return all(
+        m[0].strip() in remaining
+        for _, m, protected in ui_button_lines(source) if protected
+    )
+
+
 def preserves_plain_records(source: str, output: str) -> bool:
     """普通精修保留来源表格及冲突记录，允许改写其他说明。"""
     return (
-        preserves_tables_and_images(source, output)
+        preserves_page_positions(source, output)
+        and preserves_ui_examples(source, output)
+        and preserves_tables_and_images(source, output)
         and preserves_distinct_record_fields(source, output)
     )

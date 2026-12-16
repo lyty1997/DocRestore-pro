@@ -231,6 +231,8 @@ class RuntimeSettings(BaseModel):
     cache_root: Path
     logs_root: Path
     config_root: Path
+    enable_library: bool = False
+    library_root: Path | None = None
     paddle_server_port: int = Field(default=8119, ge=1, le=65535)
     manifest_path: Path | None = None
     bind_host: str = "127.0.0.1"
@@ -247,6 +249,7 @@ class RuntimeSettings(BaseModel):
         "cache_root",
         "logs_root",
         "config_root",
+        "library_root",
         "manifest_path",
     )
     _ROOT_FIELDS: ClassVar[tuple[str, ...]] = (
@@ -283,7 +286,9 @@ class RuntimeSettings(BaseModel):
 
     @model_validator(mode="after")
     def _validate_boundaries(self) -> Self:
-        """验证 prefix、manifest 与八个可写根的互斥关系。"""
+        """验证 prefix、manifest 与启用的可写根的互斥关系。"""
+        if self.enable_library != (self.library_root is not None):
+            raise ValueError("--enable-library 和 --library-root 必须同时提供")
         _require_directory(self.prefix, label="prefix")
 
         manifest_path = self.manifest_path
@@ -318,12 +323,15 @@ class RuntimeSettings(BaseModel):
 
     @property
     def root_mapping(self) -> dict[str, Path]:
-        """返回稳定名称到八个可写根的副本。"""
-        return {name: getattr(self, name) for name in self._ROOT_FIELDS}
+        """返回稳定名称到所有启用的可写根的副本。"""
+        roots = {name: getattr(self, name) for name in self._ROOT_FIELDS}
+        if self.library_root is not None:
+            roots["library_root"] = self.library_root
+        return roots
 
     @property
     def writable_roots(self) -> tuple[Path, ...]:
-        """按固定顺序返回八个可写根。"""
+        """按固定顺序返回可写根。"""
         return tuple(self.root_mapping.values())
 
     @property

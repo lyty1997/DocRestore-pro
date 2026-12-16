@@ -40,6 +40,14 @@ def _table(*rows: list[str]) -> str:
     return f"<table border=1>{''.join(tr_blocks)}</table>"
 
 
+def test_signatures_distinguish_real_tables_from_display_examples() -> None:
+    first = _table(["甲", "乙"])
+    second = "| 读数 | 单位 |\n| --- | --- |\n| 10 | mV |"
+    expected = table_signature_counts(first) + table_signature_counts(second)
+    assert table_signature_counts(f"{first}\n{second}") == expected
+    assert not table_signature_counts(f"$$\n\n{second}\n\n$$")
+
+
 class TestSignature:
     def test_signature_strips_html_and_whitespace(self) -> None:
         t = "<table><tr><td>  A  </td><td>B</td></tr></table>"

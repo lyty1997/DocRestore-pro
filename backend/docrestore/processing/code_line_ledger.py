@@ -6,6 +6,13 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """代码模式 Stage 0：每页行账本完整性校验（AGE-79）
 
 把单个 ``CodeColumn`` 的逐行明细加工成可信的 ``LineLedger``，让污染/错配行
@@ -58,6 +65,8 @@ class LineEntry:
     indent: int
     anchor_trustable: bool
     confidence: float
+    #: 本轮组装行的来源框，供归并时排除失配或旧账本。
+    bbox: tuple[int, int, int, int] | None = None
 
 
 @dataclass
@@ -125,7 +134,8 @@ def build_line_ledger(
             text=line.text,
             indent=line.indent,
             anchor_trustable=trustable,
-            confidence=round(confidence, 4),
+            confidence=confidence,
+            bbox=line.bbox,
         ))
 
     _append_count_flag(ledger.flags, "code.line.nonmonotonic", nonmonotonic)
@@ -193,14 +203,21 @@ def _verify_against_ocr(
         tl for tl in text_lines
         if _bbox_contained(tl.bbox, bbox, cfg.bbox_tolerance)
     ]
-    if not matched:
-        # bbox 非空却无对应原始行 → 无法确认忠实性，判存疑。
+    if not _valid_box(bbox) or not matched or any(
+        not _valid_box(tl.bbox) or not 0 <= tl.score <= 1 for tl in matched
+    ):
+        # 均值可能掩盖越界分数。无效片段也不能给拼出的整行提供锚点。
         return False, 0.0
     matched.sort(key=lambda tl: tl.bbox[0])
     reconstructed = " ".join(tl.text for tl in matched)
     ratio = _similarity(reconstructed, line.text)
     avg_score = sum(tl.score for tl in matched) / len(matched)
     return ratio >= cfg.faithful_min_ratio, avg_score * ratio
+
+
+def _valid_box(box: tuple[int, int, int, int]) -> bool:
+    x1, y1, x2, y2 = box
+    return 0 <= x1 < x2 and 0 <= y1 < y2
 
 
 def _bbox_contained(

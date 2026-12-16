@@ -23,6 +23,7 @@ import {
   getTaskCodeLayout,
   getTaskLayout,
   getUploadFileUrl,
+  updateResultMarkdown,
   warmupOcrEngine,
 } from "../../src/api/client";
 
@@ -85,7 +86,7 @@ describe("createTask", () => {
     );
   });
 
-  it("把 PPT 自动透视矫正开关写入 PPT 配置", async () => {
+  it.each([undefined, 0, 0.2])("PPT 透视矫正和顶边扩展 %s 写入同一请求", async (ratio) => {
     const fetchMock = vi.fn(
       (_input: RequestInfo | URL, _init?: RequestInit) =>
         Response.json(
@@ -97,16 +98,22 @@ describe("createTask", () => {
 
     await createTask({
       image_dir: "/tmp/ppt-images",
-      ppt: { enable: true, rectify: false },
+      ppt: { enable: true, rectify: ratio !== undefined, rectify_top_extend_ratio: ratio },
     });
 
     expect(fetchMock.mock.calls[0]?.[1]?.body).toBe(
       JSON.stringify({
         image_dir: "/tmp/ppt-images",
-        ppt: { enable: true, rectify: false },
+        ppt: { enable: true, rectify: ratio !== undefined, rectify_top_extend_ratio: ratio },
       }),
     );
   });
+});
+
+it("保留服务端回写的成稿和本册页名", async () => {
+  const receipt = { task_id: "task", markdown: "提示\n\n正文", page_names: ["page.png"] };
+  vi.stubGlobal("fetch", vi.fn(() => Response.json(receipt)));
+  expect(await updateResultMarkdown("task", 0, "正文")).toEqual(receipt);
 });
 
 describe("detectCropBoxes", () => {

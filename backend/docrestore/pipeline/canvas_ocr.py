@@ -10,16 +10,18 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from docrestore.models import TextLine
 from docrestore.ocr.base import private_ocr_workspace
 from docrestore.pipeline.config import CanvasOCRConfig, OCRConfig
 from docrestore.source_formats import is_page_filename, scan_images
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
     from docrestore.models import PageOCR
     from docrestore.ocr.engine_manager import EngineManager
     from docrestore.processing.ppvl_correction import CorrectionResult
+    from docrestore.processing.ppvl_evidence import LineEvidence
 
 _CANVAS_PACKAGE = Path(__file__).resolve().parents[1] / "canvas"
 _HASH = r"^[0-9a-f]{64}$"
@@ -66,6 +69,7 @@ class _CoordinateRegion(BaseModel):
     bbox: tuple[int, int, int, int]
     label: str
     text: str
+    crop_filtered: bool = False
 
 
 class _Coordinates(BaseModel):
@@ -75,6 +79,7 @@ class _Coordinates(BaseModel):
     image_size: tuple[int, int]
     input_sha256: str = Field(pattern=_HASH)
     result_sha256: str = Field(pattern=_HASH)
+    crop_sha256: dict[str, str] = Field(default_factory=dict)
     fingerprint: str
     coordinates: list[_CoordinateRegion]
 
@@ -234,6 +239,111 @@ def _inputs(
     if len({path.stem.casefold() for path in result.values()}) != len(images):
         raise ValueError("不同来源页共用画布 OCR 缓存身份")
     return result
+
+
+def _verified_navigation(
+    lines: Sequence[LineEvidence], boxes: set[tuple[int, int, int, int]], width: int,
+) -> bool:
+    """控件须来自同轮导航证据的同一栏。"""
+    if not boxes.issubset(line.bbox for line in lines):
+        raise ValueError("画布导航框没有对应逐行证据")
+    controls = re.compile(
+        r"^[\W_]*(?:q\s*)?(搜索|首页|目录|search|home|contents)\W*$", re.I,
+    )
+    candidates = [
+        (line.bbox, match.group(1).casefold())
+        for line in lines
+        if line.score >= 0.45 and line.bbox[0] < 0.5 * width
+        and (match := controls.fullmatch(line.text.strip()))
+    ]
+    # 每组控件必须共同对齐同一个导航框，且在纵向上相互独立。
+    for left, _, right, _ in boxes:
+        column = [
+            (box, name) for box, name in candidates if (
+                left - 0.03 * width <= (box[0] + box[2]) / 2 <= right + 0.03 * width
+            )
+        ]
+        if any(a != b and first[3] <= second[1]
+               for first, a in column for second, b in column):
+            return True
+    return False
+
+
+def confirmed_canvas_outline(
+    run: CanvasRun, original: Path, page: PageOCR,
+) -> list[TextLine]:
+    """读取并验证同轮画布左侧控件与右侧大纲的逐行证据。"""
+    from docrestore.processing.ppvl_evidence import PageEvidence
+
+    manifest = _Manifest.model_validate_json(
+        (run.preocr / "manifest.json").read_bytes(),
+    )
+    matches = [
+        item for item in manifest.pages if Path(item.source).name == original.name
+    ]
+    if len(matches) != 1:
+        raise ValueError("画布大纲证据的来源页不唯一")
+    item = matches[0]
+    if not item.evidence.navigation_boxes or len(item.evidence.outline_boxes) < 8:
+        return []
+    evidence_path = _candidate(run.preocr, item.layout_evidence)
+    canvas_path = _candidate(run.preocr, item.preprocess_image)
+    input_path = _candidate(run.preocr, item.candidate)
+    if (
+        run.inputs.get(original) != input_path or page.ocr_input_path != input_path
+        or page.coordinate_space != "input"
+        or page.geometry_sha256 != item.candidate_sha256
+        or item.source_sha256 != run.source_hashes.get(original)
+        or _sha(original) != item.source_sha256
+        or _sha(run.source / original.name) != item.source_sha256
+        or _sha(canvas_path) != item.preprocess_image_sha256
+        or _sha(input_path) != item.candidate_sha256
+        or _sha(evidence_path) != item.layout_evidence_sha256
+    ):
+        raise ValueError("画布大纲证据与来源或识别底图不一致")
+    evidence = PageEvidence.model_validate_json(evidence_path.read_bytes())
+    if evidence.input_sha256 != item.preprocess_image_sha256:
+        raise ValueError("画布大纲文字证据与底图不一致")
+    crop = item.content_box or (0, 0, *item.canvas_size)
+    width, height = item.canvas_size
+    if not (0 <= crop[0] < crop[2] <= width and 0 <= crop[1] < crop[3] <= height
+            and page.image_size == (crop[2] - crop[0], crop[3] - crop[1])):
+        raise ValueError("画布大纲裁框与识别坐标不一致")
+    boxes_to_check = [
+        *item.evidence.navigation_boxes, *item.evidence.outline_boxes,
+        *(line.bbox for line in evidence.lines),
+    ]
+    if any(not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height)
+           for x0, y0, x1, y1 in boxes_to_check):
+        raise ValueError("画布大纲文字框越出底图")
+    import cv2
+    import numpy as np
+
+    canvas = cv2.imread(str(canvas_path), cv2.IMREAD_COLOR)
+    actual = cv2.imread(str(input_path), cv2.IMREAD_COLOR)
+    if (canvas is None or actual is None
+            or (canvas.shape[1], canvas.shape[0]) != item.canvas_size
+            or not np.array_equal(
+                canvas[crop[1]:crop[3], crop[0]:crop[2]], actual,
+            )):
+        raise ValueError("画布大纲裁图像素与识别底图不一致")
+    navigation_boxes = set(item.evidence.navigation_boxes)
+    if not _verified_navigation(evidence.lines, navigation_boxes, width):
+        return []
+    boxes = set(item.evidence.outline_boxes)
+    found = [line for line in evidence.lines if line.bbox in boxes]
+    if {line.bbox for line in found} != boxes:
+        raise ValueError("画布大纲框没有对应逐行证据")
+    return [
+        TextLine(
+            (line.bbox[0] - crop[0], line.bbox[1] - crop[1],
+             line.bbox[2] - crop[0], line.bbox[3] - crop[1]),
+            line.text, line.score,
+        )
+        for line in found
+        if (crop[0] <= line.bbox[0] < line.bbox[2] <= crop[2]
+            and crop[1] <= line.bbox[1] < line.bbox[3] <= crop[3])
+    ]
 
 
 def verify_canvas_inputs(run: CanvasRun) -> None:

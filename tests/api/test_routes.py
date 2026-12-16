@@ -401,7 +401,11 @@ class TestStageServerSource:
         )
         assert resp.status_code == 200
         image_dir = Path(resp.json()["image_dir"])
-        names = sorted(p.name for p in image_dir.iterdir())  # noqa: ASYNC240
+        from docrestore.source_links import STAGE_RECORD
+
+        record = image_dir / STAGE_RECORD
+        assert str(tmp_path) not in record.read_text("utf-8")
+        names = sorted(p.name for p in image_dir.iterdir() if p != record)  # noqa: ASYNC240
         assert names == ["x.jpg", "x_1.jpg"]
 
     @pytest.mark.asyncio

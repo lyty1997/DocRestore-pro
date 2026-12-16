@@ -98,6 +98,121 @@ def _fake_preocr(source: Path, output: Path) -> None:
     }))
 
 
+def _outline_run(tmp_path: Path) -> tuple[canvas_ocr.CanvasRun, Path, PageOCR]:
+    """创建经裁图的同轮画布、左右控件证据和 OCR 坐标空间。"""
+    originals = tmp_path / "originals"
+    originals.mkdir()
+    image = originals / "page.png"
+    assert cv2.imwrite(str(image), np.full((80, 120, 3), 230, dtype=np.uint8))
+    preocr = tmp_path / "preocr"
+    _fake_preocr(originals, preocr)
+    snapshots = tmp_path / "snapshots"
+    snapshots.mkdir()
+    shutil.copyfile(image, snapshots / image.name)
+    manifest_path = preocr / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    item = manifest["pages"][0]
+    evidence_path = preocr / item["layout_evidence"]
+    lines = [
+        {"bbox": [1, 5, 9, 10], "text": "搜索", "score": 0.99},
+        {"bbox": [1, 12, 9, 17], "text": "首页", "score": 0.99},
+    ]
+    outline = []
+    for index in range(10):
+        box = [80, 20 + index * 5, 100, 24 + index * 5]
+        outline.append(box)
+        lines.append({
+            "bbox": box, "text": "大纲" if index == 0 else f"章节 {index}",
+            "score": 0.99,
+        })
+    evidence = json.loads(evidence_path.read_text())
+    evidence["lines"] = lines
+    evidence_path.write_text(json.dumps(evidence, ensure_ascii=False))
+    item["layout_evidence_sha256"] = _sha(evidence_path)
+    item["evidence"] = {
+        "navigation_boxes": [[1, 5, 9, 10]], "outline_boxes": outline,
+    }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False))
+    candidate = (preocr / item["candidate"]).resolve()
+    run = canvas_ocr.CanvasRun(
+        snapshots, preocr, tmp_path / "review",
+        {image: candidate}, {image: _sha(image)},
+    )
+    page = PageOCR(
+        image, (100, 80), "", ocr_input_path=candidate,
+        coordinate_space="input", geometry_image_path=candidate,
+        geometry_sha256=_sha(candidate),
+    )
+    return run, image, page
+
+
+def test_canvas_outline_evidence_binds_to_input_and_translates_crop(
+    tmp_path: Path,
+) -> None:
+    run, original, page = _outline_run(tmp_path)
+    evidence = canvas_ocr.confirmed_canvas_outline(run, original, page)
+    assert len(evidence) == 10
+    assert evidence[0].bbox == (70, 20, 90, 24)
+    assert evidence[0].text == "大纲"
+    original.write_bytes(original.read_bytes() + b"changed")
+    with pytest.raises(ValueError, match="来源或识别底图不一致"):
+        canvas_ocr.confirmed_canvas_outline(run, original, page)
+
+
+def test_canvas_outline_rejects_same_hash_manifest_with_wrong_crop_pixels(
+    tmp_path: Path,
+) -> None:
+    run, original, page = _outline_run(tmp_path)
+    manifest_path = run.preocr / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    item = manifest["pages"][0]
+    canvas = run.preocr / item["preprocess_image"]
+    assert cv2.imwrite(str(canvas), np.zeros((80, 120, 3), dtype=np.uint8))
+    item["preprocess_image_sha256"] = _sha(canvas)
+    evidence_path = run.preocr / item["layout_evidence"]
+    evidence = json.loads(evidence_path.read_text())
+    evidence["input_sha256"] = _sha(canvas)
+    evidence_path.write_text(json.dumps(evidence, ensure_ascii=False))
+    item["layout_evidence_sha256"] = _sha(evidence_path)
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False))
+    with pytest.raises(ValueError, match="裁图像素"):
+        canvas_ocr.confirmed_canvas_outline(run, original, page)
+
+
+def test_canvas_outline_does_not_trust_one_control_label(tmp_path: Path) -> None:
+    run, original, page = _outline_run(tmp_path)
+    manifest_path = run.preocr / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    item = manifest["pages"][0]
+    evidence_path = run.preocr / item["layout_evidence"]
+    evidence = json.loads(evidence_path.read_text())
+    evidence["lines"][1]["text"] = "正文标题"
+    evidence_path.write_text(json.dumps(evidence, ensure_ascii=False))
+    item["layout_evidence_sha256"] = _sha(evidence_path)
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False))
+    assert canvas_ocr.confirmed_canvas_outline(run, original, page) == []
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_canvas_outline_controls_must_share_navigation_column(
+    tmp_path: Path, listed: bool,
+) -> None:
+    """正文其他列的同名短文字不能与导航列拼成界面证据。"""
+    run, original, page = _outline_run(tmp_path)
+    manifest_path = run.preocr / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    item = manifest["pages"][0]
+    evidence_path = run.preocr / item["layout_evidence"]
+    evidence = json.loads(evidence_path.read_text())
+    evidence["lines"][1]["bbox"] = [35, 12, 43, 17]
+    if listed:
+        item["evidence"]["navigation_boxes"].append(evidence["lines"][1]["bbox"])
+    evidence_path.write_text(json.dumps(evidence, ensure_ascii=False))
+    item["layout_evidence_sha256"] = _sha(evidence_path)
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False))
+    assert canvas_ocr.confirmed_canvas_outline(run, original, page) == []
+
+
 class _Engine:
     def __init__(
         self, *, corrupt: bool = False,
@@ -127,6 +242,114 @@ class _Engine:
             output_dir=output, layout_regions=[region], coordinate_space="input",
             geometry_image_path=image_path, geometry_sha256=_sha(image_path),
         )
+
+
+@pytest.mark.parametrize(
+    ("private", "partial"), [(False, False), (True, False), (False, True)],
+)
+async def test_canvas_evidence_and_numbered_order_reach_published_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool, partial: bool,
+) -> None:
+    """真实文档编排使用画布坐标，交付顺序及侧栏清理告警。"""
+    source = tmp_path / "source"
+    source.mkdir()
+    assert cv2.imwrite(
+        str(source / "page.png"), np.full((80, 120, 3), 230, dtype=np.uint8),
+    )
+    real_command = canvas_ocr._command
+
+    async def command(
+        args: list[str], log: Path, seconds: int, **_kwargs: object,
+    ) -> None:
+        if Path(args[1]).name != "preprocess.py":
+            await real_command(args, log, seconds)
+            return
+        preocr = Path(args[3])
+        _fake_preocr(Path(args[2]), preocr)
+        manifest_path = preocr / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        item = manifest["pages"][0]
+        evidence_path = preocr / item["layout_evidence"]
+        evidence = json.loads(evidence_path.read_text())
+        evidence["lines"] = [
+            {"bbox": [1, 5, 9, 10], "text": "搜索", "score": 0.99},
+            {"bbox": [1, 12, 9, 17], "text": "首页", "score": 0.99},
+        ]
+        outline = []
+        for index in range(10):
+            box = [80, 20 + index * 5, 100, 24 + index * 5]
+            outline.append(box)
+            evidence["lines"].append({
+                "bbox": box, "text": "大纲" if index == 0 else f"章节 {index}",
+                "score": 0.99,
+            })
+        evidence_path.write_text(json.dumps(evidence, ensure_ascii=False))
+        item["layout_evidence_sha256"] = _sha(evidence_path)
+        item["evidence"] = {
+            "navigation_boxes": [[1, 5, 9, 10]], "outline_boxes": outline,
+        }
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False))
+
+    class OrderOutlineEngine(_Engine):
+        async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR:
+            page = await super().ocr(image_path, output_dir)
+            labels = (
+                "大纲 □□\n" + "\n".join(f"章节 {i}" for i in range(1, 10))
+                + "\n测量值 123"
+            )
+            page.layout_regions = [
+                LayoutRegion((5, 50, 60, 60), "text", "3. 项目三"),
+                LayoutRegion((5, 35, 60, 45), "text", "2. 项目二"),
+                LayoutRegion((72, 15, 94, 75), "algorithm", labels),
+            ]
+            page.raw_text = "\n\n".join(
+                region.content for region in page.layout_regions
+            )
+            if partial:
+                page.raw_text = "1" + page.raw_text.replace("项目二", "项目二附注")
+            assert page.output_dir is not None
+            raw_path = page.output_dir / "result.mmd"
+            raw_path.write_text(page.raw_text)
+            coordinates_path = page.output_dir / "coordinates.json"
+            coordinates = json.loads(coordinates_path.read_text())
+            coordinates["result_sha256"] = _sha(raw_path)
+            coordinates["coordinates"] = [
+                {"bbox": list(region.bbox), "label": region.label,
+                 "text": region.content}
+                for region in page.layout_regions
+            ]
+            coordinates_path.write_text(json.dumps(coordinates, ensure_ascii=False))
+            return page
+
+    monkeypatch.setattr(canvas_ocr, "_command", command)
+    config = PipelineConfig(
+        ocr=OCRConfig(paddle_python=sys.executable, paddle_pipeline="vl"),
+        llm=LLMConfig(model="", enable_refine=False, enable_final_refine=False,
+                      enable_gap_fill=False),
+        pii=PIIConfig(enable=private, redact_person_name=False, redact_org_name=False),
+    )
+    pipeline = Pipeline(config)
+    pipeline.set_ocr_engine(cast(OCREngine, OrderOutlineEngine()))
+    output = tmp_path / "output"
+    result = await pipeline.process_many(source, output)
+    text = result.output_path.read_text()
+    if partial:
+        assert text.index("13. 项目三") < text.index("2. 项目二附注")
+    else:
+        assert text.index("2. 项目二") < text.index("3. 项目三")
+    assert "章节 1" not in text
+    assert "测量值 123" in text
+    report = json.loads((output / ".quality_report.json").read_text())
+    codes = {issue["code"] for issue in report["issues"]}
+    order, = [i for i in report["issues"] if i["code"] == "cleaner.numbered_order"]
+    assert order["metadata"]["corrected"] == int(not partial)
+    assert order["metadata"]["unresolved"] == int(partial)
+    assert order["severity"] == ("warn" if partial else "info")
+    assert "cleaner.sidebar_navigation" in codes
+    issue, = [i for i in report["issues"]
+              if i["code"] == "cleaner.sidebar_navigation_review"]
+    assert issue["severity"] == "warn"
+    assert issue["metadata"]["unverified_lines"] == 1
 
 
 @pytest.fixture

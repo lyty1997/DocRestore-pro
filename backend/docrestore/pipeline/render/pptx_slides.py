@@ -23,7 +23,9 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from docrestore.pipeline.render.pdf import PdfRenderResult, render_pdf_to_dir
+from docrestore.pipeline.render.pdf import (
+    PdfRenderResult, copy_render_source, render_pdf_to_dir,
+)
 
 if TYPE_CHECKING:
     from docrestore.pipeline.config import PdfRenderConfig
@@ -140,6 +142,8 @@ def render_pptx_to_dir(
     *,
     cfg: PdfRenderConfig,
     name_prefix: str = "",
+    source_sha256: str | None = None,
+    alternate_dir: Path | None = None,
 ) -> PdfRenderResult:
     """把单个 PPTX 每页幻灯片渲染成 PNG 落 ``out_dir``（``{prefix}slide_{N}.png``）。
 
@@ -154,9 +158,12 @@ def render_pptx_to_dir(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pptx_slides_") as tmp:
-        pdf = _convert_pptx_to_pdf(soffice, pptx_path, Path(tmp))
+        source = copy_render_source(pptx_path, Path(tmp), source_sha256)
+        pdf = _convert_pptx_to_pdf(soffice, source, Path(tmp))
         result = render_pdf_to_dir(
-            pdf, out_dir, cfg=cfg, name_prefix=name_prefix, page_word="slide",
+            pdf, out_dir, cfg=cfg.model_copy(update={"zero_pad": 4}),
+            name_prefix=name_prefix, page_word="slide", preserve_inputs=True,
+            alternate_dir=alternate_dir,
         )
     logger.info(
         "PPTX 幻灯片渲染完成: %s → %d/%d 页",

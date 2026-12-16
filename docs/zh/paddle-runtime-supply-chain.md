@@ -62,6 +62,12 @@ allowlist，成功或失败都必须清理。成功路径必须在原子发布 t
 target 保持未发布，不能形成“输出已经提交、调用方却收到构建失败”的状态。快照取得完成后的外部 source
 路径变化不再影响本次构建。
 
+Paddle client 在独立解释器中重排裁图并识别 Markdown 中实际引用的图片。client 的离线
+wheel 集须显式包含 `markdown-it-py` 及其依赖，不能借用 control 环境的安装。
+staging 在裁剪后的 `-B -I` 客户端启用表格解析，检查公式范围用到的
+[围栏规则](https://github.com/executablebooks/markdown-it-py/blob/master/markdown_it/rules_block/fence.py)，
+验证同一输入中普通图片会渲染，代码示例里的图片标记仍是文字。开发安装脚本使用与主程序相同的版本范围。
+
 PaddleX 3.7.x 的 vLLM server plugin 在 CUDA 主机上还会硬检查 `xformers` 和
 `flash-attn`；只在无 GPU builder 上 import `paddlex` / `vllm` 会错过这个条件分支，不能证明
 server 可启动。因此 server wheel 集必须显式包含 `xformers` 和 `flash-attn`，不允许启动时

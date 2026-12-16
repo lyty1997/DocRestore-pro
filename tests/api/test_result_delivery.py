@@ -30,11 +30,13 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi.responses import FileResponse
 from httpx import AsyncClient
+from starlette.types import Receive, Scope, Send
 
 from docrestore.api import routes
 from docrestore.models import PipelineResult
-from docrestore.pipeline.task_manager import Task, TaskStatus
+from docrestore.pipeline.task_manager import OutputDirectoryBusyError, Task, TaskStatus
 from docrestore.storage.base import StorageArea
 from docrestore.storage.local import LocalFileSystemStorage
 
@@ -66,7 +68,18 @@ async def test_asset_ownership_follows_registered_documents(
     base = f"/api/v1/tasks/{task.task_id}/assets"
     assert (await api_client.get(f"{base}/unregistered/{image}")).status_code == 404
     lookup.assert_not_awaited()
+    send_file = FileResponse.__call__
+
+    async def during_send(
+        response: FileResponse, scope: Scope, receive: Receive, send: Send,
+    ) -> None:
+        with pytest.raises(OutputDirectoryBusyError):
+            manager.create_task(task.image_dir, task.output_dir)
+        await send_file(response, scope, receive, send)
+
+    monkeypatch.setattr(FileResponse, "__call__", during_send)
     assert (await api_client.get(f"{base}/{directory}/{image}")).content == b"published"
+    assert manager.create_task(task.image_dir, task.output_dir)
 
 
 @pytest.mark.usefixtures("require_ocr_data", "stub_canvas_stages")

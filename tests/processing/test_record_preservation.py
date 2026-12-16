@@ -7,9 +7,62 @@ import pytest
 
 from docrestore.processing.record_preservation import (
     preserves_distinct_record_fields,
+    preserves_page_positions,
+    preserves_plain_records,
     preserves_prose_paragraphs,
     preserves_tables_and_images,
 )
+
+
+@pytest.mark.parametrize("content", [
+    "![图](images/0.png)", "| A | B |\n|---|---|\n| 1 | 2 |",
+    "<table><tr><td>读数</td></tr></table>",
+])
+def test_math_examples_do_not_replace_factual_records(content: str) -> None:
+    table = "<table><tr><td>表</td></tr></table>"
+    before = f"{table}\n{content}\n\n尾段"
+    assert preserves_plain_records(before, before.replace("尾段", "**尾段**"))
+    assert not preserves_plain_records(before, before.replace(content, ""))
+    example = before.replace(content, f"$$\n\n{content}\n\n$$")
+    assert not preserves_plain_records(before, example)
+    assert preserves_tables_and_images(example, example.replace(content, "示例"))
+
+
+@pytest.mark.parametrize("gap", ["\n", "\n\n"])
+def test_display_formula_remains_a_record_after_a_table(gap: str) -> None:
+    table = "<table><tr><td>表</td></tr></table>"
+    formula = "$$\na+b\n\n=c\n$$"
+    before = table + gap + formula + "\n\n尾段"
+    for check in (preserves_plain_records, preserves_prose_paragraphs):
+        assert not check(before, before.replace(formula, ""))
+        assert check(before, before.replace("尾段", "**尾段**"))
+
+
+def test_inline_separator_does_not_hide_a_record_moving_to_another_page() -> None:
+    first = "<!-- page: a -->\n"
+    second = "<!-- page: b -->\n"
+    record = "样本\u2028数值"
+    before = first + "样本\n数值\n" + second + record + "\n尾段"
+    moved = first + "样本\n数值\n" + record + "\n" + second + "尾段"
+    assert not preserves_page_positions(before, moved)
+    assert preserves_page_positions(before, before.replace("尾段", "**尾段**"))
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("**共同标题**\n第一组", "共同标题\n第二组", True),
+        ("共同标题\n**第一组**", "共同标题\n**第二组**", True),
+        ("共同标题", "**共同标题**\n**第一组**\n第二组", False),
+        ("共同标题\n第二组", "**共同标题**\n第一组", False),
+    ],
+)
+def test_page_positions_distinguish_moved_lines_from_formatting(
+    first: str, second: str, *, expected: bool,
+) -> None:
+    template = "<!-- page: one -->\n{}\n<!-- page: two -->\n{}"
+    source = template.format("共同标题\n第一组", "**共同标题**\n第二组")
+    assert preserves_page_positions(source, template.format(first, second)) is expected
 
 
 @pytest.mark.parametrize(
@@ -112,6 +165,14 @@ def test_tables_and_images_keep_mixed_reading_order_and_same_title_occurrence() 
                    [header, table, header, figure, table],
                    [header, table, header, table, f"`{figure}`"]):
         assert not preserves_tables_and_images(source, "\n\n".join([*blocks, ref]))
+
+
+@pytest.mark.parametrize("image", [
+    '<img src=" images/a.png ">', '<img src="images/a.png" SRC="images/other.png">',
+])
+def test_preserves_visible_html_image(image: str) -> None:
+    assert preserves_tables_and_images(image, "![图](images/a.png)")
+    assert not preserves_tables_and_images(image, "![图](images/other.png)")
 
 
 def test_images_and_tables_require_visible_contents_and_keep_nearby_text() -> None:

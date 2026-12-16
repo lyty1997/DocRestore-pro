@@ -15,6 +15,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   ApiError,
+  type CreateTaskBody,
   getNerSetupStatus,
   getNerStatus,
   getOcrStatus,
@@ -130,11 +131,7 @@ export interface CodeRestoreConfig {
 }
 
 /** PPT 屏摄还原模式配置 */
-export interface PowerPointRestoreConfig {
-  enable: boolean;
-  /** PPT 输入图的自动透视矫正；任务级显式传值。 */
-  rectify?: boolean | undefined;
-}
+export type PowerPointRestoreConfig = NonNullable<CreateTaskBody["ppt"]>;
 
 /** 处理模式三选一 */
 type ProcessingMode = "doc" | "code" | "ppt";
@@ -331,6 +328,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   const [docContentCropEnabled, setDocContentCropEnabled] = useState(true);
   /** PPT 输入图自动透视矫正默认开启，与文档正文裁剪互不影响。 */
   const [pptRectifyEnabled, setPptRectifyEnabled] = useState(true);
+  const [pptExtendTopEnabled, setPptExtendTopEnabled] = useState(true);
   /** 代码分栏增强 + 二次 OCR 默认关闭，归入代码识别高级设置。 */
   const [secondaryColumnOcrEnabled, setSecondaryColumnOcrEnabled] =
     useState(false);
@@ -881,7 +879,11 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
         : undefined;
     const ppt: PowerPointRestoreConfig | undefined =
       mode === "ppt"
-        ? { enable: true, rectify: pptRectifyEnabled }
+        ? {
+            enable: true,
+            rectify: pptRectifyEnabled,
+            rectify_top_extend_ratio: pptExtendTopEnabled ? 0.2 : 0,
+          }
         : undefined;
 
     onSubmit(
@@ -1192,6 +1194,35 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
                   {pptRectifyEnabled
                     ? t("common.enabled")
                     : t("common.disabled")}
+                </span>
+              </label>
+            </div>
+          )}
+          {mode === "ppt" && pptRectifyEnabled && (
+            <div className="crop-option-row">
+              <div className="crop-option-copy">
+                <span id="ppt-extend-title" className="crop-option-title">
+                  {t("pptPreprocess.extendTitle")}
+                </span>
+                <p id="ppt-extend-desc" className="pii-desc">
+                  {t("pptPreprocess.extendDesc")}
+                </p>
+              </div>
+              <label className="toggle-switch" htmlFor="ppt-extend-toggle">
+                <input
+                  id="ppt-extend-toggle"
+                  type="checkbox"
+                  checked={pptExtendTopEnabled}
+                  aria-labelledby="ppt-extend-title"
+                  aria-describedby="ppt-extend-desc"
+                  onChange={(event) => {
+                    setPptExtendTopEnabled(event.target.checked);
+                  }}
+                  disabled={disabled}
+                />
+                <span className="toggle-slider" />
+                <span className="toggle-label">
+                  {pptExtendTopEnabled ? t("common.enabled") : t("common.disabled")}
                 </span>
               </label>
             </div>

@@ -32,14 +32,13 @@ from collections.abc import Iterator
 from difflib import SequenceMatcher
 from heapq import merge
 from html import unescape
-from uuid import uuid4
 
 import aiofiles
-from markdown_it import MarkdownIt
 from markdown_it.helpers import parseLinkDestination
 
 from docrestore.models import PageOCR
 from docrestore.ocr.base import OCR_RESULT_FILENAME
+from docrestore.output.markdown_refs import literal_ranges, markdown_lines
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +48,10 @@ logger = logging.getLogger(__name__)
 #: 复制按钮」会被 OCR 识别成 `Plain Text 复制代码` / `Bash 复制代码` 这种文本；
 #: 还有前缀可能带 ▶/▼/☐ 等视觉符号。这些全是噪音，整行删除。
 #: 导出给 markdown_polish 在 final_refine 之后兜底再扫一遍（LLM 偶有漏）。
-UI_NOISE_LINE_RE = _UI_NOISE_LINE_RE = re.compile(
+UI_NOISE_LINE_RE = re.compile(
     r"^\s*(?:[▶▼☐◆✦◇□■●○▪▫]\s*)?"
     r"(?:"
-    r"(?:Plain\s+Text|Bash|Shell|Python|Java|JavaScript|TypeScript|"
+    r"(?P<language>Plain\s+Text|Bash|Shell|Python|Java|JavaScript|TypeScript|"
     r"C\+\+|C#|Go|Rust|Ruby|PHP|SQL|JSON|YAML|XML|HTML|CSS|Markdown|"
     r"Dockerfile|Makefile|Kotlin|Swift|C)\s*复制代码"
     r"|复制代码"
@@ -69,6 +68,10 @@ DEGENERATE_RUN_MIN_CHARS = 60
 #: 纯分隔符单元集合：单元仅由这些字符构成的重复不折叠，保护 markdown 下划线
 #: （``====``）、代码 banner（``####``）、分隔线（``----``）、表格边框等结构。
 DEGENERATE_DIVIDER_CHARS = frozenset("-=*#_~|+. \t")
+_NON_DIVIDER_RE = re.compile(r"[^\-=*#_~|+. \t]")
+_NEAR_RUN_WINDOW = 128
+_NEAR_RUN_MAX_PERIOD = 16
+_NEAR_RUN_MAX_MISMATCHES = 16
 
 #: 短单元（1–4 字符）重复 ≥9 次（含首项）的游程。真正阈值由
 #: ``DEGENERATE_RUN_MIN_CHARS`` 在回调里按字符数把关；此处量词压低以统一覆盖
@@ -98,49 +101,6 @@ _MARKUP_RE = re.compile(
 _LINK_TARGET = re.compile(
     r"\](?:\(|:)[ \t]*(?:\r?\n[ \t]*)?|\b(?:https?://|www\.)[^\s<>]+", re.I,
 )
-_CODE_BLOCK_PARSER = MarkdownIt("commonmark")
-_BACKTICKS = re.compile(r"`+")
-_HTML_CODE = re.compile(r"<(pre|code)\b[^>]*>.*?</\1\s*>", re.I | re.S)
-
-
-def _code_block_ranges(text: str) -> Iterator[tuple[int, int]]:
-    """按 Markdown 块语义保护围栏及缩进代码，包括嵌套容器。"""
-    starts = [0, *(m.end() for m in re.finditer(r"\n", text))]
-    starts.append(len(text))
-    markdown_ranges = (
-        (starts[token.map[0]], starts[token.map[1]])
-        for token in _CODE_BLOCK_PARSER.parse(text)
-        if token.type in {"fence", "code_block"} and token.map
-    )
-    cursor = 0
-    html_ranges = (m.span() for m in _HTML_CODE.finditer(text))
-    for start, end in merge(markdown_ranges, html_ranges):
-        if end <= cursor:
-            continue
-        yield max(start, cursor), end
-        cursor = end
-
-
-def _inline_code_ranges(text: str) -> Iterator[tuple[int, int]]:
-    """匹配等长反引号的行内代码，允许代码跨行及内含较短反引号。"""
-    matches = list(_BACKTICKS.finditer(text))
-    i = 0
-    while i < len(matches):
-        opening = matches[i]
-        # 被奇数个反斜杠转义的反引号不是定界符。
-        before = opening.start()
-        while before and text[before - 1] == "\\":
-            before -= 1
-        if (opening.start() - before) % 2:
-            i += 1
-            continue
-        closing = next((j for j in range(i + 1, len(matches))
-                        if len(matches[j][0]) == len(opening[0])), None)
-        if closing is None:
-            i += 1
-            continue
-        yield opening.start(), matches[closing].end()
-        i = closing + 1
 
 
 def _quoted_ranges(text: str) -> Iterator[tuple[int, int]]:
@@ -222,13 +182,48 @@ def _partition_ranges(
     yield True, text[cursor:]
 
 
-def _editable_runs(text: str) -> Iterator[tuple[bool, str]]:
+def _protected_ranges(
+    text: str, *, protect_tables: bool = False,
+) -> Iterator[tuple[int, int]]:
     """以原文坐标合并代码、字面量、标签和链接的保护范围。"""
-    ranges = merge(
+    return merge(
         _link_target_ranges(text), (m.span() for m in _MARKUP_RE.finditer(text)),
-        _code_block_ranges(text), _inline_code_ranges(text), _quoted_ranges(text),
+        literal_ranges(text, tables=protect_tables), _quoted_ranges(text),
     )
-    yield from _partition_ranges(text, ranges)
+
+
+def _editable_runs(
+    text: str, *, protect_tables: bool = False,
+) -> Iterator[tuple[bool, str]]:
+    yield from _partition_ranges(
+        text, _protected_ranges(text, protect_tables=protect_tables),
+    )
+
+
+def ui_button_lines(text: str) -> Iterator[tuple[int, re.Match[str], bool]]:
+    """定位独立的复制按钮候选。返回行首、整行匹配和是否属于受保护的示例。"""
+    if "复制代码" not in text:
+        return
+    spans = _protected_ranges(text, protect_tables=True)
+    span = next(spans, None)
+    offset = 0
+    for line in markdown_lines(text, keepends=True):
+        if match := UI_NOISE_LINE_RE.fullmatch(line):
+            while span and span[1] <= offset:
+                span = next(spans, None)
+            yield offset, match, span is not None and span[0] < offset + len(line)
+        offset += len(line)
+
+
+def strip_ui_button_lines(text: str) -> tuple[str, int]:
+    """按完整原文的整行坐标清除按钮，保留相邻结构和原有行末。"""
+    kept: list[str] = []
+    cursor = 0
+    for offset, match, protected in ui_button_lines(text):
+        if not protected:
+            kept.append(text[cursor:offset])
+            cursor = offset + len(match[0])
+    return "".join(kept) + text[cursor:], len(kept)
 
 
 def _degenerate_match(
@@ -237,6 +232,9 @@ def _degenerate_match(
     """统一折叠与线索检测的重复阈值；检测可包含受保护的代码和字符串。"""
     run, unit = match.group(0), match.group(1)
     if len(run) < min_chars or "|" in unit:
+        return False
+    if protect_context and unit.isdigit():
+        # 长数字也可能是完整数值、编号或表格单元格；只能作为复核线索。
         return False
     if match.re is not _TOKEN_RUN_RE:
         return not all(ch in DEGENERATE_DIVIDER_CHARS for ch in unit)
@@ -251,12 +249,45 @@ def _degenerate_match(
     return len(run) >= _TOKEN_RUN_MIN_CHARS and (technical or identifier)
 
 
+def _has_near_degenerate_run(text: str) -> bool:
+    """按固定窗口查找近似短周期；只提供线索，不推断来源是否重复。"""
+    for line in markdown_lines(text):
+        if len(line) <= _NEAR_RUN_WINDOW or not _NON_DIVIDER_RE.search(line):
+            continue
+        for period in range(1, min(_NEAR_RUN_MAX_PERIOD,
+                                   len(line) - _NEAR_RUN_WINDOW) + 1):
+            mismatches = sum(
+                line[i] != line[i - period]
+                for i in range(period, period + _NEAR_RUN_WINDOW)
+            )
+            for end in range(period + _NEAR_RUN_WINDOW, len(line) + 1):
+                start = end - _NEAR_RUN_WINDOW - period
+                # 主体至少有一个非分隔字符在连续三个周期的同一位置出现。
+                # 注释前后缀或分隔线中的孤立字符不参与这种重复。
+                if (mismatches <= _NEAR_RUN_MAX_MISMATCHES
+                        and any(
+                            line[m.start() - period] == m[0] == line[m.start() + period]
+                            for m in _NON_DIVIDER_RE.finditer(
+                                line, start + _NEAR_RUN_MAX_PERIOD,
+                                end - _NEAR_RUN_MAX_PERIOD,
+                            )
+                        )):
+                    return True
+                if end < len(line):
+                    mismatches += (line[end] != line[end - period])
+                    i = end - _NEAR_RUN_WINDOW
+                    mismatches -= (line[i] != line[i - period])
+    return False
+
+
 class OCRCleaner:
     """OCR 输出清洗器"""
 
     @staticmethod
     async def _read_text(page: PageOCR, *, private: bool) -> str:
         """读取本页结果，隐私任务不在回退警告中输出来源路径。"""
+        if page.ocr_input_sha256 is not None:
+            return page.raw_text
         if page.output_dir is not None:
             mmd_path = page.output_dir / OCR_RESULT_FILENAME
             if mmd_path.exists():
@@ -281,60 +312,52 @@ class OCRCleaner:
                 raise FileNotFoundError(msg)
         return page.raw_text
 
-    async def clean(self, page: PageOCR, *, private: bool = False) -> PageOCR:
+    async def clean(
+        self, page: PageOCR, *, private: bool = False, defer_structure: bool = False,
+    ) -> PageOCR:
         """读取 OCR 结果文件并清洗，填充 cleaned_text。
 
-        步骤：collapse_degenerate_runs → remove_ui_noise → remove_garbage
-        → normalize_whitespace。返回同一个 PageOCR 对象。
-
-        折叠放最前：先把退化超长行收缩掉，避免它撑爆下游 LLM 精修 / 吞尾页。
-        相邻同文段落缺少区域证据时保留，由调用方报告复核线索。
+        跨页结构只有在归并后才能确认，先保留按钮候选和连续空行。
+        未经来源确认的长重复及相邻同文段落保留，由调用方报告复核线索。
         """
         text = await self._read_text(page, private=private)
-
-        text = self.collapse_degenerate_runs(text)
-        # 用唯一占位符保留代码、链接等片段后，对整篇执行清洗。逐片清洗会让
-        # 标签两侧的空行或同一行上的 UI 文本失去上下文，造成格式破坏和误删。
-        prefix = f"DRPROTECTED{uuid4().hex}I"
-        while prefix in text:
-            prefix = f"DRPROTECTED{uuid4().hex}I"
-        protected: list[str] = []
-        fragments: list[str] = []
-        for editable, part in _editable_runs(text):
-            if editable:
-                fragments.append(part)
-            else:
-                fragments.append(f"{prefix}{len(protected)}X")
-                protected.append(part)
-        text = "".join(fragments)
-        text = self.remove_ui_noise(text)
-        text = self.remove_garbage(text)
-        text = self.normalize_whitespace(text)
-        seen: set[int] = set()
-
-        def restore(match: re.Match[str]) -> str:
-            index = int(match.group(1))
-            if index >= len(protected) or index in seen:
-                raise ValueError("清洗保护片段的占位符无效")
-            seen.add(index)
-            return protected[index]
-
-        text = re.sub(re.escape(prefix) + r"(\d+)X", restore, text)
-        if len(seen) != len(protected):
-            raise ValueError("清洗过程丢失了受保护的内容")
-        page.cleaned_text = text
+        defer = defer_structure and self.needs_cleanup(text)
+        page.cleaned_text = text if defer else self.clean_text(text)
         return page
+
+    @staticmethod
+    def needs_cleanup(text: str) -> bool:
+        """仅对可能含按钮或连续空行的多页稿件重做结构检查。"""
+        return "复制代码" in text or "\n\n\n" in text or "\r" in text
+
+    def clean_text(self, text: str) -> str:
+        """在完整的单页或归并稿上清除按钮并规范空行。"""
+        text = self.remove_ui_noise(text)
+        if "\r" not in text and "\n\n\n" not in text and not text.endswith("\n"):
+            return text
+        # 只在普通正文中规范换行，保留代码末尾的换行和缩进。
+        fragments: list[str] = []
+        cursor = 0
+        for editable, part in _editable_runs(text, protect_tables=True):
+            cursor += len(part)
+            if editable:
+                part = part.replace("\r\n", "\n").replace("\r", "\n")
+                if cursor == len(text):
+                    part = part.removesuffix("\n")
+                part = self.normalize_whitespace(part)
+            fragments.append(part)
+        return "".join(fragments)
 
     def collapse_degenerate_runs(
         self, text: str, min_run_chars: int = DEGENERATE_RUN_MIN_CHARS,
     ) -> str:
-        """折叠页内精确的超长游程，包括字节、路径、格式串和类型片段。
+        """显式折叠页内精确的超长游程；调用方须先取得独立来源确认。
 
         典型来源：GDB 内存 dump（``pui8Src=0x... "..."``）里不可读的字节串被
         OCR 识别成 ``wm``/``nt``/``mu``/``00`` 这类 1–4 字符单元重复成百上千次的
         超长单行（实测单行 8000+ 字符）。这类行：
 
-          - 不是正文、无信息量；
+          - 可能是 OCR 幻觉，也可能是合法原文，不能仅凭形状判断；
           - 喂给云端 LLM 精修会让模型陷入同款重复生成直到 finish_reason=length
             截断，触发二分递归重试 → token 爆炸（实测单任务 28M+）；
           - 截断会吞掉段内后续 page marker，导致文档尾页整段消失。
@@ -389,6 +412,8 @@ class OCRCleaner:
                                          protect_context=False)
                        for m in pattern.finditer(part)):
                     return True
+            if _has_near_degenerate_run(part):
+                return True
         return False
 
     def remove_ui_noise(self, text: str) -> str:
@@ -401,16 +426,10 @@ class OCRCleaner:
 
         只按整行匹配，不会误伤含这些词的正文。
         """
-        kept: list[str] = []
-        removed = 0
-        for line in text.splitlines():
-            if _UI_NOISE_LINE_RE.match(line):
-                removed += 1
-                continue
-            kept.append(line)
+        cleaned, removed = strip_ui_button_lines(text)
         if removed:
             logger.debug("UI 噪音清理: 移除 %d 行", removed)
-        return "\n".join(kept)
+        return cleaned
 
     def remove_repetitions(
         self, text: str, threshold: float = 0.9
@@ -456,7 +475,7 @@ class OCRCleaner:
     def remove_garbage(
         self, text: str, threshold: int = 20
     ) -> str:
-        """移除连续非 CJK/ASCII 可读字符超过 threshold 的片段。"""
+        """显式过滤工具。字符集无法证明乱码，默认页清洗不调用。"""
         # 匹配连续非 CJK、非 ASCII 可打印、非常见标点的字符
         pattern = re.compile(
             r"[^\u4e00-\u9fff\u3000-\u303f\uff00-\uffef"

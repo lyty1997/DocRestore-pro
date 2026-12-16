@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-
+import pytest
 
 from docrestore.processing.code_assembly import CodeColumn, CodeLine
 from docrestore.processing.code_file_grouping import (
@@ -29,7 +29,9 @@ from docrestore.processing.code_file_grouping import (
 from docrestore.processing.ide_meta_extract import (
     IDEMeta,
     PathCandidate,
+    extract_ide_metas,
 )
+from tests.processing.test_ide_meta_extract import _line, _make_layout_with_above
 
 
 def _meta(
@@ -91,6 +93,63 @@ def _pc(stem: str, col_idx: int, meta: IDEMeta, column: CodeColumn) -> PageColum
 
 
 # ---------- 单元测试 ----------
+
+@pytest.mark.parametrize(("first", "second"), [
+    ("Client.ts", "Client.ts"[1:]), ("App.tsx", "App.ts"),
+    ("HttpServer > mod.py", "HttpClient > mod.py"),
+    (".config.py", "config.py"),
+])
+def test_exact_breadcrumb_preserves_distinct_literal_paths(
+    first: str, second: str,
+) -> None:
+    columns = []
+    expected = {}
+    for i, tail in enumerate((first, second)):
+        layout = _make_layout_with_above([
+            _line((100, 100, 1500, 130), f"src > {tail}"),
+        ])
+        meta, = extract_ide_metas(layout)
+        expected["src/" + tail.replace(" > ", "/")] = f"row{i}"
+        columns.append(_pc(str(i), 0, meta, _column((1, f"row{i}", 0))))
+    files = group_into_files(columns)
+    assert {source.path: source.merged_text for source in files} == expected
+
+
+@pytest.mark.parametrize("header", [
+    "src > _client.cc", "src > file.cc > cls  src > next.h",
+    "... > src > mod.py", "src > code.cc.tmp", "a > … > src > idx.js",
+    "x.cc > Symbol",
+])
+def test_repeated_uncertain_breadcrumb_does_not_merge(header: str) -> None:
+    columns = []
+    for i in (1, 2):
+        layout = _make_layout_with_above([_line((100, 100, 1500, 130), header)])
+        meta, = extract_ide_metas(layout)
+        columns.append(_pc(str(i), 0, meta, _column((1, f"row{i}", 0))))
+    files = group_into_files(columns)
+    assert {source.merged_text for source in files} == {"row1", "row2"}
+    assert all("code.group.identity_unconfirmed" in source.flags for source in files)
+
+
+def test_tab_completed_breadcrumb_is_not_a_file_identity() -> None:
+    names = ["alpha_network_client.cc", "beta_persistent_client.cc"]
+    columns = []
+    for i, name in enumerate(names):
+        layout = _make_layout_with_above([
+            _line((100, 100, 1500, 130), "src > _client.cc"),
+            _line((161, 45, 826, 70), f"C+ {name} 4"),
+        ])
+        meta, = extract_ide_metas(layout)
+        assert meta.filename == name
+        assert any("code.filename_completed_from_tab" in c.flags
+                   for c in meta.path_candidates)
+        columns.append(_pc(str(i), 0, meta, _column((i + 1, name, 0))))
+    files = group_into_files(columns)
+    assert [source.filename for source in files] == names
+    for source in files:
+        assert source.merged_text == source.filename
+        assert "code.group.identity_unconfirmed" in source.flags
+
 
 class TestBasicGrouping:
     def test_empty_input(self) -> None:
@@ -263,8 +322,8 @@ class TestSamenameDifferentDir:
             "components/foo/BUILD.gn",
         ]
 
-    def test_compatible_dir_merged(self) -> None:
-        """前缀缺失版本 + 完整版本（core/widget 是 app/core/widget 后缀）→ 合并"""
+    def test_compatible_dir_kept_separate(self) -> None:
+        """路径后缀相同不证明属于同一文件。"""
         p1 = _pc(
             "page1", 0, _meta("BUILD.gn", "core/widget/BUILD.gn", "gn"),
             _column((1, "L1", 0)),
@@ -274,12 +333,13 @@ class TestSamenameDifferentDir:
             _column((2, "L2", 0)),
         )
         files = group_into_files([p1, p2])
-        assert len(files) == 1
-        # canonical 选段数最多版（app/core/widget）
-        assert files[0].path == "app/core/widget/BUILD.gn"
+        assert {f.path for f in files} == {
+            "core/widget/BUILD.gn", "app/core/widget/BUILD.gn",
+        }
+        assert all("code.group.identity_unconfirmed" in f.flags for f in files)
 
-    def test_ocr_charcase_unified(self) -> None:
-        """BUILD/BUiLD/BUlLD 大小写差 OCR 噪声 → 统一为同一 file"""
+    def test_ocr_charcase_preserves_distinct_paths(self) -> None:
+        """字符易混淆也不能覆盖不同的路径观察。"""
         p1 = _pc("page1", 0, _meta("BUILD.gn", "x/BUILD.gn", "gn"),
                  _column((1, "L1", 0)))
         p2 = _pc("page2", 0, _meta("BUiLD.gn", "x/BUiLD.gn", "gn"),
@@ -287,15 +347,13 @@ class TestSamenameDifferentDir:
         p3 = _pc("page3", 0, _meta("BUlLD.gn", "x/BUlLD.gn", "gn"),
                  _column((3, "L3", 0)))
         files = group_into_files([p1, p2, p3])
-        assert len(files) == 1
-        # canonical filename：三个候选置信度相同，允许任一 OCR 变体胜出。
-        assert files[0].filename in {"BUILD.gn", "BUiLD.gn", "BUlLD.gn"}
-        assert files[0].line_no_range == (1, 3)
+        assert {f.filename for f in files} == {"BUILD.gn", "BUiLD.gn", "BUlLD.gn"}
+        assert all("code.group.identity_unconfirmed" in f.flags for f in files)
 
     def test_high_confidence_filename_wins_over_low_confidence_ocr_variant(
         self,
     ) -> None:
-        """低置信 OCR filename 不能覆盖高置信路径候选。"""
+        """不同置信度的文件名仍需分别保留。"""
         low = _pc(
             "page1", 0,
             _meta("BUiLD.gn", "x/BUiLD.gn", "gn", confidence=0.42),
@@ -307,15 +365,13 @@ class TestSamenameDifferentDir:
             _column((2, "high", 0)),
         )
         files = group_into_files([low, high])
-        assert len(files) == 1
-        assert files[0].filename == "BUILD.gn"
-        assert files[0].path == "x/BUILD.gn"
-        assert "code.grouping.low_confidence_path_merged" in files[0].flags
+        assert {f.path for f in files} == {"x/BUiLD.gn", "x/BUILD.gn"}
+        assert all("code.group.identity_unconfirmed" in f.flags for f in files)
 
     def test_high_confidence_dir_wins_over_low_confidence_compatible_dir(
         self,
     ) -> None:
-        """兼容目录合并时，高置信完整目录应成为 canonical dir。"""
+        """兼容目录即使置信度不同，也不能覆盖原始路径。"""
         low = _pc(
             "page1", 0,
             _meta("foo.cc", "core/widget/foo.cc", confidence=0.42),
@@ -327,16 +383,16 @@ class TestSamenameDifferentDir:
             _column((2, "high", 0)),
         )
         files = group_into_files([low, high])
-        assert len(files) == 1
-        assert files[0].path == "app/core/widget/foo.cc"
+        assert {f.path for f in files} == {
+            "core/widget/foo.cc", "app/core/widget/foo.cc",
+        }
 
 
 class TestNearDuplicateMerge:
     """同 dir 下 filename 极相似（OCR 字符噪声 / 截断）的二次合并"""
 
-    def test_typo_one_extra_char_merged(self) -> None:
-        """回归 page06873：``acceleratorr.cc`` (1 page) 应并入
-        ``accelerator.cc`` (大量 pages) —— 编辑距离 1。"""
+    def test_typo_candidate_kept_separate(self) -> None:
+        """即使少数派近名疑似错字，也保留独立来源。"""
         big_pages = [
             _pc(f"DSC{i}", 0,
                 _meta("widget_decode_helper.cc",
@@ -351,15 +407,13 @@ class TestNearDuplicateMerge:
             _column((100, "TYPO_PAGE", 0)),
         )
         files = group_into_files([*big_pages, small_page])
-        assert len(files) == 1, [f.filename for f in files]
-        assert files[0].filename == "widget_decode_helper.cc"
-        # typo page 的内容必须出现在合并后的文本里
-        assert "TYPO_PAGE" in files[0].merged_text
-        assert "code.grouping.merged_near_duplicate" in files[0].flags
+        assert len(files) == 2
+        candidate = next(f for f in files if f.filename == "widget_decode_helperr.cc")
+        assert "TYPO_PAGE" in candidate.merged_text
+        assert "code.group.identity_unconfirmed" in candidate.flags
 
-    def test_truncated_filename_merged_via_suffix(self) -> None:
-        """``_helper.cc`` (1 page) 是 ``widget_decode_
-        helper.cc`` 的真后缀 → 并入大组。"""
+    def test_truncated_filename_kept_as_candidate(self) -> None:
+        """文件名后缀不能独立证明文件身份。"""
         big_pages = [
             _pc(f"DSC{i}", 0,
                 _meta("widget_decode_helper.cc",
@@ -374,9 +428,10 @@ class TestNearDuplicateMerge:
             _column((99, "TRUNC_PAGE", 0)),
         )
         files = group_into_files([*big_pages, small])
-        assert len(files) == 1
-        assert files[0].filename == "widget_decode_helper.cc"
-        assert "TRUNC_PAGE" in files[0].merged_text
+        assert len(files) == 2
+        candidate = next(f for f in files if f.filename == "_helper.cc")
+        assert "TRUNC_PAGE" in candidate.merged_text
+        assert "code.group.identity_unconfirmed" in candidate.flags
 
     def test_distinct_files_not_merged_when_balanced(self) -> None:
         """两组规模相当（不满足 ratio 保护）→ 即使名字相似也不合并。"""

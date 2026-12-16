@@ -525,7 +525,7 @@ class PowerPointRestoreConfig(BaseModel):
     rectify_save_debug: bool = True
     rectify_debug_dir: str = ".rectified"
     #: 顶边上抬比例，补回常被吊顶 / 暗标题栏遮挡的区域
-    rectify_top_extend_ratio: float = 0.2
+    rectify_top_extend_ratio: float = Field(default=0.2, ge=0, le=0.5)
 
 
 class PdfRenderConfig(BaseModel):

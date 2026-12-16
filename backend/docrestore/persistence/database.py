@@ -27,14 +27,18 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import sqlite3
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import groupby
 from pathlib import Path
+from typing import Annotated, TypeAlias
 
 import aiosqlite
+from pydantic import Field, TypeAdapter
 
 from docrestore.models import PipelineWarning
 from docrestore.pipeline.config import (
@@ -46,6 +50,15 @@ from docrestore.pipeline.config import (
 )
 
 logger = logging.getLogger(__name__)
+_REPORTS = TypeAdapter(set[str])
+_PAGE_KEYS = TypeAdapter(set[Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]])
+_PREVIEW_PAGES = TypeAdapter(dict[str, str])
+_ResultValues: TypeAlias = tuple[str, str, str, str, str, str | None, str | None]
+_ResultInput: TypeAlias = (
+    tuple[str, str, str] | tuple[str, str, str, str]
+    | tuple[str, str, str, str, str] | tuple[str, str, str, str, str, str | None]
+    | _ResultValues
+)
 
 
 # ── 建表 SQL ──────────────────────────────────────────────
@@ -64,7 +77,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     ppt          TEXT,
     error        TEXT,
     created_at   TEXT NOT NULL,
-    updated_at   TEXT NOT NULL
+    updated_at   TEXT NOT NULL,
+    output_superseded INTEGER NOT NULL DEFAULT 0,
+    output_claimed INTEGER NOT NULL DEFAULT 1,
+    published_reports TEXT,
+    output_root TEXT
 )"""
 
 _CREATE_TASKS_IDX_STATUS = (
@@ -82,12 +99,71 @@ CREATE TABLE IF NOT EXISTS task_results (
     doc_title   TEXT NOT NULL DEFAULT '',
     doc_dir     TEXT NOT NULL DEFAULT '',
     error       TEXT NOT NULL DEFAULT '',
-    warnings    TEXT NOT NULL DEFAULT '[]'
+    warnings    TEXT NOT NULL DEFAULT '[]',
+    preview_pages TEXT,
+    page_keys TEXT
 )"""
+
+_INSERT_RESULT = """\
+INSERT INTO task_results
+    (task_id, output_path, doc_title, doc_dir, error, warnings,
+     preview_pages, page_keys)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)"""
 
 _CREATE_RESULTS_IDX = (
     "CREATE INDEX IF NOT EXISTS idx_results_task ON task_results(task_id)"
 )
+
+_CREATE_EXCLUSIONS = """\
+CREATE TABLE IF NOT EXISTS task_output_exclusions (
+    task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+    prefix TEXT NOT NULL,
+    PRIMARY KEY(task_id, prefix)
+)"""
+
+
+def _legacy_roots(rows: Iterable[aiosqlite.Row]) -> frozenset[str]:
+    """仅按完整分册后缀核对旧成稿。相互矛盾时不得按行序猜测整树归属。"""
+    roots = set()
+    for row in rows:
+        output_path, doc_dir = row[-2:]
+        if not isinstance(output_path, str) or not isinstance(doc_dir, str):
+            continue
+        path, rel = Path(output_path), Path(doc_dir)
+        if not path.is_absolute() or rel.is_absolute() or ".." in rel.parts:
+            continue
+        suffix = rel / "document.md"
+        if path.parts[-len(suffix.parts):] == suffix.parts:
+            roots.add(str(path.parents[len(rel.parts)]))
+    return frozenset(roots)
+
+
+def _legacy_owner_roots(rows: list[aiosqlite.Row]) -> dict[str, frozenset[str]]:
+    return {
+        task_id: _legacy_roots(records)
+        for task_id, records in groupby(rows, key=lambda r: r[0])
+    }
+
+
+@dataclass(frozen=True)
+class OutputOwner:
+    """内存任务和未加载任务共用的归属快照。旧库的空集合表示只有登记路径。"""
+
+    task_id: str
+    output_dir: str
+    created_at: str
+    output_root: str | None
+    legacy_roots: frozenset[str] | None = None
+
+    @property
+    def expected_root(self) -> str | None:
+        if self.legacy_roots is None:
+            return self.output_root
+        if not self.legacy_roots:
+            return os.path.abspath(self.output_dir)
+        if len(self.legacy_roots) == 1:
+            return next(iter(self.legacy_roots))
+        return None
 
 
 @dataclass
@@ -105,9 +181,14 @@ class TaskRow:
     error: str | None
     created_at: str
     updated_at: str
-    #: PPT 模式配置快照（末尾 + 默认 None：dataclass 默认值顺序约束，
-    #: 兼容旧测试/旧行不传该字段）。
+    #: PPT 模式配置快照。兼容旧行不传该字段。
     ppt: PowerPointRestoreConfig | None = None
+    output_superseded: bool = False
+    excluded_outputs: set[str] = field(default_factory=set)
+    output_claimed: bool = True
+    published_reports: set[str] | None = None
+    output_root: str | None = None
+    legacy_roots: frozenset[str] | None = None
 
 
 @dataclass
@@ -119,8 +200,10 @@ class ResultRow:
     doc_title: str
     doc_dir: str
     error: str
-    #: 软降级警告（#96，结构化 code+params）；末尾 + 默认空，兼容旧行/旧测试。
-    warnings: list[PipelineWarning] = field(default_factory=list)
+    #: 旧行缺省为空。None 仅表示警告记录损坏，无法判定本册交付限制。
+    warnings: list[PipelineWarning] | None = field(default_factory=list)
+    preview_pages: dict[str, str] | None = None
+    page_keys: set[str] | None = None
 
 
 @dataclass
@@ -146,25 +229,39 @@ class TaskListResult:
     page_size: int
 
 
-def _parse_warnings_json(raw: object) -> list[PipelineWarning]:
-    """把 DB warnings 列的 JSON 数组字符串解析为 ``list[PipelineWarning]``（#96）。
+def _parse_preview_pages(raw: str | None) -> dict[str, str] | None:
+    """仅历史记录兼容空值，损坏的登记不能回退到当前渲染版本。"""
+    if raw is None:
+        return None
+    try:
+        return _PREVIEW_PAGES.validate_json(raw, strict=True)
+    except ValueError:
+        logger.warning("预览页摘要记录损坏，已停用此分册的派生页预览")
+        return {}
 
-    旧行 NULL / 脏数据不应炸读取路径：只吞 JSON 解码这一可预期异常并记 warning
-    （不静默、不宽吞编程 bug），非 list 一律归一化空。逐元素经
-    ``PipelineWarning.from_json_item`` 还原（新式 ``{code,params}`` / 旧任务裸中文串
-    → legacy 包裹），旧任务警告不丢失、前端仍可显示。
-    """
-    if not isinstance(raw, str) or not raw:
+
+def _parse_page_keys(raw: str | None) -> set[str] | None:
+    """旧任务无名单。损坏的名单不能退回按正文猜测页标。"""
+    if raw is None:
+        return None
+    try:
+        return _PAGE_KEYS.validate_json(raw, strict=True)
+    except ValueError:
+        logger.warning("页标登记损坏，已停用此分册的页标定位")
+        return set()
+
+
+def _parse_warnings_json(raw: object) -> list[PipelineWarning] | None:
+    """兼容旧任务裸中文串。解析失败不能抹去交付限制，日志不含警告原文。"""
+    if raw is None:
         return []
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        logger.warning(
-            "task_results.warnings JSON 解析失败，按空处理: %r", raw[:80],
-        )
-        return []
-    if not isinstance(parsed, list):
-        return []
+        parsed = json.loads(raw) if isinstance(raw, str) else None
+        if not isinstance(parsed, list):
+            raise ValueError
+    except (ValueError, RecursionError):
+        logger.warning("task_results.warnings 解析失败，已停止交付该册")
+        return None
     return [PipelineWarning.from_json_item(item) for item in parsed]
 
 
@@ -174,10 +271,8 @@ class TaskDatabase:
     def __init__(self, db_path: str) -> None:
         self._db_path = db_path
         self._db: aiosqlite.Connection | None = None
-        # 写事务串行化（#41）：所有协程共享单个 aiosqlite 连接，无锁时多语句事务
-        # 的 commit 边界会被另一协程的 commit() 提前打断（如 complete_task_with_
-        # results 的 UPDATE+INSERT 被 update_status 的 commit 截断）。读不加锁（WAL
-        # 下读不阻塞写）。启动期 initialize 内的写为单线程，不经此锁。
+        # 协程共享一个连接。WAL 不能隔离同一连接内的读写，读者也要等完整写事务
+        # 提交或回滚，否则会缓存即将撤销的归属和结果。启动期初始化独占连接。
         self._write_lock = asyncio.Lock()
 
     @asynccontextmanager
@@ -220,9 +315,18 @@ class TaskDatabase:
         await self._db.execute(_CREATE_TASKS_IDX_CREATED)
         await self._db.execute(_CREATE_RESULTS)
         await self._db.execute(_CREATE_RESULTS_IDX)
+        await self._db.execute(_CREATE_EXCLUSIONS)
 
         for col in ("llm", "ocr", "pii", "code", "ppt"):
             await self._migrate_add_column("tasks", col, "TEXT")
+        await self._migrate_add_column(
+            "tasks", "output_superseded", "INTEGER NOT NULL DEFAULT 0",
+        )
+        await self._migrate_add_column(
+            "tasks", "output_claimed", "INTEGER NOT NULL DEFAULT 1",
+        )
+        await self._migrate_add_column("tasks", "published_reports", "TEXT")
+        await self._migrate_add_column("tasks", "output_root", "TEXT")
         await self._migrate_add_column(
             "task_results", "error", "TEXT NOT NULL DEFAULT ''",
         )
@@ -230,6 +334,8 @@ class TaskDatabase:
         await self._migrate_add_column(
             "task_results", "warnings", "TEXT NOT NULL DEFAULT '[]'",
         )
+        await self._migrate_add_column("task_results", "preview_pages", "TEXT")
+        await self._migrate_add_column("task_results", "page_keys", "TEXT")
 
         await self._db.commit()
 
@@ -282,6 +388,8 @@ class TaskDatabase:
         code: CodeRestoreConfig | None = None,
         ppt: PowerPointRestoreConfig | None = None,
         created_at: str | None = None,
+        output_claimed: bool = True,
+        output_root: str | None = None,
     ) -> None:
         """插入新任务。llm/ocr/pii/code/ppt 为完整 Config 快照。"""
         now = created_at or datetime.now().isoformat()
@@ -305,6 +413,8 @@ class TaskDatabase:
             ppt.model_dump_json() if ppt is not None else None,
             now,
             now,
+            int(output_claimed),
+            output_root,
         )
         async with self._write_txn() as db:
             await db.execute(
@@ -312,8 +422,8 @@ class TaskDatabase:
                 INSERT INTO tasks
                     (task_id, status, image_dir, output_dir,
                      llm, ocr, pii, code, ppt,
-                     created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     created_at, updated_at, output_claimed, output_root)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 params,
             )
 
@@ -322,14 +432,16 @@ class TaskDatabase:
         task_id: str,
         status: str,
         error: str | None = None,
+        *, published_reports: set[str] | None = None,
     ) -> None:
         """更新任务状态。"""
         now = datetime.now().isoformat()
         async with self._write_txn() as db:
             cursor = await db.execute(
-                "UPDATE tasks SET status=?, error=?, updated_at=? "
+                "UPDATE tasks SET status=?, error=?, updated_at=?, "
+                "published_reports=COALESCE(?,published_reports) "
                 "WHERE task_id=?",
-                (status, error, now, task_id),
+                (status, error, now, _reports_json(published_reports), task_id),
             )
             if cursor.rowcount == 0:
                 # 目标行缺失（新任务 INSERT 曾失败 / task_id 串档）→ UPDATE 静默 no-op
@@ -343,11 +455,7 @@ class TaskDatabase:
     async def insert_results(
         self,
         task_id: str,
-        results: Sequence[
-            tuple[str, str, str]
-            | tuple[str, str, str, str]
-            | tuple[str, str, str, str, str]
-        ],
+        results: Sequence[_ResultInput],
     ) -> None:
         """批量插入任务结果。
 
@@ -357,55 +465,32 @@ class TaskDatabase:
         """
         normalized = self._normalize_results(results)
         async with self._write_txn() as db:
-            await db.executemany(
-                """\
-                INSERT INTO task_results
-                    (task_id, output_path, doc_title, doc_dir, error,
-                     warnings)
-                VALUES (?, ?, ?, ?, ?, ?)""",
-                [(task_id, *r) for r in normalized],
-            )
+            await db.executemany(_INSERT_RESULT, [(task_id, *r) for r in normalized])
 
     @staticmethod
-    def _normalize_results(
-        results: Sequence[
-            tuple[str, str, str]
-            | tuple[str, str, str, str]
-            | tuple[str, str, str, str, str]
-        ],
-    ) -> list[tuple[str, str, str, str, str]]:
-        """把结果行规整成五元组（兼容旧三/四元组）。
-
-        第 5 元为 warnings 的 JSON 数组字符串（#96），缺省视为 ``'[]'``；
-        缺省 error 视为空串。
-        """
-        normalized: list[tuple[str, str, str, str, str]] = []
+    def _normalize_results(results: Sequence[_ResultInput]) -> list[_ResultValues]:
+        """为历史调用补齐错误、告警及可空的预览和页标登记。"""
+        normalized: list[_ResultValues] = []
         for row in results:
             if len(row) == 3:
-                output_path, doc_title, doc_dir = row
-                normalized.append((output_path, doc_title, doc_dir, "", "[]"))
+                normalized.append((*row, "", "[]", None, None))
             elif len(row) == 4:
-                output_path, doc_title, doc_dir, error = row
-                normalized.append(
-                    (output_path, doc_title, doc_dir, error, "[]"),
-                )
+                normalized.append((*row, "[]", None, None))
+            elif len(row) == 5:
+                normalized.append((*row, None, None))
+            elif len(row) == 6:
+                normalized.append((*row, None))
             else:
-                output_path, doc_title, doc_dir, error, warnings = row
-                normalized.append(
-                    (output_path, doc_title, doc_dir, error, warnings),
-                )
+                normalized.append(row)
         return normalized
 
     async def complete_task_with_results(
         self,
         task_id: str,
         status: str,
-        results: Sequence[
-            tuple[str, str, str]
-            | tuple[str, str, str, str]
-            | tuple[str, str, str, str, str]
-        ],
+        results: Sequence[_ResultInput],
         error: str | None = None,
+        *, published_reports: set[str] | None = None,
     ) -> None:
         """原子写入终态：单事务内 UPDATE 状态 + 批量 INSERT 结果，一次 commit。
 
@@ -417,9 +502,10 @@ class TaskDatabase:
         normalized = self._normalize_results(results)
         async with self._write_txn() as db:
             cursor = await db.execute(
-                "UPDATE tasks SET status=?, error=?, updated_at=? "
+                "UPDATE tasks SET status=?, error=?, updated_at=?, "
+                "published_reports=COALESCE(?,published_reports) "
                 "WHERE task_id=?",
-                (status, error, now, task_id),
+                (status, error, now, _reports_json(published_reports), task_id),
             )
             if cursor.rowcount == 0:
                 # 终态 UPDATE 未命中任务行：新任务 INSERT 曾失败 → 结果 INSERT 随后
@@ -433,17 +519,73 @@ class TaskDatabase:
                 )
             if normalized:
                 await db.executemany(
-                    """\
-                    INSERT INTO task_results
-                        (task_id, output_path, doc_title, doc_dir, error,
-                         warnings)
-                    VALUES (?, ?, ?, ?, ?, ?)""",
-                    [(task_id, *r) for r in normalized],
+                    _INSERT_RESULT, [(task_id, *r) for r in normalized],
                 )
 
-    async def delete_task(self, task_id: str) -> bool:
-        """删除任务及其结果（CASCADE）。返回是否存在并删除。"""
+    @staticmethod
+    async def _exclude_outputs(
+        db: aiosqlite.Connection, superseded: tuple[str, ...],
+        nested: tuple[tuple[str, str], ...],
+    ) -> None:
+        if superseded:
+            await db.executemany(
+                "UPDATE tasks SET output_superseded=1 WHERE task_id=?",
+                [(other,) for other in superseded],
+            )
+        if nested:
+            await db.executemany(
+                """INSERT INTO task_output_exclusions(task_id,prefix)
+                   VALUES (?,?) ON CONFLICT(task_id,prefix) DO NOTHING""", nested,
+            )
+
+    async def claim_output(
+        self, task_id: str, output_dir: str, superseded: tuple[str, ...],
+        nested: tuple[tuple[str, str], ...],
+        *, output_root: str | None = None,
+        check_active: Callable[[], None] | None = None,
+    ) -> None:
+        """在同一事务确认后继已登记并撤销被覆盖的旧归属。"""
         async with self._write_txn() as db:
+            if check_active is not None:
+                check_active()
+            cursor = await db.execute(
+                """UPDATE tasks SET status='processing', updated_at=?, output_claimed=1,
+                published_reports='[]'
+                WHERE task_id=? AND output_dir=? AND output_root IS ?
+                AND output_superseded=0
+                AND status IN ('pending','processing') AND output_claimed=0
+                AND NOT EXISTS (
+                    SELECT 1 FROM task_output_exclusions WHERE task_id=?
+                )""",
+                (datetime.now().isoformat(), task_id, output_dir, output_root, task_id),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("无法确认任务输出登记")
+            await self._exclude_outputs(db, superseded, nested)
+            if check_active is not None:
+                check_active()
+
+    async def confirm_legacy_root(
+        self, task_id: str, output_dir: str, root: str,
+    ) -> bool:
+        """回收旧版零分册目录前记录已核实的落点，供删除记录失败后重试。"""
+        async with self._write_txn() as db:
+            cursor = await db.execute(
+                """UPDATE tasks SET output_root=?
+                   WHERE task_id=? AND output_dir=? AND output_root IS NULL
+                   AND output_claimed=1 AND status IN ('completed','failed')
+                   AND NOT EXISTS (SELECT 1 FROM task_results WHERE task_id=?)""",
+                (root, task_id, output_dir, task_id),
+            )
+            return cursor.rowcount == 1
+
+    async def delete_task(
+        self, task_id: str, *, superseded: tuple[str, ...] = (),
+        nested: tuple[tuple[str, str], ...] = (),
+    ) -> bool:
+        """与删除同一事务撤销旧任务对复用输出的归属，不因后继消失重新开放。"""
+        async with self._write_txn() as db:
+            await self._exclude_outputs(db, superseded, nested)
             cursor = await db.execute(
                 "DELETE FROM tasks WHERE task_id=?", (task_id,)
             )
@@ -452,33 +594,73 @@ class TaskDatabase:
 
     # ── 读操作 ──────────────────────────────────────────
 
+    async def output_owners(
+        self, known: Collection[str] = (),
+    ) -> list[OutputOwner]:
+        """只补查内存之外取得过归属的记录。旧任务按批次读取成稿路径。"""
+        db = self._get_db()
+        query = """SELECT task_id, output_dir, created_at, output_root
+                   FROM tasks WHERE output_claimed=1"""
+        paths: list[aiosqlite.Row] = []
+        async with self._write_lock:
+            async with db.execute(query) as cursor:
+                rows = [r for r in await cursor.fetchall() if r[0] not in known]
+            legacy = [r[0] for r in rows if r[3] is None]
+            for start in range(0, len(legacy), 500):
+                batch = legacy[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                sql = f"""SELECT task_id, output_path, doc_dir FROM task_results
+                          WHERE task_id IN ({marks})
+                          ORDER BY task_id"""  # noqa: S608
+                async with db.execute(sql, batch) as cursor:
+                    paths.extend(await cursor.fetchall())
+        roots = await asyncio.to_thread(_legacy_owner_roots, paths) if paths else {}
+        return [
+            OutputOwner(
+                r[0], r[1], r[2], r[3],
+                roots.get(r[0], frozenset()) if r[3] is None else None,
+            )
+            for r in rows
+        ]
+
     async def get_task(self, task_id: str) -> TaskRow | None:
         """查询单个任务。"""
         db = self._get_db()
-        cursor = await db.execute(
-            """\
+        query = """\
             SELECT task_id, status, image_dir, output_dir,
                    llm, ocr, pii, code,
-                   error, created_at, updated_at, ppt
-            FROM tasks WHERE task_id=?""",
-            (task_id,),
-        )
-        row = await cursor.fetchone()
-        if row is None:
-            return None
-        return self._row_to_task(row)
+                   error, created_at, updated_at, ppt, output_superseded,
+                   output_claimed, published_reports, output_root
+            FROM tasks WHERE task_id=?"""
+        exclusions = "SELECT prefix FROM task_output_exclusions WHERE task_id=?"
+        async with self._write_lock:
+            async with db.execute(query, (task_id,)) as cursor:
+                row = await cursor.fetchone()
+            if row is None:
+                return None
+            async with db.execute(exclusions, (task_id,)) as cursor:
+                excluded = {r[0] for r in await cursor.fetchall()}
+            legacy: Iterable[aiosqlite.Row] = ()
+            if row[13] and row[15] is None:
+                paths = "SELECT output_path, doc_dir FROM task_results WHERE task_id=?"
+                async with db.execute(paths, (task_id,)) as cursor:
+                    legacy = await cursor.fetchall()
+        task = self._row_to_task(row)
+        task.excluded_outputs = excluded
+        if task.output_claimed and task.output_root is None:
+            task.legacy_roots = _legacy_roots(legacy)
+        return task
 
     async def get_results(self, task_id: str) -> list[ResultRow]:
         """查询任务的所有结果。"""
         db = self._get_db()
-        cursor = await db.execute(
-            """\
-            SELECT task_id, output_path, doc_title, doc_dir, error, warnings
+        query = """\
+            SELECT task_id, output_path, doc_title, doc_dir, error, warnings,
+                   preview_pages, page_keys
             FROM task_results WHERE task_id=?
-            ORDER BY id""",
-            (task_id,),
-        )
-        rows = await cursor.fetchall()
+            ORDER BY id"""
+        async with self._write_lock, db.execute(query, (task_id,)) as cursor:
+            rows = await cursor.fetchall()
         return [
             ResultRow(
                 task_id=r[0],
@@ -487,6 +669,8 @@ class TaskDatabase:
                 doc_dir=r[3],
                 error=r[4] or "",
                 warnings=_parse_warnings_json(r[5]),
+                preview_pages=_parse_preview_pages(r[6]),
+                page_keys=_parse_page_keys(r[7]),
             )
             for r in rows
         ]
@@ -509,9 +693,6 @@ class TaskDatabase:
 
         # 总数
         count_sql = f"SELECT COUNT(*) FROM tasks t {where}"  # noqa: S608
-        cursor = await db.execute(count_sql, params)
-        row = await cursor.fetchone()
-        total: int = row[0] if row else 0
 
         # 分页查询（LEFT JOIN 统计结果数）
         offset = (page - 1) * page_size
@@ -525,8 +706,12 @@ class TaskDatabase:
             GROUP BY t.task_id
             ORDER BY t.created_at DESC
             LIMIT ? OFFSET ?"""  # noqa: S608
-        cursor = await db.execute(query, [*params, page_size, offset])
-        rows = await cursor.fetchall()
+        async with self._write_lock:
+            async with db.execute(count_sql, params) as cursor:
+                row = await cursor.fetchone()
+                total: int = row[0] if row else 0
+            async with db.execute(query, [*params, page_size, offset]) as cursor:
+                rows = await cursor.fetchall()
 
         items = [
             TaskListItem(
@@ -645,4 +830,16 @@ class TaskDatabase:
             error=row[8],
             created_at=row[9],
             updated_at=row[10],
+            output_superseded=bool(row[12]),
+            output_claimed=bool(row[13]),
+            published_reports=(
+                _REPORTS.validate_json(row[14], strict=True)
+                if row[14] is not None else None
+            ),
+            output_root=row[15],
         )
+
+
+def _reports_json(paths: set[str] | None) -> str | None:
+    """空清单表示本轮未发布任何报告，保留 NULL 仅供历史记录兼容。"""
+    return json.dumps(sorted(paths), ensure_ascii=False) if paths is not None else None

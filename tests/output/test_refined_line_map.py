@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -49,6 +56,16 @@ class TestBuildRefinedLineMap:
         """删中间行：剩余两行精确映回各自原 OCR line_no（base=10）。"""
         # 原 ['a','b','c'] line_no 10/11/12 → 删 'b' → ['a','c']
         assert build_refined_line_map("a\nb\nc", "a\nc", 10) == [10, 12]
+
+    def test_ambiguous_repetitions_keep_only_unique_anchors(self) -> None:
+        old = "a\npass\npass\nc"
+        new = "a\npass\nc"
+        assert build_refined_line_map(old, new, 10) == [10, None, 13]
+        assert build_refined_line_map(new, old, 10) == [10, None, None, 12]
+        assert build_refined_line_map(old, old, 10) == []
+        assert build_refined_line_map("pass\na\npass", "pass\nb\npass", 1) == [
+            1, None, 3,
+        ]
 
     def test_inserted_line_is_none(self) -> None:
         """新增行 → None；前后未改行精确映回。"""

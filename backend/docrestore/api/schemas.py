@@ -129,6 +129,7 @@ class PowerPointRestoreConfigRequest(BaseModel):
     enable: bool | None = None
     rectify: bool | None = None
     rectify_save_debug: bool | None = None
+    rectify_top_extend_ratio: float | None = Field(default=None, ge=0, le=0.5)
 
 
 class CropBox(BaseModel):
@@ -319,6 +320,8 @@ class TaskResultResponse(BaseModel):
     markdown: str
     doc_title: str = ""
     doc_dir: str = ""
+    # 仅公开当前预览中出现、分册登记且无歧义的页标名。历史结果可能无登记。
+    page_names: list[str] | None = None
     error: str = ""
     #: 软降级警告（#96，非致命，结构化 code+params）：VL 退本地推理 / PDF 缺页 /
     #: 段截断等。error 为空但 warnings 非空 = 文档可用但有降级，前端显示软提示。
@@ -340,6 +343,13 @@ class ActionResponse(BaseModel):
 
     task_id: str
     message: str = ""
+
+
+class UpdateMarkdownResponse(ActionResponse):
+    """原样保存时省略正文。页名沿用结果查询的登记范围。"""
+
+    markdown: str | None = None
+    page_names: list[str] | None = None
 
 
 class TaskListItem(BaseModel):

@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import zipfile
 from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
+from PIL import Image
 
 from docrestore.api import routes
 from docrestore.api.errors import APIErrorCode, ApiBusinessError
@@ -54,6 +56,126 @@ def _make_doc(out: Path) -> None:
 
 def _names(data: bytes) -> set[str]:
     return set(zipfile.ZipFile(io.BytesIO(data)).namelist())
+
+
+def _pptx_images(out: Path) -> list[bytes]:
+    data = _build_result_zip_bytes(out, [], export_formats=["pptx"])
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        deck = archive.read("document.pptx")
+    with zipfile.ZipFile(io.BytesIO(deck)) as slides:
+        return [slides.read(k) for k in slides.namelist() if k.startswith("ppt/media/")]
+
+
+@pytest.mark.parametrize("change", ["image", "publication", "unpublished"])
+def test_binary_export_tracks_delivered_images(tmp_path: Path, change: str) -> None:
+    _make_doc(tmp_path)
+    photo = tmp_path / "images/p1.jpg"
+    Image.new("RGB", (8, 8), "red").save(photo)
+    manifest = tmp_path / ".pptx_images"
+    manifest.write_text("images/p1.jpg\n")
+    if change != "unpublished":
+        assert _pptx_images(tmp_path) == [photo.read_bytes()]
+    if change == "image":
+        Image.new("RGB", (8, 8), "blue").save(photo)
+        assert _pptx_images(tmp_path) == [photo.read_bytes()]
+    else:
+        manifest.write_text("")
+        assert _pptx_images(tmp_path) == []
+    assert photo.exists()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_xlsx_keeps_inline_separators_in_one_row(
+    tmp_path: Path, *, cached: bool,
+) -> None:
+    import openpyxl
+
+    record = "标识\u2028样本\u2029分组\x85读数"
+    body = (record + "\r\n下一行\r结尾").encode()
+    (tmp_path / "document.md").write_bytes(body)
+    if cached:
+        cache = tmp_path / EXPORT_CACHE_DIRNAME
+        cache.mkdir()
+        old = openpyxl.Workbook()
+        old.active["A1"] = record.splitlines()[0]
+        old.save(cache / f"v3-{hashlib.sha256(body).hexdigest()[:16]}.xlsx")
+        old.close()
+    data = _build_result_zip_bytes(tmp_path, [], export_formats=["xlsx"])
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        book = openpyxl.load_workbook(io.BytesIO(archive.read("document.xlsx")))
+        try:
+            assert list(book["Document"].values) == [(record,), ("下一行",), ("结尾",)]
+        finally:
+            book.close()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_xlsx_reparses_table_after_upgrade(tmp_path: Path, *, cached: bool) -> None:
+    """旧版把结束标签含空白的表当作普通文本，升级后须按格交付。"""
+    import openpyxl
+
+    cell = "样本 A"
+    text = f"<table><tr><td>{cell}</td><td>58</td></tr></TABLE >\n"
+    (tmp_path / "document.md").write_text(text, encoding="utf-8")
+    if cached:
+        old = openpyxl.Workbook()
+        old.active.title = "Document"
+        old.active["A1"] = text.strip()
+        cache = tmp_path / EXPORT_CACHE_DIRNAME
+        cache.mkdir()
+        old.save(cache / f"v2-{hashlib.sha256(text.encode()).hexdigest()[:16]}.xlsx")
+        old.close()
+    result = _build_result_zip_bytes(tmp_path, [], export_formats=["xlsx"])
+    with zipfile.ZipFile(io.BytesIO(result)) as archive:
+        book = openpyxl.load_workbook(io.BytesIO(archive.read("document.xlsx")))
+    try:
+        assert list(book.active.values) == [(cell, 58)]
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("prefix", ["", "\ufeff\r\n  ", "说明中的示例\n\n"])
+@pytest.mark.parametrize("kind", ["json", "pptx", "xlsx", "download"])
+def test_partial_notice_uses_the_first_nonempty_paragraph(
+    tmp_path: Path, prefix: str, kind: str,
+) -> None:
+    """直接导出、旧版下载和表格投影对首段未完成提示的判定相同。"""
+    import openpyxl
+    from pptx import Presentation
+
+    cell = "sample 7"
+    notice = INCOMPLETE_ENTITY_NOTICE
+    body = (prefix + notice + "\n\n"
+            f"<table><tr><td>{cell}</td><td>48</td></tr></table>\n")
+    path = tmp_path / "document.md"
+    path.write_bytes(body.encode())
+    partial = not prefix.startswith("说明")
+    data = _build_result_zip_bytes(
+        tmp_path, [""], export_formats=[kind] if kind != "download" else ["json"],
+        incomplete_dirs=[""] if kind == "download" and partial else [],
+    )
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        if kind == "pptx":
+            slides = Presentation(io.BytesIO(archive.read("document.pptx"))).slides
+            assert (len(slides) == 2) is partial
+            if partial:
+                assert any(s.has_text_frame and notice in s.text
+                           for s in slides[0].shapes)
+            assert any(s.has_table for s in slides[-1].shapes)
+        elif kind == "xlsx":
+            book = openpyxl.load_workbook(io.BytesIO(archive.read("document.xlsx")))
+            try:
+                assert (book.active["A1"].value == notice) is partial
+                assert list(book["Table 1"].values) == [(cell, 48)]
+            finally:
+                book.close()
+        elif kind == "json":
+            payload = json.loads(archive.read("document.json"))
+            warnings = {w["code"] for w in payload["warnings"]}
+            assert ("pii_entity_check_incomplete" in warnings) is partial
+        else:
+            assert archive.read("document.md").decode().count(notice) == 1
+    assert path.read_bytes() == body.encode()
 
 
 @pytest.mark.parametrize("old_cache", [False, True])
@@ -128,8 +250,7 @@ class _FakeOkExporter:
 
     def export(self, doc_md: Path, assets_dir: Path, out_path: Path) -> None:  # noqa: ARG002
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        body = doc_md.read_text(encoding="utf-8")
-        out_path.write_text(f"FAKE-{self.suffix}\n{body}", encoding="utf-8")
+        out_path.write_bytes(f"FAKE-{self.suffix}\n".encode() + doc_md.read_bytes())
 
 
 @pytest.fixture
@@ -171,6 +292,98 @@ class TestExportsInZip:
         _make_doc(out)
         names = _names(_build_result_zip_bytes(out, [], export_formats=None))
         assert names == {"document.md", "images/p1.jpg"}
+
+    @pytest.mark.parametrize("fmt", ["pdf", "docx"])
+    def test_display_math_does_not_reuse_unrendered_cache(
+        self, tmp_path: Path, fmt: str,
+    ) -> None:
+        body = b"$$\na+b\n\n=c\n$$\n"
+        (tmp_path / "document.md").write_bytes(body)
+        old = hashlib.sha256(body + b"\0legacy\0").hexdigest()[:16]
+        cache = tmp_path / EXPORT_CACHE_DIRNAME
+        cache.mkdir()
+        (cache / f"{old}.{fmt}").write_bytes(b"unrendered")
+        data = _build_result_zip_bytes(tmp_path, [], export_formats=[fmt])
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            assert archive.read("document.md") == body
+            assert archive.read(f"document.{fmt}").endswith(body)
+
+    @pytest.mark.parametrize("fmt", ["pptx", "xlsx"])
+    def test_notice_before_body_retires_unlabelled_office_cache(
+        self, tmp_path: Path, fmt: str,
+    ) -> None:
+        body = ("\ufeff\n\n" + INCOMPLETE_ENTITY_NOTICE + "\n\nBody.").encode()
+        (tmp_path / "document.md").write_bytes(body)
+        prefix, tail = ("v3-", b"") if fmt == "xlsx" else ("", b"\0legacy\0")
+        old = hashlib.sha256(body + tail).hexdigest()[:16]
+        cache = tmp_path / EXPORT_CACHE_DIRNAME
+        cache.mkdir()
+        (cache / f"{prefix}{old}.{fmt}").write_bytes(b"unlabelled")
+        data = _build_result_zip_bytes(tmp_path, [], export_formats=[fmt])
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            assert archive.read(f"document.{fmt}").endswith(body)
+
+    @pytest.mark.parametrize("fmt", ["pptx", "xlsx"])
+    def test_formula_examples_do_not_reuse_old_media_cache(
+        self, tmp_path: Path, fmt: str,
+    ) -> None:
+        body = rb"Value $\text{<table><tr><td>A</td></tr></table>}$"
+        (tmp_path / "document.md").write_bytes(body)
+        prefix, tail = ("v3-", b"") if fmt == "xlsx" else ("", b"\0legacy\0")
+        old = hashlib.sha256(body + tail).hexdigest()[:16]
+        cache = tmp_path / EXPORT_CACHE_DIRNAME
+        cache.mkdir()
+        (cache / f"{prefix}{old}.{fmt}").write_bytes(b"old-table")
+        data = _build_result_zip_bytes(tmp_path, [], export_formats=[fmt])
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            assert archive.read(f"document.{fmt}").endswith(body)
+
+    def test_pptx_ignores_old_cache_split_inside_html_example(
+        self, tmp_path: Path,
+    ) -> None:
+        body = b"<code>\n\n# Example\n\n---\n\n</code>\n\n# Title"
+        (tmp_path / "document.md").write_bytes(body)
+        old = hashlib.sha256(body + b"\0markdown-lines-v1\0\0legacy\0").hexdigest()[:16]
+        cache = tmp_path / EXPORT_CACHE_DIRNAME
+        cache.mkdir()
+        (cache / f"{old}.pptx").write_bytes(b"stale")
+        data = _build_result_zip_bytes(tmp_path, [], export_formats=["pptx"])
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            assert archive.read("document.pptx").endswith(body)
+
+    @pytest.mark.parametrize("fmt", ["pdf", "docx", "xlsx", "pptx"])
+    def test_table_and_slide_boundaries_retire_previous_cache(
+        self, tmp_path: Path, fmt: str,
+    ) -> None:
+        body = (
+            "A\u2028B\u2028C\n\n---\n\nnext".encode() if fmt == "pptx"
+            else b"<table><tr><td>A</td></tr></table>\n~~~html\n<img>\n~~~"
+        )
+        (tmp_path / "document.md").write_bytes(body)
+        prefix, tail = ("v3-", b"") if fmt == "xlsx" else ("", b"\0legacy\0")
+        old = hashlib.sha256(body + tail).hexdigest()[:16]
+        cache = tmp_path / EXPORT_CACHE_DIRNAME
+        cache.mkdir()
+        (cache / f"{prefix}{old}.{fmt}").write_bytes(b"stale")
+        data = _build_result_zip_bytes(tmp_path, [], export_formats=[fmt])
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            assert archive.read("document.md") == body
+            assert archive.read(f"document.{fmt}").endswith(body)
+
+    @pytest.mark.parametrize("fmt", ["pdf", "docx"])
+    def test_cr_only_lines_do_not_reuse_collapsed_paragraphs(
+        self, tmp_path: Path, fmt: str,
+    ) -> None:
+        body = b"start\r\rfirst\r\rsecond\r"
+        (tmp_path / "document.md").write_bytes(body)
+        old = hashlib.sha256(body + b"\0legacy\0").hexdigest()[:16]
+        cache = tmp_path / EXPORT_CACHE_DIRNAME
+        cache.mkdir()
+        (cache / f"{old}.{fmt}").write_bytes(b"stale")
+        data = _build_result_zip_bytes(tmp_path, [], export_formats=[fmt])
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            assert archive.read("document.md") == body
+            assert archive.read(f"document.{fmt}").endswith(body)
 
     def test_docx_added_with_derived_content(self, tmp_path: Path) -> None:
         out = tmp_path / "doc"

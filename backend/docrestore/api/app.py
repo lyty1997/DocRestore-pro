@@ -42,6 +42,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from docrestore.api.auth import (
     configure_auth_from_env,
     enforce_bind_safety,
+    is_auth_required,
     require_auth,
 )
 from docrestore.api.errors import (
@@ -49,6 +50,7 @@ from docrestore.api.errors import (
     api_business_error_handler,
 )
 from docrestore.api.log_redaction import install_access_log_redaction
+from docrestore.api.library import router as library_router
 from docrestore.api.runtime import (
     ProductionSPA,
     RuntimeSnapshotProvider,
@@ -68,6 +70,9 @@ from docrestore.api.upload import (
     start_cleanup_task,
     upload_router,
 )
+from docrestore.library.contracts import LibraryError
+from docrestore.library.settings import resolve_settings
+from docrestore.library.store import Store
 from docrestore.llm.credentials import refill_api_key_from_env
 from docrestore.ocr.engine_manager import (
     EngineManager,
@@ -531,10 +536,21 @@ def create_app(  # noqa: C901
             _runtime_method(runtime_context, method_name)
 
     spa_app = ProductionSPA(frontend_dir) if frontend_dir is not None else None
+    explicit_config = config is not None
     if config is None:
         config = PipelineConfig()
     app_storage = storage or LocalFileSystemStorage(default_roots())
     upload_runtime = UploadRuntime(app_storage)
+    library_settings = resolve_settings(
+        production=production, context=runtime_context,
+        storage_roots=app_storage.managed_roots,
+        model_root=Path(config.ocr.model_path),
+    )
+    if library_settings:
+        task_db = library_settings.db_root / "docrestore.db"
+        if explicit_config and Path(config.db_path) != task_db:
+            raise LibraryError("LIBRARY_CONFIG_INVALID")
+        config.db_path = str(task_db)
 
     # 访问日志脱敏：抹掉请求行 query string 里的明文 token（?token=...）。须在 app
     # 早期安装；uvicorn 已先 configure_logging 配好 uvicorn.access logger（幂等）。
@@ -549,6 +565,8 @@ def create_app(  # noqa: C901
     configure_auth_from_env(allow_insecure=not production)
     # insecure 无鉴权模式禁止绑定非环回地址（bind host 由 start.sh 导出）
     enforce_bind_safety()
+    if library_settings and not is_auth_required():
+        raise LibraryError("LIBRARY_AUTH_REQUIRED", 401)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:  # noqa: C901
@@ -630,7 +648,13 @@ def create_app(  # noqa: C901
         db: TaskDatabase | None = None
         cleanup_task: asyncio.Task[None] | None = None
         startup_complete = asyncio.Event()
+        library = Store(library_settings) if library_settings else None
         try:
+            if library:
+                if not is_auth_required():
+                    raise LibraryError("LIBRARY_AUTH_REQUIRED", 401)
+                await library.start()
+                app.state.library = library
             # 后台预热默认 OCR 引擎，不阻塞 HTTP 启动。生产 runtime 在预热
             # 完成前保持 starting；失败持久化为 OCR_INIT_FAILED。
             if engine_manager is not None:
@@ -722,6 +746,8 @@ def create_app(  # noqa: C901
                     )
             set_task_manager(manager)
             app.state.task_manager = manager
+            if library:
+                await library.preparations.start(manager)
             app.state.engine_manager = engine_manager
             app.state.scheduler = scheduler
             app.state.db = db
@@ -756,6 +782,12 @@ def create_app(  # noqa: C901
             # 已关闭/半初始化 manager 泄漏给下一次 create_app 或测试 client。
             set_task_manager(None)
             rollback_failures = []
+            if library:
+                await _run_shutdown_step(
+                    "LIBRARY", library.shutdown(), rollback_failures,
+                    production=production, timeout_seconds=lifecycle_timeout,
+                    failure_code=_RUNTIME_START_FAILED,
+                )
             await _run_shutdown_step(
                 "OCR_WARMUP_TASK",
                 _cancel_lifecycle_task(warmup_task),
@@ -823,6 +855,11 @@ def create_app(  # noqa: C901
                     timeout_seconds=lifecycle_timeout,
                 )
 
+                if library:
+                    await _run_shutdown_step(
+                        "LIBRARY", library.shutdown(), shutdown_failures,
+                        production=production, timeout_seconds=lifecycle_timeout,
+                    )
                 # 取消未完成的预热任务
                 await _run_shutdown_step(
                     "OCR_WARMUP_TASK",
@@ -933,6 +970,8 @@ def create_app(  # noqa: C901
         logger.info("CORS allowlist 已启用: %s", cors_origins)
     _auth_deps = [Depends(require_auth)]
     app.include_router(router, prefix="/api/v1", dependencies=_auth_deps)
+    if library_settings:
+        app.include_router(library_router, prefix="/api/v1")
     app.include_router(
         upload_router,
         prefix="/api/v1",

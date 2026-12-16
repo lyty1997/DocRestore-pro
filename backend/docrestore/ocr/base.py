@@ -29,7 +29,7 @@ import json
 import logging
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -59,6 +59,11 @@ ProgressFn = Callable[[str], None]
 
 class OCRWorkerRecoveredTimeout(RuntimeError):
     """私有 OCR 命令超时，旧 worker 已终止且新 worker 已就绪。"""
+
+
+class OCRInputMismatch(RuntimeError):
+    """识别响应无法对应本轮选定的输入版本。"""
+
 
 # OCR 引擎与 Pipeline 共享的契约文件名
 # 说明：worker 脚本运行在独立 conda 环境里无法 import 本模块，因此
@@ -95,14 +100,6 @@ def private_ocr_workspace() -> Path | None:
     """返回当前私有 OCR 工作区；未启用或未指定目录时返回 None。"""
     scope = _PRIVATE_OCR_WRITES.get()
     return scope if isinstance(scope, Path) else None
-
-
-async def finish_private_ocr_write(operation: Awaitable[None]) -> None:
-    """私有任务等待阻塞写入结束，其余任务保持原有取消行为。"""
-    if private_ocr_writes_active():
-        await finish_before_cancel(operation)
-    else:
-        await operation
 
 
 async def _drain_stream_to_logger(
@@ -854,68 +851,6 @@ class WorkerBackedOCREngine(ABC):
             if on_progress is not None:
                 on_progress(i + 1, total)
         return results
-
-    async def _load_existing_ocr(
-        self, image_path: Path, ocr_dir: Path
-    ) -> PageOCR:
-        """从 ocr_dir/OCR_RESULT_FILENAME 加载已有 OCR 结果。
-
-        若同目录有 ``text_lines.jsonl``（PaddleOCR basic pipeline 产出），
-        重建 ``PageOCR.text_lines`` 让缓存命中也能跑 IDE 布局识别（AGE-8）。
-        """
-        import json
-
-        import aiofiles
-        from PIL import Image
-
-        from docrestore.models import TextLine
-
-        result_mmd = ocr_dir / OCR_RESULT_FILENAME
-        async with aiofiles.open(result_mmd, encoding="utf-8") as f:
-            raw_text = await f.read()
-
-        img = Image.open(image_path)
-        image_size = img.size
-        img.close()
-
-        # 重建 text_lines（仅 basic pipeline 写过该文件）
-        text_lines: list[TextLine] = []
-        lines_path = ocr_dir / "text_lines.jsonl"
-        if lines_path.exists():
-            async with aiofiles.open(lines_path, encoding="utf-8") as f:
-                content = await f.read()
-            skipped_lines = 0
-            for line in content.splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    item = json.loads(line)
-                    bbox = item.get("bbox")
-                    if isinstance(bbox, list) and len(bbox) >= 4:
-                        x1, y1, x2, y2 = (int(v) for v in bbox[:4])
-                        text_lines.append(TextLine(
-                            bbox=(x1, y1, x2, y2),
-                            text=str(item.get("text", "")),
-                            score=float(item.get("score", 0.0) or 0.0),
-                        ))
-                except (json.JSONDecodeError, TypeError, ValueError):
-                    skipped_lines += 1
-                    continue
-            if skipped_lines:
-                logger.warning(
-                    "缓存 text_lines.jsonl %d 行损坏已跳过（代码模式行映射可能"
-                    "缺行）: %s", skipped_lines, self._log_value(lines_path),
-                )
-
-        return PageOCR(
-            image_path=image_path,
-            raw_text=raw_text,
-            regions=[],
-            output_dir=ocr_dir,
-            image_size=image_size,
-            has_eos=True,
-            text_lines=text_lines,
-        )
 
     async def _send_command(
         self, cmd: dict[str, object]

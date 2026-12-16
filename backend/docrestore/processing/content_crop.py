@@ -470,8 +470,19 @@ def _next_manual_figure_name(images_dir: Path) -> str:
     return f"{_MANUAL_FIGURE_PREFIX}{max_n + 1}.jpg"
 
 
+def _figure_image(source: Path | bytes) -> ImageBGR:
+    """派生图直接解码已核验的 PNG，普通照片继续按路径读取。"""
+    if isinstance(source, bytes):
+        image = cv2.imdecode(np.frombuffer(source, np.uint8), cv2.IMREAD_COLOR)
+    else:
+        image = cv2.imread(str(source))
+    if image is None:
+        raise ValueError("手动裁剪读图失败")
+    return image
+
+
 def crop_region_to_images(
-    source_image: Path,
+    source_image: Path | bytes,
     images_dir: Path,
     box: CropBoxTuple,
 ) -> str:
@@ -482,9 +493,7 @@ def crop_region_to_images(
     由调用方转成 API 错误（本函数不吞异常，与逐页裁剪"失败回退原图"语义不同——
     手动重截是显式用户动作，失败要让用户看到，不能静默）。
     """
-    img = cv2.imread(str(source_image))
-    if img is None:
-        raise ValueError(f"读图失败: {source_image}")
+    img = _figure_image(source_image)
     h, w = img.shape[:2]
     x0 = max(0, min(box[0], w - 1))
     y0 = max(0, min(box[1], h - 1))
@@ -500,7 +509,7 @@ def crop_region_to_images(
 
 
 def crop_quad_to_images(
-    source_image: Path,
+    source_image: Path | bytes,
     images_dir: Path,
     quad: QuadTuple,
 ) -> str:
@@ -514,9 +523,7 @@ def crop_quad_to_images(
     与 ``crop_region_to_images`` 同属显式用户动作：读图失败 / 退化四边形抛
     ``ValueError``、写盘失败抛 ``OSError``，由调用方转 API 错误（不静默回退）。
     """
-    img = cv2.imread(str(source_image))
-    if img is None:
-        raise ValueError(f"读图失败: {source_image}")
+    img = _figure_image(source_image)
     h, w = img.shape[:2]
 
     def _clamp(point: tuple[int, int]) -> tuple[int, int]:

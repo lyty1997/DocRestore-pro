@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import pytest
 import re
+from pathlib import Path
 
 from docrestore.pipeline.config import PIIConfig
 from docrestore.pipeline.pipeline import (
@@ -37,8 +38,10 @@ from docrestore.privacy import guard as guard_mod
 from docrestore.privacy import document as document_mod
 from docrestore.privacy.ner import EntityOccurrence, NERUnavailableError
 from docrestore.privacy.redactor import EntityLexicon
-from docrestore.processing.code_assembly import CodeColumn
-from docrestore.processing.code_file_grouping import PageColumn, SourceFile
+from docrestore.processing.code_assembly import CodeColumn, CodeLine
+from docrestore.processing.code_file_grouping import (
+    PageColumn, SourceFile, group_into_files,
+)
 from docrestore.processing.ide_meta_extract import IDEMeta
 
 
@@ -222,6 +225,74 @@ def _patch_detector(
 
 class TestRedactCodePii:
     """端到端：header 全量脱敏 + 正文 regex/凭据脱敏，import/标识符不动。"""
+
+    @pytest.mark.asyncio
+    async def test_each_conflicting_candidate_is_checked_in_source_context(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        """未选中的署名候选也要独立脱敏，索引不得暴露任一原名。"""
+        import json
+        from docrestore.output.code_renderer import render_code_files
+
+        names = ("Cedar Ridge", "Maple Vale")
+        _patch_detector(monkeypatch, _FakeDetector(persons=names))
+        pages = []
+        for index, name in enumerate(names):
+            page = _build_source(f"// Author: {name}\nint x = 1;").pages[0]
+            page.page_stem = f"page{index}"
+            page.column.lines = [
+                CodeLine(line_no=1, text=f"// Author: {name}", indent=0),
+                CodeLine(line_no=2, text="int x = 1;", indent=0),
+            ]
+            pages.append(page)
+        source, = group_into_files(pages)
+        cfg = PIIConfig(enable=True, redact_person_name=True, redact_org_name=False)
+        await Pipeline.__new__(Pipeline)._redact_code_pii([source], cfg)
+        rendered = await render_code_files([source], tmp_path, private=True)
+        index = json.loads(rendered.index_path.read_text("utf-8"))
+        candidates = index[0]["line_conflicts"][0]["alternatives"]
+        assert len(candidates) == 2
+        assert all(name not in json.dumps(index) for name in names)
+        assert all(cfg.person_name_placeholder in item["text"] for item in candidates)
+
+    @pytest.mark.asyncio
+    async def test_failed_alternative_check_is_not_published_as_checked(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        """只在未胜出的候选中检测失败，也须阻断并掩盖整栏。"""
+        import json
+        from docrestore.output.code_renderer import render_code_files
+
+        class FailingAlternative(_FakeDetector):
+            def detect(self, text: str) -> tuple[list[str], list[str]]:
+                if "Maple Vale" in text:
+                    raise NERUnavailableError("synthetic failure")
+                return super().detect(text)
+
+        _patch_detector(monkeypatch, FailingAlternative(persons=("Cedar Ridge",)))
+        pages = []
+        for index, name in enumerate(("Cedar Ridge", "Maple Vale")):
+            page = _build_source(f"// {name}\nint x = 1;").pages[0]
+            page.page_stem = f"page{index}"
+            page.column.lines = [
+                CodeLine(1, f"// {name}", 0), CodeLine(2, "int x = 1;", 0),
+            ]
+            pages.append(page)
+        source, = group_into_files(pages)
+        incomplete: list[bool] = []
+        blocked, lexicon = await Pipeline.__new__(Pipeline)._redact_code_pii(
+            [source],
+            PIIConfig(enable=True, redact_person_name=True, redact_org_name=False),
+            incomplete_sink=incomplete,
+        )
+        assert blocked
+        assert lexicon is None
+        assert incomplete == [True]
+        rendered = await render_code_files([source], tmp_path, private=True)
+        index = json.loads(rendered.index_path.read_text("utf-8"))
+        assert "Maple Vale" not in json.dumps(index)
+        alternatives = index[0]["line_conflicts"][0]["alternatives"]
+        assert alternatives[1]["text"] == "[脱敏检查未完成]"
 
     @pytest.mark.asyncio
     async def test_header_full_body_tokens_only(

@@ -85,6 +85,11 @@ class LocalFileSystemStorage:
 
     # ── key ↔ 路径映射 ────────────────────────────────────────────
 
+    @property
+    def managed_roots(self) -> tuple[Path, ...]:
+        """返回实际注入的受管根，用于校验独立资料库的边界。"""
+        return tuple(self._roots.values())
+
     def path_for_key(self, key: str) -> Path:
         """key → 绝对路径；词法非法或越界抛 ``StorageKeyInvalidError``。
 
@@ -139,6 +144,26 @@ class LocalFileSystemStorage:
             return await asyncio.to_thread(target.read_bytes)
         except FileNotFoundError as exc:
             raise StorageKeyNotFoundError(f"key 不存在: {key!r}") from exc
+
+    async def put_with_sidecar(
+        self, key: str, data: bytes, sidecar_key: str, sidecar: bytes,
+    ) -> None:
+        """调用方须持有独占写入和取消保护。主文件替换失败时恢复先写入的预览或索引。"""
+        if self.path_for_key(key) == self.path_for_key(sidecar_key):
+            raise StorageKeyInvalidError("主文件与附属文件不能指向同一对象")
+        try:
+            previous = await self.get_bytes(sidecar_key)
+        except StorageKeyNotFoundError:
+            previous = None
+        await self.put(sidecar_key, sidecar)
+        try:
+            await self.put(key, data)
+        except BaseException:
+            if previous is None:
+                await self.delete(sidecar_key)
+            else:
+                await self.put(sidecar_key, previous)
+            raise
 
     def open_read_stream(
         self, key: str, *, chunk_size: int = DEFAULT_CHUNK_SIZE,
@@ -258,6 +283,54 @@ class LocalFileSystemStorage:
         base = self.path_for_key(prefix)
         return await asyncio.to_thread(_delete_prefix_sync, base)
 
+    def output_dependencies(self, original: str, key: str) -> set[Path]:
+        """规范路径抹去了沿途的链接和 .. 之前的目录。只收集这些额外依赖。"""
+        area, relative = validate_key_syntax(key)
+        start = Path(original).absolute()
+        if start == self._roots[area] / relative:
+            return set()
+        dependencies: set[Path] = set()
+        pending = [start]
+        visited: set[Path] = set()
+        while pending:
+            path = pending.pop()
+            for entry in (path, *path.parents):
+                if entry in visited:
+                    break
+                visited.add(entry)
+                if entry.name == "..":
+                    dependencies.add(entry.parent.resolve())
+                elif entry.is_symlink():
+                    link = entry.parent.resolve() / entry.name
+                    dependencies.add(link)
+                    pending.append(link.parent / link.readlink())
+        return dependencies
+
+    async def delete_unshared(self, prefix: str, references: Mapping[str, str]) -> int:
+        """分开保护共享子树和到达其他输出所需的路径，沿途独占的文件仍须回收。"""
+        base = self.path_for_key(prefix)
+
+        def protected_paths() -> tuple[set[Path], set[Path]]:
+            keep = set()
+            via: set[Path] = set()
+            for original, key in references.items():
+                if key.startswith(prefix + "/"):
+                    child = self.path_for_key(key)
+                    if base == child or not child.is_relative_to(base):
+                        raise StorageKeyInvalidError("保留目录不在待删除子树内")
+                    keep.add(child)
+                via.update(
+                    path for path in self.output_dependencies(original, key)
+                    if path.is_relative_to(base)
+                )
+            return keep, via
+
+        if references:
+            keep, via = await asyncio.to_thread(protected_paths)
+            if keep or via:
+                return await asyncio.to_thread(_delete_unshared_sync, base, keep, via)
+        return await self.delete_prefix(prefix)
+
     # ── 子进程 / 外部工具边界 ─────────────────────────────────────
 
     @asynccontextmanager
@@ -322,6 +395,30 @@ def _put_sync(target: Path, data: bytes | Path) -> None:
         os.replace(tmp_path, target)
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def _delete_unshared_sync(base: Path, keep: set[Path], via: set[Path]) -> int:
+    """不沿树内链接递归，未共享的整棵分支沿用原来的删除逻辑。"""
+    ancestors = via | {parent for path in keep | via for parent in path.parents}
+    pending = [base]
+    count = 0
+    while pending:
+        directory = pending.pop()
+        if not directory.exists():
+            continue
+        for path in directory.iterdir():
+            if path in keep:
+                continue
+            if path.is_symlink():
+                if path in ancestors:
+                    continue
+                path.unlink()
+                count += 1
+            elif path in ancestors:
+                pending.append(path)
+            else:
+                count += _delete_prefix_sync(path)
+    return count
 
 
 def _delete_prefix_sync(base: Path) -> int:

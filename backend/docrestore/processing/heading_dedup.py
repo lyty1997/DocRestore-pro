@@ -51,7 +51,9 @@ from itertools import accumulate
 
 from markdown_it import MarkdownIt
 
-from docrestore.output.markdown_refs import rendered_inline_text
+from docrestore.output.markdown_refs import (
+    configure_markdown, html_example_rows, markdown_lines, rendered_inline_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -66,11 +68,11 @@ class _H2Section:
     page_markers: list[str]
 
 
-_BLOCKS = MarkdownIt("commonmark").disable("inline")
+_BLOCKS = configure_markdown(MarkdownIt("commonmark").disable("inline"))
 _ATX_HEADING_RE = re.compile(r"^(#{1,2})[ \t]+(.+?)[ \t]*\r?$")
 # 与归并器单独插入一行的页锚点格式一致。
 _PAGE_LINE_RE = re.compile(
-    r"<!-- page: (?:(?!-->)[^\r\n])+ -->[ \t]*(?:\r?\n|$)",
+    r"<!-- page: (?:(?!-->)[^\r\n])+ -->[ \t]*(?:\r\n?|\n|$)",
 )
 
 
@@ -100,18 +102,20 @@ def _markdown_boundaries(
     markdown: str,
 ) -> tuple[list[int], list[tuple[int, int, str]], list[tuple[int, int, str]]]:
     """获取真实标题和独立页锚点，跳过围栏代码及 HTML 内容。"""
-    lines = markdown.splitlines(keepends=True)
+    lines = markdown_lines(markdown, keepends=True)
     offsets = [0, *accumulate(map(len, lines))]
     headings: list[tuple[int, int, str]] = []
     markers: list[tuple[int, int, str]] = []
+    examples = html_example_rows(markdown)
     for token in _BLOCKS.parse(markdown):
         if token.map is None or token.level != 0:
             continue
         row, after = token.map
-        if token.type == "heading_open" and token.tag in {"h1", "h2"}:
+        if (token.type == "heading_open" and token.tag in {"h1", "h2"}
+                and row not in examples):
             match = _ATX_HEADING_RE.match(lines[row])
             if match:
-                headings.append((row, len(match[1]), _normalize_title(match[2])))
+                headings.append((row, len(match[1]), match[2].strip()))
         elif token.type == "html_block" and after == row + 1:
             if _PAGE_LINE_RE.fullmatch(lines[row]):
                 markers.append((offsets[row], offsets[after], lines[row]))
@@ -146,7 +150,7 @@ def _build_sections(markdown: str) -> list[_H2Section]:
         sections.append(_H2Section(
             h2_start=offsets[row],
             section_end=body_end,
-            title=title,
+            title=_normalize_title(title),
             body=body,
             comparison_body=comparison,
             page_markers=[marker[2] for marker in page_spans],
@@ -156,17 +160,20 @@ def _build_sections(markdown: str) -> list[_H2Section]:
 
 def h2_title_counts(markdown: str) -> Counter[str]:
     """统计实际渲染的二级标题，不把代码或 HTML 示例当成章节。"""
-    return Counter(section.title for section in _build_sections(markdown))
+    _, headings, _ = _markdown_boundaries(markdown)
+    return Counter(title for _, level, title in headings if level == 2 and title)
 
 
 def rendered_heading_counts(markdown: str, *, level: int | None = None) -> Counter[str]:
     """统计真实标题文字；层级可变更，代码和 HTML 示例不计入。"""
     env: dict[str, object] = {}
     tokens = _BLOCKS.parse(markdown, env)
+    examples = html_example_rows(markdown)
     return Counter(
         _normalize_title(rendered_inline_text(tokens[i + 1].content, env=env))
         for i, token in enumerate(tokens[:-1])
         if token.type == "heading_open" and token.tag.startswith("h")
+        and token.map and token.map[0] not in examples
         and (level is None or token.tag == f"h{level}")
         and tokens[i + 1].type == "inline"
     )

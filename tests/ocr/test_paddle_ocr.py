@@ -29,12 +29,13 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+from typing import Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from docrestore.models import LayoutRegion, PageOCR, TextLine
-from docrestore.ocr.base import OCR_RESULT_FILENAME, WorkerBackedOCREngine
+from docrestore.ocr.base import OCR_RESULT_FILENAME
 from docrestore.ocr.paddle_ocr import PaddleOCREngine
 from docrestore.pipeline.config import OCRConfig
 from docrestore.supervisor.base import ProcessTerminationError
@@ -87,6 +88,7 @@ def _write_geometry_manifest(
     coordinate_space: str,
     coordinate_image: Path | None = None,
     fingerprint: str = _TEST_GEOMETRY_FINGERPRINT,
+    crops: dict[str, str] | None = None,
 ) -> None:
     """写入测试用 v6 geometry manifest，并绑定正文与实际 OCR 输入。"""
     result_path = ocr_dir / OCR_RESULT_FILENAME
@@ -100,6 +102,8 @@ def _write_geometry_manifest(
         "result_sha256": hashlib.sha256(result_path.read_bytes()).hexdigest(),
         "coordinates": coordinates,
     }
+    if crops is not None:
+        payload["crop_sha256"] = crops
     if coordinate_image is not None:
         payload["coordinate_image"] = coordinate_image.name
         payload["coordinate_image_sha256"] = hashlib.sha256(
@@ -847,6 +851,8 @@ async def test_ocr_success(
     coordinate_image_path = ocr_dir / "coordinate_image.png"
     Image.new("RGB", (320, 240), "white").save(coordinate_image_path)
     raw_text = "# 标题\n\n![](images/0.jpg)"
+    (ocr_dir / "images").mkdir()
+    (ocr_dir / "images/0.jpg").write_bytes(b"test crop")
     coordinates: list[dict[str, object]] = [
         {"label": "paragraph_title", "bbox": [10, 20, 100, 40],
          "text": "标题"},
@@ -887,6 +893,7 @@ async def test_ocr_success(
                 coordinates=coordinates,
                 coordinate_space="derived",
                 coordinate_image=coordinate_image_path,
+                crops={"images/0.jpg": hashlib.sha256(b"test crop").hexdigest()},
             )
         return func(*args)
 
@@ -1558,7 +1565,7 @@ async def test_empty_cached_result_not_reused_reocr(
     ])
 
     image_path = tmp_path / f"{stem}.jpg"
-    # 有效小图：_load_existing_ocr 会用 PIL 打开取尺寸
+    # 有效小图供缓存验证输入尺寸。
     from PIL import Image
     Image.new("RGB", (8, 8), "white").save(image_path)
     _write_basic_manifest(
@@ -1645,25 +1652,12 @@ async def test_nonempty_cached_result_reused(
     )
     engine = PaddleOCREngine(basic_config)
     engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
-    cached_page = PageOCR(
-        image_path=image_path,
-        image_size=(8, 8),
-        raw_text=cached_text,
-        output_dir=ocr_dir,
-        text_lines=[TextLine((1, 2, 7, 6), "正文", 0.98)],
-    )
+    result = await engine._load_reusable_cache(image_path, ocr_dir)
 
-    with patch.object(
-        WorkerBackedOCREngine,
-        "_load_existing_ocr",
-        new=AsyncMock(return_value=cached_page),
-    ) as base_loader:
-        result = await engine._load_reusable_cache(image_path, ocr_dir)
-
-    assert result is cached_page
+    assert result is not None
+    assert result.raw_text == cached_text
     assert result.image_size == (8, 8)
     assert result.text_lines == [TextLine((1, 2, 7, 6), "正文", 0.98)]
-    base_loader.assert_awaited_once_with(image_path, ocr_dir)
 
 
 @pytest.mark.asyncio
@@ -1723,15 +1717,8 @@ async def test_basic_cache_manifest_rejects_stale_or_tampered_artifacts(
 
     engine = PaddleOCREngine(OCRConfig(paddle_pipeline="basic"))
     engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
-    with patch.object(
-        WorkerBackedOCREngine,
-        "_load_existing_ocr",
-        new=AsyncMock(),
-    ) as base_loader:
-        cached = await engine._load_reusable_cache(image_path, ocr_dir)
-
+    cached = await engine._load_reusable_cache(image_path, ocr_dir)
     assert cached is None
-    base_loader.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1801,27 +1788,17 @@ async def test_basic_ocr_unchanged_input_reuses_cache_without_worker(
         input_path=image_path,
         image_size=(8, 8),
     )
-    cached_page = PageOCR(
-        image_path=image_path,
-        image_size=(8, 8),
-        raw_text="cached",
-        output_dir=ocr_dir,
-        text_lines=[TextLine((1, 2, 7, 6), "cached", 0.9)],
-    )
     engine = PaddleOCREngine(OCRConfig(paddle_pipeline="basic"))
     engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
     worker_call = AsyncMock(side_effect=AssertionError("不应调用 worker"))
-    with (
-        patch.object(
-            WorkerBackedOCREngine,
-            "_load_existing_ocr",
-            new=AsyncMock(return_value=cached_page),
-        ),
-        patch.object(engine, "_send_ocr_cmd", new=worker_call),
-    ):
+    with patch.object(engine, "_send_ocr_cmd", new=worker_call):
         result = await engine.ocr(image_path, tmp_path)
 
-    assert result is cached_page
+    assert result.raw_text == "cached"
+    assert result.text_lines == [TextLine((1, 2, 7, 6), "cached", 0.9)]
+    assert result.ocr_input_sha256 == hashlib.sha256(
+        image_path.read_bytes(),
+    ).hexdigest()
     worker_call.assert_not_awaited()
 
 
@@ -1846,6 +1823,7 @@ async def test_base_cache_replays_sidebar_decision_and_repairs_crop(
         raw_text="首遍正文",
         output_dir=ocr_dir,
         geometry_image_path=geometry_path,
+        geometry_sha256="a" * 64,
         layout_regions=[LayoutRegion(
             bbox=(10, 20, 90, 180),
             label="text",
@@ -1884,6 +1862,7 @@ async def test_base_cache_replays_sidebar_decision_and_repairs_crop(
         tmp_path,
         (100, 200),
         (100, 0, 900, 1000),
+        base_sha256=cached_page.geometry_sha256,
     )
 
 
@@ -2062,21 +2041,10 @@ async def test_structure_cache_restores_coordinates_and_geometry(
         assert callable(func)
         return func(*args)
 
-    cached_page = PageOCR(
-        image_path=image_path,
-        image_size=(8, 8),
-        raw_text=cached_text,
-        output_dir=ocr_dir,
-    )
-
     with (
         patch.object(Path, "exists", lambda p: mock_exists(p)),
         patch("asyncio.create_subprocess_exec", return_value=mock_process),
         patch("asyncio.to_thread", side_effect=run_in_place),
-        patch(
-            "docrestore.ocr.base.WorkerBackedOCREngine._load_existing_ocr",
-            new=AsyncMock(return_value=cached_page),
-        ),
     ):
         engine = PaddleOCREngine(config)
         await engine.initialize()
@@ -2088,6 +2056,9 @@ async def test_structure_cache_restores_coordinates_and_geometry(
     assert result.raw_text == cached_text
     assert result.image_size == (16, 12)
     assert result.coordinate_space == "derived"
+    assert result.ocr_input_sha256 == hashlib.sha256(
+        image_path.read_bytes(),
+    ).hexdigest()
     assert result.geometry_image_path == coordinate_image.resolve()
     assert result.geometry_sha256 == hashlib.sha256(
         coordinate_image.read_bytes(),
@@ -2096,6 +2067,95 @@ async def test_structure_cache_restores_coordinates_and_geometry(
     assert [payload["cmd"] for payload in _sent_payloads(mock_process)] == [
         "initialize",
     ]
+
+
+@pytest.mark.parametrize("change", ["text", "lines", "unrelated_lines", "image"])
+@pytest.mark.parametrize("pipeline", ["basic", "structure"])
+async def test_cache_returns_only_verified_files(
+    tmp_path: Path, pipeline: str, change: str,
+) -> None:
+    """核验过的正文和行框不能再从可能已换版的路径重读。"""
+    from PIL import Image
+
+    path = tmp_path / "source.png"
+    Image.new("RGB", (18, 14), "red").save(path)
+    ocr = tmp_path / "source_OCR"
+    ocr.mkdir()
+    text, lines = ocr / "result.mmd", ocr / "text_lines.jsonl"
+    body = "verified"
+    raw_line = '{"text":"verified","bbox":[1,1,2,2],"score":0.8}'
+    if change == "image":
+        body += "\n![](images/0.jpg)"
+        (ocr / "images").mkdir()
+        Image.new("RGB", (9, 9), "blue").save(ocr / "images/0.jpg")
+    text.write_text(body)
+    if pipeline == "basic":
+        if change != "unrelated_lines":
+            lines.write_text(raw_line)
+        _write_basic_manifest(ocr_dir=ocr, input_path=path, image_size=(18, 14))
+        method = "_load_basic_cache_sync"
+        engine = PaddleOCREngine(OCRConfig(paddle_pipeline="basic"))
+    else:
+        _write_geometry_manifest(
+            ocr_dir=ocr, input_path=path, result_text=body,
+            image_size=(18, 14), coordinates=[], coordinate_space="input",
+        )
+        method = "_load_coordinate_cache_sync"
+        engine = PaddleOCREngine(OCRConfig(paddle_pipeline="structure"))
+    engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
+    read = getattr(engine, method)
+
+    def replace_after_read(*args: object) -> object:
+        result: object = read(*args)
+        if change == "text":
+            text.write_text("unverified")
+        elif change in {"lines", "unrelated_lines"}:
+            lines.write_text(raw_line.replace("verified", "unverified"))
+        return result
+
+    with patch.object(engine, method, side_effect=replace_after_read):
+        page = await engine._load_reusable_cache(path, ocr)
+    if change == "image" and pipeline != "basic":
+        # 旧版插图没有产物摘要，不可证明同版。
+        assert page is None
+    else:
+        assert page is not None
+        assert page.raw_text == body
+        expect_lines = pipeline == "basic" and change != "unrelated_lines"
+        assert [line.text for line in page.text_lines] == (
+            ["verified"] if expect_lines else []
+        )
+
+
+@pytest.mark.parametrize("pipeline", ["structure", "vl"])
+async def test_image_slot_after_filtered_icon_survives_cache(
+    tmp_path: Path, pipeline: Literal["structure", "vl"],
+) -> None:
+    from PIL import Image
+
+    source = tmp_path / "page.png"
+    Image.new("RGB", (100, 100), "white").save(source)
+    directory = tmp_path / "page_OCR"
+    (directory / "images").mkdir(parents=True)
+    raw = "images/0.jpg"
+    (directory / raw).write_bytes(b"chart")
+    _write_geometry_manifest(
+        ocr_dir=directory, input_path=source, result_text=f"![图]({raw})",
+        image_size=(100, 100), coordinate_space="input",
+        crops={raw: hashlib.sha256(b"chart").hexdigest()},
+        coordinates=[
+            {"label": "image", "text": "", "bbox": [0, 0, 10, 10],
+             "crop_filtered": True},
+            {"label": "chart", "text": "", "bbox": [0, 20, 75, 95]},
+        ],
+    )
+    engine = PaddleOCREngine(OCRConfig(paddle_pipeline=pipeline))
+    engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
+    cached = await engine._load_reusable_cache(source, directory)
+    assert cached is not None
+    icon, chart = cached.layout_regions
+    assert not icon.image_ref
+    assert chart.image_ref == raw
 
 
 @pytest.mark.asyncio
@@ -2123,23 +2183,16 @@ async def test_input_geometry_cache_restores_without_coordinate_png(
         coordinates=coordinates,
         coordinate_space="input",
     )
-    cached_page = PageOCR(
-        image_path=image_path,
-        image_size=(18, 14),
-        raw_text=cached_text,
-        output_dir=ocr_dir,
-    )
     engine = PaddleOCREngine(OCRConfig(paddle_pipeline="structure"))
     engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
 
-    with patch(
-        "docrestore.ocr.base.WorkerBackedOCREngine._load_existing_ocr",
-        new=AsyncMock(return_value=cached_page),
-    ):
-        result = await engine._load_existing_ocr(image_path, ocr_dir)
+    result = await engine._load_existing_ocr(image_path, ocr_dir)
 
     assert result.coordinate_space == "input"
     assert result.geometry_image_path == image_path.resolve()
+    assert result.ocr_input_sha256 == hashlib.sha256(
+        image_path.read_bytes(),
+    ).hexdigest()
     assert result.geometry_sha256 == hashlib.sha256(
         image_path.read_bytes(),
     ).hexdigest()
@@ -2196,7 +2249,7 @@ def test_input_geometry_cache_rejects_ambiguous_or_stale_manifest(
 async def test_result_symlink_is_rejected_before_cached_text_is_read(
     tmp_path: Path,
 ) -> None:
-    """越界 result symlink 必须在调用基类正文读取器之前判 cache miss。"""
+    """越界 result symlink 必须在打开文件读取正文之前判 cache miss。"""
     from PIL import Image
 
     image_path = tmp_path / "input.jpg"
@@ -2223,14 +2276,109 @@ async def test_result_symlink_is_rejected_before_cached_text_is_read(
     engine = PaddleOCREngine(OCRConfig(paddle_pipeline="structure"))
     engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
 
-    with patch(
-        "docrestore.ocr.base.WorkerBackedOCREngine._load_existing_ocr",
-        new=AsyncMock(),
-    ) as base_loader:
+    read_bytes = Path.read_bytes
+
+    def checked_read(path: Path) -> bytes:
+        assert path not in {result_path, outside_result}
+        return read_bytes(path)
+
+    with patch.object(Path, "read_bytes", checked_read):
         cached = await engine._load_reusable_cache(image_path, ocr_dir)
 
     assert cached is None
-    base_loader.assert_not_awaited()
+
+
+def _publish_sidebar_crop(crop: Path, second: Path) -> str:
+    from PIL import Image
+
+    with Image.open(crop) as image:
+        text = "本页" if image.getpixel((1, 1)) == (255, 255, 255) else "另一页"
+    _write_geometry_manifest(
+        ocr_dir=second, input_path=crop, result_text=text,
+        image_size=(10, 20), coordinates=[], coordinate_space="input",
+    )
+    return text
+
+
+@pytest.mark.parametrize("change", [
+    "none", "cached", "source", "worker", "restored", "cached_swap",
+])
+@pytest.mark.parametrize("derived", [False, True])
+async def test_sidebar_recognition_keeps_base_and_crop_in_sync(
+    tmp_path: Path, change: str, derived: bool,
+) -> None:
+    """首遍来源、实际裁剪的像素和第二遍读入的 PNG 必须属于同一页。"""
+    from PIL import Image
+
+    original = tmp_path / "page.png"
+    Image.new("RGB", (20, 20), "white").save(original)
+    base_sha = hashlib.sha256(original.read_bytes()).hexdigest()
+    base = tmp_path / "page_OCR"
+    base.mkdir()
+    plane = base / "coordinate_image.png" if derived else original
+    if derived:
+        Image.new("RGB", (20, 20), "white").save(plane, compress_level=0)
+    _write_geometry_manifest(
+        ocr_dir=base, input_path=original, result_text="首遍", image_size=(20, 20),
+        coordinates=[{"label": "text", "bbox": [0, 0, 10, 20], "text": "首遍"}],
+        coordinate_space="derived" if derived else "input",
+        coordinate_image=plane if derived else None,
+    )
+    crop = tmp_path / "page_cropped.png"
+    second = tmp_path / "page_cropped_OCR"
+    second.mkdir()
+
+    if change.startswith("cached"):
+        Image.new("RGB", (10, 20), "white").save(crop)
+        _publish_sidebar_crop(crop, second)
+    engine = PaddleOCREngine(OCRConfig(
+        paddle_pipeline="structure", enable_column_filter=True,
+    ))
+    engine._geometry_runtime_fingerprint = _TEST_GEOMETRY_FINGERPRINT
+    load = engine._load_existing_ocr
+
+    async def read(
+        path: Path, directory: Path, *, geometry_input_path: Path | None = None,
+    ) -> PageOCR:
+        if directory == second and change == "cached_swap":
+            Image.new("RGB", (10, 20), "black").save(crop)
+            _publish_sidebar_crop(crop, second)
+        result = await load(path, directory, geometry_input_path=geometry_input_path)
+        if directory == base and change == "source":
+            Image.new("RGB", (20, 20), "black").save(plane)
+        return result
+
+    async def worker(
+        path: Path, output: Path, *, use_doc_unwarping: bool,
+    ) -> dict[str, object]:
+        assert path == crop
+        assert output == tmp_path
+        assert not use_doc_unwarping
+        before = path.read_bytes()
+        if change in ("worker", "restored"):
+            Image.new("RGB", (10, 20), "black").save(path)
+        result = {
+            "ok": True, "raw_text": _publish_sidebar_crop(crop, second),
+            "image_size": [10, 20],
+            "input_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+        if change == "restored":
+            path.write_bytes(before)
+        return result
+
+    with (
+        patch.object(engine, "_load_existing_ocr", side_effect=read),
+        patch.object(engine, "_detect_sidebar", return_value=(True, (0, 0, 500, 1000))),
+        patch.object(engine, "_send_ocr_cmd", side_effect=worker) as send,
+    ):
+        if change in ("source", "worker", "restored"):
+            with pytest.raises(RuntimeError, match="侧栏"):
+                await engine.ocr(original, tmp_path)
+            return
+        page = await engine.ocr(original, tmp_path)
+    assert page.raw_text == "本页"
+    assert page.ocr_input_sha256 == base_sha
+    assert send.await_count == (0 if change == "cached" else 1)
 
 
 @pytest.mark.asyncio
@@ -2262,6 +2410,7 @@ async def test_cropped_cache_uses_cropped_image_as_geometry_input(
         raw_text="首遍缓存",
         output_dir=base_ocr_dir,
         geometry_image_path=original,
+        geometry_sha256=hashlib.sha256(original.read_bytes()).hexdigest(),
         layout_regions=[LayoutRegion(
             bbox=(0, 0, 10, 20),
             label="text",
@@ -2276,6 +2425,7 @@ async def test_cropped_cache_uses_cropped_image_as_geometry_input(
         coordinate_space="input",
         geometry_image_path=cropped_input,
         geometry_sha256=hashlib.sha256(cropped_input.read_bytes()).hexdigest(),
+        ocr_input_sha256=hashlib.sha256(cropped_input.read_bytes()).hexdigest(),
     )
     engine = PaddleOCREngine(OCRConfig(
         paddle_pipeline="structure",
@@ -2331,6 +2481,7 @@ async def test_stale_cropped_cache_is_ignored_when_current_base_needs_no_crop(
         raw_text="当前首遍正文",
         output_dir=base_ocr_dir,
         geometry_image_path=original,
+        geometry_sha256=hashlib.sha256(original.read_bytes()).hexdigest(),
         layout_regions=[LayoutRegion(
             bbox=(0, 0, 20, 20),
             label="text",
@@ -2391,6 +2542,7 @@ async def test_stale_cropped_input_is_rebuilt_from_current_base(
         raw_text="当前首遍正文",
         output_dir=base_ocr_dir,
         geometry_image_path=original,
+        geometry_sha256=hashlib.sha256(original.read_bytes()).hexdigest(),
         layout_regions=[LayoutRegion(
             bbox=(0, 0, 10, 20),
             label="text",
@@ -2432,6 +2584,7 @@ async def test_stale_cropped_input_is_rebuilt_from_current_base(
         tmp_path,
         (20, 20),
         (0, 0, 500, 1000),
+        base_sha256=base_cached.geometry_sha256,
     )
 
 
@@ -2450,12 +2603,13 @@ def test_corrupt_cropped_input_is_treated_as_cache_miss(
         enable_column_filter=True,
     ))
 
-    assert not engine._cropped_input_matches_base(
+    assert engine._matching_crop_sha256(
         geometry_source,
         cropped_input,
         (20, 20),
         (0, 0, 500, 1000),
-    )
+        hashlib.sha256(geometry_source.read_bytes()).hexdigest(),
+    ) is None
 
 
 def test_non_regular_cropped_input_is_treated_as_cache_miss(
@@ -2476,12 +2630,13 @@ def test_non_regular_cropped_input_is_treated_as_cache_miss(
     cropped_symlink.symlink_to(geometry_source)
 
     for cropped_input in (cropped_directory, cropped_symlink):
-        assert not engine._cropped_input_matches_base(
+        assert engine._matching_crop_sha256(
             geometry_source,
             cropped_input,
             (20, 20),
             (0, 0, 500, 1000),
-        )
+            hashlib.sha256(geometry_source.read_bytes()).hexdigest(),
+        ) is None
 
 
 @pytest.mark.asyncio
@@ -2554,6 +2709,7 @@ async def test_column_crop_stays_png_and_disables_second_unwarping(
         return {
             "ok": True,
             "raw_text": "裁剪后正文",
+            "input_sha256": hashlib.sha256(input_path.read_bytes()).hexdigest(),
             "image_size": [40, 100],
             "coordinates": [],
             "text_lines": [],
@@ -2575,6 +2731,7 @@ async def test_column_crop_stays_png_and_disables_second_unwarping(
             tmp_path,
             (80, 100),
             (0, 0, 500, 999),
+            base_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
         )
 
     assert cropped_input.is_file()

@@ -353,6 +353,7 @@ describe("TaskForm", () => {
     expect(onSubmit.mock.calls[0]?.[6]).toEqual({
       enable: true,
       rectify: false,
+      rectify_top_extend_ratio: 0.2,
     });
   });
 
@@ -394,9 +395,30 @@ describe("TaskForm", () => {
     expect(onSubmit.mock.calls[0]?.[6]).toEqual({
       enable: true,
       rectify: true,
+      rectify_top_extend_ratio: 0.2,
     });
     expect(onSubmit.mock.calls[0]?.[7]).toEqual({
       "slide.jpg": { x0: 100, y0: 0, x1: 900, y1: 800 },
+    });
+  });
+
+  it("PPT 可关闭顶边上扩而保留透视矫正", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    render(
+      <LanguageProvider>
+        <TaskForm onSubmit={onSubmit} disabled={false} />
+      </LanguageProvider>,
+    );
+    await user.click(screen.getByRole("button", { name: "mock source" }));
+    const pptMode = document.querySelector<HTMLInputElement>("#mode-ppt");
+    if (pptMode === null) throw new Error("找不到 PPT 模式开关");
+    await user.click(pptMode);
+    const extend = screen.getByRole("checkbox", { name: "保留深色标题栏" });
+    await user.click(extend);
+    await user.click(screen.getByRole("button", { name: "开始处理" }));
+    expect(onSubmit.mock.calls[0]?.[6]).toEqual({
+      enable: true, rectify: true, rectify_top_extend_ratio: 0,
     });
   });
 

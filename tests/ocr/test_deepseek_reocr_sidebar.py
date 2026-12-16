@@ -3,6 +3,7 @@
 
 """缺口重识别沿用任务的侧栏过滤配置。"""
 
+import hashlib
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -51,7 +52,9 @@ async def test_engine_passes_reocr_filter_options() -> None:
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-async def test_worker_reocr_uses_same_column_filter(enabled: bool) -> None:
+async def test_worker_reocr_uses_same_column_filter(
+    tmp_path: Path, enabled: bool,
+) -> None:
     page, navigation, body = _grounded_page()
     worker = Worker()
     worker._engine = object()
@@ -59,10 +62,13 @@ async def test_worker_reocr_uses_same_column_filter(enabled: bool) -> None:
     worker._preprocessor.load_image.return_value = Image.new("RGB", (1000, 1000))
     worker._reocr = AsyncMock(return_value=page)  # type: ignore[method-assign]
 
+    source = tmp_path / "page.png"
+    worker._preprocessor.load_image.return_value.save(source)
     response = await worker.handle_reocr_page(
-        "page.png", enable_column_filter=enabled, column_filter_min_sidebar=5,
+        str(source), enable_column_filter=enabled, column_filter_min_sidebar=5,
     )
     assert response["ok"] is True
+    assert response["input_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
     text = str(response["raw_text"])
     assert all(value in text for value in body)
     assert all((value in text) is not enabled for value in navigation)
@@ -79,14 +85,14 @@ async def test_worker_reocr_can_crop_again_without_writing_cache(
     worker._reocr = AsyncMock(side_effect=[page, body[0]])  # type: ignore[method-assign]
     monkeypatch.setattr(ColumnFilter, "needs_reocr", lambda *_: True)
 
-    response = await worker.handle_reocr_page(
-        str(tmp_path / "page.png"), enable_column_filter=True,
-    )
+    source = tmp_path / "page.png"
+    worker._preprocessor.load_image.return_value.save(source)
+    response = await worker.handle_reocr_page(str(source), enable_column_filter=True)
     assert response["raw_text"] == body[0]
     assert worker._reocr.await_count == 2
     cropped = worker._reocr.await_args_list[1].args[0]
     assert 0 < cropped.size[0] < 1000
-    assert not list(tmp_path.iterdir())
+    assert list(tmp_path.iterdir()) == [source]
 
 
 def test_worker_dispatch_passes_reocr_filter_options(

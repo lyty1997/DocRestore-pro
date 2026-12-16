@@ -30,6 +30,7 @@ import re
 from bisect import bisect_right
 
 from docrestore.models import Segment
+from docrestore.output.markdown_refs import markdown_lines
 from docrestore.privacy.aliases import complete_alias_at_cut
 
 
@@ -49,7 +50,7 @@ class DocumentSegmenter:
         if not markdown.strip():
             return []
 
-        lines = markdown.splitlines(keepends=True)
+        lines = markdown_lines(markdown, keepends=True)
 
         # 如果整体不超限，直接返回单段
         if len(markdown) <= self._max_chars:
@@ -418,5 +419,5 @@ class StreamSegmentExtractor:
         if self._overlap_lines <= 0 or not actual_segment:
             self._prev_tail_lines = []
             return
-        lines = actual_segment.rstrip("\n").splitlines()
+        lines = markdown_lines(actual_segment.rstrip("\r\n"))
         self._prev_tail_lines = lines[-self._overlap_lines:]

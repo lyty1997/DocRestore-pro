@@ -51,6 +51,7 @@ from docrestore.output.ppt_layout import (
     build_ppt_layout,
     write_ppt_layout,
 )
+from docrestore.models import PipelineResult
 from docrestore.pipeline.task_manager import Task, TaskStatus
 
 
@@ -143,6 +144,21 @@ async def test_returns_404_when_no_sidecar(
     resp = await api_client.get("/api/v1/tasks/t-nolayout/layout")
     assert resp.status_code == 404
     assert "版面数据不存在" in resp.json()["detail"]
+
+
+async def test_layout_must_come_from_registered_leaf(
+    api_client: AsyncClient, tmp_path: Path,
+) -> None:
+    out = tmp_path / "out_multi"
+    old = out / "old"
+    old.mkdir(parents=True)
+    write_doc_layout(old, _sample_layout())
+    _inject_task("t-multi", out)
+    task = routes._get_manager().get_task("t-multi")
+    assert task is not None
+    task.results = [PipelineResult(out / "document.md", "新一轮")]
+    reply = await api_client.get("/api/v1/tasks/t-multi/layout?doc_dir=old")
+    assert reply.status_code == 404
 
 
 @pytest.mark.asyncio

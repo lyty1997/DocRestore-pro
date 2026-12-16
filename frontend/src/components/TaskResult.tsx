@@ -1,11 +1,18 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modified this file after 2026-07-03.
+ */
+
 /**
- * 新建任务完成后的主视图：标题 + 下载 + DocCodePreview。
+ * 已交付任务的主视图：标题 + 下载 + DocCodePreview。
  *
  * 多文档切换、源图、文档/代码视图、编辑保存等公共行为全部委托给
  * `<DocCodePreview>`，此处仅负责任务级 header（标题 + 下载按钮）。
  */
-
-import { useState } from "react";
 
 import type { TaskResultResponse } from "../api/schemas";
 import { useTranslation } from "../i18n";
@@ -13,37 +20,36 @@ import { DocCodePreview } from "./DocCodePreview";
 import { DownloadControls } from "./DownloadControls";
 
 interface TaskResultProps {
-  /** App.tsx 传 ``key={taskId}`` 保证切换任务时整体重挂载，组件内部
-   *  无需同步外层 results 变化 → 用 useState 初始值一次性吃掉 props。 */
-  taskId: string;
-  results: readonly TaskResultResponse[];
+  readonly recent: boolean;
+  readonly taskId: string;
+  readonly results: readonly TaskResultResponse[];
+  readonly onResultsChange: (next: readonly TaskResultResponse[]) => void;
 }
 
 export function TaskResult({
+  recent,
   taskId,
-  results: initialResults,
+  results,
+  onResultsChange,
 }: TaskResultProps): React.JSX.Element {
   const { t } = useTranslation();
-  const [docResults, setDocResults] = useState<TaskResultResponse[]>(
-    () => [...initialResults],
-  );
 
   return (
-    <div className="task-result">
-      <div className="result-header">
-        <h2>{t("taskResult.title")}</h2>
+    <div className={recent ? "task-result" : "task-detail-preview"}>
+      <div className={recent ? "result-header" : "preview-header"}>
+        {recent ? <h2>{t("taskResult.title")}</h2> : <h3>{t("taskDetail.docPreview")}</h3>}
       </div>
       <DocCodePreview
         taskId={taskId}
-        results={docResults}
-        onResultsChange={(next) => { setDocResults([...next]); }}
+        results={results}
+        onResultsChange={onResultsChange}
         failedDocStyle="panel"
-        headerExtras={
+        headerExtras={recent && (
           <DownloadControls
             taskId={taskId}
             downloadLabelKey="taskResult.downloadZip"
           />
-        }
+        )}
       />
     </div>
   );

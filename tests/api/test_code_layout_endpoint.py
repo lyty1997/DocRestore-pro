@@ -37,6 +37,7 @@ from httpx import AsyncClient
 from PIL import Image
 
 from docrestore.api import routes
+from docrestore.models import PipelineResult, PipelineWarning
 from docrestore.output.code_layout_sidecar import (
     CodeFileLayout,
     CodeLayout,
@@ -76,6 +77,7 @@ def _inject_task(
     task_id: str,
     output_dir: Path,
     image_dir: Path | None = None,
+    doc_dir: str = "",
 ) -> None:
     """注入一个已完成 Task，output_dir 指向给定目录。"""
     assert routes._task_manager is not None
@@ -84,6 +86,10 @@ def _inject_task(
         status=TaskStatus.COMPLETED,
         image_dir=str(image_dir or output_dir / "imgs"),
         output_dir=str(output_dir),
+        results=[PipelineResult(
+            output_dir / doc_dir / "document.md", "", doc_dir=doc_dir,
+            warnings=[PipelineWarning("code_files_summary", {"files": 1})],
+        )],
     )
     routes._task_manager._tasks[task_id] = task
 
@@ -169,7 +175,7 @@ async def test_multi_doc_selects_by_doc_dir(
     write_code_layout(sub, CodeLayout(files=[CodeFileLayout(
         path="a.py", lines=[CodeLineBox(7, "p.col0", (0, 0, 5, 5))],
     )]))
-    _inject_task("c-multi", out)
+    _inject_task("c-multi", out, doc_dir="projA")
 
     resp_root = await api_client.get("/api/v1/tasks/c-multi/code-layout")
     assert resp_root.status_code == 404
@@ -362,6 +368,28 @@ async def test_authoritative_code_layout_rejects_ambiguous_source_stem(
     resp = await api_client.get("/api/v1/tasks/c-ambiguous/code-layout")
 
     assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_authoritative_code_layout_resolves_explicit_filenames(
+    api_client: AsyncClient,
+    tmp_path: Path,
+) -> None:
+    """同名多张照片逐一按完整页名核验，不可借同 stem 的另一份凭据。"""
+    out, sources = tmp_path / "out", tmp_path / "sources"
+    out.mkdir()
+    lines = []
+    for i, name in enumerate(("scan.jpg", "scan.png"), 1):
+        source = sources / name
+        _save_image(source, "white")
+        _publish_input_geometry(out, source, source)
+        lines.append(CodeLineBox(i, f"./{name}.col0", (0, 0, 20, 20)))
+    write_code_layout(out, CodeLayout(files=[CodeFileLayout("foo.py", lines)]))
+    _inject_task("explicit", out, sources)
+    url = "/api/v1/tasks/explicit/code-layout"
+    assert (await api_client.get(url)).status_code == 200
+    _save_image(sources / "scan.png", "blue")
+    assert (await api_client.get(url)).status_code == 404
 
 
 @pytest.mark.asyncio

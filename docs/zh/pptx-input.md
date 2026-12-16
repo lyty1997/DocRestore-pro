@@ -29,6 +29,9 @@ SPDX-License-Identifier: Apache-2.0
 任务开启隐私脱敏时，流水线在开始摄取前拒绝 PPTX 输入。直解析同时产生正文、嵌入图片和逐页预览，
 目前缺少覆盖这三类产物的脱敏流程；更换输出目录也不能使这类输入具备脱敏能力。
 
+直接解析与计算原件摘要共用同一份 PPTX 字节。交付时将其与两份 Markdown 绑定，
+供[资料库原件核对](wiki-rag-admission.md)使用。预览路径中的临时 PDF 摘要仅属于渲染缓存。
+
 | 候选 | 取舍 | 结论 |
 |---|---|---|
 | LibreOffice headless 渲染后 OCR | 把可结构化文本先栅格化再 OCR，反而丢结构、慢、失败面大 | 不选 |
@@ -105,7 +108,8 @@ PPTX 是输入类型，和文档/代码/PPT 三种处理模式正交。但因为
 - pipeline 集成测试：单 PPTX 落根、多 PPTX 分目录、损坏 PPTX 转 `PipelineResult.error`。
 - API 测试：上传/服务器 stage 允许 `.pptx`；图片/PDF/PPTX 混选拒绝。
 - **幻灯片渲染单元测试**：soffice 可用时 `render_pptx_to_dir` 产出 `{stem}_slide_0001.png`（`shutil.which("soffice") is None` 时 `skip`）；soffice 不可用路径（monkeypatch）→ 抛 `PptxSlideRenderUnavailable`、`_ingest_pptx` 挂 `pptx_slides_unavailable` warning 且不失败整篇。
-- **resume 守卫测试**：`image_dir` 已存在上一轮 `*_slide_*.png` 时，`_ingest_pptx` 不误判「PPTX 与图片混合」。
+- **续跑检查**　保留有渲染记录且摘要一致的幻灯片预览，验证缩页后仍可续跑。
+  若同名照片没有记录或摘要已变化，在写入前按混合输入拒绝，保留照片字节。
 - 前端测试：多文档源图按 `{stem}_slide_NNNN.png` marker 过滤到对应子文档；无图片时降级提示。
 
 ## 8. 幻灯片预览渲染（#6 增补）
@@ -145,5 +149,16 @@ stop
 ### 8.3 fail-closed 与降级
 
 - soffice 缺失 / 转换失败 / 页数与幻灯片数不符：**不阻断** Markdown 产出；渲染图缺失时左侧该页不显示。
+- 预览转换由 LibreOffice 打开与直解析时 PPTX 摘要一致的本机临时副本。
+  发布时再次核对源文件、幻灯片数及固定页名。原件有变、缺页、截断或命名不一致时，
+  该册不提供预览，避免错页对照或展示上一次的图片。正文与原件绑定不受预览成败影响。
 - 关键降级挂 `PipelineResult.warnings`（新 warning code `pptx_slides_unavailable`，三语 i18n），前端软提示「未生成幻灯片预览（LibreOffice 不可用）」，绝不静默。
-- resume/retry：`render_pdf_to_dir` sentinel 命中则跳过栅格化；`_ingest_pptx` 的输入互斥自检改用 `_has_foreign_images`（忽略自产 `*_slide_????.png`），避免二次运行误报混合输入。
+- 续跑与重试复用完整的渲染缓存。混合输入检查只豁免与本目录渲染记录逐件核对过的预览图，
+  包括缩页后仍在磁盘的旧页。无法核实的同名图片按混合输入处理，避免覆盖原照片。
+- 老版本的幻灯片记录只包含中间 PDF 的摘要。用 [LibreOffice 转换](https://help.libreoffice.org/latest/zh-CN/text/shared/guide/start_parameters.html)
+  同一份幻灯片两次，中间 PDF 的字节可能变化。仅在清单命名、分册、总页数和页序一致时，
+  用当前配置在临时目录重绘并逐页核对 PNG 摘要。预检不写输入目录，隐私任务不启动转换器。
+  正式渲染再次核对相同文件，兼容旧页号宽度，已有同版预览不换写。无转换器或页图变化时
+  保留照片并拒绝混合输入。此核对只用于区分输入，原件仍以直解析的 PPTX 字节为准。
+  在单册和多册布局间切换时，复用 [PDF 预览的历史页规则](pdf-mode.md)，避免把根目录
+  和同名子目录的同一张幻灯片同时列为当前页。

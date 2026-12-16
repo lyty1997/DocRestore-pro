@@ -207,6 +207,7 @@ def test_basic_initialize_passes_cpu_device(
     final_fingerprint = module._finalize_geometry_cache_fingerprint(
         "basic-config",
         versions,
+        pipeline="basic",
     )
     assert response == {
         "ok": True,
@@ -445,6 +446,7 @@ def test_geometry_fingerprint_handshake_includes_runtime_versions(
     expected = module._finalize_geometry_cache_fingerprint(
         "config-fingerprint",
         versions,
+        pipeline="vl",
     )
     assert response == {
         "ok": True,
@@ -517,6 +519,185 @@ def test_cpu_ocr_skips_cuda_cache_cleanup(
     assert manifest["text_lines_sha256"] == hashlib.sha256(
         (ocr_dir / "text_lines.jsonl").read_bytes(),
     ).hexdigest()
+
+
+@pytest.mark.parametrize("format_", ["md", "html"])
+def test_numbered_crops_keep_original_bytes_and_prose(
+    tmp_path: Path, format_: str,
+) -> None:
+    """字典序中的 10.jpg 先于 2.jpg，边枚举边改名会覆盖尚未读取的图片。"""
+    from docrestore.output.markdown_refs import rendered_images
+
+    module = _load_worker_module()
+    images = tmp_path / "imgs"
+    images.mkdir()
+    sample = "示例路径 imgs/3.jpg 和 images/10.jpg.tmp"
+    data = [f"image {i}".encode() for i in range(12)]
+    lines = [sample, ""]
+    for i, raw in enumerate(data):
+        name = f"{i}.jpg"
+        (images / name).write_bytes(raw)
+        lines.append(
+            f"![](imgs/{name})" if format_ == "md" else f'<img src="imgs/{name}">'
+        )
+    (tmp_path / "source.md").write_text("\n".join(lines))
+    body, count = module.Worker._reorganize_output(tmp_path, "source")
+    assert count == len(data)
+    markdown = body.read_text()
+    actual = [(tmp_path / name).read_bytes() for _, name in rendered_images(markdown)]
+    assert actual == data
+    assert sample in markdown
+
+
+@pytest.mark.parametrize("markup", [
+    "![文本](imgs/chart.png)", "<img src='imgs/chart.png'>",
+    '<img src=" imgs/chart.png ">', '<img src="imgs/chart.png" SRC="imgs/missing.png">',
+    '![文本](<imgs/chart.png> "图题")', "![图][label]\n\n[label]: imgs/chart.png",
+])
+def test_worker_renames_only_visible_image_targets(markup: str) -> None:
+    worker = _load_worker_module().Worker
+    example = f"~~~md\n{markup}\n~~~\n\n"
+    expected = example + markup.replace("imgs/chart.png", "images/1.jpg")
+    renamed = worker._update_image_refs_in_markdown(
+        example + markup, set(), {"chart.png": "1.jpg"},
+    )
+    assert renamed == expected
+
+
+def test_isolated_worker_uses_the_same_formula_delimiters_as_delivery() -> None:
+    """独立客户端不安装 docrestore，规则变化须与控制进程同步回归。"""
+    from docrestore.output.markdown_refs import MATH_PATTERN
+
+    assert _load_worker_module()._MATH.pattern.encode("ascii") == MATH_PATTERN
+
+
+@pytest.mark.parametrize("syntax", [
+    r"$x+\text{![](imgs/draft.png)}$",
+    r"$x+\text{![](imgs/chart.png)}$",
+    r"$x+\text{<img src='imgs/draft.png'>}$",
+    r"$x+\text{\$ ![](imgs/draft.png)}$",
+    r"\(\text{![](imgs/draft.png)}\)",
+    r"\[\text{![](imgs/draft.png)}\]",
+    "$$x+\n\\text{![](imgs/draft.png)}$$",
+    "  $$\n\\text{![](imgs/draft.png)}\n\n+1\n  $$",
+    "`![](imgs/draft.png)`",
+    "~~~md\n$$\n![](imgs/draft.png)\n~~~",
+    "<table><tr><td>图</td></tr></table>\n~~~html\n<img src='imgs/draft.png'>\n~~~",
+    "<table>\n\n<tr><td>图</td></tr>\n</table>\n~~~\n<img src='imgs/draft.png'>\n~~~",
+])
+def test_worker_preserves_literal_image_examples_in_math(
+    tmp_path: Path, syntax: str,
+) -> None:
+    """独立进程整理后，同名与不存在的示例都应逐字保留。"""
+    from docrestore.output.markdown_refs import rendered_images
+
+    images = tmp_path / "imgs"
+    images.mkdir()
+    (images / "chart.png").write_bytes(b"chart")
+    actual = "费用 $20 ![图](imgs/chart.png) $30"
+    gap = "\n" if syntax.startswith("<table") else "\n\n"
+    (tmp_path / "page.md").write_text(syntax + gap + actual)
+    path, count = _load_worker_module().Worker._reorganize_output(tmp_path, "page")
+    assert count == 1
+    text = path.read_text()
+    assert text == syntax + gap + actual.replace("imgs/chart.png", "images/0.jpg")
+    assert [src for _, src in rendered_images(text)] == ["images/0.jpg"]
+    assert (tmp_path / "images/0.jpg").read_bytes() == b"chart"
+
+
+@pytest.mark.parametrize("kind", ["structure", "vl", "basic"])
+def test_worker_does_not_reuse_crops_with_old_markdown_rules(
+    monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    """旧正文可能已经把公式示例改成了真实裁图名，basic 没有这个处理步骤。"""
+    module = _load_worker_module()
+    versions = {"paddleocr": "3.7.0", "paddlex": "3.7.2", "paddlepaddle": "3.3.0"}
+    monkeypatch.setattr(module, "_runtime_ocr_versions", lambda: versions)
+    worker = module.Worker()
+    worker._pipeline_kind = kind
+    result = worker._initialize_success("config", use_doc_unwarping=False)
+    payload: dict[str, object] = {
+        "config_fingerprint": "config", "runtime_versions": versions,
+    }
+    for version in (None, 2):
+        if version is not None:
+            payload["image_references"] = version
+        old = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        prior = hashlib.sha256(old.encode()).hexdigest()
+        reused = result["geometry_cache_fingerprint"] == prior
+        assert reused == (kind == "basic" and version is None)
+
+
+def test_filtered_icon_and_missing_image_cannot_claim_renumbered_crop() -> None:
+    worker = _load_worker_module().Worker
+    example = "`![](imgs/0.jpg)`"
+    body = f'{example}\n\n<img src="imgs/0.jpg">\n\n![有效](imgs/plot.jpg)'
+    actual = worker._update_image_refs_in_markdown(
+        body, {"0.jpg"}, {"plot.jpg": "0.jpg"},
+    )
+    assert example in actual
+    assert actual.count("images/0.jpg") == 1
+    assert "![有效](images/0.jpg)" in actual
+    with pytest.raises(ValueError, match="图片"):
+        worker._update_image_refs_in_markdown(body, set(), {"plot.jpg": "0.jpg"})
+
+
+def test_icon_filter_preserves_location_of_real_chart(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from docrestore.ocr.paddle_ocr import _build_layout_regions
+
+    images = tmp_path / "imgs"
+    images.mkdir()
+    Image.new("RGB", (10, 10)).save(images / "icon.jpg")
+    Image.new("RGB", (75, 75)).save(images / "chart.jpg")
+    (tmp_path / "source.md").write_text(
+        '<div><img src="imgs/icon.jpg"/></div>\n\n![图](imgs/chart.jpg)\n',
+    )
+    coordinates = [
+        {"label": "image", "bbox": [0, 0, 10, 10]},
+        {"label": "chart", "bbox": [0, 20, 75, 95]},
+    ]
+    body, count = _load_worker_module().Worker._reorganize_output(
+        tmp_path, "source", 64, image_regions=coordinates,
+    )
+    assert count == 1
+    assert "icon" not in body.read_text()
+    icon, chart = _build_layout_regions(coordinates, body.read_text())
+    assert icon.image_ref == ""
+    assert chart.image_ref == "images/0.jpg"
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_change_during_inference_cannot_sign_replacement(
+    tmp_path: Path, restore: bool,
+) -> None:
+    """旧图推理后恰好替换同名输入，不能为新图签下旧缓存。"""
+    module = _load_worker_module()
+    worker = module.Worker()
+    worker._device = "cpu"
+    worker._pipeline_kind = "basic"
+    worker._geometry_cache_fingerprint = "a" * 64
+    source = tmp_path / "page.png"
+    source.write_bytes(b"first")
+
+    class FakePipeline:
+        def predict(self, image_path: str) -> list[object]:
+            Path(image_path).write_bytes(b"replaced")
+            if restore:
+                Path(image_path).write_bytes(b"first")
+            return [types.SimpleNamespace(json={"res": {}})]
+
+    worker._pipeline = FakePipeline()
+    worker._get_image_size = lambda path: (10, 20)
+    worker._extract_text_lines = lambda result: [
+        {"bbox": [1, 1, 5, 5], "text": "first", "score": 0.8},
+    ]
+    response = worker.handle_ocr(str(source), str(tmp_path))
+    assert not response["ok"]
+    assert "输入" in response["error"]
+    assert not (tmp_path / "page_OCR/basic_cache.json").exists()
+    assert not (tmp_path / "page_OCR/result.mmd").exists()
 
 
 def test_basic_sidecar_write_failure_removes_new_result(

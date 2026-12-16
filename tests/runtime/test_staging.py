@@ -630,6 +630,8 @@ def _make_sources(tmp_path: Path) -> tuple[Path, StagingSpec]:
         source,
         "setuptools",
     )
+    for name in ("markdown-it-py", "mdurl"):
+        paddle_wheels[name] = _write_installed_distribution_wheel(source, name)
 
     frontend = source / "frontend-dist"
     assets = frontend / "assets"
@@ -701,6 +703,8 @@ def _make_sources(tmp_path: Path) -> tuple[Path, StagingSpec]:
             paddle_wheels[name].relative_to(source)
             for name in (
                 "lxml",
+                "markdown-it-py",
+                "mdurl",
                 "paddleocr",
                 "paddlepaddle-gpu",
                 "paddlex",
@@ -1041,15 +1045,18 @@ def test_requires_exactly_one_paddlepaddle_client_distribution(
             )
 
 
+@pytest.mark.parametrize("missing", ["lxml", "markdown-it-py"])
 def test_rejects_missing_required_paddle_client_distribution(
-    tmp_path: Path,
+    tmp_path: Path, missing: str,
 ) -> None:
     """lxml 等实际 import 闭包不能继续从 user-site 泄漏取得。"""
     source = tmp_path / "source"
     source.mkdir()
     wheels = _paddle_wheel_paths(
         source,
-        ("paddleocr", "paddlepaddle-gpu", "paddlex"),
+        tuple(name for name in (
+            "paddleocr", "paddlepaddle-gpu", "paddlex", "lxml", "markdown-it-py",
+        ) if name != missing),
     )
 
     with pytest.raises(StagingError, match="缺少必须 distribution"):
@@ -1070,6 +1077,7 @@ def test_rejects_paddle_client_headless_opencv_python(
         source,
         (
             "lxml",
+            "markdown-it-py",
             "opencv-python-headless",
             "paddleocr",
             "paddlepaddle-gpu",

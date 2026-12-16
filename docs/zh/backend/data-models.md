@@ -94,17 +94,25 @@ class PageOCR:
     coordinate_space: Literal["input", "derived"] | None = None  # bbox 像素空间来源；无几何时为空
     geometry_image_path: Path | None = None  # bbox 所属实际像素图；input 可直接引用 OCR 输入
     geometry_sha256: str | None = None  # geometry_image_path 文件字节摘要
+    ocr_input_sha256: str | None = None  # 引擎核验的首遍 OCR 输入摘要，独立于 bbox 底图
+    crop_sha256: dict[str, str] | None = None  # 本轮 OCR 可交付裁图的相对路径与摘要
 ```
 
 **生命周期**：
 - OCR 层创建，填充 `image_path`、`image_size`、`raw_text`、`regions`、`output_dir`、`has_eos`，以及代码模式所需的 `text_lines`；Pipeline 在逐页发布前把本轮实际送入 worker 的路径写入 `ocr_input_path`，再把 `image_path` 恢复为原始来源页标识
+- DeepSeek 和 Paddle 命中磁盘缓存时同时带回核验过的 `ocr_input_sha256`。引擎内部裁栏仍继承
+  首遍摘要。绑定 PDF 时直接输入与渲染清单核对，手动裁剪输入与实际裁剪图核对。
+- 两个引擎在识别与缓存路径上都以 `crop_sha256` 登记本轮裁图，空字典表示无可交付裁图。
+  其他已经单独管理图片的输入链路可不提供。下载前复核实际复制的字节，缺失或不符按裁图缺失报告。
 - structure/VL 有可信 bbox 时同时填充 `layout_regions`、`coordinate_space`、`geometry_image_path` 与
   `geometry_sha256`：`input` 表示底图与该次 worker OCR 输入逐像素一致，`derived` 表示底图是 UVDoc 等
   预处理后的独立像素平面；两者都不是软降级，无几何输出才统一留空
 - 清洗层填充 `cleaned_text`
 - 去重层读取 `cleaned_text` 进行合并
 - 代码模式从 `text_lines` 进入 IDE 布局识别链路；`image_size` 与 `text_lines.bbox` 均绑定
-  `ocr_input_path` 像素空间。手动裁剪后启用代码栏二次 OCR 时必须从该预处理图裁栏，不能用恢复后的原图
+  引擎核验过的首轮输入字节。发布代码行框时按识别摘要复核底图，换版则标记底图不可用，
+  同时停用该页依赖底图的二次识别。旧引擎没有提供摘要时仍按发布时的文件校验。
+  手动裁剪后启用代码栏二次 OCR 时必须从 `ocr_input_path` 对应的预处理图裁栏，不能用恢复后的原图
   `image_path`；Pipeline 还会用 `ocr_input_path` + SHA-256 为代码 basic 页发布 input-space geometry ref，
   供 API 精确选择原图或手动裁剪底图。OCR 引擎若不支持行级输出，应在代码模式下明确报告能力缺失而不是
   静默退化
@@ -212,6 +220,8 @@ class PipelineResult:
     doc_dir: str = ""                  # 相对 task.output_dir 的子目录名（单目录为 ""）
     # 子文档级错误占位：process_tree 某 leaf 失败时非空、markdown 可能为空；空串=成功。
     error: str = ""
+    preview_pages: dict[str, str] | None = None  # 预览页名摘要 → 页图摘要，仅供服务内部核验
+    page_keys: set[str] | None = None  # 分册登记的页标文件名摘要
 
 @dataclass
 class PipelineWarning:
@@ -224,6 +234,34 @@ class PipelineWarning:
 ```
 
 `process_many()` 返回**单个** `PipelineResult`（一个目录一篇文档）。`process_tree()` 多子目录时每个叶子目录一份、聚合为 `list[PipelineResult]`，各自产物位于 `output_dir/{doc_dir}/` 下。
+
+PDF 渲染结果 `PdfRenderResult` 包含成功页数、预期页数和 `pdf_sha256`。普通 PDF 文档和
+直解析 PPTX 在交付目录写入 [OriginalBinding](../../../backend/docrestore/output/original.py)。
+版本 1 记录种类、原件、成稿及带页标稿的摘要，不含源路径。是否可用须先核对
+[任务归属](pipeline.md)，再验证[同版输入](../wiki-rag-admission.md)。
+
+`task_results.warnings` 保存结构化警告数组，兼容旧任务的字符串数组、缺省空数组及历史 NULL。
+若记录不可解码或不是数组，读取层单独标示警告不可用，不将内容写入日志。
+任务管理器保留分册下标，停止该册的交付和编辑，避免抹去未完成实体检查的信号。
+
+`task_results.preview_pages` 是可空 TEXT。PDF 和直解析 PPTX 在终态事务中保存每个分册
+实际渲染页的 SHA-256 映射（UTF-8 文件名摘要到 PNG 内容摘要），不保存文件名明文或图片。
+空对象表示无可交付预览，NULL 对应历史结果或无渲染步骤的分册。任务重载沿用当时的映射，
+不能根据当下输入目录的渲染清单重新生成。
+
+`task_results.page_keys` 与结果同事务写入，按[可空列迁移](https://www.sqlite.org/lang_altertable.html#alter_table_add_column)。
+TEXT 保存该分册实际输入页名的 SHA-256 数组，沿用 `preview_pages` 的页名算法，覆盖普通文档照片、
+幻灯片和渲染页。该记录仅区分页标和示例，不证明图片字节同版，不提供原件权限。
+人工编辑不扩充登记。旧行及无此登记的模式保留 NULL，损坏记录按空集处理并记录告警。
+
+任务表的 `output_root` 为可空 TEXT 列。新任务登记时从 Storage 规范前缀取得绝对工作目录，
+随登记一起写入。`output_dir` 继续保留调用方使用的路径。旧行默认为 NULL。用历史分册的
+输出路径和分册相对路径交叉核对目录。失败分册也记录了预期写入位置，只用于限制目录范围，
+不能证明成稿存在或单独授权删除。目录冲突时保留记录，恢复登记路径后可重试。
+旧任务没有分册记录时无法追溯原别名，只能核对仍在原处的直接目录。
+
+任务表的 `published_reports` 为可空 TEXT 列。新任务认领目录后存储相对于任务输出根的
+报告路径 JSON 数组，仅用于对照 Storage 列出的文件。旧行默认为 NULL，详见[本轮交付](pipeline.md)。
 
 > **消费方契约（两处易踩坑）**：① `warnings` 是 `PipelineWarning` 对象列表（`{code, params}`），**不是** `list[str]`——直接拼接/字符串匹配会拿到对象；本地化展示按 `code` 翻译、`params` 插值（对外 JSON 形态见 `json-export.md`）。② `error` 字段是 `process_tree` 部分失败语义的关键：`error` 非空、`markdown` 可能为空的失败子文档**不能**当成功文档入库/展示，前端应显示错误文本而非预览。
 
@@ -300,7 +338,7 @@ class CodeColumn:
 ```python
 @dataclass
 class PageColumn:
-    page_stem: str                     # 来源图片 stem（不含扩展名）
+    page_stem: str                     # 来源图片 stem，隔离页使用 ./完整文件名
     column_index: int                  # 该栏在所在图中的列序号
     meta: IDEMeta                      # 文件路径/语言候选
     column: CodeColumn                 # 代码栏组装结果

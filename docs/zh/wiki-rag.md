@@ -5,7 +5,9 @@ SPDX-License-Identifier: Apache-2.0
 
 # DocRestore Wiki 资料库与引用式 RAG
 
-> 首版已按可独立验收的任务细化，尚未实现。Android 开发暂搁。先用现有 Web 工作台验证个人资料库。
+> 首版按可独立验收的任务推进。Web 工作台已在本地实现[暂存、录入和正式库恢复](wiki-admission-acceptance.md)，
+> 需[显式启用](wiki-rag-admission.md#81-服务与存储)。下文的全文检索、Wiki 与问答仍属后续设计。
+> Android 开发暂搁。
 > [离线原型](wiki-rag-prototype.html) · [任务与验收总表](wiki-rag-verification.md) · [已确认决策](personal-library-product.md#163-电脑端-wiki-已确认决策)
 
 详细设计分为[暂存与录入](wiki-rag-admission.md)、[阅读校对与主题整理](wiki-rag-reading.md)、

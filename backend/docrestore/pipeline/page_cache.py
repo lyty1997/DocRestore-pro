@@ -4,6 +4,7 @@
 """分配逐页 OCR 的写入目录，旧引擎仍可按实际输入的 stem 写缓存。"""
 
 import hashlib
+import re
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from itertools import groupby, islice
@@ -17,7 +18,10 @@ def page_cache_roots(siblings: Iterable[Path], output: Path) -> dict[Path, Path]
         names[image.stem.casefold()].append(image)
     isolated: set[str] = set()
     for stem, pages in names.items():
-        if len(pages) > 1 or stem.startswith("drpage_"):
+        # 成稿中的图片路径同时用于 Markdown、HTML 和 URL。保留原图定位，
+        # 不把路径分隔或语法字符直接拼接进目标。
+        if (len(pages) > 1 or stem.startswith("drpage_")
+                or not all(re.fullmatch(r"[\w.-]+", p.stem) for p in pages)):
             isolated.add(stem)
         # 裁图、矫正和引擎二次裁图均以“来源 stem + 下划线 + 阶段”命名。
         for index, char in enumerate(stem):

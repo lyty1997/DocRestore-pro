@@ -28,13 +28,23 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from httpx import AsyncClient
+from starlette.types import Message
 
 from docrestore.api import routes
-from docrestore.pipeline.task_manager import Task, TaskStatus
+from docrestore.models import PipelineResult, PipelineWarning
+from docrestore.persistence.database import TaskDatabase
+from docrestore.pipeline.config import PdfRenderConfig
+from docrestore.pipeline.render import pptx_slides, render_pdf_to_dir
+from docrestore.pipeline.task_manager import Task, TaskManager, TaskStatus
+from tests.pipeline.test_pdf_ingest import _build_pipeline
+from tests.support.pdf_fixtures import make_pdf
+from tests.support.pptx_fixtures import make_pptx
 
 
 def _inject_task_with_images(
@@ -61,6 +71,213 @@ def _inject_task_with_images(
     )
     routes._task_manager._tasks[task_id] = task
     return img_dir
+
+
+@pytest.mark.parametrize("slides", [False, True])
+@pytest.mark.parametrize("restart", [False, True])
+async def test_source_render_belongs_to_the_delivered_task(
+    api_client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    *, slides: bool, restart: bool,
+) -> None:
+    """两个任务共用输入而输出独立，后一次重绘不能让前一份成稿获得别版预览。"""
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    page = "doc_slide_0001.png" if slides else "doc_page_0001.png"
+    db = TaskDatabase(str(tmp_path / "tasks.db"))
+    await db.initialize()
+    manager = TaskManager(_build_pipeline(), db=db)
+    try:
+        versions: list[tuple[str, bytes]] = []
+        labels: list[str] = []
+
+        def convert(soffice: str, path: Path, work: Path) -> Path:
+            preview = work / "preview.pdf"
+            make_pdf(preview, labels)
+            return preview
+
+        monkeypatch.setattr(pptx_slides, "_find_soffice", lambda: "test")
+        monkeypatch.setattr(pptx_slides, "_convert_pptx_to_pdf", convert)
+        for version in ("first", "replacement"):
+            labels[:] = [version]
+            if slides:
+                make_pptx(inputs / "doc.pptx", labels)
+            else:
+                make_pdf(inputs / "doc.pdf", labels)
+            task = manager.create_task(str(inputs), str(tmp_path / version))
+            await manager.run_task(task.task_id)
+            assert task.status is TaskStatus.COMPLETED
+            assert not any(w.code == "pptx_slides_unavailable"
+                           for w in task.results[0].warnings)
+            versions.append((task.task_id, (inputs / page).read_bytes()))
+        assert versions[0][1] != versions[1][1]
+        if restart:
+            await manager.shutdown()
+            manager = TaskManager(_build_pipeline(), db=db)
+            assert await manager.load_persisted_tasks() == 2
+        with patch.object(routes, "_get_manager", return_value=manager):
+            before, after = versions
+            current = f"/api/v1/tasks/{after[0]}/source-images"
+            assert (await api_client.get(current)).json()["images"] == [page]
+            assert (await api_client.get(f"{current}/{page}")).content == after[1]
+            previous = f"/api/v1/tasks/{before[0]}/source-images"
+            assert (await api_client.get(previous)).json()["images"] == []
+            assert (await api_client.get(f"{previous}/{page}")).status_code == 404
+            region = {"source_filename": page, "box": {
+                "x0": 1, "y0": 1, "x1": 30, "y1": 30,
+            }}
+            crop = await api_client.post(
+                f"/api/v1/tasks/{before[0]}/crop-figure", json=region,
+            )
+            assert crop.status_code == 404
+            assert not list((tmp_path / "first").rglob("manual_*.jpg"))
+            current_crop = await api_client.post(
+                f"/api/v1/tasks/{after[0]}/crop-figure", json=region,
+            )
+            assert current_crop.status_code == 200
+            saved = tmp_path / "replacement" / current_crop.json()["asset_path"]
+            assert saved.is_file()
+    finally:
+        await manager.shutdown()
+        await db.close()
+
+
+@pytest.mark.parametrize("slides", [False, True])
+@pytest.mark.parametrize("multiple", [False, True])
+@pytest.mark.parametrize("foreign", [False, True])
+@pytest.mark.parametrize("alias", [False, True], ids=["direct", "via-root"])
+async def test_legacy_preview_after_volume_count_changes(
+    api_client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    *, slides: bool, multiple: bool, foreign: bool, alias: bool,
+) -> None:
+    """增减原件后，另一布局的同版页不会重复交付，换过的照片仍须保留。"""
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    if alias:
+        inputs = tmp_path / "alias"
+        inputs.symlink_to(tmp_path / "inputs", target_is_directory=True)
+    manager = TaskManager(_build_pipeline())
+    cfg = manager.pipeline.config.pdf
+    labels = ["one"]
+    word = "slide" if slides else "page"
+    pdf = tmp_path / "converted.pdf" if slides else inputs / "doc.pdf"
+    make_pdf(pdf, labels)
+    if slides:
+        make_pptx(inputs / "doc.pptx", labels)
+        monkeypatch.setattr(pptx_slides, "_find_soffice", lambda: "test")
+        monkeypatch.setattr(pptx_slides, "_convert_pptx_to_pdf", lambda *_: pdf)
+    old = inputs if multiple else inputs / "doc"
+    render_pdf_to_dir(pdf, old, cfg=cfg, page_word=word, name_prefix="doc_")
+    marker = old / ".render_done.json"
+    data = json.loads(marker.read_bytes())
+    del data["from_snapshot"], data["pages"], data["previous_pages"]
+    marker.write_text(json.dumps(data))
+    page = old / f"doc_{word}_0001.png"
+    if foreign:
+        page.write_bytes(b"photo")
+    if multiple:
+        if slides:
+            make_pptx(inputs / "more.pptx", labels)
+        else:
+            make_pdf(inputs / "more.pdf", labels)
+    before = {p: p.read_bytes() for p in inputs.rglob("*") if p.is_file()}
+    try:
+        assert routes._has_mixed_input(str(inputs), cfg) is foreign
+        assert {p: p.read_bytes() for p in inputs.rglob("*") if p.is_file()} == before
+        if foreign:
+            return
+        task = manager.create_task(str(inputs), str(tmp_path / "out"))
+        await manager.run_task(task.task_id)
+        assert task.status is TaskStatus.COMPLETED
+        assert page.read_bytes() == before[page]
+        assert not routes._has_mixed_input(str(inputs), cfg)
+        with patch.object(routes, "_get_manager", return_value=manager):
+            url = f"/api/v1/tasks/{task.task_id}/source-images"
+            listed = (await api_client.get(url)).json()["images"]
+            expected = ([f"{stem}/{stem}_{word}_0001.png" for stem in ("doc", "more")]
+                        if multiple else [page.name])
+            assert listed == expected
+            assert not json.loads(marker.read_bytes())["from_snapshot"]
+            rel = page.relative_to(inputs).as_posix()
+            assert (await api_client.get(f"{url}/{rel}")).status_code == 404
+            page.write_bytes(b"replacement photo")
+            assert routes._has_mixed_input(str(inputs), cfg)
+            assert rel in (await api_client.get(url)).json()["images"]
+    finally:
+        await manager.shutdown()
+
+
+async def test_preview_response_keeps_the_checked_content(
+    api_client: AsyncClient, tmp_path: Path,
+) -> None:
+    """路由取得响应和 ASGI 实际发送之间发生重绘，不能发送另一版图片。"""
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    make_pdf(inputs / "doc.pdf", ["first"])
+    manager = TaskManager(_build_pipeline())
+    try:
+        task = manager.create_task(str(inputs), str(tmp_path / "out"))
+        await manager.run_task(task.task_id)
+        assert task.status is TaskStatus.COMPLETED
+        page = inputs / "doc_page_0001.png"
+        first = page.read_bytes()
+        with patch.object(routes, "_get_manager", return_value=manager):
+            response = await routes.get_source_image(task.task_id, page.name)
+            page.write_bytes(b"replacement")
+            body = bytearray()
+
+            async def send(message: Message) -> None:
+                if message["type"] == "http.response.body":
+                    body.extend(message["body"])
+
+            async def receive() -> Message:
+                return {"type": "http.disconnect"}
+
+            await response(
+                {"type": "http", "method": "GET", "headers": []}, receive, send,
+            )
+            assert body == first
+            url = f"/api/v1/tasks/{task.task_id}/source-images"
+            assert (await api_client.get(url)).json()["images"] == []
+            assert (await api_client.get(f"{url}/{page.name}")).status_code == 404
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.parametrize("scenario", ["shrink", "failed", "omitted", "photo"])
+async def test_previews_only_include_current_render(
+    api_client: AsyncClient, tmp_path: Path, scenario: str,
+) -> None:
+    inputs = _inject_task_with_images("render", tmp_path, [])
+    assert routes._task_manager is not None
+    task = routes._task_manager._tasks["render"]
+    is_pptx = scenario == "failed"
+    word = "slide" if is_pptx else "page"
+    pdf = tmp_path / "preview.pdf" if is_pptx else inputs / "doc.pdf"
+    if is_pptx:
+        (inputs / "doc.pptx").write_bytes(b"synthetic")
+    for labels in (["first", "second"], ["first"]):
+        make_pdf(pdf, labels)
+        render_pdf_to_dir(
+            pdf, inputs, cfg=PdfRenderConfig(), page_word=word, name_prefix="doc_",
+        )
+    current, old = f"doc_{word}_0001.png", f"doc_{word}_0002.png"
+    warnings = [PipelineWarning("pptx_slides_unavailable")] if is_pptx else []
+    task.results = [PipelineResult(
+        output_path=tmp_path / "document.md", markdown="", warnings=warnings,
+        doc_dir="other" if scenario == "omitted" else "",
+    )]
+    expected = [] if scenario in {"omitted", "failed"} else [current]
+    if scenario == "photo":
+        (inputs / old).write_bytes(b"new photo at previous path")
+        expected.append(old)
+    url = "/api/v1/tasks/render/source-images"
+    response = (await api_client.get(url)).json()
+    assert response["images"] == expected
+    assert [f["name"] for f in response["files"] if f["kind"] == "image"] == expected
+    for name in (current, old):
+        status = 200 if name in expected else 404
+        assert (await api_client.get(f"{url}/{name}")).status_code == status
+    assert routes._has_mixed_input(str(inputs)) == (scenario == "photo")
 
 
 class TestListSourceImages:

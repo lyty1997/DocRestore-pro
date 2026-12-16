@@ -71,6 +71,8 @@ export const TaskResultResponseSchema = z.object({
   markdown: z.string(),
   doc_title: z.string().optional(),
   doc_dir: z.string().optional(),
+  /** 当前预览里能核对的页名。旧任务可能没有登记。 */
+  page_names: z.array(z.string()).nullish(),
   /**
    * 子文档级错误（2026-04-21 引入）。非空表示此子文档处理失败，
    * markdown 可能为空，前端应显示 error 而非渲染 markdown。
@@ -135,6 +137,13 @@ export const ActionResponseSchema = z.object({
   message: z.string().optional(),
 });
 export type ActionResponse = z.infer<typeof ActionResponseSchema>;
+
+/** 人工精修的回执。服务端补回说明时返回修正后的预览。 */
+export const UpdateMarkdownResponseSchema = ActionResponseSchema.extend({
+  markdown: z.string().optional(),
+  page_names: z.array(z.string()).optional(),
+});
+export type UpdateMarkdownResponse = z.infer<typeof UpdateMarkdownResponseSchema>;
 
 /** 批量清理任务响应 */
 export const TaskCleanupResponseSchema = z.object({
@@ -348,6 +357,24 @@ export type DiagnoseCodeFileResponse = z.infer<
   typeof DiagnoseCodeFileResponseSchema
 >;
 
+export const CodeLineAlternativeSchema = z.object({
+  page: z.string(),
+  column: z.number(),
+  bbox: z.tuple([z.number(), z.number(), z.number(), z.number()]).nullable(),
+  text: z.string(),
+  selected_by_merge: z.boolean(),
+});
+
+export const CodeLineConflictSchema = z.object({
+  line_no: z.number(),
+  alternatives: z.array(CodeLineAlternativeSchema),
+  selection_evidence: z.object({
+    method: z.string().optional(),
+    selected_confidence: z.number().optional(),
+    confidence_gap: z.number().optional(),
+  }).optional(),
+});
+
 export const FilesIndexEntrySchema = z.object({
   path: z.string(),
   filename: z.string(),
@@ -357,6 +384,7 @@ export const FilesIndexEntrySchema = z.object({
   line_count: z.number().default(0),
   line_no_range: z.array(z.number()).default([]),
   flags: z.array(z.string()).default([]),
+  line_conflicts: z.array(CodeLineConflictSchema).optional(),
   /** 由 scripts/age8_compile_check.py 写入；可缺省 */
   compile_status: z
     .enum(["passed", "failed", "skipped"])

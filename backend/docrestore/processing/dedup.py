@@ -28,9 +28,9 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass
 from difflib import SequenceMatcher
-from heapq import merge
 
 from docrestore.models import (
     MergedDocument,
@@ -38,12 +38,26 @@ from docrestore.models import (
     PageOCR,
     Region,
 )
-from docrestore.output.markdown_refs import rendered_image_matches
+from docrestore.output.markdown_refs import (
+    PageImageLabels, iter_page_markers, markdown_lines, rendered_image_matches,
+)
 from docrestore.pipeline.config import DedupConfig
 
 logger = logging.getLogger(__name__)
 _RECORD_FIELD = re.compile(r"^\s*([^:：|<>]{1,32})\s*[:：]\s*(\S.{0,200})\s*$")
 _FIELD_CONTEXT_LINES = 32
+_REVIEW_BOUNDARY_LINES = 80
+
+
+@dataclass(frozen=True)
+class SourceOverlapCandidate:
+    """相邻清洗页中的未确认重叠，行号均从 1 开始。"""
+
+    previous_start_line: int
+    previous_end_line: int
+    following_start_line: int
+    following_end_line: int
+    matched_lines: int
 
 
 def rewrite_image_refs_to_ocr_dir(page: PageOCR, ocr_dirname: str | None = None) -> str:
@@ -60,11 +74,8 @@ def rewrite_image_refs_to_ocr_dir(page: PageOCR, ocr_dirname: str | None = None)
             page.output_dir.name if page.output_dir else f"{page.image_path.stem}_OCR"
         )
     text = page.text
-    matches = merge(
-        re.finditer(r"!\[[^\]]*\]\((?P<target>images/)", text),
-        re.finditer(r"""(?<![\w:-])src\s*=\s*["'](?P<target>images/)""", text, re.I),
-        key=lambda m: m.start(),
-    )
+    # 定义行、尖括号、带标题的图片都可能指向同一裁图；实际目标交给解析器确认。
+    matches = re.finditer(r"(?P<target>images/)", text)
     parts: list[str] = []
     cursor = 0
     for match in rendered_image_matches(text, matches):
@@ -110,7 +121,7 @@ def retain_field_context(
     previous: Sequence[str], kept: str, *, separate_next: bool,
 ) -> list[str]:
     """只保留已发布来源末尾的字段行和空占位，不保存其他正文。"""
-    lines = [*previous, *kept.splitlines()]
+    lines = [*previous, *markdown_lines(kept)]
     if separate_next:
         lines.append("")
     return [line if _RECORD_FIELD.fullmatch(line) else ""
@@ -124,7 +135,7 @@ class PageDeduplicator:
         self._config = config
 
     def _extract_markers_and_content(
-        self, lines: list[str]
+        self, lines: list[str], registered: Collection[str] | None,
     ) -> tuple[list[tuple[int, str]], list[str]]:
         """从文本行中提取 page markers 和纯内容。
 
@@ -135,8 +146,10 @@ class PageDeduplicator:
         """
         markers: list[tuple[int, str]] = []
         content_lines: list[str] = []
+        if registered is None:
+            registered = {m[0] for m in iter_page_markers("\n".join(lines))}
         for line in lines:
-            if line.startswith("<!-- page:"):
+            if line in registered:
                 markers.append((len(content_lines), line))
             else:
                 content_lines.append(line)
@@ -173,6 +186,7 @@ class PageDeduplicator:
 
     def merge_two_pages(
         self, text_a: str, text_b: str, *, previous_source: str | None = None,
+        registered: Collection[str] | None = None,
     ) -> MergeResult:
         """合并两页文本，检测并去除重叠区域。
 
@@ -183,8 +197,8 @@ class PageDeduplicator:
         text_a 为累计成稿时，previous_source 必须是紧邻 text_b 的来源页。
         Page marker 行（<!-- page: xxx -->）会被保留，不参与重叠检测。
         """
-        lines_a = text_a.splitlines()
-        lines_b = text_b.splitlines()
+        lines_a = markdown_lines(text_a)
+        lines_b = markdown_lines(text_b)
 
         if not lines_a or not lines_b:
             combined = text_a + "\n" + text_b
@@ -193,12 +207,13 @@ class PageDeduplicator:
             )
 
         # 提取 markers 和纯内容
-        a_markers, a_content_lines = self._extract_markers_and_content(lines_a)
-        b_markers, b_content_lines = self._extract_markers_and_content(lines_b)
+        extract = self._extract_markers_and_content
+        a_markers, a_content_lines = extract(lines_a, registered)
+        b_markers, b_content_lines = extract(lines_b, registered)
         source_lines = a_content_lines
         if previous_source is not None:
             _, source_lines = self._extract_markers_and_content(
-                previous_source.splitlines(),
+                markdown_lines(previous_source), registered,
             )
         overlap, similarity = self._match_overlap(source_lines, b_content_lines)
         # 上一页可能通过其他入口改写或重排；只有成稿尾部仍精确保有
@@ -219,14 +234,69 @@ class PageDeduplicator:
         context_before: Sequence[str] = (),
     ) -> int:
         """只比较相邻清洗页，并在本地对照已发布的有限字段上下文。"""
-        left = rewrite_image_refs_to_ocr_dir(first).splitlines()
-        right = rewrite_image_refs_to_ocr_dir(following).splitlines()
+        labels = PageImageLabels()
+        left = markdown_lines(labels.bind(rewrite_image_refs_to_ocr_dir(first)))
+        right = markdown_lines(labels.bind(rewrite_image_refs_to_ocr_dir(following)))
         overlap = self._match_overlap(left, right)[0]
         if overlap and context_before and _nearby_field_conflict(
             [*context_before, *left], right, overlap,
         ):
             return 0
         return overlap
+
+    def find_overlap_review_candidate(
+        self, previous: str, following: str,
+    ) -> SourceOverlapCandidate | None:
+        """发现非精确的相邻页首尾候选；不把文字相似当成来源证明。"""
+        previous_lines = markdown_lines(previous)
+        following_lines = markdown_lines(following)
+        exact = self._find_suffix_prefix_overlap(previous_lines, following_lines)
+        if exact and not _nearby_field_conflict(previous_lines, following_lines, exact):
+            return None
+        left = [(i, line) for i, line in enumerate(previous_lines) if line.strip()]
+        right = [(i, line) for i, line in enumerate(following_lines) if line.strip()]
+        left = left[-_REVIEW_BOUNDARY_LINES:]
+        right = right[:_REVIEW_BOUNDARY_LINES]
+        blocks = [
+            block for block in SequenceMatcher(
+                None, [line for _, line in left], [line for _, line in right],
+                autojunk=False,
+            ).get_matching_blocks() if block.size
+        ]
+        if not blocks:
+            return None
+        first, last = blocks[0], blocks[-1]
+        matched = sum(block.size for block in blocks)
+        distinct = {
+            left[index][1]
+            for block in blocks for index in range(block.a, block.a + block.size)
+        }
+        if (matched < 3 or len(distinct) < 3
+                or sum(len(line.strip()) for line in distinct) < 40
+                or first.b > 2 or len(left) - last.a - last.size > 2):
+            return None
+        return SourceOverlapCandidate(
+            previous_start_line=left[first.a][0] + 1,
+            previous_end_line=len(previous_lines),
+            following_start_line=1,
+            following_end_line=right[last.b + last.size - 1][0] + 1,
+            matched_lines=matched,
+        )
+
+    def find_exact_overlap_review_candidate(
+        self, previous: str, following: str,
+    ) -> SourceOverlapCandidate | None:
+        """记录精确的相邻来源候选，是否保留须以实际归并结果为准。"""
+        left, right = markdown_lines(previous), markdown_lines(following)
+        overlap = self._find_suffix_prefix_overlap(left, right)
+        if not overlap:
+            return None
+        return SourceOverlapCandidate(
+            previous_start_line=len(left) - overlap + 1,
+            previous_end_line=len(left), following_start_line=1,
+            following_end_line=overlap,
+            matched_lines=sum(bool(line.strip()) for line in right[:overlap]),
+        )
 
     def _match_overlap(
         self, a_content_lines: list[str], b_content_lines: list[str],
@@ -354,17 +424,23 @@ class PageDeduplicator:
 
         # 准备各页文本：prepend page marker + 重写图片引用
         page_texts: list[str] = []
+        markers: list[str] = []
+        labels = PageImageLabels()
         for page in pages:
             marker = f"<!-- page: {page.image_path.name} -->"
-            body = self._rewrite_image_refs(page)
+            markers.append(marker)
+            body = labels.bind(self._rewrite_image_refs(page))
             page_texts.append(f"{marker}\n{body}")
             all_images.extend(page.regions)
 
         # 滚动合并（带 page marker 的文本）
         merged_text = page_texts[0]
+        registered = {markers[0]}
         for i in range(1, len(page_texts)):
+            registered.add(markers[i])
             result = self.merge_two_pages(
                 merged_text, page_texts[i], previous_source=page_texts[i - 1],
+                registered=registered,
             )
             merged_text = result.text
             if on_progress is not None:
@@ -378,6 +454,27 @@ class PageDeduplicator:
     def _rewrite_image_refs(self, page: PageOCR) -> str:
         """重写图片引用：委托模块级 ``rewrite_image_refs_to_ocr_dir``。"""
         return rewrite_image_refs_to_ocr_dir(page)
+
+
+class AdjacentSourceReview:
+    """只暂存紧邻来源页，供脱敏前发现未确认的重叠。"""
+
+    def __init__(self, dedup: PageDeduplicator) -> None:
+        self._dedup = dedup
+        self._previous: str | None = None
+        self.exact_candidate: SourceOverlapCandidate | None = None
+
+    def advance(self, text: str) -> SourceOverlapCandidate | None:
+        previous, self._previous = self._previous, text
+        self.exact_candidate = None
+        if previous is None:
+            return None
+        self.exact_candidate = self._dedup.find_exact_overlap_review_candidate(
+            previous, text,
+        )
+        if self.exact_candidate is not None:
+            return None
+        return self._dedup.find_overlap_review_candidate(previous, text)
 
 
 class IncrementalMerger:
@@ -395,7 +492,9 @@ class IncrementalMerger:
         self._merged_markdown: str = ""
         self._previous_page_text: str | None = None
         self._page_names: list[str] = []
+        self._markers: set[str] = set()
         self._all_regions: list[Region] = []
+        self._labels = PageImageLabels()
 
     def add_page(
         self, page: PageOCR, *, page_name: str | None = None,
@@ -403,7 +502,8 @@ class IncrementalMerger:
     ) -> None:
         """合并新页到累积文本，更新 page_names / regions 记录。"""
         marker = f"<!-- page: {page_name or page.image_path.name} -->"
-        body = rewrite_image_refs_to_ocr_dir(page, ocr_dirname)
+        self._markers.add(marker)
+        body = self._labels.bind(rewrite_image_refs_to_ocr_dir(page, ocr_dirname))
         new_page_text = f"{marker}\n{body}"
 
         if not self._merged_markdown:
@@ -415,6 +515,7 @@ class IncrementalMerger:
             result = self._dedup.merge_two_pages(
                 self._merged_markdown, new_page_text,
                 previous_source=self._previous_page_text,
+                registered=self._markers,
             )
             self._merged_markdown = result.text
             page.source_overlap_before = result.overlap_lines

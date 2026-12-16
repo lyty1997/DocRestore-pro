@@ -1,23 +1,22 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modified this file after 2026-07-03.
+ */
+
 /**
  * 任务源图与子文档的匹配逻辑。
  */
 
-import { imageNameToPageKey } from "./sourceImagePreview";
+import { pageAnchors, prepareMarkdownBlocks, registeredPageLines } from "./protectedRegions";
 
 export function extractPageNamesFromMarkdown(markdown: string): readonly string[] {
-  const seen = new Set<string>();
-  const pages: string[] = [];
-  for (const match of markdown.matchAll(/<!--\s*page:\s*(.+?)\s*-->/g)) {
-    const page = match[1]?.trim();
-    if (page === undefined || page === "" || seen.has(page)) continue;
-    seen.add(page);
-    pages.push(page);
-  }
-  return pages;
-}
-
-function basename(path: string): string {
-  return imageNameToPageKey(path);
+  const pages = new Set<string>();
+  for (const { name } of pageAnchors(prepareMarkdownBlocks(markdown))) pages.add(name);
+  return [...pages];
 }
 
 function getCandidateImagePrefixes(docDir: string | undefined): readonly string[] {
@@ -31,34 +30,40 @@ function getCandidateImagePrefixes(docDir: string | undefined): readonly string[
   return prefixes;
 }
 
+/** 当前转换的分册目录就是输入目录。上级目录即使含同名照片也不属于本册。 */
+export function registeredImagesForDoc(
+  allImages: readonly string[],
+  docDir: string | undefined,
+  names: readonly string[],
+): readonly string[] {
+  const prefix = docDir ? docDir + "/" : "";
+  const paths = new Set(names.filter((name) => !name.includes("/")).map((name) => prefix + name));
+  return allImages.filter((image) => paths.has(image));
+}
+
 export function filterImagesForDoc(
   allImages: readonly string[],
   docDir: string | undefined,
   markdown = "",
+  pageNames?: readonly string[],
 ): readonly string[] {
-  const rawPageNames = extractPageNamesFromMarkdown(markdown);
-  const pageNames = new Set(rawPageNames);
-  const pageKeys = new Set(
-    rawPageNames.map((pageName) => imageNameToPageKey(pageName)),
-  );
-  const prefixes = getCandidateImagePrefixes(docDir);
-
-  if (rawPageNames.length > 0) {
-    for (const prefix of prefixes) {
-      const matches = allImages.filter(
-        (img) =>
-          img.startsWith(prefix) &&
-          (pageNames.has(img) || pageKeys.has(basename(img))),
+  if (pageNames !== undefined) {
+    const names = registeredPageLines(markdown, pageNames).map((line) => line.name);
+    return registeredImagesForDoc(allImages, docDir, names);
+  }
+  const pages = new Set(extractPageNamesFromMarkdown(markdown));
+  // 历史输出可能多一层标题目录。按最近的直接含图目录确定输入，再匹配页名。
+  for (const prefix of getCandidateImagePrefixes(docDir)) {
+    const direct = allImages.filter(
+      (image) => image.startsWith(prefix) && image.lastIndexOf("/") === prefix.length - 1,
+    );
+    if (direct.length > 0) {
+      return pages.size === 0 ? direct : direct.filter(
+        (image) => pages.has(image) || pages.has(image.slice(prefix.length)),
       );
-      if (matches.length > 0) return matches;
     }
   }
-
-  if (docDir !== undefined && docDir !== "") {
-    const directPrefix = `${docDir}/`;
-    const byDocDir = allImages.filter((img) => img.startsWith(directPrefix));
-    if (byDocDir.length > 0) return byDocDir;
-  }
-
-  return allImages;
+  // 历史任务可以缺少分册字段，此时只按完整相对路径认领带标记的页。
+  if (docDir !== undefined && docDir !== "") return [];
+  return pages.size === 0 ? allImages : allImages.filter((image) => pages.has(image));
 }

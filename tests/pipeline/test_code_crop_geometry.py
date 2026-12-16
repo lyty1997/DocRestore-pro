@@ -185,6 +185,41 @@ async def test_code_mixed_manual_and_original_pages_publish_exact_geometry(
     assert not layout.exists() or layout.read_text() != "stale"
 
 
+@pytest.mark.parametrize("manual", [True, False])
+async def test_code_cannot_sign_new_pixels_for_old_lines(
+    tmp_path: Path, manual: bool,
+) -> None:
+    """推理时的输入摘要优先，发布底图时同名图片可能已经换版。"""
+    import hashlib
+
+    inputs, out = tmp_path / "input", tmp_path / "out"
+    inputs.mkdir()
+    image = inputs / "source.png"
+    Image.new("RGB", (80, 40), "red").save(image)
+
+    class SwapAfterOCR(_BasicLineEngine):
+        async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR:
+            page = await super().ocr(image_path, output_dir)
+            page.ocr_input_sha256 = hashlib.sha256(image_path.read_bytes()).hexdigest()
+            Image.new("RGB", page.image_size, "blue").save(image_path)
+            return page
+
+    pipeline = Pipeline(PipelineConfig(debug=False, llm=LLMConfig(model="")))
+    engine = SwapAfterOCR()
+    pipeline.set_ocr_engine(engine)
+    await pipeline.process_many(
+        inputs, out, code=CodeRestoreConfig(enable=True),
+        ocr=OCRConfig(
+            paddle_pipeline="basic",
+            crop_boxes={image.name: (0, 0, 40, 40)} if manual else {},
+        ),
+    )
+    ref = load_geometry_reference(out, image.name, original_image_path=image)
+    assert ref.reference is not None
+    assert ref.reference.source_kind == "unavailable"
+    assert engine.pages[0].geometry_sha256 is None
+
+
 @pytest.mark.asyncio
 async def test_code_geometry_reset_hides_old_layout_before_first_ocr_failure(
     tmp_path: Path, caplog: pytest.LogCaptureFixture,

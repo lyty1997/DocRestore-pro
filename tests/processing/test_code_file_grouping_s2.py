@@ -38,6 +38,7 @@ from docrestore.processing.code_file_grouping import (
 )
 from docrestore.processing.code_line_ledger import LineEntry, LineLedger
 from docrestore.processing.ide_meta_extract import IDEMeta
+from docrestore.processing.code_path_reconcile import build_vocabulary, reconcile_paths
 
 
 def _seg(lo: int, hi: int) -> dict[int, str]:
@@ -140,18 +141,44 @@ def test_verdict_excludes_untrustable_lines() -> None:
 
 # ---------- 跨桶救援 ----------
 
-def test_cross_bucket_rescue_merges_garbage_fragment() -> None:
-    """garbage 文件名的孤页，行号重合区内容一致 → 归并进真实 run，名取 run 的。"""
+def test_distinct_observed_paths_with_identical_code_remain_separate() -> None:
+    """不同文件可共享相同行号和代码；唯一相似候选不能证明文件身份。"""
+    pcs: list[PageColumn] = []
+    ledgers: dict[tuple[str, int], LineLedger] = {}
+    _run_pages(pcs, ledgers, "a/b/real.cc")
+    _page(pcs, ledgers, "other", 0, "x/other.cc", _seg(20, 28))
+    reconcile_paths(pcs, build_vocabulary([pc.meta for pc in pcs]))
+    sources = group_into_files(pcs, ledgers, GroupingConfig())
+    assert len(sources) == 2
+    assert {source.path for source in sources} == {"a/b/real.cc", "x/other.cc"}
+    other = next(source for source in sources if source.path == "x/other.cc")
+    assert other.pages[0].page_stem == "other"
+
+
+def test_distinct_near_names_do_not_merge_before_comparing_sources() -> None:
+    """一个字符的文件名差异即使是少数派也可能代表独立文件。"""
+    pcs: list[PageColumn] = []
+    ledgers: dict[tuple[str, int], LineLedger] = {}
+    for index in range(10):
+        _page(pcs, ledgers, f"main{index}", 0, "a/b/alpha.cc", _seg(20, 28))
+    _page(pcs, ledgers, "other", 0, "a/b/alphb.cc", _alt(20, 28))
+    reconcile_paths(pcs, build_vocabulary([pc.meta for pc in pcs]))
+    sources = group_into_files(pcs, ledgers, GroupingConfig())
+    assert len(sources) == 2
+    assert {source.path for source in sources} == {"a/b/alpha.cc", "a/b/alphb.cc"}
+    assert any("code.group.identity_unconfirmed" in source.flags for source in sources)
+
+def test_cross_bucket_same_code_is_only_a_review_candidate() -> None:
+    """孤页与另一文件同文，仍不能凭唯一匹配归并。"""
     pcs: list[PageColumn] = []
     ledgers: dict[tuple[str, int], LineLedger] = {}
     _run_pages(pcs, ledgers, "a/b/real.cc")
     _page(pcs, ledgers, "orphan", 0, "x/giesz.cc", _seg(20, 28))  # 与 r2(16-26) 重合
     sources = group_into_files(pcs, ledgers, GroupingConfig())
-    assert len(sources) == 1
-    only = sources[0]
-    assert only.path == "a/b/real.cc"
-    assert len(only.pages) == 6
-    assert "code.group.cross_bucket_rescued" in only.flags
+    assert len(sources) == 2
+    orphan = next(s for s in sources if s.filename == "giesz.cc")
+    assert [page.page_stem for page in orphan.pages] == ["orphan"]
+    assert "code.group.identity_unconfirmed" in orphan.flags
 
 
 def test_orphan_without_overlap_not_rescued() -> None:
@@ -177,8 +204,8 @@ def test_content_conflict_blocks_rescue() -> None:
     assert any(s.filename == "other.cc" for s in sources)
 
 
-def test_weak_overlap_with_gap_bridging_rescues() -> None:
-    """weak 重合（多数行一致非冲突）+ 填补 run 行号缺口 → 救援（结构桥接）。"""
+def test_weak_overlap_with_gap_bridging_stays_separate() -> None:
+    """填补另一个文件的行号缺口也不能证明同一身份。"""
     pcs: list[PageColumn] = []
     ledgers: dict[tuple[str, int], LineLedger] = {}
     # run 覆盖 1-18 与 30-48，缺口 19-29
@@ -196,9 +223,8 @@ def test_weak_overlap_with_gap_bridging_rescues() -> None:
         page_stem="orphan", column_index=0, entries=_entries(orphan_lines),
     )
     sources = group_into_files(pcs, ledgers, GroupingConfig())
-    assert not any(s.filename == "garbage.cc" for s in sources)  # 已救援
-    real = next(s for s in sources if s.filename == "real.cc")
-    assert "code.group.cross_bucket_rescued_weak" in real.flags
+    orphan = next(s for s in sources if s.filename == "garbage.cc")
+    assert "code.group.identity_unconfirmed" in orphan.flags
 
 
 def test_weak_overlap_without_gap_not_rescued() -> None:
@@ -258,18 +284,19 @@ def test_nonbridging_weak_candidate_still_blocks_competing_rescue() -> None:
     assert "code.group.orphan_ambiguous" in orphan.flags
 
 
-def test_single_high_similarity_candidate_is_rescued_but_not_confirmed() -> None:
-    """唯一高相似候选保留既有救援能力，字符差异仍须报告而不能标确认。"""
+def test_single_high_similarity_candidate_stays_separate() -> None:
+    """唯一高相似候选仍不足以证明身份。"""
     pcs: list[PageColumn] = []
     ledgers: dict[tuple[str, int], LineLedger] = {}
     _run_pages(pcs, ledgers, "a/b/real.cc")
     orphan_lines = _seg(20, 24)
     orphan_lines[21] += " "
     _page(pcs, ledgers, "orphan", 0, "x/fragment.cc", orphan_lines)
-    source, = group_into_files(pcs, ledgers, GroupingConfig())
-    assert "code.group.cross_bucket_rescued" in source.flags
-    assert "code.group.overlap_confirmed" not in source.flags
-    assert "code.group.overlap_weak" in source.flags
+    sources = group_into_files(pcs, ledgers, GroupingConfig())
+    assert len(sources) == 2
+    orphan = next(s for s in sources if s.filename == "fragment.cc")
+    assert "code.group.identity_unconfirmed" in orphan.flags
+    assert "code.group.overlap_confirmed" not in orphan.flags
 
 
 async def test_ambiguous_orphan_is_warning_in_quality_report() -> None:

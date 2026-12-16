@@ -237,6 +237,13 @@ PP-StructureV3 / PaddleOCR-VL 的 layout、文本检测和识别实际运行在
 - worker 在最终 `result.mmd` 完成后把 `coordinates.json` 作为最后 commit marker 落盘；manifest 对两种
   空间都绑定 OCR 输入 SHA-256、正文 SHA-256、配置指纹和实际 `image_size`，`derived` 额外绑定坐标图
   SHA-256。加载端重新计算适用文件的哈希；仅格式和尺寸匹配仍可能是同尺寸串页，不能据此复用正文/layout。
+  生成插图的版本还把 `images/` 下的裁图摘要写入 `crop_sha256`。旧缓存含图却缺摘要时重新识别。
+  Paddle 各模式在推理前记录实际输入摘要，提交和响应前核对，发生变化则清理本轮缓存并返回失败。
+  模型按路径读图，还须在预测前后核对设备号、文件号、长度、修改和状态变更时间，避免在
+  模型读图期间改写又还原的文件被签为同一版。[时间分辨率取决于文件系统](https://docs.python.org/3/library/os.html#os.stat_result.st_ctime_ns)。
+  主进程保留首遍输入摘要，侧栏二次 OCR 不得替换此页的来源身份。
+  basic 与 structure/VL 均从校验过的同一份字节解析正文。只给 basic 恢复清单实际登记的行框，
+  校验结束后不重新打开正文或行框路径。插图在复制时再次比对，防止识别到交付之间换版。
   schema v5 及更早缓存不隐式迁移，按 cache miss 重跑。每轮 worker 推理前还必须删除旧
   `result.mmd`、Paddle 临时
   Markdown 与图片目录；本轮没有实际生成新的 `{stem}.md` 时直接失败，禁止用旧正文与新 bbox 生成
@@ -254,6 +261,10 @@ PP-StructureV3 / PaddleOCR-VL 的 layout、文本检测和识别实际运行在
   `{stem}_cropped.png` 是非 symlink 普通文件，且解码像素等于当前坐标图按当前裁剪框所得像素，才可
   继续用该 PNG 校验并复用 cropped cache。cropped cache 缺失、损坏或输入像素不一致时补跑第二遍
   OCR，不能静默返回旧 cropped 正文，也不能退回仍含侧栏的首遍结果。
+  首遍底图从同一份字节计算摘要并解码。复用时，核对过像素的 PNG 摘要还必须等于第二遍
+  清单登记的输入摘要。重裁时，对[内存编码](https://docs.opencv.org/4.x/d4/da8/group__imgcodecs.html)
+  的 PNG 求摘要，原子替换后核对 worker 实际读入的摘要。校验完成才把首遍输入身份交给
+  上层。读图期间换版再还原也不能将另一份正文绑定给当前原件。
 - pipeline 不再复制 geometry image，而是为每个原始页原子写 `.ocr_geometry/{original_stem}.json`，记录
   原图或任务输出内实际底图的相对路径、坐标空间、SHA-256 和尺寸。API 发现 `.ocr_geometry` 后只信该
   清单：原图页在返回 layout 前重验任务当前源图字节与 OpenCV 解码尺寸，并返回 404 让前端使用 source
@@ -264,6 +275,18 @@ PP-StructureV3 / PaddleOCR-VL 的 layout、文本检测和识别实际运行在
   并能证明新增内容来自风险边缘；不满足时保留基线并报告质量告警。
 - structure/VL 初始化、运行态或几何握手失败必须直接报错并清理半初始化 worker；禁止自动切回
   不产 bbox/插图的 basic，以免状态仍显示 structure/VL 而结果已静默降级。
+
+### DeepSeek 正文缓存
+
+单页与批量共用 `.deepseek-cache.json`。以实际 OCR 输入的 SHA-256、引擎与侧栏参数指纹、
+worker 返回的正文摘要、区域及逐张裁图摘要核对缓存，保留该页的尺寸和结束状态。
+worker 对送入 [Pillow 解码的字节流](https://pillow.readthedocs.io/en/stable/reference/Image.html#PIL.Image.open)
+计算输入摘要。主进程核对请求前、worker 读取、推理完成后三处摘要。批量响应逐项核对输入路径、
+输出目录和总数，顺序或来源不一致时不签发该批缓存。缺少输入摘要的旧 worker 须与主进程一起升级。
+同一标签里的多张图逐张编号。裁剪失败保留编号空位，不能借用历史同名图或让后图前移。
+只读核验过的同一份正文字节，不加载其他引擎留下的行框。缺少清单、输入、正文或裁图改变时重新识别。
+推理完成后复核输入，
+再[原子替换](https://docs.python.org/3/library/os.html#os.replace)清单。
 
 ### basic 行级 OCR 缓存清单
 
@@ -294,6 +317,8 @@ Pipeline 的 OCR producer 会按 `OCRConfig.ocr_batch_size` 分块调用 `engine
 **子进程客户端**，通过 JSON Lines 协议与 `scripts/deepseek_ocr_worker.py` 通信。后端不直接依赖 vLLM/torch。
 缺口重识别使用任务的侧栏过滤配置；启用时复用首次识别的区域过滤和必要的裁剪重识别，
 结果直接返回调用方，不覆盖逐页 OCR 缓存。
+首次识别和重识别都从同一份内存字节计算 `input_sha256` 并解码。补缺时按首次 OCR 选用的
+输入摘要分别核对当前页与下一页，换版或缺少对应摘要的识别结果不进入补缺缓存或精修器。
 
 ```python
 class DeepSeekOCR2Engine:
@@ -309,7 +334,9 @@ class DeepSeekOCR2Engine:
     async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR:
         """发送 ocr 命令，worker 完成推理 + grounding + 裁剪，返回 PageOCR"""
 
-    async def reocr_page(self, image_path: Path) -> str:
+    async def reocr_page(
+        self, image_path: Path, *, expected_sha256: str | None = None,
+    ) -> str:
         """对整页重新 OCR（gap fill 用），返回清洗后的 markdown"""
 
     async def shutdown(self) -> None:
@@ -507,7 +534,19 @@ class PaddleOCREngine:
 **输出适配**：
 - PaddleOCR 原始输出：`{stem}.md` + `imgs/*.jpg`
 - 适配为 OCREngine 约定：`result.mmd` + `images/0.jpg, 1.jpg, ...`
-- markdown 中的图片引用从 `imgs/` 替换为 `images/`
+- 在独立目录接收重编号的裁图，避免 `10.jpg` 等文件覆盖未移动的源图。
+  对 Markdown 与 HTML 图片引用按原名一次性映射到 `images/`，普通正文路径和代码示例保持原样。
+  PPOCR 客户端使用 [markdown-it-py](https://markdown-it-py.readthedocs.io/en/latest/using.html)
+  判定实际图片。过滤图标时只移除相应图片，原始引用不能认领其他裁图重编号后使用的名称。
+  只对解析后可见的图片改名。按[成稿规则](../../../backend/docrestore/output/markdown_refs.py)
+  保护公式内示例和代码，金额之间的正文插图仍需核实。客户端和主进程分别在隔离环境中
+  解析同一批样例，核对公式原文、图片顺序与实际字节。structure/VL 握手指纹加入图片引用
+  规则版本，旧缓存不再复用。basic 不处理这些图片，沿用原指纹。
+  从独立 HTML 表格结束的下一行起恢复 Markdown 语法。客户端与成稿解析器核对表后
+  围栏里的图片示例及实际图片引用，避免对示例改名并漏掉真实插图。
+  过滤前数量与位置一致时，版面记录以可选的布尔字段 `crop_filtered` 标出图标位置。
+  首识和缓存重读都跳过这些位置，损坏的区域仍占用其引用。版面图片数量与显示引用无法
+  一一对应时不按序猜配，保留正文图片与可用区域。
 
 **限制**：
 - 不支持 `reocr_page()`（PaddleOCR 不需要 gap fill 的 re-OCR）

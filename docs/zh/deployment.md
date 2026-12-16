@@ -52,13 +52,13 @@ DocRestore Pro modified this file after 2026-07-03.
 
 导出为 **docx / PDF / xlsx / pptx**（下载区勾选）是**可选**能力：缺依赖时该格式 **fail-closed**
 （返回 503，前端三语提示），用户仍可下载 markdown zip。依赖须装在**后端运行所在环境**
-（`docrestore` conda env），因为后端用 `shutil.which("pandoc")` / `import weasyprint` /
+（`docrestore` conda env），因为后端用 `shutil.which("pandoc")` / `python -m weasyprint --version` /
 `shutil.which("node")` / `import openpyxl` / `import pptx` 探测。详见 [export-mode.md](export-mode.md)。
 
 | 导出能力 | 依赖 | 安装 |
 |---|---|---|
 | **docx** | pandoc（二进制 ~150MB） | `conda install -n docrestore -c conda-forge pandoc` 或系统 `apt install pandoc` |
-| **PDF（无公式）** | weasyprint + cairo/pango 系统库 | `pip install weasyprint`；Ubuntu 另需 `apt install libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 libffi-dev` |
+| **PDF（无公式）** | pandoc + weasyprint + cairo/pango 系统库 | pandoc 同 docx，`pip install weasyprint`，Ubuntu 另需 `apt install libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 libffi-dev` |
 | **PDF（含公式）** | 上述 + Node.js + katex 包 | 前端 `npm install` 已带 `frontend/node_modules/katex`；后端经 Node 调用它做公式预渲染（无公式的 PDF 不需 Node） |
 | **xlsx**（D4） | openpyxl（纯 Python，无系统库） | `pip install openpyxl`（已入 `pyproject` 主依赖） |
 | **pptx**（D5） | python-pptx（纯 Python，无系统库；图片缩放复用 Pillow） | `pip install python-pptx`（已入 `pyproject` 主依赖） |
@@ -389,6 +389,36 @@ issue #35 原修复方案写的是「未配 token 时仅绑 loopback 或拒启�
 > ⚠️ 默认只允许 `output_dir` 落在系统临时目录下（重启 / `/tmp` 清理策略可能擦除）。要**持久化产物**，请设 `DOCRESTORE_WORK_ROOT` 指向持久目录，再让 `output_dir` 落在其下。
 
 `image_dir` 不施加同约束：它是**只读输入**、从不被删除，且合法用法会指向 NAS / 外部只读目录——加边界反而误杀正常用法（详见 known-issues #34）。
+
+### 3.8 在本机启用个人资料库
+
+默认关闭。开发服务沿用[工作台鉴权](#35-鉴权与网络暴露安全)，认证关闭时不能启用。
+以下是在已安装后端依赖的 Linux 本机上创建独立测试实例的例子。先准备好现有的认证配置，
+从仓库根启动单进程服务。命令不包含凭据。
+
+```bash
+root="$HOME/.local/share/docrestore-library-demo"
+mkdir -p -m 700 "$root"/{db,library,config,outputs,uploads}
+export DOCRESTORE_ENABLE_LIBRARY=1
+export DOCRESTORE_DB_ROOT="$root/db"
+export DOCRESTORE_LIBRARY_ROOT="$root/library"
+export DOCRESTORE_CONFIG_ROOT="$root/config"
+export DOCRESTORE_WORK_ROOT="$root/outputs"
+export TMPDIR="$root/uploads"
+export DOCRESTORE_LLM_TIMING_LOG=""
+python -m uvicorn docrestore.api.app:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+- 在另一终端运行 `npm --prefix frontend run dev -- --host 127.0.0.1`，按 Vite 显示的地址打开，
+  认证后进入「个人资料库」或访问 `/#library`。选择「添加资料」，可粘贴、上传 Markdown 或 TXT，
+  也可按任务子项选择已交付的文档、PPT 或代码。仅导出后仍可在到期前确认录入。
+- 示例使用空任务库。要继续使用已有任务，数据库根应指向原 `docrestore.db` 所在目录，
+  工作根须仍覆盖原任务输出。原库不会自动搬迁。请核对[各根隔离与迁移条件](wiki-rag-admission.md#81-服务与存储)。
+- 核对版本和原件保留范围后点击「确认录入」。从「已录入」选择当前或历史版本。
+  暂存不会随正式库备份恢复。删除来源影响全部版本，已下载副本和备份单独保管。
+  备份、核查和发布步骤见[同实例恢复](wiki-rag-admission.md#55-正式库备份与原实例恢复)。
+- 生产 host 使用 `--enable-library` 和 `--library-root`，详见[可写根](linux-production-runtime.md#22-可写根)。
+  以上为开发演练。请保留原实例的控制目录和配置根，不能随备份一起回滚。
 
 ## 4. OCR 引擎配置
 

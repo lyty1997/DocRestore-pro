@@ -39,7 +39,9 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import hashlib
 from importlib.metadata import version as distribution_version
+from io import BytesIO
 import json
 import logging
 import os
@@ -320,6 +322,12 @@ class Worker:
                 results.append(res)
         return {"ok": True, "results": results}
 
+    def _read_image(self, path: Path) -> tuple[Any, str]:
+        """首识与补缺都用同一份字节解码并计算摘要，避免在二次读图时错版。"""
+        with BytesIO(path.read_bytes()) as source:
+            digest = hashlib.sha256(source.getbuffer()).hexdigest()
+            return self._preprocessor.load_image(source), digest
+
     async def _process_one_image(
         self,
         image_path: str,
@@ -346,7 +354,7 @@ class Worker:
             images_dir.mkdir(exist_ok=True)
 
             # 加载图片 + 预处理（CPU，几十 ms）
-            image = self._preprocessor.load_image(img_path)
+            image, input_sha256 = self._read_image(img_path)
             image_size = image.size
             prompt = str(self._config.get(
                 "prompt",
@@ -386,10 +394,10 @@ class Worker:
                 )
 
             # grounding 解析 + 图片裁剪（CPU）
-            regions = self._parse_grounding(full_text, image, images_dir)
+            regions, counts = self._parse_grounding(full_text, image, images_dir)
 
             # 生成 result.mmd
-            cleaned_text = self._replace_grounding_tags(full_text)
+            cleaned_text = self._replace_grounding_tags(full_text, counts)
             result_path = ocr_dir / "result.mmd"
             result_path.write_text(cleaned_text, encoding="utf-8")
 
@@ -398,15 +406,17 @@ class Worker:
 
             # 序列化 regions
             regions_data: list[dict[str, object]] = []
+            crops: dict[str, str] = {}
             for r in regions:
                 rd: dict[str, object] = {
                     "bbox": list(r["bbox"]),
                     "label": r["label"],
                 }
                 if r.get("cropped_path") is not None:
-                    rd["cropped_path"] = str(
-                        Path(r["cropped_path"]).relative_to(ocr_dir)
-                    )
+                    crop = Path(r["cropped_path"])
+                    name = crop.relative_to(ocr_dir).as_posix()
+                    rd["cropped_path"] = name
+                    crops[name] = hashlib.sha256(crop.read_bytes()).hexdigest()
                 regions_data.append(rd)
 
             t_end = time.monotonic()
@@ -414,9 +424,11 @@ class Worker:
             return {
                 "ok": True,
                 "image_path": image_path,
+                "input_sha256": input_sha256,
                 "raw_text": cleaned_text,
                 "image_size": list(image_size),
                 "regions": regions_data,
+                "crop_sha256": crops,
                 "has_eos": has_eos,
                 "ocr_dir": str(ocr_dir),
                 "profile": {
@@ -445,14 +457,14 @@ class Worker:
 
         try:
             img_path = Path(image_path)
-            image = self._preprocessor.load_image(img_path)
+            image, input_sha256 = self._read_image(img_path)
             raw_text = await self._reocr(image, img_path.stem)
             if enable_column_filter:
                 raw_text, _, _ = await self._apply_column_filter(
                     raw_text, image, img_path.stem, None, column_filter_min_sidebar,
                 )
             cleaned = self._replace_grounding_tags(raw_text)
-            return {"ok": True, "raw_text": cleaned}
+            return {"ok": True, "raw_text": cleaned, "input_sha256": input_sha256}
         except Exception as exc:
             logger.exception("reocr_page 失败: %s", image_path)
             return {"ok": False, "error": str(exc)}
@@ -671,10 +683,10 @@ class Worker:
         text: str,
         image: Any,
         images_dir: Path,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], list[int]]:
         """解析 grounding 标签，裁剪 image 区域。
 
-        返回 dict 列表（非 Region dataclass，便于 JSON 序列化）。
+        同时返回每个 image 标签占用的编号数，裁图失败也保留原位。
         """
         pattern = re.compile(
             r"<\|ref\|>(.*?)<\|/ref\|>"
@@ -685,6 +697,7 @@ class Worker:
         w, h = image.size
 
         regions: list[dict[str, Any]] = []
+        counts: list[int] = []
         img_idx = 0
 
         for label, coords_str in matches:
@@ -692,11 +705,17 @@ class Worker:
                 coords_list = ast.literal_eval(coords_str)
             except (ValueError, SyntaxError):
                 logger.warning("grounding 坐标解析失败: %s", coords_str[:50])
-                continue
+                coords_list = []
 
-            for coords in coords_list:
-                if len(coords) != 4:
-                    continue
+            boxes = [
+                box for box in coords_list if isinstance(box, (list, tuple))
+                and len(box) == 4
+            ] if isinstance(coords_list, (list, tuple)) else []
+            if label == "image":
+                counts.append(max(1, len(boxes)))
+                if not boxes:
+                    img_idx += 1
+            for coords in boxes:
                 x1 = int(coords[0] / 999 * w)
                 y1 = int(coords[1] / 999 * h)
                 x2 = int(coords[2] / 999 * w)
@@ -705,12 +724,12 @@ class Worker:
 
                 cropped_path: str | None = None
                 if label == "image":
+                    crop_file = images_dir / f"{img_idx}.jpg"
+                    img_idx += 1
                     try:
                         cropped = image.crop(bbox)
-                        crop_file = images_dir / f"{img_idx}.jpg"
                         cropped.save(str(crop_file))
                         cropped_path = str(crop_file)
-                        img_idx += 1
                     except Exception:
                         logger.warning(
                             "图片裁剪失败: bbox=%s", bbox, exc_info=True,
@@ -722,20 +741,21 @@ class Worker:
                     "cropped_path": cropped_path,
                 })
 
-        return regions
+        return regions, counts
 
     @staticmethod
-    def _replace_grounding_tags(text: str) -> str:
+    def _replace_grounding_tags(text: str, counts: list[int] | None = None) -> str:
         """替换 grounding 标签为 markdown 图片引用或删除。"""
         img_idx = 0
+        sizes = iter(counts or ())
 
         def _replace_image(m: re.Match[str]) -> str:
             nonlocal img_idx
             label = m.group(1)
             if label == "image":
-                result = f"![](images/{img_idx}.jpg)\n"
-                img_idx += 1
-                return result
+                start = img_idx
+                img_idx += next(sizes, 1)
+                return "".join(f"![](images/{i}.jpg)\n" for i in range(start, img_idx))
             return ""
 
         pattern = re.compile(

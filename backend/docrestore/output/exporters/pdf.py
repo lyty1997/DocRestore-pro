@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,27 +19,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PDF 导出器（D3）：``document.md`` → PDF。
+"""用 pandoc、KaTeX 和 WeasyPrint 将 Markdown 排版为 PDF。
 
-链路 ``md → HTML(pandoc -t html5 --mathml) → PDF(weasyprint)``：
-
-- pandoc 把 ``$...$`` 转 **MathML**、保留 OCR 产出的 HTML ``<table>``（html5 透传）。
-- weasyprint 把 HTML(+MathML+CSS) 排版成 PDF，对内联 HTML 表格友好、免 TeX 依赖。
-- 图片相对引用 ``images/{stem}_N.jpg`` 由 weasyprint 的 ``base_url`` 解析。
-
-依赖 fail-closed：pandoc 缺失 / weasyprint 不可导入（缺 cairo/pango 系统库）→
-:class:`ExportToolUnavailable`。weasyprint **惰性导入**：注册表启动时导入本模块，
-顶层 import 会让缺该依赖的部署整体起不来。公式机制取舍见 ``docs/zh/export-mode.md`` §7。
+pandoc 保留公式与 HTML 表格，有公式时再经 KaTeX 预渲染。依赖探测和排版
+都在子进程中完成，避免导入渲染库改变当前进程的 Pillow 截断图片处理。
+依赖缺失时报告 ExportToolUnavailable。公式机制见 docs/zh/export-mode.md 第 7 节。
 """
 
 from __future__ import annotations
 
+import sys
 import tempfile
 from pathlib import Path
 
 from docrestore.output.exporters.base import (
     ExportFailed,
     ExportToolUnavailable,
+    pandoc_source,
     resolve_tool,
     run_export_command,
 )
@@ -47,35 +50,21 @@ from docrestore.output.exporters.mathrender import (
 _PANDOC_FROM = "gfm+tex_math_dollars"
 
 
-def _ensure_weasyprint() -> None:
-    """惰性探测 weasyprint 可导入；不可用（缺包 / 缺系统库）→ fail-closed。"""
-    try:
-        import weasyprint  # noqa: F401, PLC0415 — 惰性导入仅做可用性探测
-    except (ImportError, OSError) as exc:
-        raise ExportToolUnavailable("weasyprint") from exc
-
-
-def _render_html_to_pdf(
-    html_text: str, base_url: str, out_path: Path, css_path: Path | None,
-) -> None:
-    """weasyprint 把 HTML 字符串渲染成 PDF；渲染异常统一 fail-closed。
-
-    ``css_path`` 非空时挂为附加样式表（公式文档挂 KaTeX CSS，weasyprint 以其所在
-    目录解析 @font-face 字体）。
-    """
-    try:
-        import weasyprint  # noqa: PLC0415 — 惰性导入，避免缺依赖时整体起不来
-    except (ImportError, OSError) as exc:
-        raise ExportToolUnavailable("weasyprint") from exc
-    stylesheets = (
-        [weasyprint.CSS(filename=str(css_path))] if css_path is not None else []
+def _run_weasyprint(*args: str) -> None:
+    """复用导出进程的超时和资源限额，避免从文档目录查找 Python 模块。"""
+    flag = "-I" if sys.flags.isolated else "-P"
+    run_export_command(
+        [sys.executable, flag, "-m", "weasyprint", *args],
+        cwd=Path.cwd(), tool="weasyprint", fmt="pdf",
     )
+
+
+def _ensure_weasyprint() -> None:
+    """使用与排版相同的解释器核对包和系统库。"""
     try:
-        weasyprint.HTML(string=html_text, base_url=base_url).write_pdf(
-            str(out_path), stylesheets=stylesheets,
-        )
-    except Exception as exc:  # noqa: BLE001 — weasyprint 渲染异常统一 fail-closed
-        raise ExportFailed("weasyprint", "pdf", str(exc)[:500]) from exc
+        _run_weasyprint("--version")
+    except ExportFailed as exc:
+        raise ExportToolUnavailable("weasyprint") from exc
 
 
 class PdfExporter:
@@ -101,17 +90,14 @@ class PdfExporter:
         if pandoc is None:
             raise ExportToolUnavailable("pandoc")
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        doc_dir = doc_md.parent
+        doc_dir = doc_md.parent.resolve()
 
         # 中间 HTML 落系统临时目录（不污染 doc_dir / 不进 zip）；图片由 base_url 解析。
-        with tempfile.NamedTemporaryFile(
-            "w", suffix=".html", delete=False, encoding="utf-8",
-        ) as tmp:
-            html_path = Path(tmp.name)
-        try:
+        with tempfile.TemporaryDirectory(prefix="pdf-export-") as tmp:
+            html_path = Path(tmp) / "document.html"
             # pandoc --mathjax 保留 \(..\)/\[..\] 原始 TeX，供 KaTeX 预渲染。
             cmd = [
-                pandoc, str(doc_md),
+                pandoc, str(pandoc_source(doc_dir / doc_md.name, Path(tmp))),
                 "-f", _PANDOC_FROM,
                 "-t", "html5",
                 "--mathjax",
@@ -121,12 +107,15 @@ class PdfExporter:
             run_export_command(cmd, cwd=doc_dir, tool="pandoc", fmt=self.suffix)
 
             html_text = html_path.read_text(encoding="utf-8")
-            css_path: Path | None = None
+            options = ["--encoding", "utf-8", "--base-url", doc_dir.as_uri() + "/"]
             # 仅含公式的文档才需要 KaTeX/Node（无公式的纯文/表格文档不需）。
             if has_math(html_text):
                 ensure_katex()
-                html_text = prerender_math(html_text)
-                css_path = katex_css_path()
-            _render_html_to_pdf(html_text, f"{doc_dir}/", out_path, css_path)
-        finally:
-            html_path.unlink(missing_ok=True)
+                html_path.write_text(prerender_math(html_text), encoding="utf-8")
+                options.extend(["--stylesheet", str(katex_css_path().resolve())])
+            try:
+                _run_weasyprint(*options, str(html_path), str(out_path.resolve()))
+            except ExportFailed:
+                # 直接调用或探测后依赖消失时，仍按缺依赖报告。
+                _ensure_weasyprint()
+                raise
