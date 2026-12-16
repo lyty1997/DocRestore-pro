@@ -8,8 +8,8 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from threading import RLock
 from typing import ParamSpec, TypeVar
 from weakref import WeakValueDictionary
@@ -21,7 +21,7 @@ from docrestore.runtime._atomic import rename_noreplace
 
 from .contracts import Contract, LibraryError, Principal, canonical, new_id
 from .files import private_dir, publish, read_file, sync_dir
-from .schema import VERSION, connect, migrate
+from .schema import VERSION, connect, migrate, require_initial_database
 from .objects import Objects
 from .settings import LibrarySettings
 
@@ -42,31 +42,42 @@ def load_head(settings: LibrarySettings) -> Head:
     return Head.model_validate_json(read_file(settings.head, 1024))
 
 
+def _check_initial_layout(settings: LibrarySettings, identity: Identity) -> None:
+    marker = settings.control / "store.json"
+    if any(p != settings.control for p in settings.library_root.iterdir()):
+        raise LibraryError("LIBRARY_ID_MISMATCH", 503)
+    private_dir(settings.control)
+    if any(p != marker for p in settings.control.iterdir()):
+        raise LibraryError("LIBRARY_ID_MISMATCH", 503)
+    if settings.database.exists():
+        if not marker.exists():
+            raise LibraryError("LIBRARY_ID_MISMATCH", 503)
+        require_initial_database(settings.database, identity.store_id)
+    if not marker.exists():
+        publish(marker, canonical(identity.model_dump()))
+    if read_file(marker, 1024) != canonical(identity.model_dump()):
+        raise LibraryError("LIBRARY_ID_MISMATCH", 503)
+
+
 def _bootstrap(settings: LibrarySettings) -> None:
     """初建中断凭独立的初始化记录续办。"""
-    marker = settings.control / "store.json"
-    pending = settings.config_root / "library-init.json"
     if settings.head.exists():
         return
+    pending = settings.config_root / "library-init.json"
     if not pending.exists():
         if settings.database.exists() or any(settings.library_root.iterdir()):
             raise LibraryError("LIBRARY_ID_MISMATCH", 503)
         publish(pending, canonical(Identity(store_id=new_id()).model_dump()))
-    if pending.exists():
-        identity = Identity.model_validate_json(read_file(pending, 1024))
-        private_dir(settings.control)
-        if not marker.exists():
-            publish(marker, canonical(identity.model_dump()))
-        if read_file(marker, 1024) != canonical(identity.model_dump()):
-            raise LibraryError("LIBRARY_ID_MISMATCH", 503)
-        if not settings.database.exists():
-            initial_db = settings.db_root / f".init-{identity.store_id}.db"
-            initial_db.unlink(missing_ok=True)
-            migrate(initial_db, identity.store_id, create=True)
-            rename_noreplace(initial_db, settings.database)
-            sync_dir(settings.db_root)
-        initial = Head(store_id=identity.store_id, sequence=0, digest="")
-        publish(settings.head, canonical(initial.model_dump()))
+    identity = Identity.model_validate_json(read_file(pending, 1024))
+    _check_initial_layout(settings, identity)
+    if not settings.database.exists():
+        initial_db = settings.db_root / f".init-{identity.store_id}.db"
+        initial_db.unlink(missing_ok=True)
+        migrate(initial_db, identity.store_id, create=True)
+        rename_noreplace(initial_db, settings.database)
+        sync_dir(settings.db_root)
+    initial = Head(store_id=identity.store_id, sequence=0, digest="")
+    publish(settings.head, canonical(initial.model_dump()))
 
 
 def _initialize(settings: LibrarySettings) -> str:
@@ -149,10 +160,16 @@ class Store:
         if self._closing:
             raise LibraryError("LIBRARY_UNAVAILABLE", 503)
 
+    @contextmanager
+    def transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        """对外读写先在实例锁内核对同一个检查点。启动对账和回收仍可独立执行。"""
+        with self.lock, connect(self.path, write=write) as db:
+            self.journal.guard(db)
+            yield db
+
     def metadata(self, principal: Principal) -> dict[str, object]:
         principal.require(self.id)
-        with self.lock, connect(self.path) as db:
-            self.journal.guard(db)
+        with self.transaction() as db:
             row = db.execute(
                 "SELECT visibility FROM library WHERE store_id=?", (self.id,)
             ).fetchone()

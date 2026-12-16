@@ -35,7 +35,11 @@ export function useLibrary(auth: AuthStatus): Access {
         setError(reason(error_));
       }
     });
-    return () => { closed = true; };
+    return () => {
+      closed = true;
+      setId(undefined);
+      setError(undefined);
+    };
   }, [available]);
   useEffect(() => {
     function change(): void { setSelected(location.hash === "#library"); }

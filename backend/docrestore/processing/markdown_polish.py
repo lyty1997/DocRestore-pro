@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """Final-refine 后的轻量 markdown 美化（程序化兜底）。
 
 两个独立操作：
@@ -25,8 +32,7 @@
 两个操作都设计成幂等 + 安全：
 - 行号剥离：要求代码块内 ≥ 3 行带数字前缀且**单调递增**才剥（排除真实
   代码恰好以数字开头的小概率场景）
-- UI 噪音：复用 cleaner 的 `UI_NOISE_LINE_RE`（极特定字符串模式，几乎
-  不可能在真实代码内出现）
+- UI 噪音：与 cleaner 共用界面按钮的独立行规则和结构保护范围。
 """
 
 from __future__ import annotations
@@ -34,88 +40,66 @@ from __future__ import annotations
 import logging
 import re
 
-from docrestore.processing.cleaner import UI_NOISE_LINE_RE
+from docrestore.output.markdown_refs import (
+    html_example_ranges, markdown_blocks, markdown_lines,
+)
+from docrestore.processing.cleaner import strip_ui_button_lines
 
 logger = logging.getLogger(__name__)
 
 
-_FENCE_RE = re.compile(
-    r"^(\s*)(```+|~~~+)([^\n]*)\n(.*?)^\1\2[ \t]*$",
-    re.DOTALL | re.MULTILINE,
-)
-_LINE_NUM_PREFIX_RE = re.compile(
-    r"^([ \t]*)(\d{1,4})[ \t]+(\S.*)$",
-)
+_LINE_NUM_PREFIX_RE = re.compile(r"^([ \t]*)(\d{1,4})[ \t]+(?=\S)")
 
 
-def _strip_line_numbers_in_block(block_body: str) -> tuple[str, int]:
-    """对单个代码块内部应用行号剥离。返回 (new_body, stripped_count)。
-
-    安全规则：
-    - 至少 3 行命中数字前缀模式
-    - 这些数字单调递增（允许重复 / 跳号，但严格非递减）
-    - 数字 ≥ 1（行号不会是 0；规避代码注释 `0 reserved` 这种）
-    """
-    lines = block_body.splitlines()
-    if len(lines) < 3:
-        return block_body, 0
-
-    candidates: list[tuple[int, int]] = []  # (line_idx, parsed number)
+def _strip_line_numbers(lines: list[str]) -> int:
+    """只处理至少三处非递减的正整数行号，保留原缩进和换行。"""
+    candidates = []
+    previous = 0
     for i, line in enumerate(lines):
-        m = _LINE_NUM_PREFIX_RE.match(line)
-        if m and int(m.group(2)) >= 1:
-            candidates.append((i, int(m.group(2))))
-
+        if line.lstrip().startswith(("```", "~~~")):
+            # 教程嵌套的代码示例不属于外层围栏的视觉行号。
+            return 0
+        match = _LINE_NUM_PREFIX_RE.match(line)
+        if match and (number := int(match[2])) > 0:
+            if number < previous:
+                return 0
+            previous = number
+            candidates.append((i, match))
     if len(candidates) < 3:
-        return block_body, 0
-
-    # 单调非递减检查
-    for k in range(1, len(candidates)):
-        if candidates[k][1] < candidates[k - 1][1]:
-            return block_body, 0
-
-    # 通过校验，剥前缀
-    candidate_idxs = {idx for idx, _ in candidates}
-    new_lines: list[str] = []
-    stripped = 0
-    for i, line in enumerate(lines):
-        if i in candidate_idxs:
-            m = _LINE_NUM_PREFIX_RE.match(line)
-            if m is not None:
-                new_lines.append(m.group(1) + m.group(3))
-                stripped += 1
-                continue
-        new_lines.append(line)
-
-    # 保留末尾空行（splitlines 不带末尾换行，需要看原 body 是否以换行结束）
-    suffix = "\n" if block_body.endswith("\n") else ""
-    return "\n".join(new_lines) + suffix, stripped
+        return 0
+    for i, match in candidates:
+        lines[i] = match[1] + lines[i][match.end():]
+    return len(candidates)
 
 
 def strip_code_block_line_numbers(markdown: str) -> tuple[str, int]:
-    """扫所有 ``` ... ``` / ~~~ ... ~~~ 代码块，剥视觉行号前缀。
-
-    返回 `(new_markdown, total_stripped_lines)`。
-    """
-    total_stripped = 0
+    """只清理独立、完整的代码围栏，保留开闭行、容器和示例原文。"""
+    if "```" not in markdown and "~~~" not in markdown:
+        return markdown, 0
+    total = cursor = 0
     parts: list[str] = []
-    last_end = 0
-    for m in _FENCE_RE.finditer(markdown):
-        # 把匹配前的非代码段直接拷过去
-        parts.append(markdown[last_end:m.start()])
-        indent, fence, info, body = m.group(1), m.group(2), m.group(3), m.group(4)
-        new_body, stripped = _strip_line_numbers_in_block(body)
-        total_stripped += stripped
-        # 重组完整 fence + new_body + 闭合 fence
-        parts.append(f"{indent}{fence}{info}\n{new_body}{indent}{fence}")
-        last_end = m.end()
-    parts.append(markdown[last_end:])
-
-    if total_stripped:
-        logger.info(
-            "代码块行号剥离：共剥 %d 行前缀", total_stripped,
-        )
-    return "".join(parts), total_stripped
+    examples = html_example_ranges(markdown)
+    span = next(examples, None)
+    for start, end, token in markdown_blocks(markdown, {"fence"}):
+        while span and span[1] <= start:
+            span = next(examples, None)
+        if token.level or (span and span[0] < end):
+            continue
+        lines = markdown_lines(markdown[start:end], keepends=True)
+        closing = lines[-1].strip(" \t\r\n")
+        if len(closing) < len(token.markup) or closing.strip(token.markup[0]):
+            continue
+        body = lines[1:-1]
+        count = _strip_line_numbers(body)
+        if count:
+            total += count
+            parts.append(markdown[cursor:start + len(lines[0])])
+            parts.extend(body)
+            cursor = end - len(lines[-1])
+    if total:
+        logger.info("代码块行号剥离：共剥 %d 行前缀", total)
+    parts.append(markdown[cursor:])
+    return "".join(parts), total
 
 
 def strip_residual_ui_noise(markdown: str) -> tuple[str, int]:
@@ -126,18 +110,9 @@ def strip_residual_ui_noise(markdown: str) -> tuple[str, int]:
 
     返回 `(new_markdown, removed_lines)`。
     """
-    lines = markdown.splitlines(keepends=True)
-    kept: list[str] = []
-    removed = 0
-    for line in lines:
-        # 匹配时去掉行尾 \n
-        bare = line.rstrip("\n").rstrip("\r")
-        if UI_NOISE_LINE_RE.match(bare):
-            removed += 1
-            continue
-        kept.append(line)
+    cleaned, removed = strip_ui_button_lines(markdown)
     if removed:
         logger.info(
             "UI 噪音残留剥离：共删 %d 行", removed,
         )
-    return "".join(kept), removed
+    return cleaned, removed

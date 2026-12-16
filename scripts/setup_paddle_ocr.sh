@@ -253,7 +253,7 @@ install_client() {
     fi
 
     log "安装 paddleocr[doc-parser]..."
-    pip_in_env "$CLIENT_ENV" -U "paddleocr[doc-parser]"
+    pip_in_env "$CLIENT_ENV" -U "paddleocr[doc-parser]" "markdown-it-py>=4.2,<5"
 
     log "准备文档照片的四个画布模型（固定上游 revision）..."
     PYTHONPATH="$PROJECT_ROOT/backend" conda run -n "$CLIENT_ENV" \

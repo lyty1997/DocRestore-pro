@@ -25,7 +25,7 @@ from docrestore.output.layout_sidecar import DOC_LAYOUT_FILENAME
 from docrestore.output.original import bind_original
 from docrestore.output.ppt_layout import PPT_LAYOUT_FILENAME
 from docrestore.output.renderer import (
-    ANCHORED_DOCUMENT_FILENAME, PPTX_IMAGES_FILENAME, PUBLISHED_IMAGES_FILENAME,
+    ANCHORED_DOCUMENT_FILENAME, PPTX_IMAGES_FILENAME,
     strip_page_markers, write_image_manifest,
 )
 
@@ -46,6 +46,8 @@ class PptxIngestResult:
     output_path: Path
     markdown: str
     title: str
+    source_sha256: str
+    slide_count: int
 
 
 @dataclass(frozen=True)
@@ -356,9 +358,10 @@ def pptx_to_markdown(
         )
 
     anchored = "\n\n---\n\n".join(pages).strip() + "\n"
-    markdown = strip_page_markers(anchored)
+    registered = {f"{stem}_slide_{idx:04d}.png" for idx in range(1, len(pages) + 1)}
+    markdown = strip_page_markers(anchored, registered)
     # 直解析不经过 OCR 发布流程，不能继承复用目录中上一版的告警和坐标。
-    for name in (DOC_META_FILENAME, ".quality_report.json", PUBLISHED_IMAGES_FILENAME,
+    for name in (DOC_META_FILENAME, ".quality_report.json",
                  DOC_LAYOUT_FILENAME, PPT_LAYOUT_FILENAME):
         (out_dir / name).unlink(missing_ok=True)
     write_image_manifest(out_dir / PPTX_IMAGES_FILENAME, published)
@@ -370,4 +373,6 @@ def pptx_to_markdown(
         output_path=doc_path,
         markdown=anchored,
         title=first_title,
+        source_sha256=original,
+        slide_count=len(prs.slides),
     )

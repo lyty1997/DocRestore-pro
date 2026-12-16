@@ -1,3 +1,12 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modified this file after 2026-07-03.
+ */
+
 /**
  * 手动重截插图对话框（编辑模式用）。
  *
@@ -16,6 +25,7 @@ import { useEffect, useRef, useState } from "react";
 import { cropFigure, getSourceImageUrl, listSourceImages } from "../api/client";
 import type { CropBox, CropQuad } from "../api/schemas";
 import { quadBBox, type RegionBBox } from "../features/task/cropFit";
+import { filterImagesForDoc, registeredImagesForDoc } from "../features/task/sourceImages";
 import { useTranslation } from "../i18n";
 import { CropEditor } from "./CropEditor";
 import {
@@ -45,6 +55,7 @@ function boxToQuad(box: CropBox): CropQuad {
 interface FigureCropDialogProps {
   readonly taskId: string;
   readonly docDir?: string | undefined;
+  readonly pageNames?: readonly string[] | undefined;
   /** 光标所在页的原图文件名（来自 ``<!-- page: X -->`` 标记），用于自动选源图。 */
   readonly cursorPage?: string | undefined;
   /** 确认裁剪后回调 markdown 相对引用（images/manual_N.jpg）。 */
@@ -56,37 +67,10 @@ function errMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** 取路径最后一段（源图列表是相对路径，页标记只含基名）。 */
-function basename(path: string): string {
-  return path.split("/").at(-1) ?? path;
-}
-
-/**
- * 按光标所在页（原图基名）在源图列表里挑最匹配的一张。
- *
- * 源图列表是相对 ``image_dir`` 的路径（多文档任务带子目录前缀），页标记
- * 只含基名 → 按基名匹配；若有多张同名（多文档），优先取 ``docDir`` 下那张。
- * 无匹配返回 ``undefined``，由调用方回退到列表首张。
- */
-function matchSourceByPage(
-  sources: readonly string[],
-  cursorPage: string | undefined,
-  docDir: string | undefined,
-): string | undefined {
-  if (cursorPage === undefined || cursorPage === "") return undefined;
-  const target = basename(cursorPage);
-  const candidates = sources.filter((s) => basename(s) === target);
-  if (candidates.length === 0) return undefined;
-  if (docDir !== undefined && docDir !== "") {
-    const scoped = candidates.find((s) => s.startsWith(`${docDir}/`));
-    if (scoped !== undefined) return scoped;
-  }
-  return candidates[0];
-}
-
 export function FigureCropDialog({
   taskId,
   docDir,
+  pageNames,
   cursorPage,
   onConfirm,
   onClose,
@@ -123,9 +107,14 @@ export function FigureCropDialog({
       .then((res) => {
         if (cancelled) return;
         setSources(res.images);
-        // 优先锚定到光标所在页的源图，无匹配则回退列表首张
-        const matched = matchSourceByPage(res.images, cursorPage, docDir);
-        setSelected(matched ?? res.images[0] ?? "");
+        // 按预览使用的分册范围自动定位。下拉列表仍允许手动跨册选择。
+        const local = pageNames === undefined
+          ? filterImagesForDoc(res.images, docDir)
+          : registeredImagesForDoc(res.images, docDir, pageNames);
+        const matched = local.find((image) =>
+          image === cursorPage || (docDir && image.split("/").at(-1) === cursorPage),
+        );
+        setSelected(matched ?? local[0] ?? "");
         setAutoMatched(matched !== undefined);
         setLoadingList(false);
       })
@@ -137,7 +126,7 @@ export function FigureCropDialog({
     return () => {
       cancelled = true;
     };
-  }, [taskId, cursorPage, docDir]);
+  }, [taskId, cursorPage, docDir, pageNames]);
 
   // 切换源图（事件里重置尺寸 / 框，等新图 onLoad 重新初始化；不放 effect 避免级联渲染）
   const selectSource = (name: string): void => {
@@ -230,6 +219,7 @@ export function FigureCropDialog({
                 selectSource(e.target.value);
               }}
             >
+              {selected === "" && <option value="" disabled>{t("figureCrop.chooseSource")}</option>}
               {sources.map((name) => (
                 <option key={name} value={name}>
                   {name}

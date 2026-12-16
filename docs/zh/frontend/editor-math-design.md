@@ -56,7 +56,7 @@ A 做 md↔html 映射所需的同一处接缝，不浪费。
 ## 4. 详细设计（推荐路径）
 
 ### 4.1 数据表示
-- 行内公式 → ProseMirror inline atom 节点 `mathInline`，属性 `latex: string`。
+- 行内公式 → ProseMirror inline atom 节点 `mathInline`，保存 `latex` 和原来的单、双美元定界符。
 - 块级公式 → block atom 节点 `mathBlock`，属性 `latex: string`。
 - DOM 表示（编辑器内 + round-trip 中介）统一为：
   - 行内：`<span data-math-inline data-latex="...">`（KaTeX 渲染产物塞进去，`data-latex` 存源码）
@@ -66,17 +66,22 @@ A 做 md↔html 映射所需的同一处接缝，不浪费。
 
 ### 4.2 md → html（改 `markdownToHtml`）
 在交给 `marked` **之前**先抽取公式（保护，避免 marked 啃 `_`/`\`）：
-1. 用 `$$...$$` / `$...$` 正则把公式替换成占位 `<div data-math-display data-latex="...">` /
-   `<span data-math-inline data-latex="...">`（`data-latex` 做 HTML 属性转义）。
+1. 与预览共用 micromark 公式范围。块级用 `<div data-math-display data-latex="...">`，
+   行内用 `<span data-math-inline data-latex="...">`。属性值转义后保持单行。
+   从解析器读取公式正文，保留原换行。引用和列表前缀只用于定位原文和组织外层结构。
 2. 其余照常 `marked.parse`。
 3. （阶段 2）Tiptap 的 math 扩展从这些 `data-math-*` 元素 `parseHTML` 成 math 节点并 KaTeX 渲染。
 
-> 与预览侧 `normalizeDisplayMath` 一致：单行 `$$...$$` 也按块级处理（同一条判定规则可抽公共函数）。
+与预览共用 `normalizeDisplayMath`。顶层独占一行的 `$$...$$` 按块级处理。
+夹在正文中的双美元公式仍在原段落，保存时保留双美元以免内部的美元或相邻数字改变匹配范围。
+给引用补前缀时仅按 LF、CRLF、CR 划分物理行。列表项内的独立 CR 在写回 Markdown 时
+使用 LF，便于 [Turndown 的列表规则](https://github.com/mixmark-io/turndown/blob/master/src/commonmark-rules.js)
+为每行补足缩进。行内的 Unicode 分隔符不触发附加前缀。
 
 ### 4.3 html → md（改 `htmlToMarkdown`）
 给 `turndown` 加两条规则（与现有 `pageAnchor`/`htmlComment` 规则并列）：
 - `filter` 命中 `data-math-display` 的元素 → 输出 `\n$$\n{data-latex}\n$$\n`。
-- `filter` 命中 `data-math-inline` 的元素 → 输出 `${data-latex}`（`$...$`）。
+- `filter` 命中 `data-math-inline` 的元素，按原定界符输出 `$...$` 或 `$$...$$`。
 - 关键：只读 `data-latex` 原文，**不** turndown 其内部 KaTeX DOM。
 
 ### 4.4 编辑交互（阶段 2）
@@ -86,17 +91,14 @@ A 做 md↔html 映射所需的同一处接缝，不浪费。
 
 ## 5. round-trip 保真要点（坑）
 - `data-latex` 属性必须 HTML 转义（`"` `<` `&`），还原时反转义，否则含 `<`/引号的公式炸属性。
-- 公式抽取正则要先 `$$`（块级）后 `$`（行内），且 `$...$` 不跨行；与预览侧 `escapeNonHtmlTags`
-  跳过公式区的口径保持一致，必要时把"公式切分"抽成 `features/task/math.ts` 公共函数两边共用。
+- 公式可在同一段落跨行，行内公式逐行返回换行事件。预览侧 `escapeNonHtmlTags`
+  和编辑器使用 `features/task/protectedRegions.ts` 中的同一套解析规则。
 - **必须跳过代码区（围栏 + 行内代码）再做公式替换（#22）**：OCR 还原的 shell/awk 代码常含成对
   `$`（如 `if [ "$a" = "$b" ]`、`echo $HOME$USER`），若对全文裸 `replaceAll` 会把代码块内的成对
   `$` 当行内公式替换成占位 `<span data-math-inline>`；该 span 落在 `<pre><code>` 里是**字面文本**，
   turndown 的 `mathInline` 规则只认元素节点、还原不了，保存时原样写回代码块→不可逆污染并 PUT
-  覆盖后端原文。修复：`mathToPlaceholders` 走共享的 `protectedRegions.ts / transformOutsideCode`，
-  只在代码区外替换。**与 `markdown.ts / escapeNonHtmlTags`（#27，同类"代码区不转义标签"）复用同一份
-  代码区切分逻辑**，避免两处各写一份代码区正则漂移。注意保护范围差异：转义场景把公式区也算保护
-  （LaTeX 里 `<`/`>` 不转义），占位场景要变换公式，故 `transformOutsideCode` 只切"代码 vs 非代码"，
-  公式差异各自在非代码片段里处理。
+  覆盖后端原文。`mathToPlaceholders` 只替换解析器确认的公式。HTML 表格里的公式
+  在节点层反转一层 HTML 文本转义，避免再次解析其中的标签。
 - 测试必须有 **md → html → md 幂等** 用例：含矩阵 `\\`、下标 `_`、反斜杠命令的公式，
   过一轮 round-trip 后 LaTeX 逐字符不变（镜像现有 `markdownRoundtrip.test.ts`）；**含成对 `$` 的
   代码块编辑往返后代码内容逐字保留**（`mathRoundtrip.test.ts` 的"代码块保护（#22）"用例）。

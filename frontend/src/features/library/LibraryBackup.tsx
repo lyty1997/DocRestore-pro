@@ -3,39 +3,41 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState } from "react";
-
-import { reason } from "../../api/library";
 import { createBackup, type Backup } from "../../api/revisions";
 import { useTranslation } from "../../i18n";
+import { useReadingError } from "./useReadingError";
 
-export function LibraryBackup({ libraryId }: {
+export interface BackupState {
+  readonly working: boolean;
+  readonly result?: Backup;
+  readonly error?: string;
+}
+
+export function LibraryBackup({ libraryId, state, changed, confirm, setConfirm }: {
   readonly libraryId: string;
+  readonly state: BackupState;
+  readonly changed: (state: BackupState) => void;
+  readonly confirm: boolean;
+  readonly setConfirm: (value: boolean) => void;
 }): React.JSX.Element {
   const { t } = useTranslation();
-  const [working, setWorking] = useState(false);
-  const [confirm, setConfirm] = useState(false);
-  const [result, setResult] = useState<Backup>();
-  const [error, setError] = useState<string>();
+  const report = useReadingError();
+  const { working, result, error } = state;
 
   async function save(): Promise<void> {
     if (working) return;
-    setWorking(true);
-    setError(undefined);
-    setResult(undefined);
+    setConfirm(false);
+    changed({ working: true });
     try {
-      setResult(await createBackup(libraryId));
+      changed({ working: false, result: await createBackup(libraryId) });
     } catch (error_: unknown) {
-      setError(reason(error_));
-    } finally {
-      setWorking(false);
-      setConfirm(false);
+      changed({ working: false, error: report(error_) });
     }
   }
 
   return (
     <section className="lib-stack lib-backup">
-      {confirm ? <>
+      {confirm || working ? <>
         <p className="lib-note">{t("library.backupScope")}</p>
         <div className="lib-row">
           <button type="button" disabled={working}

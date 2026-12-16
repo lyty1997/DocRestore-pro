@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,11 +25,14 @@
 from __future__ import annotations
 
 import shutil
+from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
+from PIL import Image, ImageFile
 
-from docrestore.output.exporters.base import ExportToolUnavailable
+from docrestore.output.exporters import pdf
+from docrestore.output.exporters.base import ExportFailed, ExportToolUnavailable
 from docrestore.output.exporters.mathrender import (
     has_math,
     katex_css_path,
@@ -36,13 +46,12 @@ def _node_katex_ready() -> bool:
 
 
 def _pdf_stack_ready() -> bool:
-    if shutil.which("pandoc") is None or not _node_katex_ready():
-        return False
-    try:
-        import weasyprint  # noqa: F401, PLC0415
-    except (ImportError, OSError):
-        return False
-    return True
+    # 导入渲染库本身就会改变同一进程内其他测试的 Pillow 解码策略。
+    return (
+        shutil.which("pandoc") is not None
+        and _node_katex_ready()
+        and find_spec("weasyprint") is not None
+    )
 
 
 node_katex_required = pytest.mark.skipif(
@@ -84,7 +93,7 @@ class TestHasMath:
 
 
 class TestPdfFailClosed:
-    """缺 pandoc → ensure_available fail-closed（不依赖真实工具）。"""
+    """缺依赖与渲染失败由下载接口分别映射为 503 与 500。"""
 
     def test_missing_pandoc_raises(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -94,6 +103,30 @@ class TestPdfFailClosed:
         )
         with pytest.raises(ExportToolUnavailable):
             PdfExporter().ensure_available()
+
+    @pytest.mark.parametrize("missing", [False, True])
+    def test_weasyprint_errors(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing: bool,
+    ) -> None:
+        def command(cmd: list[str], *, cwd: Path, tool: str, fmt: str) -> None:
+            if tool == "pandoc":
+                Path(cmd[-1]).write_text("<p>合成正文</p>", encoding="utf-8")
+                return
+            if missing or "--version" not in cmd:
+                raise ExportFailed(tool, fmt, "缺少系统库" if missing else "排版失败")
+
+        monkeypatch.setattr(pdf, "resolve_tool", lambda _t: "pandoc")
+        monkeypatch.setattr(pdf, "run_export_command", command)
+        exporter = PdfExporter()
+        if missing:
+            with pytest.raises(ExportToolUnavailable, match="weasyprint"):
+                exporter.ensure_available()
+        else:
+            exporter.ensure_available()
+        doc_md = _build_doc(tmp_path)
+        expected = ExportToolUnavailable if missing else ExportFailed
+        with pytest.raises(expected, match="weasyprint" if missing else "排版失败"):
+            exporter.export(doc_md, tmp_path / "images", tmp_path / "a.pdf")
 
 
 @node_katex_required
@@ -115,12 +148,42 @@ class TestKatexPrerender:
 class TestPdfExport:
     """真导出（需全栈）：round-trip 派生关键内容 + 无原始 TeX 泄漏。"""
 
+    @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+    def test_display_math_across_page_gap(self, tmp_path: Path, newline: str) -> None:
+        pypdf = pytest.importorskip("pypdf")
+        doc_md = _build_doc(tmp_path)
+        source = (
+            "start\n\n~~~md\nexample\n~~~\n\n$$\n\\frac{1}{2}\n   \n=c\n$$\n\nfinish"
+        )
+        encoded = source.replace("\n", newline).encode()
+        doc_md.write_bytes(encoded)
+        out = tmp_path / "book.pdf"
+        PdfExporter().export(doc_md, tmp_path / "images", out)
+        text = "\n".join(p.extract_text() for p in pypdf.PdfReader(str(out)).pages)
+        assert "start" in text
+        assert "finish" in text
+        assert "example" in text
+        assert "~" not in text
+        assert "c" in text
+        assert "\\frac" not in text
+        assert "$$" not in text
+        assert doc_md.read_bytes() == encoded
+
     def test_roundtrip_derived_content(self, tmp_path: Path) -> None:
         pypdf = pytest.importorskip("pypdf")
         doc_md = _build_doc(tmp_path)
         out = tmp_path / ".exports" / "out.pdf"
 
-        PdfExporter().export(doc_md, tmp_path / "images", out)
+        damaged = tmp_path / "truncated.jpg"
+        Image.new("RGB", (96, 64)).save(damaged)
+        damaged.write_bytes(damaged.read_bytes()[:-40])
+        exporter = PdfExporter()
+        assert not ImageFile.LOAD_TRUNCATED_IMAGES
+        exporter.ensure_available()
+        assert not ImageFile.LOAD_TRUNCATED_IMAGES
+        exporter.export(doc_md, tmp_path / "images", out)
+        with Image.open(damaged) as image, pytest.raises(OSError, match="truncated"):
+            image.load()
 
         assert out.stat().st_size > 0
         text = "\n".join(

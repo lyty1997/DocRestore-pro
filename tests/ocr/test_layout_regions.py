@@ -137,16 +137,25 @@ def test_text_between_images_does_not_consume_ref() -> None:
     assert regions[2].image_ref == "images/1.jpg"
 
 
-def test_more_image_regions_than_refs_get_empty_ref() -> None:
-    """图片区域多于 raw_text 引用时，多出者 image_ref 为空（fail-safe）。"""
+def test_unpositioned_missing_image_never_shifts_a_region() -> None:
+    """首图或尾图都可能被过滤，只有一张插图时无法确定该放进哪一个框。"""
     raw = "![](images/0.jpg)"
     coords = [
         {"label": "image", "bbox": [0, 0, 50, 50], "text": ""},
         {"label": "image", "bbox": [0, 60, 50, 110], "text": ""},
     ]
     regions = _build_layout_regions(coords, raw_text=raw)
-    assert regions[0].image_ref == "images/0.jpg"
+    assert regions[0].image_ref == ""
     assert regions[1].image_ref == ""
+
+
+def test_malformed_image_region_must_still_consume_its_reference() -> None:
+    coords = [
+        {"label": "image", "bbox": [0, 0, 50]},
+        {"label": "chart", "bbox": [0, 60, 50, 110]},
+    ]
+    region, = _build_layout_regions(coords, "![](images/0.jpg)\n![](images/1.jpg)")
+    assert region.image_ref == "images/1.jpg"
 
 
 def test_malformed_bbox_region_skipped() -> None:

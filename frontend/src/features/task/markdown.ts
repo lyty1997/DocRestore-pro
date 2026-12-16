@@ -12,8 +12,11 @@
  */
 
 import { getAssetUrl } from "../../api/client";
-import { transformOutsideCode } from "./protectedRegions";
+import { mapImageTargets } from "./imageTargets";
+import { prepareMarkdownBlocks, replacePageAnchors, transformOutsideCode } from "./protectedRegions";
 import { imageNameToPageKey } from "./sourceImagePreview";
+
+export { normalizeDisplayMath } from "./protectedRegions";
 
 /**
  * OCR 输出中允许的 HTML 标签白名单。
@@ -21,7 +24,7 @@ import { imageNameToPageKey } from "./sourceImagePreview";
  * 防止 rehype-raw 将 OCR 文本（如 <Select> <Exit>）解析为 HTML 元素导致渲染截断。
  */
 const ALLOWED_TAG_RE =
-  /^\/?\s*(?:div|img|table|thead|tbody|tr|td|th|br|hr|span|p|b|i|u|strong|em|sub|sup|ul|ol|li|a|code|pre|h[1-6]|blockquote)\b/i;
+  /^\/?\s*(?:div|img|table|colgroup|col|thead|tbody|tfoot|tr|td|th|br|hr|span|p|b|i|u|strong|em|sub|sup|ul|ol|li|a|code|pre|h[1-6]|blockquote)\b/i;
 
 /**
  * 把后端 `PageDeduplicator.merge_all_pages` 插入的 `<!-- page: xxx.jpg -->`
@@ -31,36 +34,12 @@ const ALLOWED_TAG_RE =
  * - 转成 `<span class="page-anchor" data-page="...">` 后既能被 querySelectorAll
  *   找到，也不会破坏视觉（CSS 里设零高度 / display:block）
  */
-export function injectPageAnchors(text: string): string {
-  // 注意：HTML 注释内不能含 `--`，但文件名可以含单个 `-`（如 page04696-2.jpg）。
-  // 用 `.+?` 非贪婪匹配到 `-->` 之前即可。
-  return text.replaceAll(
-    /<!--\s*page:\s*(.+?)\s*-->/g,
-    (_match, name: string) => {
-      const safe = imageNameToPageKey(name.trim()).replaceAll('"', "&quot;");
-      return `<span class="page-anchor" data-page="${safe}"></span>`;
-    },
-  );
-}
-
-/**
- * 把"整行就是一条 `$$...$$`"的块级公式拆成独占行的 display 形式。
- *
- * OCR/LLM 常把块级公式压成一行 `$$ ... $$`，而 micromark-extension-math 只在
- * `$$` 独占成行时才按 display（居中块级）渲染，单行 `$$...$$` 会退化成行内公式。
- * 这里规范化为：
- *   ```
- *   $$
- *   ...
- *   $$
- *   ```
- * 对已经是多行块级的公式幂等（无害地重排空行）；不动行内 `$...$`。
- */
-export function normalizeDisplayMath(text: string): string {
-  return text.replaceAll(
-    /^[ \t]*\$\$[ \t]*([\s\S]*?)[ \t]*\$\$[ \t]*$/gm,
-    (_match, body: string) => `\n$$\n${body.trim()}\n$$\n`,
-  );
+export function injectPageAnchors(text: string, pageNames?: readonly string[]): string {
+  return replacePageAnchors(text, (name) => {
+    const safe = imageNameToPageKey(name).replaceAll("&", "&amp;")
+      .replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    return `<span class="page-anchor" data-page="${safe}"></span>`;
+  }, pageNames);
 }
 
 /**
@@ -70,146 +49,74 @@ export function normalizeDisplayMath(text: string): string {
  * - 围栏代码块（```` ``` ````…```` ``` ````）与行内代码（`` `...` ``）：CommonMark 在代码
  *   上下文里按字面渲染、且**不解码** HTML 实体，若把 `#include <vector>` / `List<String>`
  *   转成 `&lt;...&gt;`，预览会显示字面 `&lt;vector&gt;`，与内容不符（#27）。由共享的
- *   `transformOutsideCode` 统一跳过代码区（与 #22 的公式占位复用同一份代码区正则）。
+ *   `transformOutsideCode` 统一跳过代码区（与 #22 的公式占位复用同一份解析结果）。
  * - 数学公式区（`$$...$$` / `$...$`）：LaTeX 里的 `<`、`>`（如 `\langle`、不等式）
- *   不应被当成 HTML 标签转义，否则破坏公式。公式区仅出现在代码区外，故在此内层
- *   正则里作为受保护分支排在 `<...>` 之前处理。
+ *   不应被当成 HTML 标签转义。复用预览的公式解析器，保留跨行的行内不等式。
  *
  * 真正的 XSS 由后续 rehype-sanitize 兜底，本函数只负责渲染保真。
  */
 export function escapeNonHtmlTags(text: string): string {
-  return transformOutsideCode(text, (plain: string): string =>
-    plain.replaceAll(
-      /(\$\$[\s\S]*?\$\$|\$[^$\n]*?\$)|<([^>]*)>/g,
-      (match, mathRegion: string | undefined, inner: string | undefined) => {
-        if (mathRegion !== undefined) return match; // 公式区原样保留
-        if (inner === undefined) return match;
-        if (ALLOWED_TAG_RE.test(inner)) return match;
-        return `&lt;${inner}&gt;`;
-      },
-    ),
-  );
+  return transformOutsideCode(text, (plain) => plain.replaceAll(
+    /<([^>]*)>/gu,
+    (match, inner: string) => ALLOWED_TAG_RE.test(inner) ? match : `&lt;${inner}&gt;`,
+  ), { math: true });
 }
 
 /**
- * 重写 markdown / HTML 中的图片引用路径
- *
- * - `images/xxx.jpg` → 重写为后端 assets 接口路径
- * - `XXX_OCR/images/...` → OCR 中间产物，移除（不存在实际文件）
- */
-/**
- * 预处理 markdown：注入页锚点 + 规范化块级公式 + 重写图片 URL + 转义非法 HTML 标签
- *
- * 调用顺序：先注锚点，再规范化块级公式，再处理图片引用，最后转义非白名单标签
- * （escapeNonHtmlTags 已跳过公式区），确保合法的 <img> 标签与公式不会被误转义。
+ * 先规范化块级公式再定位页界，避免紧贴正文的结束符被判为未闭合。
+ * 其后处理图片引用及标签转义。
  */
 export function preprocessMarkdown(
   markdown: string,
   taskId: string,
   docDir?: string,
+  pageNames?: readonly string[],
 ): string {
-  const withAnchors = injectPageAnchors(markdown);
-  const withMath = normalizeDisplayMath(withAnchors);
-  const rewritten = rewriteImageUrls(withMath, taskId, docDir);
+  const withAnchors = injectPageAnchors(prepareMarkdownBlocks(markdown, pageNames), pageNames);
+  const rewritten = rewriteImageUrls(withAnchors, taskId, docDir);
   return escapeNonHtmlTags(rewritten);
 }
 
+/** 改写已交付图片的地址，移除不可用的 OCR 中间产物。 */
 export function rewriteImageUrls(
   markdown: string,
   taskId: string,
   docDir?: string,
 ): string {
-  // 1. 移除 OCR 中间产物的图片引用（XXX_OCR/images/...），这些文件不存在
-  //    markdown 格式
-  let result = markdown.replaceAll(
-    /!\[[^\]]*\]\([^)/]+_OCR\/images\/[^)]+\)/g,
-    "",
-  );
-  //    HTML <img> 标签（含外层可能的空 <td> 等）
-  result = result.replaceAll(
-    /<img\s[^>]*src=["'][^"'/]+_OCR\/images\/[^"']+["'][^>]*\/?>/g,
-    "",
-  );
-
-  // 2. 重写有效的 images/ 路径（markdown 格式）
-  //    多文档时在 images/ 前加 docDir 前缀，匹配 assets 白名单
-  const assetPrefix = docDir ? `${docDir}/` : "";
-  result = result.replaceAll(
-    /!\[([^\]]*)\]\((images\/[^)]+)\)/g,
-    (_match, alt: string, src: string) => {
-      const newSrc = getAssetUrl(taskId, `${assetPrefix}${src}`);
-      return `![${alt}](${newSrc})`;
-    },
-  );
-
-  // 3. 重写有效的 images/ 路径（HTML <img> 标签）
-  result = result.replaceAll(
-    /(<img\s[^>]*?)src=(["'])(images\/[^"']+)\2/g,
-    (_match, prefix: string, quote: string, src: string) => {
-      const newSrc = getAssetUrl(taskId, `${assetPrefix}${src}`);
-      return `${prefix}src=${quote}${newSrc}${quote}`;
-    },
-  );
-
-  return result;
+  return imageUrls(markdown, taskId, docDir, true);
 }
 
-/**
- * 编辑器专用：把 markdown 里的 ``images/`` 引用重写成后端 asset URL，
- * 让 Tiptap 编辑视图能直接渲染图片。
- *
- * 与 ``rewriteImageUrls`` 的区别：只做 ``images/`` → asset URL，**不**剥离
- * ``_OCR/images`` 中间产物、不注入 page-anchor、不转义标签，保证编辑器
- * round-trip（保存时再由 ``editorAssetUrlsToImages`` 逆变换）无损。
- */
+function imageUrls(
+  markdown: string, taskId: string, docDir: string | undefined, preview: boolean,
+): string {
+  return mapImageTargets(markdown, (src, unquoted) => {
+    if (preview && /^[^/]+_OCR\/images\//u.test(src)) return;
+    if (!src.startsWith("images/")) return src;
+    const url = getAssetUrl(taskId, src, docDir);
+    return preview && unquoted ? `"${url}"` : url;
+  });
+}
+
+/** 编辑器内保留未交付的中间图片标记，预览时才隐藏。 */
 export function editorImagesToAssetUrls(
   markdown: string,
   taskId: string,
   docDir?: string,
 ): string {
-  const assetPrefix = docDir ? `${docDir}/` : "";
-  let result = markdown.replaceAll(
-    /!\[([^\]]*)\]\((images\/[^)]+)\)/g,
-    (_match, alt: string, src: string) =>
-      `![${alt}](${getAssetUrl(taskId, `${assetPrefix}${src}`)})`,
-  );
-  result = result.replaceAll(
-    /(<img\s[^>]*?)src=(["'])(images\/[^"']+)\2/g,
-    (_match, prefix: string, quote: string, src: string) =>
-      `${prefix}src=${quote}${getAssetUrl(taskId, `${assetPrefix}${src}`)}${quote}`,
-  );
-  return result;
+  return imageUrls(markdown, taskId, docDir, false);
 }
 
-/**
- * 编辑器逆变换：保存前把本任务的 asset URL 还原回 ``images/xxx`` 相对路径。
- *
- * - 只动指向本任务 ``/tasks/{taskId}/assets/`` 的 URL（用户手填的外链不碰）
- * - 取 URL 路径里最后一个 ``images/`` 起的片段，丢掉 ``?token=`` 与多文档
- *   的 ``{docDir}/`` 前缀（下次加载会重新补），得到稳定的 ``images/xxx``
- */
-function assetUrlToImagesPath(url: string): string {
-  const path = url.split("?", 1)[0] ?? url;
-  const idx = path.lastIndexOf("images/");
-  return idx === -1 ? url : path.slice(idx);
-}
-
+/** 保存前仅把本任务图片目标还原为相对路径，保留链接标题、普通文本和外链。 */
 export function editorAssetUrlsToImages(
   markdown: string,
   taskId: string,
 ): string {
-  const base = `/tasks/${taskId}/assets/`;
-  let result = markdown.replaceAll(
-    /!\[([^\]]*)\]\(([^)]+)\)/g,
-    (match, alt: string, url: string) =>
-      url.includes(base) ? `![${alt}](${assetUrlToImagesPath(url)})` : match,
-  );
-  result = result.replaceAll(
-    /(<img\s[^>]*?)src=(["'])([^"']+)\2/g,
-    (match, prefix: string, quote: string, url: string) =>
-      url.includes(base)
-        ? `${prefix}src=${quote}${assetUrlToImagesPath(url)}${quote}`
-        : match,
-  );
-  return result;
+  const base = `/api/v1/tasks/${taskId}/assets/`;
+  if (!markdown.includes(base)) return markdown;
+  return mapImageTargets(markdown, (url) => {
+    if (!url.startsWith(base)) return url;
+    const path = url.split("?", 1)[0] ?? url;
+    const index = path.lastIndexOf("/images/");
+    return index === -1 ? url : path.slice(index + 1);
+  }, { includeLinks: true });
 }

@@ -71,6 +71,8 @@ export const TaskResultResponseSchema = z.object({
   markdown: z.string(),
   doc_title: z.string().optional(),
   doc_dir: z.string().optional(),
+  /** 当前预览里能核对的页名。旧任务可能没有登记。 */
+  page_names: z.array(z.string()).nullish(),
   /**
    * 子文档级错误（2026-04-21 引入）。非空表示此子文档处理失败，
    * markdown 可能为空，前端应显示 error 而非渲染 markdown。
@@ -135,6 +137,13 @@ export const ActionResponseSchema = z.object({
   message: z.string().optional(),
 });
 export type ActionResponse = z.infer<typeof ActionResponseSchema>;
+
+/** 人工精修的回执。服务端补回说明时返回修正后的预览。 */
+export const UpdateMarkdownResponseSchema = ActionResponseSchema.extend({
+  markdown: z.string().optional(),
+  page_names: z.array(z.string()).optional(),
+});
+export type UpdateMarkdownResponse = z.infer<typeof UpdateMarkdownResponseSchema>;
 
 /** 批量清理任务响应 */
 export const TaskCleanupResponseSchema = z.object({

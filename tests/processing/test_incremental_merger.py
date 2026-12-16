@@ -151,6 +151,28 @@ class TestConsistencyWithBatch:
         assert "x_OCR/images/0.jpg" in md
         assert "(images/0.jpg)" not in md
 
+    @pytest.mark.parametrize("example", [
+        "<!-- page: demo.jpg --> 图号 5",
+        "<!-- page: demo.jpg -->",
+    ])
+    def test_marker_example_does_not_create_false_overlap(
+        self, example: str, dedup_config: DedupConfig, tmp_path: Path,
+    ) -> None:
+        first = "~~~md\n共同甲\n" + example + "\n共同乙"
+        second = "共同甲\n共同乙\n~~~"
+        pages = [
+            _make_page("one.jpg", first, tmp_path),
+            _make_page("two.jpg", second, tmp_path),
+        ]
+        merger = IncrementalMerger(dedup_config)
+        for page in pages:
+            merger.add_page(page)
+        result = merger.get_markdown()
+        assert result == PageDeduplicator(dedup_config).merge_all_pages(pages).markdown
+        assert result.count("共同甲") == 2
+        assert result.count("共同乙") == 2
+        assert example in result
+
     @pytest.mark.parametrize("middle", ["共同甲\n共同乙", ""])
     def test_no_overlap_across_a_fully_removed_or_empty_page(
         self, middle: str, dedup_config: DedupConfig, tmp_path: Path,

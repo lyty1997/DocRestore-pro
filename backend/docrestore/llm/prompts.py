@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """LLM prompt 模板与 GAP 解析
 
 构造精修 prompt、从 LLM 输出中提取 GAP 标记。
@@ -53,8 +60,8 @@ REFINE_SYSTEM_PROMPT = (
     "10. 输出纯 markdown，不要添加任何解释文字，不要把整个输出包裹在代码块中。\n"
     "\n"
     "## 网页 UI 噪音清理（原图是屏幕拍摄时高频出现）\n"
-    "11. 代码块顶部的"
-    "「语言标签 + 复制提示」UI 行必须整行删除，**不要保留在代码块内**：\n"
+    "11. 删除代码框外独立的「语言标签 + 复制提示」UI 行。代码、公式、表格和"
+    "正文中的同名示例必须保留，跨页或切段时无法判断的行也保留。\n"
     "    - 单独一行 `Plain Text 复制代码` / `Bash 复制代码` / `Python 复制代码`"
     " / `C 复制代码` / 任意 `{语言} 复制代码` 形式\n"
     "    - 单独的 `复制代码` 一词、或以 `▶` / `▼` / `☐` / `◆` / `✦`"
@@ -260,8 +267,8 @@ SLIDE_REFINE_SYSTEM_PROMPT = (
     "**不是**跨页去重。\n"
     "8. 屏摄 / 截图常见的界面噪音整行删除（仍属页内清理，与规则 2 的不跨页去重"
     "无关）：代码框顶部的 `{语言} 复制代码` / 独立 `复制代码` 行、以 "
-    "`▶` / `▼` / `☐` / `◆` / `✦` 开头的工具栏 / 折叠状态 UI 行；若混在代码块内，"
-    "剥离后保持代码块闭合。\n"
+    "`▶` / `▼` / `☐` / `◆` / `✦` 开头的工具栏 / 折叠状态 UI 行。"
+    "保留代码、公式、表格和正文中的同名示例。\n"
     "9. 输出纯 markdown，首行即正文，不要添加任何解释文字，不要把整个输出"
     "包裹在代码块中。\n"
     "\n"
@@ -354,7 +361,7 @@ FINAL_REFINE_SYSTEM_PROMPT = (
     "10. **残留的 UI 噪音兜底清理**：若段内精修漏删了"
     " `Plain Text 复制代码` / `Bash 复制代码` / `{语言} 复制代码` /"
     " 独立 `复制代码` / 开头是 `▶` `▼` `☐` `◆` 后跟短 UI 标签的行，整行删除。"
-    "若留在代码块内，剥离后保持代码块闭合。\n"
+    "保留代码、公式、表格和正文中的同名示例，无法判断的行也保留。\n"
     "\n"
     "## 输出协议\n"
     "- 直接输出整篇去重后的 markdown。\n"

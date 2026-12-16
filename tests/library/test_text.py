@@ -101,6 +101,42 @@ def test_paste_no_fetch(store: Store, owner: Principal) -> None:
                 assert db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] == 0  # noqa: S608
 
 
+@pytest.mark.parametrize("image", [
+    "![图](HTTPS://example.invalid/img.png)",
+    "![图](ftp://example.invalid/img.png)",
+    '<img src=" //example.invalid/img.png ">',
+    '<img src="  https://example.invalid/img.png ">',
+    '<img src="DATA:image/png;base64,WA==">',
+    '<img src="https://example.invalid/img.png" SRC="images/a.png">',
+])
+def test_paste_image_reason_from_visible_reference(
+    store: Store, owner: Principal, image: str,
+) -> None:
+    body = f"`{image}`\n\n{image}\n\n![附件](images/fig.png)"
+    request = TextInput(kind="text", body=body, format="markdown")
+    item = prepare_text(store, owner, request, attempt())
+    unit, = item.units
+    assert unit.missing == ["EXTERNAL_IMAGE_NOT_FETCHED", "ATTACHMENT_NOT_PROVIDED"]
+    assert store.objects.read(item.attempt.holder, unit.body) == body.encode()
+
+
+def test_interrupted_during_upload(store: Store, owner: Principal) -> None:
+    class Interrupted(BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            store.journal.pinned = None
+            return super().read(size)
+
+    body = new_id().encode()
+    with (
+        Interrupted(body) as source,
+        pytest.raises(LibraryError, match="HEAD_UNCERTAIN"),
+    ):
+        upload(store, owner, source, len(body), "a.md", "personal", Policy(), None)
+    with connect(store.path) as db:
+        assert not db.execute("SELECT 1 FROM uploads").fetchone()
+    assert not any(store.objects.usage().values())
+
+
 def test_encoding_error_and_expiry(
     store: Store, owner: Principal, clock: Clock,
 ) -> None:

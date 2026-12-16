@@ -19,8 +19,49 @@ from __future__ import annotations
 
 import pytest
 
-from docrestore.processing.heading_dedup import dedup_h2_sections
 from docrestore.pipeline.pipeline import _preserves_protected_records
+from docrestore.pipeline.quality_report import find_duplicate_h2_titles
+from docrestore.processing.heading_dedup import (
+    dedup_h2_sections, rendered_heading_counts,
+)
+
+
+def test_inline_separator_does_not_shift_a_following_heading() -> None:
+    intro = "引言\u2028续文\n"
+    section = "## 标题\n内容\n"
+    text, removed = dedup_h2_sections(intro + section * 2)
+    assert text == intro + section
+    assert len(removed) == 1
+
+
+@pytest.mark.parametrize("template", [
+    "<table><tr><td>\n\n{}\n\n</td></tr></table>", "<code>\n\n{}\n\n</code>",
+])
+def test_html_example_after_blank_line_cannot_start_a_section(template: str) -> None:
+    text = template.format("## 标题\n## 另一行") + "\n\n## 标题\n说明"
+    assert dedup_h2_sections(text) == (text, [])
+    assert not find_duplicate_h2_titles(text)
+    assert rendered_heading_counts(text) == {"标题": 1}
+
+
+def test_real_heading_with_inline_code_keeps_its_title_and_punctuation() -> None:
+    title = "使用 <code>print</code>"
+    text = f"## {title}\n\n## {title}：\n"
+    assert not find_duplicate_h2_titles(text)
+    assert find_duplicate_h2_titles(text + f"\n## {title}\n") == [title]
+    assert rendered_heading_counts(text) == {"使用 print": 2}
+
+
+def test_heading_examples_cannot_hide_removal_of_the_real_heading() -> None:
+    table = "<table><tr><td>表</td></tr></table>"
+    title = "## Observation"
+    source = f"{table}\n{title}\n\nEnd"
+    assert not _preserves_protected_records(source, source.replace(title, ""))
+    example = f"$$\n{title}\n甲\n$$\n"
+    section = f"{title}\n甲\n"
+    text, removed = dedup_h2_sections(example + section * 2)
+    assert text == example + section
+    assert len(removed) == 1
 
 
 def test_heading_content_survives_level_and_inline_format_changes() -> None:

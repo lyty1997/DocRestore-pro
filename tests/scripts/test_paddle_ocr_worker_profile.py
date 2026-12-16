@@ -493,6 +493,7 @@ def test_profile_verification_precedes_pipeline_and_returns_bound_identity(
     expected_fingerprint = module._finalize_geometry_cache_fingerprint(
         "profile-config",
         expected_versions,
+        pipeline=kwargs["pipeline"],
     )
     assert response == {
         "ok": True,

@@ -289,11 +289,13 @@ issue #10 原始“27 个调用点”表是审计起点，不是完整边界：�
 - `TaskManager.run_task()` 把 `task.output_dir` 映射为 `outputs/...` prefix，进入
   `storage.local_workspace(prefix)` 后才调用 `Pipeline.process_tree()`。Pipeline、Renderer、
   exporter、质量报告、几何 sidecar、profile/debug 继续拿真实 `Path`，但所有输出都被该工作区包住。
-- 正常返回时 `absorb(local_dir, prefix)` 成功后才提交任务终态；Pipeline 抛异常或任务取消时也尽力
-  `shield` 一次 `absorb` 以收回部分产物，`absorb` 失败只留痕、不得覆盖原始异常/取消。
-- 工作区之外的显式补写（`debug/error.txt`、编辑保存两份 Markdown）直接走 `put`。
+- 正常返回时 `absorb(local_dir, prefix)` 成功后才提交任务终态。Pipeline 抛异常或任务取消时也
+  收回部分产物，二次失败只留痕。所有路径等本次 `absorb` 退出才释放输出占用，重复取消也不例外。
+- 工作区之外的 `debug/error.txt` 走 `put`，编辑保存两份 Markdown 走 `put_with_sidecar`。
 - `load_persisted_tasks()` 的 `document.md` / `.document.anchored.md` 水合读取走 Storage；
   缺 anchored 时仍按既有语义回退 document，读取失败留 warning、不阻断其它历史任务水合。
+  预览时在读取占用内重新核对当前成稿，只采用能还原它的带页标版本。保存时在独占内
+  核验成稿可读性，防止把读取故障当成空稿。故障消除后可直接重试，其他分册独立可用。
 - 默认输出目录从 Storage 的 `outputs` 根生成，不再直接拼 `tempfile.gettempdir()`；设置
   `DOCRESTORE_WORK_ROOT` 后，新任务、工作区和删除必须使用同一根。
 
@@ -344,20 +346,35 @@ issue #10 原始“27 个调用点”表是审计起点，不是完整边界：�
 核对实际文档目录。运行、续跑和删除按整棵任务输出树占用。失效记录与写入前的事务
 见[任务归属](pipeline.md)。查不到可靠归属时保留目录和任务记录。
 
-对未共享 output prefix，顺序固定为：
+删除输出时依次执行以下步骤。
 
-1. 把路径映射为 canonical Storage prefix，锁内登记 `_deleting_output_prefixes`；
+1. 把[登记的实际工作根](data-models.md)映射为 canonical Storage prefix，确认规范路径仍匹配。
+   已改指或撤下的别名不改变回收目标。原工作根自身无法核实时保留任务供重试。
+   旧记录没有实际工作根时，以登记路径为准。若分册输出路径能证明冲突，或只有别名
+   且没有任何分册落点记录，保留任务和目录供核实。旧任务仅有登记路径且需要实际回收时，
+   要求直接目录仍在，先记录已核对的工作根，再清理。这样即使最后删记录失败，重启后
+   仍能区分原目录已回收和旧别名已经消失。锁内登记 `_deleting_output_prefixes`。
    `_active_output_prefixes` / `_resuming_output_prefixes` 命中时拒绝删除，resume 和显式复用同
-   prefix 的 create 同样必须拒绝；
-2. 检查除当前任务外的内存 + DB 引用；共享时跳过 Storage 删除；
-3. 未共享时先 `storage.delete_prefix(prefix)`；失败则任务内存/DB 记录均保持、错误上抛；
-4. 再删 DB 行，最后摘内存记录；DB 删除失败时产物可能已删，但记录保留，重试依靠幂等
-   `delete_prefix` 收敛；
-5. 外层删除协程被取消时，仍 `shield` 并等待实际 `delete_prefix` 结束后才清 marker；随后
-   `finally` 清除删除中标记。
+   prefix 的 create 同样必须拒绝。
+2. 检查除当前任务外的内存和 DB 引用。相同或祖先目录仍有引用时由最后的持有人删除。
+   待启动或处理中的任务即使尚未认领输出，也要在登记删除时保留它们的路径依赖。
+   临时路径按原路径和规范前缀记录，不能据此撤销或替代同 ID 的历史归属。
+   若旧任务没有落点记录且其别名现指向待回收范围，或旧分册对该范围的归属互相矛盾，
+   两方均保留记录并报告冲突，待解除交叠后重试。尚未载入内存的任务也使用同一判断。
+3. 无共享引用及路径依赖时调用 `storage.delete_prefix(prefix)`。LocalFS 按规范目录保留
+   共享子树，另从每位持有人登记的路径核对途经的链接（含间接链接）和回退所需目录。
+   即使目标位于相邻分支，也要保留访问所需的目录项，仍回收沿途独占的文件。删除期间，
+   经该分支引用其他目录的新任务等清理完成后再登记。失败保留任务和 DB 记录。
+4. 再删 DB 行，最后摘内存记录。该阶段一旦启动，即使收到取消也须等两者同步结束。
+   DB 删除失败时产物可能已删，但记录保留，重试依靠幂等删除收敛。
+5. 外层删除协程被取消时，仍用 `shield` 等待实际文件操作结束，随后在 `finally` 清除删除中标记。
 
 这比旧 #20 的“先摘记录再 rmtree”更强：删除失败不会谎报成功或留下不可见孤儿，同时 marker 关闭了
 删除期间又被 resume/create 复用的竞态窗口。
+
+编辑成稿和源码时，LocalFS 的 `put_with_sidecar` 在独占目录和取消保护内先替换
+附属文件（预览或索引），最后替换主文件。第二步写入失败时恢复原附属文件，没有原件时
+撤回新建的附属文件。每个文件独立原子替换，进程中断仍需靠正文或源码摘要核对同版性。
 
 ### 8.7 `FileResponse` 与 HTTP 错误
 

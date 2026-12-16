@@ -21,6 +21,7 @@ from docrestore.output.doc_meta_sidecar import (
     WarningEntry,
     write_doc_meta,
 )
+from docrestore.output.exporters.base import pandoc_source
 from docrestore.output.exporters.json_exporter import (
     JsonExportNotAvailable,
     _parse_blocks,
@@ -136,6 +137,188 @@ def test_doc_mode_full_recombine(tmp_path: Path) -> None:
     assert any(a["path"] == _IMG_REL and a["exists"] is True for a in assets)
 
 
+@pytest.mark.parametrize("tag", ["code", "pre"])
+def test_example_does_not_supply_document_title(tmp_path: Path, tag: str) -> None:
+    doc = tmp_path / "document.md"
+    text = f"<{tag}>\n\n# 示例标题\n\n</{tag}>\n\n# 真标题\n"
+    doc.write_text(text)
+    document = build_document_json(doc, tmp_path / "images")["document"]
+    assert isinstance(document, dict)
+    assert document["title"] == "真标题"
+    assert document["markdown"] == text
+    assert [b["text"] for b in document["blocks"] if b["type"] == "heading"] == [
+        "真标题",
+    ]
+
+
+@pytest.mark.parametrize("image", [
+    "![图][key]\n\n[key]: " + _IMG_REL,
+    f"![图](<{_IMG_REL}>)",
+    f'<IMG alt="图" src = "{_IMG_REL}">',
+    f'<img src=" {_IMG_REL} " alt="图">',
+    f'<img src="{_IMG_REL}" SRC="images/other.jpg" alt="图" ALT="other">',
+])
+def test_blocks_and_assets_use_same_image_targets(tmp_path: Path, image: str) -> None:
+    doc = _setup_doc(tmp_path)
+    example = "示例 `![图](images/other.jpg)`"
+    text = f"{example}\n\n{image}\n"
+    doc.write_text(text)
+    doc.with_name(".document.anchored.md").write_text(f"<!-- page: {_PAGE} -->\n{text}")
+    payload = build_document_json(doc, tmp_path / "images")
+    document = payload["document"]
+    assert isinstance(document, dict)
+    blocks = document["blocks"]
+    assert isinstance(blocks, list)
+    actual = [b for b in blocks if b["type"] == "image"]
+    assert len(actual) == 1
+    assert actual[0]["images"] == [{"alt": "图", "path": _IMG_REL}]
+    assert actual[0]["geometry"]["bbox"] == list(_IMG_BBOX)
+    assert "images" not in blocks[0]
+
+
+@pytest.mark.parametrize(("markup", "kind", "label"), [
+    ("> 说明 ![图](\n> images/p1_1.jpg\n> )", "paragraph", "图"),
+    ('> <img\n> src="images/p1_1.jpg" alt="图">', "paragraph", "图"),
+    ("<div>\n![字面示例](images/p1_1.jpg)\n</div>", "paragraph", None),
+    ("|甲|乙|\n|---|---|\n|x|![甲\\|乙](images/p1_1.jpg)|", "paragraph", "甲|乙"),
+    ("# 标题 ![图](images/p1_1.jpg)", "heading", "图"),
+    ('<table><tr><td><img alt="图" src="images/p1_1.jpg"></td></tr></table>',
+     "html_table", "图"),
+    ("示例 `![字面示例](images/p1_1.jpg)`", "paragraph", None),
+    ("说明 ![图](images/p1_1.jpg)", "paragraph", "图"),
+])
+def test_assets_and_blocks_share_the_same_nodes(
+    tmp_path: Path, markup: str, kind: str, label: str | None,
+) -> None:
+    doc = _setup_doc(tmp_path)
+    text = "首段\n\n" + markup + "\n\n末段\n"
+    doc.write_text(text)
+    result = build_document_json(doc, doc.parent / "images")
+    document, assets = result["document"], result["assets"]
+    assert isinstance(document, dict)
+    assert isinstance(assets, list)
+    first, middle, last = document["blocks"]
+    assert first["text"] == "首段"
+    assert last["text"] == "末段"
+    assert "images" not in first
+    assert "images" not in last
+    assert middle["type"] == kind
+    expected = [{"path": _IMG_REL, "alt": label}] if label else []
+    assert [{"path": a["path"], "alt": a["alt"]} for a in assets] == expected
+    assert middle.get("images", []) == expected
+
+
+def test_json_does_not_mix_previous_preview_with_current_body(tmp_path: Path) -> None:
+    doc = _setup_doc(tmp_path)
+    new_title = "本轮的标题"
+    doc.write_text("# " + new_title + "\n")
+    payload = build_document_json(doc, tmp_path / "images")
+    document = payload["document"]
+    assert isinstance(document, dict)
+    assert document["title"] == new_title
+    blocks = document["blocks"]
+    assert isinstance(blocks, list)
+    assert [b["text"] for b in blocks] == [new_title]
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize("previous", ["\n", "\r\n", "\r"])
+def test_page_evidence_checks_exact_body_line_endings(
+    tmp_path: Path, newline: str, previous: str,
+) -> None:
+    doc = tmp_path / "document.md"
+    source = "第一行  \n第二行\n\n末段\n"
+    body = source.replace("\n", newline)
+    preview = (f"<!-- page: {_PAGE} -->\n" + source).replace("\n", previous)
+    doc.write_bytes(body.encode())
+    doc.with_name(".document.anchored.md").write_bytes(preview.encode())
+    document = build_document_json(doc, tmp_path / "images")["document"]
+    assert isinstance(document, dict)
+    assert document["markdown"] == body
+    first, last = document["blocks"]
+    assert first["text"] == "第一行  " + newline + "第二行"
+    assert last["text"] == "末段"
+    if previous == newline:
+        assert last["geometry"]["page"] == _PAGE
+    else:
+        assert last["geometry"] is None
+
+
+@pytest.mark.parametrize("fence", ["```", "````", "~~~"])
+@pytest.mark.parametrize("anchored", [True, False])
+def test_literal_marker_is_not_a_source_page(
+    tmp_path: Path, fence: str, *, anchored: bool,
+) -> None:
+    doc = tmp_path / "document.md"
+    sample = "<!-- page: sample.jpg -->"
+    interior = sample + ("\n```\nexample" if fence == "````" else "")
+    content = f"示例 `{sample}`  \n下一行\n\n{fence}md\n{interior}\n{fence}\n\n尾段\n"
+    doc.write_text(content)
+    if anchored:
+        preview = f"<!-- page: {_PAGE} -->\n{content}"
+        doc.with_name(".document.anchored.md").write_text(preview)
+    result = build_document_json(doc, tmp_path / "images")["document"]
+    assert isinstance(result, dict)
+    paragraph, code, tail = result["blocks"]
+    for block in (paragraph, code, tail):
+        if anchored:
+            assert block["geometry"]["page"] == _PAGE
+        else:
+            assert block["geometry"] is None
+    assert paragraph["text"] == content.split("\n\n")[0]
+    assert code["type"] == "code"
+    assert code["language"] == "md"
+    assert code["text"] == interior
+    assert tail["text"] == "尾段"
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_cross_page_sample_and_real_marker_in_same_block(
+    tmp_path: Path, *, private: bool,
+) -> None:
+    doc = tmp_path / "document.md"
+    example = "<!-- page: sample.jpg -->"
+    code = f"a\n{example}\nb"
+    first, second = "first.jpg", "second.jpg"
+    content = f"```md\n{code}\n```\n\n尾段\n"
+    doc.write_text(content)
+    preview = content.replace("\nb\n", f"\n<!-- page: {second} -->\nb\n")
+    doc.with_name(".document.anchored.md").write_text(
+        f"<!-- page: {first} -->\n{preview}",
+    )
+    if private:
+        doc.with_name(".published_images").write_text("")
+    result = build_document_json(doc, tmp_path / "images")["document"]
+    assert isinstance(result, dict)
+    block, tail = result["blocks"]
+    assert block["text"] == code
+    assert tail["text"] == "尾段"
+    pages = [b["geometry"]["page"] for b in (block, tail)]
+    if private:
+        assert len(set(pages)) == 2
+        assert not {first, second}.intersection(pages)
+    else:
+        assert pages == [first, second]
+
+
+def test_export_blocks_follow_actual_markdown_boundaries(tmp_path: Path) -> None:
+    doc = tmp_path / "document.md"
+    example = "示例 `<table>`"
+    code = "# snippet\n![literal](images/sample.png)"
+    table = "<table><tr><td>a</td></tr></table>"
+    content = f"{example}\n\n    # snippet\n    ![literal](images/sample.png)\n\n"
+    doc.write_text(content + f"前{table}后\n\n尾\u2028行\n")
+    payload = build_document_json(doc, tmp_path / "images")
+    assert payload["assets"] == []
+    result = payload["document"]
+    assert isinstance(result, dict)
+    blocks = result["blocks"]
+    assert [(b["type"], b.get("text", b.get("html"))) for b in blocks] == [
+        ("paragraph", example), ("code", code), ("paragraph", "前"),
+        ("html_table", table), ("paragraph", "后"), ("paragraph", "尾\u2028行"),
+    ]
+
+
 def test_detail_content_omits_geometry_and_layout(tmp_path: Path) -> None:
     """detail=content：省 layout + 块级 geometry，保留内容/语义字段。"""
     doc_md = _setup_doc(tmp_path / "out")
@@ -224,6 +407,19 @@ def test_missing_geometry_degrades_to_page_only(
     assert "layout" not in payload
 
 
+def test_display_formula_crosses_page_as_one_v1_paragraph() -> None:
+    md = (
+        "<!-- page: a.png -->\n开头\n\n$$\na+b\n\n"
+        "<!-- page: b.png -->\n=c\n$$\n\n收尾\n"
+    )
+    blocks = _parse_blocks(md)
+    assert [(b.type, b.payload["text"], b.page) for b in blocks] == [
+        ("paragraph", "开头", "a.png"),
+        ("paragraph", "$$\na+b\n\n=c\n$$", "a.png"),
+        ("paragraph", "收尾", "b.png"),
+    ]
+
+
 def test_parse_blocks_page_attribution_no_blank_line() -> None:
     """#5 审查 F3：marker+body 无空行相接时，上一页尾段仍归旧页（不串页）。"""
     p1, p2 = "p1.JPG", "p2.JPG"
@@ -271,6 +467,31 @@ def test_single_line_html_table_does_not_swallow_following_text() -> None:
     assert tail not in str(table.payload["html"])
     assert blocks[1].payload.get("text") == tail
     assert blocks[1].page == page
+
+
+@pytest.mark.parametrize("gap", ["\n", "\n\n"])
+@pytest.mark.parametrize("inner", [
+    "", "\n\n<tr><td>乙</td></tr>\n", "\n<!-- </table> -->\n",
+    "\n<tr><td>\n<table><tr><td>内表</td></tr></table>\n</td></tr>\n",
+])
+def test_table_boundary_before_fenced_samples(
+    tmp_path: Path, gap: str, inner: str,
+) -> None:
+    doc = _setup_doc(tmp_path)
+    table = f'<table title="</table>"><tr><td>甲</td></tr>{inner}</table>'
+    sample = '<img src="images/example.jpg">\n<table><tr><td>B</td></tr></table>'
+    after = f"~~~html\n{sample}\n~~~\n![图]({_IMG_REL})"
+    text = table + gap + after
+    doc.write_text(text)
+    payload = build_document_json(doc, doc.parent / "images")
+    document, assets = payload["document"], payload["assets"]
+    assert isinstance(document, dict)
+    assert isinstance(assets, list)
+    assert [b["type"] for b in document["blocks"]] == ["html_table", "code", "image"]
+    assert document["blocks"][1]["text"] == sample
+    assert [a["path"] for a in assets] == [_IMG_REL]
+    assert pandoc_source(doc, tmp_path).read_text() == table + "\n\n" + after
+    assert doc.read_text() == text
 
 
 def test_consume_code_fence_strips_interior_marker_and_tracks_page() -> None:

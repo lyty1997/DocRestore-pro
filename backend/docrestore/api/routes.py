@@ -25,14 +25,14 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import io
 import ipaddress
 import json
 import logging
-import shutil
 import zipfile
-from collections.abc import AsyncIterator, Collection, Iterator
-from contextlib import asynccontextmanager, contextmanager, suppress
+from collections.abc import AsyncIterator, Collection, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Literal
@@ -102,10 +102,11 @@ from docrestore.api.schemas import (
     TaskResultsResponse,
     UpdateCodeFileRequest,
     UpdateMarkdownRequest,
+    UpdateMarkdownResponse,
 )
 from docrestore.ocr.gpu_detect import list_gpus, pick_best_gpu
 from docrestore.ocr.router import _parse_model
-from docrestore.models import TaskProgress
+from docrestore.models import PipelineResult, TaskProgress
 from docrestore.source_formats import PHOTO_SUFFIXES as _IMAGE_EXTS
 from docrestore.source_formats import is_page_filename
 from docrestore.source_links import STAGE_PREFIX, register_links
@@ -114,6 +115,7 @@ from docrestore.pipeline.config import (
     CustomWord,
     LLMConfig,
     OCRConfig,
+    PdfRenderConfig,
     PIIConfig,
     PowerPointRestoreConfig,
 )
@@ -129,13 +131,17 @@ from docrestore.output.exporters import (
     get_exporter,
 )
 from docrestore.output.exporters.json_exporter import Detail
+from docrestore.output.code_layout_sidecar import (
+    CodeLayout,
+    load_code_layout,
+    matches_layout,
+    matches_source,
+)
 from docrestore.output.code_renderer import CODE_MODE_MARKER_FILENAME
 from docrestore.output.code_renderer import code_file_path as _validate_code_file_path
-from docrestore.output.doc_meta_sidecar import (
-    INCOMPLETE_ENTITY_NOTICE,
-    with_entity_check_notice,
-)
-from docrestore.output.renderer import published_images
+from docrestore.output.doc_meta_sidecar import with_entity_check_notice
+from docrestore.output.markdown_refs import registered_page_names
+from docrestore.output.renderer import ImageManifestError, published_images
 from docrestore.output.geometry_reference import (
     GeometryReferenceLookup,
     any_processed_geometry_reference,
@@ -146,6 +152,7 @@ from docrestore.pipeline.task_manager import (
     OutputDirectoryBusyError, OutputOwnershipUnavailable,
 )
 from docrestore.pipeline.quality_report import (
+    DOCUMENT_NOT_READY,
     PRIVATE_OUTPUT_CONFLICT,
     document_delivery_ready,
     protect_incomplete_code_report,
@@ -171,6 +178,7 @@ from docrestore.utils.async_lifecycle import finish_before_cancel
 
 if TYPE_CHECKING:
     from docrestore.ocr.engine_manager import EngineManager
+    from docrestore.pipeline.render.pdf import PreviewPages
     from docrestore.pipeline.task_manager import Task, TaskManager
     from docrestore.privacy.ner_install import NERSetupManager
 
@@ -424,18 +432,16 @@ def _document_asset(
 def _download_markdown(source: Path, *, incomplete: bool) -> Iterator[Path]:
     """旧任务仅在导出时补可见说明，保留原稿和相对图片目录。"""
     if incomplete:
-        with source.open("rb") as original:
-            notice = INCOMPLETE_ENTITY_NOTICE.encode()
-            if original.readline(len(notice) + 2).rstrip(b"\r\n") != notice:
-                with NamedTemporaryFile(
-                    dir=source.parent, prefix=".partial-", suffix=".md",
-                ) as f:
-                    original.seek(0)
-                    f.write(notice + b"\n\n")
-                    shutil.copyfileobj(original, f)
-                    f.flush()
-                    yield Path(f.name)
-                return
+        original = source.read_bytes().decode()
+        delivered = with_entity_check_notice(original, incomplete=True)
+        if delivered != original:
+            with NamedTemporaryFile(
+                dir=source.parent, prefix=".partial-", suffix=".md",
+            ) as f:
+                f.write(delivered.encode())
+                f.flush()
+                yield Path(f.name)
+            return
     yield source
 
 
@@ -446,6 +452,7 @@ def _build_result_zip_bytes(
     export_formats: list[str] | None = None,
     incomplete_dirs: Collection[str] = (),
     code_dirs: Collection[str] = (),
+    page_keys_by_dir: Mapping[str, set[str] | None] | None = None,
     private: bool = False,
 ) -> bytes:
     """打包任务结果为 zip 字节。
@@ -457,21 +464,39 @@ def _build_result_zip_bytes(
     docx/pdf 等格式（产物名 ``document.{ext}``）一并写入 zip；为空则零行为变化。
     本函数为阻塞调用（含导出子进程/IO），由下载路由用 ``asyncio.to_thread`` 包裹。
     """
-    formats = export_formats or []
+    formats = [fmt for fmt in export_formats or [] if fmt != "json"]
+    include_json = "json" in (export_formats or [])
     output_root = output_dir.resolve(strict=False)
     buf = io.BytesIO()
+    documents = doc_dirs or [""]
+    skipped = 0
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for d in doc_dirs or [""]:
+        for index, d in enumerate(documents):
             doc_dir = output_dir / d
             incomplete = d in incomplete_dirs
+            # ZipFile 写入后无法撤回单个条目，先核对本册依赖的交付记录。
+            try:
+                published = published_images(doc_dir, output_root)
+                data = _zip_json(
+                    doc_dir, output_root, incomplete=incomplete,
+                    page_keys=page_keys_by_dir.get(d) if page_keys_by_dir else None,
+                ) if include_json else None
+            except (OSError, UnicodeError, ImageManifestError):
+                logger.warning("ZIP 跳过交付记录不可读的分册，打包序号 %d", index)
+                skipped += 1
+                continue
             _add_doc_to_zip(
-                zf, doc_dir, d, output_root, incomplete=incomplete,
+                zf, doc_dir, d, output_root, published=published, incomplete=incomplete,
                 code_mode=d in code_dirs, private=private,
             )
+            if data is not None:
+                zf.writestr((PurePosixPath(d) / "document.json").as_posix(), data)
             _add_exports_to_zip(
                 zf, doc_dir, d, formats, output_root, incomplete=incomplete,
             )
 
+    if skipped == len(documents):
+        raise _pending_delivery()
     return buf.getvalue()
 
 
@@ -504,7 +529,7 @@ def _parse_export_formats(raw: str | None) -> list[str]:
 def _ensure_export_product(doc_md: Path, fmt: str) -> Path:
     """生成（或命中缓存复用）单个 doc_dir 的导出产物，返回产物路径。
 
-    缓存键为 ``document.md`` 内容哈希，命中即复用，避免每次下载重跑子进程。
+    缓存键覆盖正文和当前格式依赖的插图与版面，命中即复用。
     依赖缺失 → 503；导出失败 → 500（均 fail-closed，携带 i18n params）。
     """
     exporter = get_exporter(fmt)
@@ -515,7 +540,7 @@ def _ensure_export_product(doc_md: Path, fmt: str) -> Path:
         )
 
     doc_dir = doc_md.parent
-    content_hash = export_content_hash(doc_md)
+    content_hash = export_content_hash(doc_md, fmt)
     cache = export_cache_path(doc_dir, exporter.suffix, content_hash)
     if cache.is_file():
         return cache
@@ -539,6 +564,23 @@ def _ensure_export_product(doc_md: Path, fmt: str) -> Path:
     return cache
 
 
+def _zip_json(
+    doc_dir: Path, output_root: Path, *, incomplete: bool, page_keys: set[str] | None,
+) -> str | None:
+    """按本轮页标、版面及裁图生成 JSON。代码分册只跳过此格式。"""
+    doc_md = doc_dir / "document.md"
+    if not _zip_safe_file(doc_md, output_root):
+        return None
+    try:
+        payload = build_document_json(
+            doc_md, doc_dir / "images", incomplete=incomplete, page_keys=page_keys,
+        )
+    except JsonExportNotAvailable:
+        logger.info("该分册不产出结构化 JSON，已跳过此格式")
+        return None
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
 def _add_exports_to_zip(
     zf: zipfile.ZipFile,
     doc_dir: Path,
@@ -547,33 +589,13 @@ def _add_exports_to_zip(
     output_root: Path,
     *, incomplete: bool,
 ) -> None:
-    """把选定格式的导出产物以 ``document.{ext}`` 写入 zip（doc_dir 无 md 则跳过）。
-
-    ``json`` 格式对代码模式 doc_dir 不适用（``JsonExportNotAvailable``）：跳过该
-    doc_dir 的 json、不失败整包（#5）；其余格式照常。
-    """
+    """把选定格式的二进制导出产物以 ``document.{ext}`` 写入 ZIP。"""
     doc_md = doc_dir / "document.md"
     if not formats or not _zip_safe_file(doc_md, output_root):
         return
     for fmt in formats:
-        try:
-            if fmt == "json":
-                # 页锚点、版面与手动裁图均可独立于 document.md 更新。
-                payload = build_document_json(
-                    doc_md, doc_dir / "images", incomplete=incomplete,
-                )
-                name = (PurePosixPath(prefix) / "document.json").as_posix()
-                data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-                zf.writestr(name, data)
-                continue
-            with _download_markdown(doc_md, incomplete=incomplete) as source:
-                product = _ensure_export_product(source, fmt)
-        except JsonExportNotAvailable:
-            logger.info(
-                "跳过 json 导出（该 doc_dir 不产结构化 JSON，如代码模式）: %s",
-                doc_dir,
-            )
-            continue
+        with _download_markdown(doc_md, incomplete=incomplete) as source:
+            product = _ensure_export_product(source, fmt)
         suffix = product.suffix.lstrip(".")
         if not _zip_safe_file(product, output_root):
             continue
@@ -606,7 +628,8 @@ def _add_doc_to_zip(
     doc_dir: Path,
     prefix: str,
     output_root: Path,
-    *, incomplete: bool, code_mode: bool, private: bool,
+    *, published: frozenset[str] | None, incomplete: bool,
+    code_mode: bool, private: bool,
 ) -> None:
     """将单个文档目录写入 zip：
     - 文档模式：``document.md`` + ``images/``
@@ -617,12 +640,11 @@ def _add_doc_to_zip(
         arcname = f"{prefix}/document.md" if prefix else "document.md"
         if incomplete:
             zf.writestr(arcname, with_entity_check_notice(
-                doc_path.read_text(encoding="utf-8"), incomplete=True,
+                doc_path.read_bytes().decode("utf-8"), incomplete=True,
             ))
         else:
             zf.write(doc_path, arcname=arcname)
 
-    published = published_images(doc_dir, output_root)
     if published is not None:
         for image in sorted(published):
             if _zip_safe_file(doc_dir / image, output_root):
@@ -753,25 +775,27 @@ async def _ws_next_progress(
 
     - 队列先到 → 返回进度对象。
     - 客户端主动发帧（非断连）→ 返回 None，调用方 ``continue``。
-    - 客户端断连 → ``websocket.receive()`` 抛 ``WebSocketDisconnect`` 向上传播。
-
-    另一路未完成的 future 一律 cancel + await，避免悬挂 task（并发资源安全）。
-    先完成 receive 分支时取消 ``q.get()`` 的极小 item 丢失窗口无所谓——此刻正在断连收尾。
+    - 原始 ASGI 断连帧转换为 ``WebSocketDisconnect``，优先于同轮进度。
+    - 同时读到普通消息与进度时保留进度，尤其是只发一次的终态。
     """
-    recv_fut = asyncio.ensure_future(websocket.receive())
-    get_fut = asyncio.ensure_future(q.get())
-    done, pending = await asyncio.wait(
-        {recv_fut, get_fut}, return_when=asyncio.FIRST_COMPLETED,
-    )
-    for fut in pending:
-        fut.cancel()
-        with suppress(asyncio.CancelledError):
-            await fut
+    receive = asyncio.create_task(websocket.receive())
+    progress = asyncio.create_task(q.get())
+    try:
+        await asyncio.wait({receive, progress}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        # 调用方取消时也要回收两边的等待，防止遗留读者取走后续进度。
+        receive.cancel()
+        progress.cancel()
+        # 此时连接也可能被取消。保留外层取消原因，避免再次打断接收端收尾。
+        await finish_before_cancel(asyncio.gather(
+            receive, progress, return_exceptions=True,
+        ))
 
-    if recv_fut in done:
-        recv_fut.result()  # 断连 → raise WebSocketDisconnect
-        return None
-    return get_fut.result()
+    if not receive.cancelled():
+        event = receive.result()
+        if event["type"] == "websocket.disconnect":
+            raise WebSocketDisconnect(event["code"], event.get("reason"))
+    return None if progress.cancelled() else progress.result()
 
 
 def _log_ws_unsubscribe_failure(
@@ -818,33 +842,22 @@ async def ws_task_progress(
         return
 
     try:
-        initial = task.progress or TaskProgress(
+        progress: TaskProgress | None = task.progress or TaskProgress(
             stage="ocr",
             message="等待开始",
             message_key="progress.waiting",
         )
-        await websocket.send_json(dataclasses.asdict(initial))
-
-        if task.status.value in ("completed", "failed"):
-            await websocket.close()
-            return
-
+        last: TaskProgress | None = None
         while True:
-            # 同时等「下一条进度」与「客户端事件」（#30 U3）：断连即被 receive()
-            # 抛 WebSocketDisconnect（外层 except 接住 → 退出并退订），无需等下一帧。
+            # 跳过订阅时已作为首帧发出的快照。内容相同的新事件仍正常推送。
+            if progress is not None and progress is not last:
+                await websocket.send_json(dataclasses.asdict(progress))
+                last = progress
+                # 发送过程中任务可能刚结束，须等对应的终结帧也发完才能关闭。
+                if not progress.subtask and progress.stage in ("completed", "failed"):
+                    await websocket.close()
+                    return
             progress = await _ws_next_progress(websocket, q)
-            if progress is None:
-                # 客户端主动发帧（非断连），本端只推送、不消费 → 继续等进度
-                continue
-            await websocket.send_json(dataclasses.asdict(progress))
-
-            current_task = manager.get_task(task_id)
-            if (
-                current_task is not None
-                and current_task.status.value in ("completed", "failed")
-            ):
-                await websocket.close()
-                return
     except WebSocketDisconnect:
         return
     finally:
@@ -991,12 +1004,35 @@ def _validate_doc_dir(doc_dir: str | None) -> str | None:
     return doc_dir
 
 
+def _task_source(
+    root: Path, filename: str, suffixes: frozenset[str], current: PreviewPages | None,
+) -> Path | bytes | None:
+    """预览和手动裁图共用输入版本，派生图直接使用核验过的字节。"""
+    from docrestore.pipeline.render.pdf import hidden_render_image, preview_digest
+
+    target = _resolve_lexical_file(root, filename, suffixes)
+    if target is None:
+        return None
+    path = root / filename
+    expected = preview_digest(path, current)
+    if expected is None:
+        return None if hidden_render_image(path, current, {}) else target
+    if path.is_symlink():
+        return None
+    try:
+        data = target.read_bytes()
+    except OSError:
+        return None
+    return data if hashlib.sha256(data).hexdigest() == expected else None
+
+
 def _crop_figure_sync(
     src_root: Path,
     filename: str,
     out_images: Path,
     box: CropBox | None,
     quad: CropQuad | None,
+    current: PreviewPages | None,
 ) -> str:
     """解析源图（词法包含 + 跟随 symlink）并按 quad/box 裁剪，供线程池调用。
 
@@ -1004,7 +1040,13 @@ def _crop_figure_sync(
     ``FileNotFoundError``；裁剪层的异常（``ValueError`` / ``DegenerateQuadError``
     / ``OSError``）原样上抛由路由分类。两者皆 None 不可达（路由已校验）。
     """
-    source = _resolve_lexical_file(src_root, filename, _IMAGE_EXTS)
+    from docrestore.output.renderer import publish_manual_image
+
+    try:
+        published_images(out_images.parent, out_images.parent)
+    except (ImageManifestError, OSError, UnicodeError) as exc:
+        raise _pending_delivery() from exc
+    source = _task_source(src_root, filename, _IMAGE_EXTS, current)
     if source is None:
         raise FileNotFoundError(filename)
     if quad is not None:
@@ -1014,12 +1056,19 @@ def _crop_figure_sync(
             (quad.br.x, quad.br.y),
             (quad.bl.x, quad.bl.y),
         )
-        return crop_quad_to_images(source, out_images, pts)
-    if box is not None:
-        return crop_region_to_images(
+        name = crop_quad_to_images(source, out_images, pts)
+    elif box is not None:
+        name = crop_region_to_images(
             source, out_images, (box.x0, box.y0, box.x1, box.y1),
         )
-    raise ValueError("缺少裁剪区域")  # 不可达：路由已校验 box/quad 至少一个
+    else:
+        raise ValueError("缺少裁剪区域")
+    try:
+        publish_manual_image(out_images.parent, name)
+    except (OSError, ValueError):
+        (out_images / name).unlink(missing_ok=True)
+        raise
+    return name
 
 
 def _checked_crop_directory(req: CropFigureRequest) -> str:
@@ -1070,17 +1119,20 @@ async def crop_figure(
             out_images = workspace / doc_rel / "images"
             name = await asyncio.to_thread(
                 _crop_figure_sync, src_root, filename, out_images,
-                req.box, req.quad,
+                req.box, req.quad, _preview_dirs(task),
             )
-            from docrestore.output.renderer import publish_manual_image
-
-            await asyncio.to_thread(publish_manual_image, out_images.parent, name)
             await manager.storage.absorb(workspace, prefix)
             return name
 
     try:
         directory = Path(task.output_dir) / doc_rel
         async with manager.hold_delivery(task, directory, write=True):
+            leaf = _delivery_leaf(manager, prefix, doc_rel)
+            registered = any(r.doc_dir == doc_rel and not r.error for r in task.results)
+            if leaf is None or not await _published_leaf(
+                manager, task, leaf, registered=registered, require_body=True,
+            ):
+                raise _pending_delivery()
             name = await finish_before_cancel(crop())
     except OutputDirectoryBusyError as exc:
         raise _ownership_conflict(exc) from exc
@@ -1303,9 +1355,6 @@ async def _check_private_output(output_dir: str | None, private: bool) -> None:
         raise _private_output_conflict() from exc
 
 
-_AUDIT_PENDING_MESSAGE = "本轮文档尚未完成核验或发布"
-
-
 def _ownership_conflict(exc: OutputDirectoryBusyError) -> ApiBusinessError:
     if isinstance(exc, OutputOwnershipUnavailable):
         return ApiBusinessError(
@@ -1318,11 +1367,16 @@ def _ownership_conflict(exc: OutputDirectoryBusyError) -> ApiBusinessError:
 
 @asynccontextmanager
 async def _hold_output(
-    manager: TaskManager, task: Task, prefix: str,
+    manager: TaskManager, task: Task, prefix: str, *, quality: bool = False,
 ) -> AsyncIterator[None]:
     """单次输出读取覆盖归属核验、索引与实际取数。"""
     try:
-        async with manager.hold_result_batch(task, prefix, {prefix}) as owned:
+        root = _output_prefix(manager, task.output_dir)
+        if root is None:
+            raise OutputDirectoryBusyError(task.output_dir, "复用")
+        async with manager.hold_result_batch(
+            task, root, {prefix}, quality=quality,
+        ) as owned:
             if prefix not in owned:
                 raise OutputDirectoryBusyError(task.output_dir, "复用")
             yield
@@ -1343,20 +1397,27 @@ def _delivery_leaf(manager: TaskManager, prefix: str, directory: str) -> str | N
 
 async def _published_leaf(
     manager: TaskManager, task: Task, leaf: str, *, registered: bool,
+    require_body: bool = False,
 ) -> bool:
     private = (task.pii or manager.pipeline.config.pii).enable
     if private and not registered:
         raise ApiBusinessError(
             APIErrorCode.TASK_RESULT_NOT_READY, 404, "尚无此文档结果",
         )
-    if not registered and task.status.value in {"pending", "processing", "failed"}:
+    if not registered and (
+        task.status.value != "completed" or task.results
+        or task.published_reports is not None
+    ):
         # 未发布本轮结果的目录可能仍存有上轮文件，失败占位也不能认领。
         return False
     try:
-        return await finish_before_cancel(asyncio.to_thread(
+        ready = await finish_before_cancel(asyncio.to_thread(
             document_delivery_ready, manager.storage.path_for_key(leaf),
             private=private, registered=registered,
         ))
+        if ready and registered and require_body:
+            return await manager.readable_document(leaf)
+        return ready
     except StorageKeyInvalidError:
         return False
     except (OSError, ValueError) as exc:
@@ -1395,7 +1456,7 @@ async def _ready_directories(
 
 def _pending_delivery() -> ApiBusinessError:
     return ApiBusinessError(
-        APIErrorCode.TASK_RESULT_NOT_READY, 409, _AUDIT_PENDING_MESSAGE,
+        APIErrorCode.TASK_RESULT_NOT_READY, 409, DOCUMENT_NOT_READY,
     )
 
 
@@ -1404,9 +1465,22 @@ def _requested_result_dir(task: Task, request: Request) -> str | None:
         index = int(request.path_params.get("result_index", 0))
     except ValueError:
         return None
-    if not 0 <= index < len(task.results) or task.results[index].error:
+    if not 0 <= index < len(task.results):
+        return None
+    if task.results[index].error == DOCUMENT_NOT_READY:
+        raise _pending_delivery()
+    if task.results[index].error:
         return None
     return task.results[index].doc_dir
+
+
+async def _check_code_geometry(
+    manager: TaskManager, task: Task, leaf: str, directory: str,
+) -> None:
+    """源码与版面共用交付限制；普通版面不能泄出代码部分稿的行框和路径。"""
+    if not task.code_available(directory):
+        raise ApiBusinessError(APIErrorCode.LAYOUT_NOT_FOUND, 404, "暂无可用版面")
+    await _read_code_index(manager, leaf)
 
 
 async def _check_document_delivery(
@@ -1437,16 +1511,22 @@ async def _check_document_delivery(
             yield
             return  # 由原端点返回未完成、越界或失败子文档的状态。
         directory = result_dir
-    if prefix and _validate_doc_dir(directory) is not None:
-        leaf = _delivery_leaf(manager, prefix, directory)
-        if leaf is not None:
-            async with _hold_output(manager, task, leaf):
-                registered = any(
-                    r.doc_dir == directory and not r.error for r in task.results
-                )
-                if await _published_leaf(manager, task, leaf, registered=registered):
-                    yield
-                    return
+    leaf = (_delivery_leaf(manager, prefix, directory)
+            if prefix and _validate_doc_dir(directory) is not None else None)
+    if leaf is not None:
+        async with _hold_output(manager, task, leaf):
+            registered = any(
+                r.doc_dir == directory and not r.error for r in task.results
+            )
+            code_layout = geometry and directory in task.code_directories()
+            if await _published_leaf(
+                manager, task, leaf, registered=registered,
+                require_body=asset is not None or (geometry and not code_layout),
+            ):
+                if code_layout:
+                    await _check_code_geometry(manager, task, leaf, directory)
+                yield
+                return
     if geometry:
         raise ApiBusinessError(APIErrorCode.LAYOUT_NOT_FOUND, 404, "暂无可用版面")
     raise _pending_delivery()
@@ -1536,22 +1616,37 @@ def _top_level_input_kinds(image_dir: Path) -> set[str]:
     return kinds
 
 
-def _has_mixed_input(image_dir_str: str) -> bool:
+def _has_mixed_input(
+    image_dir_str: str, pdf: PdfRenderConfig | None = None, *, private: bool = False,
+) -> bool:
     """image_dir 是否混合图片 / PDF / PPTX（三类输入互斥兜底闸）。
 
-    PDF/PPTX 只看根层（上传 / 直传约定），图片递归看（复用 find_image_dirs，
-    覆盖"根层结构化文件 + 子目录图片" 的混合形态）。不存在的目录返回
+    PDF/PPTX 只看根层（上传 / 直传约定），图片递归看，忽略同类派生页。
+    不存在的目录返回
     False，交 pipeline 报错。
     """
-    from docrestore.pipeline.pipeline import find_image_dirs
+    from docrestore.pipeline.pipeline import has_foreign_images
 
     image_dir = Path(image_dir_str)
     if not image_dir.is_dir():
         return False
     kinds = _top_level_input_kinds(image_dir)
-    if find_image_dirs(image_dir):
-        kinds.add("image")
-    return len(kinds) > 1
+    if len(kinds) != 1:
+        return len(kinds) > 1
+    return has_foreign_images(
+        image_dir, "slide" if "pptx" in kinds else "page", pdf,
+        verify_legacy_slides=not private,
+    )
+
+
+async def _guard_input_kind(
+    source: str, pdf: PdfRenderConfig, *, private: bool,
+) -> None:
+    if await asyncio.to_thread(_has_mixed_input, source, pdf, private=private):
+        raise ApiBusinessError(
+            APIErrorCode.MODE_CONFLICT, 400,
+            "一批输入要么全是图片、要么全是 PDF、要么全是 PPTX，不可混合",
+        )
 
 
 def _has_selected_photo(source: Path, ocr: OCRConfig) -> bool:
@@ -1575,20 +1670,19 @@ def _has_selected_photo(source: Path, ocr: OCRConfig) -> bool:
 
 async def _guard_task_ocr(
     source: str, ocr: OCRConfig, code: CodeRestoreConfig, ppt: PowerPointRestoreConfig,
-    *, recovery: tuple[TaskManager, Task] | None = None,
 ) -> None:
     """创建、重试和续跑使用同一组 OCR 配置约束。"""
     from docrestore.pipeline.canvas_ocr import validate_canvas_request
 
+    if code.enable and ppt.enable:
+        raise ApiBusinessError(
+            APIErrorCode.MODE_CONFLICT, 400,
+            "代码模式与 PPT 模式不能同时启用",
+        )
     _guard_ocr_provider_available(ocr)
     try:
         validate_canvas_request(ocr)
     except ValueError as exc:
-        # 旧任务可能缺少模式快照，只在需要区分模式时读取已托管的历史产物。
-        if recovery is not None:
-            manager, task = recovery
-            restored_code, restored_ppt = await manager.recovery_modes(task)
-            code, ppt = restored_code or code, restored_ppt or ppt
         _guard_paddle_doc_unwarping(ocr, code=code, ppt=ppt)
         if (not code.enable and not ppt.enable
                 and await asyncio.to_thread(_has_selected_photo, Path(source), ocr)):
@@ -1624,13 +1718,11 @@ async def _create_task_with_reserved_source(
 
     # 输入互斥兜底（绕过上传层的服务器源 / 直传 image_dir）：图片 / PDF / PPTX
     # 三类不能混合。FS 扫描包 to_thread。
-    if await asyncio.to_thread(_has_mixed_input, req.image_dir):
-        raise ApiBusinessError(
-            APIErrorCode.MODE_CONFLICT, 400,
-            "一批输入要么全是图片、要么全是 PDF、要么全是 PPTX，不可混合",
-        )
-
     defaults = manager.pipeline.config
+    pii_cfg = _resolve_pii_config(req.pii, defaults.pii)
+    await _guard_input_kind(
+        req.image_dir, defaults.pdf, private=(pii_cfg or defaults.pii).enable,
+    )
 
     llm_cfg: LLMConfig | None = None
     if req.llm is not None:
@@ -1648,8 +1740,6 @@ async def _create_task_with_reserved_source(
     # OCR 覆盖 + 手动裁剪框（任务级，见 _requested_crop_boxes 注释）
     ocr_cfg = _resolve_ocr_config(req, defaults.ocr)
 
-    pii_cfg = _resolve_pii_config(req.pii, defaults.pii)
-
     # 本地 NER fail-fast（S3）：开人名/机构名脱敏但 spaCy/模型未就绪 → 400 不建任务，
     # 避免名字裸送云端或白跑 OCR。校验"有效"配置（请求级覆盖后；ner_* 仍走 defaults）。
     _guard_ner_backend(pii_cfg if pii_cfg is not None else defaults.pii)
@@ -1664,16 +1754,6 @@ async def _create_task_with_reserved_source(
     if req.ppt is not None:
         ppt_cfg = defaults.ppt.model_copy(
             update=req.ppt.model_dump(exclude_none=True),
-        )
-
-    # 文档 / 代码 / PPT 三模式互斥：code 与 ppt 不能同时启用
-    if (
-        code_cfg is not None and code_cfg.enable
-        and ppt_cfg is not None and ppt_cfg.enable
-    ):
-        raise ApiBusinessError(
-            APIErrorCode.MODE_CONFLICT, 400,
-            "代码模式与 PPT 模式不能同时启用",
         )
 
     await _guard_task_ocr(
@@ -1726,6 +1806,32 @@ async def get_task(task_id: str) -> TaskResponse:
     return _build_task_response(task_id)
 
 
+async def _result_item(
+    manager: TaskManager, task: Task, result: PipelineResult, *, ready: bool,
+) -> TaskResultResponse:
+    """单篇与列表共用交付状态。不可读的正文不公开缓存预览、标题或页名。"""
+    preview = (
+        await manager.result_preview(task, result)
+        if ready and not result.error else None
+    )
+    available = preview is not None or result.error not in ("", DOCUMENT_NOT_READY)
+    return TaskResultResponse(
+        task_id=task.task_id,
+        output_path=str(result.output_path),
+        markdown=preview or "",
+        doc_title=result.doc_title if available else "",
+        doc_dir=result.doc_dir,
+        page_names=registered_page_names(
+            preview, result.page_keys,
+        ) if preview is not None else None,
+        error=result.error if available else DOCUMENT_NOT_READY,
+        warnings=[
+            WarningPayload(code=w.code, params=w.params)
+            for w in result.warnings if available
+        ],
+    )
+
+
 @router.get("/tasks/{task_id}/result", dependencies=[Depends(_check_document_delivery)])
 async def get_result(
     task_id: str,
@@ -1738,29 +1844,15 @@ async def get_result(
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
         )
 
-    if task.status.value != "completed":
+    if task.status.value != "completed" or task.result is None or task.result.error:
         raise ApiBusinessError(
             APIErrorCode.TASK_RESULT_NOT_READY, 404, "任务尚未完成或已失败",
         )
 
-    if task.result is None:
-        raise ApiBusinessError(
-            APIErrorCode.TASK_RESULT_NOT_READY, 404, "任务尚未完成或已失败",
-        )
-
-    return TaskResultResponse(
-        task_id=task.task_id,
-        output_path=str(task.result.output_path),
-        markdown=with_entity_check_notice(
-            task.result.markdown, incomplete=task.result.entity_check_incomplete,
-        ),
-        doc_title=task.result.doc_title,
-        doc_dir=task.result.doc_dir,
-        warnings=[
-            WarningPayload(code=w.code, params=w.params)
-            for w in task.result.warnings
-        ],
-    )
+    item = await _result_item(manager, task, task.result, ready=True)
+    if item.error:
+        raise _pending_delivery()
+    return item
 
 
 @router.get("/tasks/{task_id}/results")
@@ -1788,35 +1880,18 @@ async def get_results(
 
     prefix = _output_prefix(manager, task.output_dir)
     async with _ready_directories(manager, task, prefix) as directories:
-        return _result_items(task, set(directories))
-
-
-def _result_items(task: Task, directories: set[str]) -> TaskResultsResponse:
-    items = []
-    for r in task.results:
-        ready = bool(r.error) or r.doc_dir in directories
-        items.append(TaskResultResponse(
+        ready = set(directories)
+        return TaskResultsResponse(
             task_id=task.task_id,
-            output_path=str(r.output_path),
-            markdown=with_entity_check_notice(
-                r.markdown, incomplete=r.entity_check_incomplete,
-            ) if ready and not r.error else "",
-            doc_title=r.doc_title if ready else "",
-            doc_dir=r.doc_dir,
-            error=r.error if ready else _AUDIT_PENDING_MESSAGE,
-            warnings=[
-                WarningPayload(code=w.code, params=w.params)
-                for w in r.warnings if ready
+            results=[
+                await _result_item(manager, task, r, ready=r.doc_dir in ready)
+                for r in task.results
             ],
-        ))
-    return TaskResultsResponse(
-        task_id=task.task_id,
-        results=items,
-    )
+        )
 
 
 async def _build_result_json(
-    doc_md: Path, detail: Detail, *, incomplete: bool,
+    doc_md: Path, detail: Detail, result: PipelineResult,
 ) -> JSONResponse:
     """从 ``document.md`` 构建机器可读结构化 JSON 响应（offload 线程池）。
 
@@ -1825,22 +1900,23 @@ async def _build_result_json(
     try:
         payload = await finish_before_cancel(asyncio.to_thread(
             build_document_json, doc_md, doc_md.parent / "images", detail=detail,
-            incomplete=incomplete,
+            incomplete=result.entity_check_incomplete, page_keys=result.page_keys,
         ))
     except JsonExportNotAvailable as exc:
         raise ApiBusinessError(
             APIErrorCode.JSON_NOT_AVAILABLE, 404,
             "该结果不产出结构化 JSON（代码模式或缺 document.md）",
         ) from exc
+    except (OSError, UnicodeError, ImageManifestError) as exc:
+        raise _pending_delivery() from exc
     return JSONResponse(content=payload)
 
 
 async def _build_stored_result_json(
     manager: TaskManager,
     output_dir: str,
-    document_path: Path,
+    result: PipelineResult,
     detail: Detail,
-    *, incomplete: bool,
 ) -> JSONResponse:
     """在任务短工作区内复用同步 JSON exporter。"""
     prefix = _output_prefix(manager, output_dir)
@@ -1852,7 +1928,7 @@ async def _build_stored_result_json(
     try:
         document_key = manager.storage.key_for_path(
             StorageArea.OUTPUTS,
-            document_path,
+            Path(result.output_path),
         )
     except StorageKeyInvalidError as exc:
         raise ApiBusinessError(
@@ -1878,9 +1954,7 @@ async def _build_stored_result_json(
             "该结果不产出结构化 JSON（代码模式或缺 document.md）",
         ) from exc
     async with manager.storage.local_workspace(prefix) as workspace:
-        return await _build_result_json(
-            workspace / relative, detail, incomplete=incomplete,
-        )
+        return await _build_result_json(workspace / relative, detail, result)
 
 
 @router.get("/tasks/{task_id}/result.json",
@@ -1897,15 +1971,12 @@ async def get_result_json(
     task = manager.get_task(task_id)
     if task is None:
         raise ApiBusinessError(APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在")
-    if task.status.value != "completed" or task.result is None:
+    if task.status.value != "completed" or task.result is None or task.result.error:
         raise ApiBusinessError(
             APIErrorCode.TASK_RESULT_NOT_READY, 404, "任务尚未完成或已失败",
         )
     return await _build_stored_result_json(
-        manager,
-        task.output_dir,
-        Path(task.result.output_path),
-        detail, incomplete=task.result.entity_check_incomplete,
+        manager, task.output_dir, task.result, detail,
     )
 
 
@@ -1935,23 +2006,19 @@ async def get_result_index_json(
         raise ApiBusinessError(
             APIErrorCode.TASK_RESULT_NOT_READY, 404, "该子文档未成功产出",
         )
-    return await _build_stored_result_json(
-        manager,
-        task.output_dir,
-        Path(result.output_path),
-        detail, incomplete=result.entity_check_incomplete,
-    )
+    return await _build_stored_result_json(manager, task.output_dir, result, detail)
 
 
 @router.put(
     "/tasks/{task_id}/results/{result_index}",
-    response_model=ActionResponse,
+    response_model=UpdateMarkdownResponse,
+    response_model_exclude_none=True,
 )
 async def update_result_markdown(
     task_id: str,
     result_index: int,
     req: UpdateMarkdownRequest,
-) -> ActionResponse:
+) -> UpdateMarkdownResponse:
     """更新指定文档的 Markdown 内容（人工精修）。
 
     错误码契约（#30 C2）：与 GET 结果端点（``get_result_index_json``）一致地区分
@@ -1963,7 +2030,7 @@ async def update_result_markdown(
     task = manager.get_task(task_id)
     if task is None:
         raise ApiBusinessError(APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在")
-    if task.status.value != "completed":
+    if not task.can_edit_results:
         raise ApiBusinessError(
             APIErrorCode.TASK_ACTION_CONFLICT, 409, "任务未完成，无法编辑",
         )
@@ -1976,6 +2043,10 @@ async def update_result_markdown(
     error = await manager.update_result_markdown(
         task_id, result_index, req.markdown,
     )
+    if error == DOCUMENT_NOT_READY:
+        raise _pending_delivery()
+    if error == PRIVATE_OUTPUT_CONFLICT:
+        raise _private_output_conflict()
     if error is not None:
         # 成稿仍须核对当前归属、交付占用和写入边界。
         raise ApiBusinessError(
@@ -1983,7 +2054,12 @@ async def update_result_markdown(
             params={"reason": error},
         )
 
-    return ActionResponse(task_id=task_id, message="保存成功")
+    saved = task.results[result_index]
+    return UpdateMarkdownResponse(
+        task_id=task_id, message="保存成功",
+        markdown=saved.markdown if saved.markdown != req.markdown else None,
+        page_names=registered_page_names(saved.markdown, saved.page_keys),
+    )
 
 
 @router.head(
@@ -2043,14 +2119,14 @@ async def get_task_asset(task_id: str, asset_path: str) -> Response:
         raise ApiBusinessError(
             APIErrorCode.ASSET_NOT_FOUND, 404, "资源不存在",
         ) from exc
+    except (OSError, UnicodeError, ImageManifestError) as exc:
+        raise _pending_delivery() from exc
 
     return FileResponse(path=target)
 
 
 def _require_code_result(task: Task) -> None:
-    if "" not in task.code_directories() or any(
-        not r.doc_dir and r.entity_check_incomplete for r in task.results
-    ):
+    if not task.code_available(""):
         raise ApiBusinessError(
             APIErrorCode.CODE_DIR_NOT_FOUND, 404, "任务根目录未交付代码文件",
         )
@@ -2330,12 +2406,12 @@ async def update_task_code_file(
         raise ApiBusinessError(
             APIErrorCode.CODE_DIR_NOT_FOUND, 404, "代码目录不存在",
         )
-    _require_code_result(task)
     index_key = _storage_key(prefix, "files-index.json")
 
     try:
         # 文件 + 索引 RMW 共用同一 Storage，并用锁串行化避免并发覆盖（B7 PUT）。
         async with _CODE_FILE_WRITE_LOCK, manager.hold_delivery(task, write=True):
+            _require_code_result(task)
             files_prefix, target_key = await _existing_code_file(manager, prefix, rel)
             await finish_before_cancel(_write_code_file_and_index(
                 manager,
@@ -2382,6 +2458,12 @@ async def _write_code_file_and_index(
     _require_storage_child(manager, files_prefix, target_key)
     entries = await _read_code_index(manager, prefix)
     item = _indexed_file(entries, rel)
+    # 旧任务首次编辑后也不再用旧行框给新稿定位。已有的来源摘要只读。
+    item.setdefault("source_binding", {})
+    # 诊断与编译状态只适用于当时的字节，PUT 本身没有执行诊断。
+    for key in list(item):
+        if key in ("diagnostic", "quality") or key.startswith("compile_"):
+            del item[key]
     line_count = _count_code_lines(content)
     item["line_count"] = line_count
     raw_range = item.get("line_no_range")
@@ -2389,9 +2471,10 @@ async def _write_code_file_and_index(
         start = raw_range[0]
         item["line_no_range"] = [start, start + line_count - 1] if line_count else []
     updated = (json.dumps(entries, ensure_ascii=False, indent=2) + "\n").encode()
-    await manager.storage.put(target_key, content.encode("utf-8"))
     _require_storage_child(manager, prefix, index_key)
-    await manager.storage.put(index_key, updated)
+    await manager.storage.put_with_sidecar(
+        target_key, content.encode("utf-8"), index_key, updated,
+    )
 
 
 def _result_doc_dirs(
@@ -2459,24 +2542,13 @@ async def _download_ready(
     export_formats: list[str],
 ) -> Response:
 
-    # 至少有一个 document.md 存在才能下载
-    has_any = False
-    for doc_dir in doc_dirs:
-        try:
-            key = _storage_key(
-                prefix,
-                f"{doc_dir}/document.md" if doc_dir else "document.md",
-            )
-            _require_storage_child(manager, prefix, key)
-        except StorageKeyInvalidError:
-            continue
-        try:
-            if await manager.storage.exists(key):
-                has_any = True
-                break
-        except StorageKeyInvalidError:
-            continue
-    if not has_any:
+    # 每册独立核验，不能因相邻成稿存在就把本册残余的图片和质量报告写入 ZIP。
+    doc_dirs = [
+        directory for directory in doc_dirs
+        if (leaf := _delivery_leaf(manager, prefix, directory)) is not None
+        and await manager.readable_document(leaf)
+    ]
+    if not doc_dirs:
         raise ApiBusinessError(
             APIErrorCode.TASK_RESULT_NOT_READY, 404, "任务尚未完成或已失败",
         )
@@ -2491,6 +2563,8 @@ async def _download_ready(
             incomplete_dirs={r.doc_dir for r in task.results
                              if r.entity_check_incomplete},
             code_dirs=task.code_directories(),
+            page_keys_by_dir={r.doc_dir: r.page_keys
+                              for r in task.results if not r.error},
             private=(task.pii or manager.pipeline.config.pii).enable,
         ))
         if export_formats:
@@ -2525,16 +2599,31 @@ def _source_file_kind(suffix: str) -> _SourceKind | None:
     return None
 
 
+def _preview_dirs(task: Task) -> PreviewPages | None:
+    """没有分册结果时沿用目录预览，已有结果时排除预览失败和未交付的分册。"""
+    if not task.results:
+        return None
+    return {
+        Path(task.image_dir) / result.doc_dir: result.preview_pages
+        for result in task.results
+        if not result.error
+        and not any(w.code == "pptx_slides_unavailable" for w in result.warnings)
+    }
+
+
 def _scan_source_files(
-    img_dir: Path,
+    img_dir: Path, current: PreviewPages | None = None,
 ) -> tuple[list[str], list[SourceFilePayload]]:
     """递归扫描 image_dir，返回 (图片相对名列表, 源文件条目列表)。
 
     图片同时进 images（保持旧契约）与 files；PDF / PPTX 只进 files。
     两者均按相对路径排序，目录不存在时返回空列表。
     """
+    from docrestore.pipeline.render.pdf import RenderManifest, hidden_render_image
+
     if not img_dir.is_dir():
         return [], []
+    manifests: dict[Path, RenderManifest | None] = {}
     images: list[str] = []
     files: list[SourceFilePayload] = []
     for p in sorted(img_dir.rglob("*")):
@@ -2545,6 +2634,8 @@ def _scan_source_files(
             continue
         rel = p.relative_to(img_dir).as_posix()
         if kind == "image":
+            if hidden_render_image(p, current, manifests):
+                continue
             images.append(rel)
         files.append(SourceFilePayload(name=rel, kind=kind))
     return images, files
@@ -2597,12 +2688,20 @@ def _quality_report_key_is_safe(
 
 
 async def _task_quality_reports(
-    manager: TaskManager, prefix: str, *, private: bool, code_mode: bool,
-    incomplete_dirs: Collection[str], result_dirs: Collection[str],
+    manager: TaskManager, prefix: str, task: Task,
 ) -> list[dict[str, object]]:
     """同一输出树的报告必须全部可用于本次任务后才能向调用者发布。"""
+    private = (task.pii or manager.pipeline.config.pii).enable
+    code_mode = (task.code or manager.pipeline.config.code).enable
+    result_dirs = {r.doc_dir for r in task.results if r.error != DOCUMENT_NOT_READY}
+    incomplete_dirs = {r.doc_dir for r in task.results if r.entity_check_incomplete}
+    registered_code = task.code_directories()
     reports: list[dict[str, object]] = []
     keys = await manager.storage.list_keys(prefix)
+    code_markers = {
+        PurePosixPath(key).parent for key in keys
+        if PurePosixPath(key).name == CODE_MODE_MARKER_FILENAME
+    }
     if private and any(".ppvl_runs" in PurePosixPath(key).parts for key in keys):
         raise _private_output_conflict()
     for key in keys:
@@ -2610,18 +2709,29 @@ async def _task_quality_reports(
             continue
         parent = PurePosixPath(key).relative_to(prefix).parent.as_posix()
         directory = "" if parent == "." else parent
-        current = not result_dirs or directory in result_dirs
+        current = not task.results or directory in result_dirs
+        if current and task.published_reports is not None:
+            relative = PurePosixPath(key).relative_to(prefix).as_posix()
+            current = relative in task.published_reports
         if not current and not private:
             continue
-        report = await _read_quality_report(manager, key)
+        try:
+            report = await _read_quality_report(manager, key)
+        except StorageKeyNotFoundError:
+            # 转换可能已撤下刚列出的旧报告。
+            continue
         if private and not quality_report_allows_private_reuse(report):
             raise _private_output_conflict()
         if current and report is not None:
             unchecked = (directory in incomplete_dirs or report_has_issue(
                 report, "privacy.entity_check_incomplete",
             ))
-            is_code = code_mode or report_has_issue(report, "code.", prefix=True)
-            if private and unchecked and is_code:
+            is_code = (
+                code_mode or directory in registered_code
+                or PurePosixPath(key).parent in code_markers
+                or report_has_issue(report, "code.", prefix=True)
+            )
+            if unchecked and is_code:
                 report = protect_incomplete_code_report(report)
             reports.append(report)
     return reports
@@ -2644,15 +2754,8 @@ async def get_task_quality_report(task_id: str) -> dict[str, object]:
     prefix = _output_prefix(manager, task.output_dir)
     if prefix is None:
         return {"summary": {"total": 0}, "issues": []}
-    async with _hold_output(manager, task, prefix):
-        reports = await _task_quality_reports(
-            manager, prefix, private=(task.pii or manager.pipeline.config.pii).enable,
-            code_mode=(task.code or manager.pipeline.config.code).enable,
-            result_dirs={r.doc_dir for r in task.results},
-            incomplete_dirs={
-                r.doc_dir for r in task.results if r.entity_check_incomplete
-            },
-        )
+    async with _hold_output(manager, task, prefix, quality=True):
+        reports = await _task_quality_reports(manager, prefix, task)
     if not reports:
         return {"summary": {"total": 0}, "issues": []}
     if len(reports) == 1:
@@ -2685,13 +2788,13 @@ async def list_source_images(task_id: str) -> SourceImagesResponse:
 
     # FS 扫描阻塞，offload 线程池（扫描逻辑见 _scan_source_files）。
     images, files = await asyncio.to_thread(
-        _scan_source_files, Path(task.image_dir),
+        _scan_source_files, Path(task.image_dir), _preview_dirs(task),
     )
     return SourceImagesResponse(task_id=task_id, images=images, files=files)
 
 
 @router.get("/tasks/{task_id}/source-images/{filename:path}")
-async def get_source_image(task_id: str, filename: str) -> FileResponse:
+async def get_source_image(task_id: str, filename: str) -> Response:
     """提供单个源文件（图片 / PDF / PPTX，含路径穿越防护）。"""
     manager = _get_manager()
     task = manager.get_task(task_id)
@@ -2707,19 +2810,18 @@ async def get_source_image(task_id: str, filename: str) -> FileResponse:
         )
 
     # 仅最终文件可为 symlink；普通嵌套目录允许，中间级 symlink 一律拒绝。
-    target = await asyncio.to_thread(
-        _resolve_lexical_file,
-        task.image_dir,
-        filename,
-        _SOURCE_FILE_EXTS,
+    source = await asyncio.to_thread(
+        _task_source, Path(task.image_dir), filename, _SOURCE_FILE_EXTS,
+        _preview_dirs(task),
     )
 
-    if target is None:
+    if source is None:
         raise ApiBusinessError(
             APIErrorCode.IMAGE_NOT_FOUND, 404, "源文件不存在",
         )
-
-    return FileResponse(path=target)
+    if isinstance(source, bytes):
+        return Response(content=source, media_type="image/png")
+    return FileResponse(path=source)
 
 
 def _processed_source_variants(
@@ -2880,7 +2982,8 @@ def _validated_code_geometry_pages(  # noqa: C901 — 权威 ref 全量 fail-clo
     except OSError:
         return None
     for source in source_images:
-        # 同 stem 不同扩展名无法由 ``{stem}.colN`` 唯一反查，宁可关闭放大镜。
+        source_by_stem[f"./{source.name}"] = source
+        # 历史键未带扩展名，重名时不可任选一个来源。
         source_by_stem[source.stem] = (
             source
             if source.stem not in source_by_stem
@@ -3160,7 +3263,7 @@ async def get_task_code_layout(
         raise ApiBusinessError(
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
         )
-    if doc_dir not in task.code_directories():
+    if not task.code_available(doc_dir):
         raise ApiBusinessError(
             APIErrorCode.CODE_LAYOUT_NOT_FOUND, 404, "代码版面数据不存在",
         )
@@ -3173,6 +3276,40 @@ async def get_task_code_layout(
         )
     async with _hold_output(manager, task, leaf):
         return await _read_code_layout(manager, task, doc_dir)
+
+
+def _current_code_layout(directory: Path) -> CodeLayout | None:
+    """在同一读占用内过滤不再对应交付版本的文件，不误伤其余文件。"""
+    layout = load_code_layout(directory)
+    if layout is None:
+        return None
+    index = directory / "files-index.json"
+    if not _zip_safe_file(index, directory):
+        return None if layout.requires_binding or index.is_symlink() else layout
+    try:
+        entries = {item["path"]: item for item in _parse_code_index(index.read_bytes())}
+    except (ApiBusinessError, OSError):
+        return None
+    files = []
+    for file in layout.files:
+        entry = entries.get(file.path)
+        if entry is None:
+            continue
+        if not layout.requires_binding and "source_binding" not in entry:
+            files.append(file)
+            continue
+        source = directory / "files" / file.path
+        try:
+            if (_zip_safe_file(source, directory)
+                    and source.resolve() == source.absolute()
+                    and matches_layout(entry, file)
+                    and matches_source(entry, source.read_bytes())):
+                files.append(file)
+        except (OSError, ValueError):
+            continue
+    if not any(f.lines for f in files):
+        return None
+    return dataclasses.replace(layout, files=files)
 
 
 async def _read_code_layout(
@@ -3188,14 +3325,12 @@ async def _read_code_layout(
     )
 
     def _load(output_dir: Path) -> CodeLayoutPayload | None:
-        from docrestore.output.code_layout_sidecar import load_code_layout
-
         # doc_dir 边界守卫（拒 .. / 绝对路径 / 越界，layout/code-layout 同口径）。
         target_dir = _resolve_doc_dir_target(output_dir, doc_dir)
         if target_dir is None:
             return None
 
-        code_layout = load_code_layout(target_dir)
+        code_layout = _current_code_layout(target_dir)
         if code_layout is None:
             return None
         geometry_pages = _validated_code_geometry_pages(
@@ -3398,100 +3533,61 @@ async def cleanup_tasks(req: TaskCleanupRequest) -> TaskCleanupResponse:
     )
 
 
-@router.post("/tasks/{task_id}/retry", response_model=ActionResponse)
-async def retry_task(task_id: str) -> ActionResponse:
-    """重试失败的任务（从头跑，不复用 output_dir）"""
+async def _recover_task(task_id: str, *, resume: bool) -> ActionResponse:
+    """只恢复一次配置，预检通过后才允许清理缓存和登记任务。"""
     manager = _get_manager()
-    task = await manager.get_task_async(task_id)
-    if task is None:
-        raise ApiBusinessError(
-            APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
-        )
-    reused_ocr = manager.rebind_ocr_for_runtime(task.ocr)
-    defaults = manager.pipeline.config
-    await _guard_task_ocr(
-        task.image_dir, reused_ocr or defaults.ocr, task.code or defaults.code,
-        task.ppt or defaults.ppt, recovery=(manager, task),
-    )
-    # 复用持久化 llm.api_base 前重过 SSRF 守卫（#62，关联 #33）
-    await _revalidate_reused_api_base(task.llm)
-    result = await manager.retry_task(task_id)
 
+    async def check(
+        task: Task, code: CodeRestoreConfig | None, ppt: PowerPointRestoreConfig | None,
+    ) -> None:
+        defaults = manager.pipeline.config
+        await _guard_input_kind(
+            task.image_dir, defaults.pdf, private=(task.pii or defaults.pii).enable,
+        )
+        await _guard_task_ocr(
+            task.image_dir, manager.rebind_ocr_for_runtime(task.ocr) or defaults.ocr,
+            code or defaults.code, ppt or defaults.ppt,
+        )
+        await _revalidate_reused_api_base(task.llm)
+
+    action = manager.resume_task if resume else manager.retry_task
+    try:
+        result = await action(task_id, check=check)
+    except OutputDirectoryBusyError as exc:
+        raise _ownership_conflict(exc) from exc
     if result is None:
         raise ApiBusinessError(
             APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
         )
-
     if isinstance(result, str):
         raise ApiBusinessError(
             APIErrorCode.TASK_ACTION_CONFLICT, 409, result,
             params={"reason": result},
         )
-
-    # result 是新创建的 Task
     bg = asyncio.create_task(
-        manager.run_task(result.task_id),
-        name=f"run-task-{result.task_id}",
+        manager.run_task(result.task_id), name=f"run-task-{result.task_id}",
     )
     try:
         manager.register_running_task(result.task_id, bg)
     except BaseException:
         bg.cancel()
         raise
-
     return ActionResponse(
         task_id=result.task_id,
-        message="已创建重试任务",
+        message="已创建续跑任务" if resume else "已创建重试任务",
     )
+
+
+@router.post("/tasks/{task_id}/retry", response_model=ActionResponse)
+async def retry_task(task_id: str) -> ActionResponse:
+    """重试失败的任务，从头处理并写入新目录。"""
+    return await _recover_task(task_id, resume=False)
 
 
 @router.post("/tasks/{task_id}/resume", response_model=ActionResponse)
 async def resume_task(task_id: str) -> ActionResponse:
-    """继续失败任务 — 复用原 output_dir，OCR 层自动跳过已完成图。
-
-    仅 FAILED 状态（含用户取消）可继续。返回新建 task 的 task_id。
-    """
-    manager = _get_manager()
-    task = await manager.get_task_async(task_id)
-    if task is None:
-        raise ApiBusinessError(
-            APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
-        )
-    reused_ocr = manager.rebind_ocr_for_runtime(task.ocr)
-    defaults = manager.pipeline.config
-    await _guard_task_ocr(
-        task.image_dir, reused_ocr or defaults.ocr, task.code or defaults.code,
-        task.ppt or defaults.ppt, recovery=(manager, task),
-    )
-    # 复用持久化 llm.api_base 前重过 SSRF 守卫（#62，关联 #33）
-    await _revalidate_reused_api_base(task.llm)
-    result = await manager.resume_task(task_id)
-
-    if result is None:
-        raise ApiBusinessError(
-            APIErrorCode.TASK_NOT_FOUND, 404, "任务不存在",
-        )
-
-    if isinstance(result, str):
-        raise ApiBusinessError(
-            APIErrorCode.TASK_ACTION_CONFLICT, 409, result,
-            params={"reason": result},
-        )
-
-    bg = asyncio.create_task(
-        manager.run_task(result.task_id),
-        name=f"run-task-{result.task_id}",
-    )
-    try:
-        manager.register_running_task(result.task_id, bg)
-    except BaseException:
-        bg.cancel()
-        raise
-
-    return ActionResponse(
-        task_id=result.task_id,
-        message="已创建续跑任务",
-    )
+    """续跑失败的任务，复用原输出目录中经核验的 OCR 缓存。"""
+    return await _recover_task(task_id, resume=True)
 
 
 # ── 文件系统浏览 ────────────────────────────────────────

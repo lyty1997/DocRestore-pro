@@ -79,14 +79,15 @@ async def test_empty_ocr_page_reaches_quality_report(
 @pytest.mark.usefixtures("stub_canvas_stages")
 @pytest.mark.parametrize("mode", ["document", "code", "ppt"])
 @pytest.mark.parametrize("private", [False, True])
-@pytest.mark.parametrize("kind", ["near", "numeric", "exact"])
+@pytest.mark.parametrize("kind", ["near", "numeric", "exact", "greek"])
 async def test_near_loop_is_preserved_and_reported_in_actual_consumers(
     tmp_path: Path, *, mode: str, private: bool, kind: str,
 ) -> None:
     """非精确重复和数字在三种模式中保留，并由相应消费者报告。"""
     near = (
         "".join("xyxy" if i % 4 else "xyxz" for i in range(48))
-        if kind == "near" else "0" * 200 if kind == "numeric" else "xy" * 100
+        if kind == "near"
+        else {"numeric": "00", "exact": "xy", "greek": "αβ"}[kind] * 100
     )
     code_line = f'call("{near}");'
 
@@ -134,17 +135,52 @@ async def test_near_loop_is_preserved_and_reported_in_actual_consumers(
             assert layout is not None
             assert layout.pages[0].regions[0].content == near
     assert "repeat_review_required" in {warning.code for warning in result.warnings}
-    assert near not in json.dumps(report)
+    assert near not in json.dumps(report, ensure_ascii=False)
+
+
+async def test_ppt_review_includes_text_only_delivered_in_layout(
+    tmp_path: Path,
+) -> None:
+    repeated = "xy" * 100
+
+    class Engine(_BasicLineEngine):
+        async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR:
+            page = await super().ocr(image_path, output_dir)
+            page.raw_text = "普通正文"
+            page.layout_regions = [LayoutRegion((1, 1, 75, 30), "text", repeated)]
+            page.coordinate_space = "input"
+            page.geometry_image_path = image_path
+            page.geometry_sha256 = hashlib.sha256(image_path.read_bytes()).hexdigest()
+            return page
+
+    images, output = tmp_path / "images", tmp_path / "out"
+    images.mkdir()
+    Image.new("RGB", (80, 40), "white").save(images / "page.png")
+    pipeline = Pipeline(PipelineConfig(debug=False, llm=LLMConfig(model="")))
+    pipeline.set_ocr_engine(Engine())
+    result = await pipeline.process_many(
+        images, output, ppt=PowerPointRestoreConfig(enable=True, rectify=False),
+        pii=PIIConfig(enable=False),
+    )
+    layout = load_ppt_layout(output)
+    assert layout is not None
+    assert layout.pages[0].regions[0].content == repeated
+    assert "repeat_review_required" in {warning.code for warning in result.warnings}
+    report = json.loads((output / ".quality_report.json").read_text("utf-8"))
+    assert "cleaner.repeat_review" in {item["code"] for item in report["issues"]}
+    assert repeated not in json.dumps(report)
 
 
 @pytest.mark.usefixtures("stub_canvas_stages")
 @pytest.mark.parametrize("mode", ["document", "ppt"])
 @pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize(
+    "repeated", ["xy" * 4000, "prefix " * 176], ids=["short", "word"],
+)
 async def test_repeat_skips_models_and_preserves_source(
-    tmp_path: Path, *, mode: str, private: bool,
+    tmp_path: Path, *, mode: str, private: bool, repeated: str,
 ) -> None:
     """长重复保留且不进入模型，其他幻灯片仍可精修。"""
-    repeated = "xy" * 4000
     normal = "\n".join(f"line {i}: unique item {i * 19}" for i in range(160))
 
     class Engine(_BasicLineEngine):

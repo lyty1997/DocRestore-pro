@@ -11,7 +11,21 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+from docrestore.ocr import engine_manager
+from docrestore.ocr.base import OCRLifecycleObserver
+from docrestore.pipeline.config import OCRConfig
 from docrestore.runtime import host
+
+
+def _fixture_manager(
+    config: OCRConfig, lock: asyncio.Lock, *,
+    switch_observer: OCRLifecycleObserver | None,
+) -> engine_manager.EngineManager:
+    """保留真实预热和状态读取。合成推理用 basic，无需启动 VL 服务。"""
+    return engine_manager.EngineManager(
+        config.model_copy(update={"paddle_pipeline": "basic"}),
+        lock, switch_observer=switch_observer,
+    )
 
 
 def main(argv: list[str]) -> int:
@@ -28,7 +42,6 @@ def main(argv: list[str]) -> int:
 
     from docrestore.api import app
     from tests.support.ocr_engine import FixtureOCREngine
-    from fastapi import FastAPI
 
     model = verified.manifest.models[0]
 
@@ -39,16 +52,10 @@ def main(argv: list[str]) -> int:
             "paddleocr": "3.7.0", "paddlex": "3.7.2", "paddlepaddle": "3.3.0",
         }
 
-    create_app = app.create_app
-
-    def factory(*args: object, **kwargs: object) -> FastAPI:
-        # 仅替换外部模型，保留 host 工厂、运行时设置、数据库和 HTTP 生命周期。
-        from typing import Any, cast
-        actual: FastAPI = cast(Any, create_app)(*args, **kwargs)
-        actual.state.ocr_engine = Engine()
-        return actual
-
-    with patch.object(app, "create_app", factory):
+    with (
+        patch.object(app, "EngineManager", _fixture_manager),
+        patch.object(engine_manager, "create_engine", return_value=Engine()),
+    ):
         return host._serve(settings, verified, profile)
 
 
@@ -83,9 +90,10 @@ def _development(port: int) -> int:
     with (
         patch.object(app, "cleanup_stale_ppocr_servers", return_value=0),
         patch.object(Preparations, "_prepare", controlled),
+        patch.object(app, "EngineManager", _fixture_manager),
+        patch.object(engine_manager, "create_engine", return_value=FixtureOCREngine()),
     ):
         application = app.create_app(config, auto_configure=False)
-        application.state.ocr_engine = FixtureOCREngine()
         uvicorn.run(application, host="127.0.0.1", port=port, lifespan="on")
     return 0
 

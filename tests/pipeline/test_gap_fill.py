@@ -23,15 +23,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from PIL import Image
 
 from docrestore.models import Gap, MergedDocument, PageOCR
+from docrestore.ocr.deepseek_ocr2 import DeepSeekOCR2Engine
 from docrestore.output.renderer import PageReferences
 from docrestore.pipeline.config import LLMConfig, PIIConfig, PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
+from docrestore.pipeline.quality_report import QualityReport
+from scripts.deepseek_ocr_worker import Worker
 
 
 def _make_pipeline(
@@ -96,6 +102,102 @@ def _make_mock_refiner(
         if hasattr(refiner, "fill_gap"):
             delattr(refiner, "fill_gap")
     return refiner
+
+
+@pytest.mark.parametrize("change", ["first", "next", "missing", "none"])
+@pytest.mark.parametrize("locked", [True, False])
+async def test_reocr_must_match_first_pass_before_filling(
+    tmp_path: Path, change: str, locked: bool,
+) -> None:
+    """在 worker 读取期间换版再还原，不能把另一页的正文送去补缺。"""
+    pipeline = _make_pipeline()
+    engine = DeepSeekOCR2Engine(pipeline.config.ocr)
+    pipeline.set_ocr_engine(engine)
+    refiner = _make_mock_refiner("补入正确证据")
+    pipeline.set_refiner(refiner)
+    pages = []
+    for name in ("first", "next"):
+        image = tmp_path / f"{name}.png"
+        Image.new("RGB", (30, 30), "white").save(image)
+        pages.append(PageOCR(
+            tmp_path / f"{name}.jpg", (30, 30), "首遍", ocr_input_path=image,
+            ocr_input_sha256=hashlib.sha256(image.read_bytes()).hexdigest(),
+        ))
+    worker = Worker()
+    worker._engine = object()
+    worker._preprocessor = MagicMock()
+    worker._preprocessor.load_image.side_effect = lambda f: Image.open(f).convert("RGB")
+
+    async def predict(image: Image.Image, stem: str) -> str:
+        return stem if image.getpixel((0, 0)) == (255, 255, 255) else "其他版本"
+
+    async def send(cmd: dict[str, object]) -> dict[str, object]:
+        path = Path(str(cmd["image_path"]))
+        before = path.read_bytes()
+        if path.stem == change:
+            Image.new("RGB", (30, 30), "black").save(path)
+        try:
+            result = await worker.handle_reocr_page(str(path))
+            if change == "missing":
+                result.pop("input_sha256", None)
+            return result
+        finally:
+            path.write_bytes(before)
+
+    gap = _make_gap(after_image="first.jpg")
+    doc = MergedDocument(markdown=_make_doc_with_markers(["first.jpg", "next.jpg"]))
+    quality = QualityReport()
+    with (
+        patch.object(worker, "_reocr", side_effect=predict),
+        patch.object(engine, "_send_command", side_effect=send),
+    ):
+        result = await pipeline._maybe_fill_gaps(
+            doc, [gap], pages, tmp_path, None, asyncio.Lock() if locked else None,
+            lambda *_args, **_kwargs: None, pii_cfg=PIIConfig(), quality=quality,
+        )
+    if change == "none":
+        assert gap.filled
+        assert refiner.fill_gap.await_args.args[1:3] == ("first", "next")
+    else:
+        refiner.fill_gap.assert_not_awaited()
+        assert not gap.filled
+        assert result.markdown == doc.markdown
+        assert [issue.code for issue in quality.issues] == ["llm.gap_input_changed"]
+
+
+@pytest.mark.parametrize("problem", ["gap_marker", "lost_boundary", "none"])
+async def test_gap_needs_a_verified_insertion_point(
+    tmp_path: Path, problem: str,
+) -> None:
+    names = ["first.jpg", "middle.jpg", "last.jpg"]
+    markdown = _make_doc_with_markers(names)
+    if problem == "lost_boundary":
+        markdown = markdown.replace("<!-- page: middle.jpg -->", "")
+    pipeline = _make_pipeline()
+    pipeline.set_ocr_engine(_make_mock_ocr_engine())
+    refiner = _make_mock_refiner()
+    first_fill = "第一页补文"
+    if problem == "gap_marker":
+        first_fill += "\n<!-- page: unexpected.jpg -->"
+    refiner.fill_gap = AsyncMock(side_effect=[first_fill, "末页补文"])
+    gaps = [_make_gap(after_image=names[i]) for i in (0, 2)]
+    report = QualityReport()
+    result, filled = await pipeline._fill_gaps(
+        MergedDocument(markdown), gaps, {n: tmp_path / n for n in names},
+        names, None, refiner, lambda *_a, **_kw: None,
+        pii_cfg=PIIConfig(), quality=report,
+    )
+    assert result.markdown.rstrip().endswith("末页补文")
+    assert gaps[1].filled
+    if problem == "none":
+        assert filled == 2
+        assert result.markdown.index(first_fill) < result.markdown.index("middle.jpg")
+        assert not report.issues
+    else:
+        assert filled == 1
+        assert not gaps[0].filled
+        assert first_fill not in result.markdown
+        assert [issue.code for issue in report.issues] == ["llm.gap_page_mismatch"]
 
 
 class TestFillGaps:

@@ -28,6 +28,7 @@ skip 理由文本提取。
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
@@ -38,7 +39,15 @@ from tests.conftest import (
     OCR_SKIP_MAX_ENV,
     _ocr_skip_cap,
     _skip_reason_text,
+    get_test_image_path,
 )
+
+
+@pytest.mark.parametrize("suffix", [".JPEG", ".pNg", ".jpg", ".JPG"])
+def test_resolve_scanned_sample_with_original_case(tmp_path: Path, suffix: str) -> None:
+    image = tmp_path / f"page{suffix}"
+    image.touch()
+    assert get_test_image_path(tmp_path, image.stem) == image
 
 
 class TestOcrSkipCap:

@@ -129,15 +129,10 @@ def get_test_image_path(directory: Path, stem: str) -> Path:
     是两个不同的文件名。历史测试用例里大量使用 `.JPG`，因此这里做
     一层兼容：按常见后缀顺序尝试，返回第一个存在的文件。
     """
-    candidates = [
-        directory / f"{stem}.JPG",
-        directory / f"{stem}.jpg",
-        directory / f"{stem}.jpeg",
-        directory / f"{stem}.png",
-    ]
-    for p in candidates:
-        if p.exists():
-            return p
+    priority = {".JPG": 0, ".jpg": 1, ".jpeg": 2, ".png": 3}
+    candidates = [p for p in _find_test_images(directory) if p.stem == stem]
+    if candidates:
+        return min(candidates, key=lambda p: priority.get(p.suffix, len(priority)))
 
     raise FileNotFoundError(
         f"测试图片不存在：stem={stem!r}, directory={directory}"
@@ -185,7 +180,7 @@ def _find_test_images(directory: Path) -> list[Path]:
     return sorted(
         p
         for p in directory.iterdir()
-        if p.suffix.lower() in _IMAGE_SUFFIXES
+        if p.is_file() and p.suffix.lower() in _IMAGE_SUFFIXES
     )
 
 

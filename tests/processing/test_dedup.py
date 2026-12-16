@@ -26,11 +26,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from markdown_it import MarkdownIt
 
 from docrestore.models import PageOCR, Region
+from docrestore.output.markdown_refs import image_references
 from docrestore.pipeline.config import DedupConfig
 from docrestore.processing.dedup import (
-    AdjacentSourceReview, PageDeduplicator, retain_field_context,
+    AdjacentSourceReview, IncrementalMerger, PageDeduplicator, retain_field_context,
 )
 
 
@@ -47,6 +49,81 @@ def _make_dedup(
             search_ratio=search_ratio,
         )
     )
+
+
+@pytest.mark.parametrize(("markup", "caption"), [
+    ("![图注][FIG]", "图注"), ("![fig][]", "fig"), ("![FIG]", "FIG"),
+    ("[![图注][fig]][fig]", "图注"),
+    ("> ![图注][fig]", "图注"),
+    (r"![图\]注][fig]", r"图\]注"),
+    ("| 图 | 代码 |\n|---|---|\n| ![图注][fig] | `![图注][fig]` |", "图注"),
+])
+def test_local_image_labels_keep_each_pages_crop_and_caption(
+    markup: str, caption: str,
+) -> None:
+    """独立页可以复用引用标签，原文、快捷引用和实际文件都需保真。"""
+    literal = "`![示例][fig]`"
+    pages = [
+        PageOCR(Path(name + ".png"), (1, 1), (
+            f"{name} {literal}\n\n{markup}\n\n[原图][fig]\n\n"
+            f'> [Fig]:\n> <images/0.jpg> "图题{name}"'
+        )) for name in ("one", "two", "three")
+    ]
+    batch = _make_dedup().merge_all_pages(pages).markdown
+    stream = IncrementalMerger(DedupConfig())
+    for page in pages:
+        stream.add_page(page)
+    assert stream.get_markdown() == batch
+    assert batch.count(literal) == len(pages)
+    assert [(src, alt) for _, src, alt in image_references(batch)] == [
+        (f"{name}_OCR/images/0.jpg", caption) for name in ("one", "two", "three")
+    ]
+    html = MarkdownIt("commonmark").enable("table").render(batch)
+    for name in ("one", "two", "three"):
+        assert f'<a href="{name}_OCR/images/0.jpg" title="图题{name}">原图</a>' in html
+
+
+def test_distinct_referenced_crops_cannot_prove_page_overlap() -> None:
+    repeated = "图示\n![图][x]\n图注"
+    definition = "[x]: images/0.jpg"
+    first = PageOCR(Path("one.png"), (1, 1), f"{definition}\n\n{repeated}")
+    second = PageOCR(Path("two.png"), (1, 1), f"{repeated}\n\n{definition}")
+    dedup = _make_dedup()
+    assert dedup.source_overlap(first, second) == 0
+    merged = dedup.merge_all_pages([first, second]).markdown
+    assert [src for _, src, _ in image_references(merged)] == [
+        "one_OCR/images/0.jpg", "two_OCR/images/0.jpg",
+    ]
+
+
+@pytest.mark.parametrize("second_body", [
+    "![外 ![内][a b]][a b]\n\n[a b]: images/0.jpg",
+    "![外 [内][a b]][a b]\n\n[a b]: images/0.jpg",
+    "> ![图][a\n> b]\n\n[a b]: images/0.jpg",
+    "![a b][]\n\n> [a\n> b]: images/0.jpg",
+    "![a b]\n\n[a b]: images/0.jpg\n[a b]: ignored.jpg",
+])
+def test_rewritten_page_keeps_rendering_and_source_lines_by_itself(
+    second_body: str,
+) -> None:
+    """逐页渲染不得靠前页补齐嵌套图注，跨行标签不能挪动后续来源行。"""
+    first = PageOCR(Path("one.png"), (1, 1), "![甲][a b]\n\n[a b]: images/0.jpg")
+    second = PageOCR(Path("two.png"), (1, 1), second_body + "\n\n尾行")
+    merged = _make_dedup().merge_all_pages([first, second]).markdown
+    _, after = merged.split("<!-- page: two.png -->\n")
+    expected = second.text.replace("images/", "two_OCR/images/")
+    parser = MarkdownIt("commonmark")
+    assert parser.render(after) == parser.render(expected)
+    assert after.count("\n") == expected.count("\n")
+
+
+def test_cross_page_image_reference_without_a_second_definition_is_preserved() -> None:
+    first = PageOCR(Path("one.png"), (1, 1), "![甲][x]\n\n[x]: images/0.jpg")
+    second = PageOCR(Path("two.png"), (1, 1), "另见 ![乙][x]")
+    merged = _make_dedup().merge_all_pages([first, second]).markdown
+    assert second.text in merged
+    paths = [src for _, src, _ in image_references(merged)]
+    assert paths == ["one_OCR/images/0.jpg"] * 2
 
 
 def test_retained_field_context_is_bounded_and_drops_other_text() -> None:
@@ -73,6 +150,27 @@ def test_inexact_overlap_is_reported_without_changing_the_merge() -> None:
     assert merged.overlap_lines == 0
     assert first in merged.text
     assert following in merged.text
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85"])
+def test_inline_separator_is_one_record_across_mergers(separator: str) -> None:
+    shared = "附注\n样本" + separator + "末行"
+    first = PageOCR(Path("first.jpg"), (1, 1), "标题\n" + shared)
+    second = PageOCR(Path("second.jpg"), (1, 1), shared + "\n收尾")
+    dedup = _make_dedup()
+    batch = dedup.merge_all_pages([first, second]).markdown
+    stream = IncrementalMerger(DedupConfig())
+    stream.add_page(first)
+    stream.add_page(second)
+    assert stream.get_markdown() == batch
+    assert batch.count(shared) == 1
+    assert dedup.source_overlap(first, second) == 2
+    candidate = dedup.find_exact_overlap_review_candidate(first.text, second.text)
+    assert candidate is not None
+    assert candidate.previous_start_line == 2
+    assert candidate.previous_end_line == 3
+    assert candidate.following_end_line == 2
+    assert candidate.matched_lines == 2
 
 
 def test_exact_overlap_does_not_need_an_inexact_review_candidate() -> None:

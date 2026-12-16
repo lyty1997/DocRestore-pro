@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """ppt_renderer（S4 单页组装 + 多页合并）单测
 
 合成 PageOCR 做确定性断言；断言从构造输入派生（页内关键短语 / stem / 文件名），
@@ -26,7 +33,10 @@ from pathlib import Path
 import pytest
 
 from docrestore.models import PageOCR
+from docrestore.output.markdown_refs import rendered_images
 from docrestore.output.ppt_renderer import render_ppt_document
+from docrestore.output.renderer import PageReferences
+from docrestore.processing.dedup import rewrite_image_refs_to_ocr_dir
 
 
 def _make_page(
@@ -77,6 +87,30 @@ async def test_html_img_rewritten_and_copied(tmp_path: Path) -> None:
     disk_md = doc_path.read_text(encoding="utf-8")
     assert 'src="images/pageA_0.jpg"' in disk_md
     assert (out / "images" / "pageA_0.jpg").exists()
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("preprocessed", [False, True])
+async def test_repeated_reference_labels_publish_both_slide_images(
+    tmp_path: Path, private: bool, preprocessed: bool,
+) -> None:
+    refs = PageReferences(private=private)
+    pages: list[PageOCR] = []
+    bodies: list[str] = []
+    for stem in ("slideA", "slideB"):
+        page = _make_page(tmp_path, stem, "![图][a]\n\n[a]: images/0.jpg")
+        (tmp_path / f"{stem}_OCR/images/0.jpg").write_bytes(stem.encode())
+        pages.append(page)
+        _, directory = refs.register(page)
+        bodies.append(rewrite_image_refs_to_ocr_dir(page, directory))
+    path, preview = await render_ppt_document(
+        pages, tmp_path, bodies=bodies if preprocessed else None, references=refs,
+    )
+    for text in (preview, path.read_text()):
+        assert "_OCR/images/" not in text
+        assert [(tmp_path / src).read_bytes() for _, src in rendered_images(text)] == [
+            b"slideA", b"slideB",
+        ]
 
 
 async def test_no_cross_page_dedup(tmp_path: Path) -> None:

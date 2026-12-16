@@ -5,12 +5,13 @@
 
 import { useEffect, useState } from "react";
 
-import { newKey, reason } from "../../api/library";
+import { newKey } from "../../api/library";
 import {
-  deleteSource, pendingRemovals, reindex, retryRemoval,
+  pendingRemovals, reindex, retryRemoval,
   type Removal, type SourceDetails, type Target,
 } from "../../api/revisions";
 import { useTranslation } from "../../i18n";
+import { useReadingError } from "./useReadingError";
 
 interface Props {
   readonly changed: (result: Removal) => void;
@@ -20,6 +21,7 @@ export function PendingRemovals({ libraryId, changed }: Props & {
   readonly libraryId: string;
 }): React.JSX.Element {
   const { t } = useTranslation();
+  const report = useReadingError();
   const [items, setItems] = useState<Removal[]>([]);
   const [error, setError] = useState<string>();
   const [working, setWorking] = useState(false);
@@ -28,10 +30,10 @@ export function PendingRemovals({ libraryId, changed }: Props & {
     void pendingRemovals(libraryId).then((result) => {
       if (!closed) setItems(result);
     }).catch((error_: unknown) => {
-      if (!closed) setError(reason(error_));
+      if (!closed) setError(report(error_));
     });
     return () => { closed = true; };
-  }, [libraryId]);
+  }, [libraryId, report]);
 
   async function retry(item: Removal): Promise<void> {
     if (working) return;
@@ -39,7 +41,7 @@ export function PendingRemovals({ libraryId, changed }: Props & {
     try {
       changed(await retryRemoval(item.operation_id));
     } catch (error_: unknown) {
-      setError(reason(error_));
+      setError(report(error_, "operation"));
     } finally {
       setWorking(false);
     }
@@ -60,30 +62,30 @@ export function PendingRemovals({ libraryId, changed }: Props & {
   </>;
 }
 
-export function SourceActions({ info, changed }: Props & {
+export function SourceActions({ info, remove, ask, setAsk }: {
   readonly info: SourceDetails;
+  readonly remove: (target: Target) => void;
+  readonly ask: boolean;
+  readonly setAsk: (value: boolean) => void;
 }): React.JSX.Element {
   const { t } = useTranslation();
+  const report = useReadingError();
   const [key] = useState(newKey);
-  const [ask, setAsk] = useState(false);
   const [error, setError] = useState<string>();
   const [working, setWorking] = useState(false);
   const [registered, setRegistered] = useState(false);
   const failed = info.jobs.some((item) => item.kind === "fulltext" && item.state === "failed");
 
-  async function apply(remove: boolean): Promise<void> {
+  const target: Target = { source_id: info.source_id, revision_id: info.current_revision_id };
+  async function rebuild(): Promise<void> {
     if (working) return;
     setWorking(true);
     setError(undefined);
-    const target: Target = { source_id: info.source_id, revision_id: info.current_revision_id };
     try {
-      if (remove) changed(await deleteSource(target, key));
-      else {
-        await reindex(target, key);
-        setRegistered(true);
-      }
+      await reindex(target, key);
+      setRegistered(true);
     } catch (error_: unknown) {
-      setError(reason(error_));
+      setError(report(error_));
     } finally {
       setWorking(false);
     }
@@ -101,13 +103,13 @@ export function SourceActions({ info, changed }: Props & {
             {t("common.cancel")}
           </button>
           <button type="button" className="lib-remove" disabled={working}
-            onClick={() => { void apply(true); }}>{t("common.confirm")}</button>
+            onClick={() => { setAsk(false); remove(target); }}>{t("common.confirm")}</button>
         </div>
       </> : (
         <div className="lib-row">
           {registered && <span role="status">{t("library.registered")}</span>}
           {failed && !registered && <button type="button" disabled={working}
-            onClick={() => { void apply(false); }}>{t("library.rebuild")}</button>}
+            onClick={() => { void rebuild(); }}>{t("library.rebuild")}</button>}
           <button type="button" className="lib-remove" disabled={working}
             onClick={() => { setAsk(true); }}>{t("library.removeSource")}</button>
         </div>

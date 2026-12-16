@@ -28,8 +28,7 @@
 相对文档模式 ``.layout.json`` 的差异：
 - 粒度是**行级**（``line_no -> bbox``）而非块级——代码逐行对应原图一行；
 - **不含正文文字**，只有 ``line_no + page + bbox`` → PII 面零暴露，无需脱敏；
-- 同一 ``line_no`` 多页观测（拍照重叠区）时，按 ``SourceFile.line_provenance``
-  指定的胜出页取 bbox，避免重复行。
+- 同一 ``line_no`` 多次观测时按 ``SourceFile.line_selection`` 选定的页栏和序号取框。
 
 反序列化采用「坏行 / 坏文件跳过、不整份失败」的宽松策略（向后兼容、容损），
 与 ``layout_sidecar`` 同口径。设计真相源 ``docs/zh/code-source-magnifier.md``。
@@ -39,6 +38,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -87,6 +88,7 @@ class CodeLayout:
 
     files: list[CodeFileLayout]
     version: int = _CODE_LAYOUT_VERSION
+    requires_binding: bool = False
 
 
 # ── 构造：SourceFile → sidecar ────────────────────────────────
@@ -97,46 +99,47 @@ def _page_id(page: PageColumn) -> str:
     return f"{page.page_stem}.col{page.column_index}"
 
 
-def _file_layout_from_source(src: SourceFile) -> CodeFileLayout:
-    """单个 ``SourceFile`` → ``CodeFileLayout``：逐行取胜出页的 bbox。
-
-    同一 ``line_no`` 多页观测时优先用 ``line_provenance`` 指定的胜出页 stem；
-    胜出页该行无 bbox（推断行）时回退首个有 bbox 的页（按 pages 顺序，稳定）。
-    仅收 ``bbox`` 非空的行；推断行 / gap 填充空行无 bbox → 跳过。
-    """
+def _selected_boxes(src: SourceFile) -> dict[int, CodeLineBox]:
+    """逐行取选定的框。只有旧来源没有记录选择时才按页名或顺序取框。"""
     # line_no -> (CodeLineBox, 是否来自胜出页)
     best: dict[int, tuple[CodeLineBox, bool]] = {}
     for page in src.pages:
         page_id = _page_id(page)
-        for line in page.column.lines:
+        for index, line in enumerate(page.column.lines):
+            selected = src.line_selection.get(line.line_no)
+            if selected and (selected[0] is not page or selected[1] != index):
+                continue
             if line.bbox is None:
                 continue
             is_winner = src.line_provenance.get(line.line_no) == page.page_stem
             existing = best.get(line.line_no)
-            if existing is None:
+            if existing is None or (is_winner and not existing[1]):
                 best[line.line_no] = (
                     CodeLineBox(line_no=line.line_no, page=page_id, bbox=line.bbox),
                     is_winner,
                 )
-            elif is_winner and not existing[1]:
-                # 已有非胜出页占位 → 升级为胜出页 bbox。
-                best[line.line_no] = (
-                    CodeLineBox(line_no=line.line_no, page=page_id, bbox=line.bbox),
-                    True,
-                )
-    lines = [box for box, _ in best.values()]
-    lines.sort(key=lambda b: b.line_no)
+    return {n: box for n, (box, _) in best.items()}
+
+
+def _file_layout_from_source(src: SourceFile) -> CodeFileLayout:
+    """在同一处换算精修和大缺口，选中行缺框时禁止借用其他观测或邻行。"""
+    boxes = _selected_boxes(src)
+    lines = [boxes[n] for n in sorted(boxes)]
     mapping = list(src.refined_line_map)
+    base = src.line_no_range[0]
     if "code.grouping.large_gap_collapsed" in src.flags:
         # 精修先对齐到原稿显示行，再由归并时的实际行号序列翻译到 OCR 行。
         numbers = src.source_line_numbers
         if not numbers or len(numbers) != src.line_count:
             return CodeFileLayout(path=src.path)
-        base = src.line_no_range[0]
         mapping = [
             numbers[n - base] if n is not None and 0 <= n - base < len(numbers)
             else None for n in mapping
         ] if mapping else list(numbers)
+    missing = src.line_selection.keys() - boxes.keys()
+    if missing:
+        sequence = mapping or range(base, base + src.line_count)
+        mapping = [None if n in missing else n for n in sequence]
     return CodeFileLayout(
         path=src.path, lines=lines, line_map=mapping,
     )
@@ -151,7 +154,7 @@ def build_code_layout(sources: list[SourceFile]) -> CodeLayout | None:
     files = [_file_layout_from_source(src) for src in sources]
     if not any(file_layout.lines for file_layout in files):
         return None
-    return CodeLayout(files=files)
+    return CodeLayout(files=files, requires_binding=True)
 
 
 def build_refined_line_map(
@@ -177,11 +180,17 @@ def build_refined_line_map(
         return []
     line_map: list[int | None] = [None] * len(new_lines)
     matcher = SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
-    for tag, i1, _i2, j1, j2 in matcher.get_opcodes():
-        if tag != "equal":
-            continue  # replace / insert / delete：改写或新增行 → 不放大（None）
-        for offset in range(j2 - j1):
-            line_map[j1 + offset] = base_line_no + i1 + offset
+    blocks = matcher.get_matching_blocks()
+    before, after = Counter(old_lines), Counter(new_lines)
+    matched = Counter(
+        new_lines[j] for _, start, size in blocks for j in range(start, start + size)
+    )
+    for old, new, size in blocks:
+        for offset in range(size):
+            text = new_lines[new + offset]
+            # 重复行只有全部按相同顺序匹配时才能逐一反查。
+            if before[text] == after[text] == matched[text]:
+                line_map[new + offset] = base_line_no + old + offset
     return line_map
 
 
@@ -210,6 +219,7 @@ def to_dict(layout: CodeLayout) -> dict[str, object]:
     """``CodeLayout`` → JSON 可序列化 dict。"""
     return {
         "version": layout.version,
+        **({"requires_binding": True} if layout.requires_binding else {}),
         "files": [_file_to_dict(file_layout) for file_layout in layout.files],
     }
 
@@ -232,6 +242,26 @@ def source_binding(src: SourceFile, entry: dict[str, object]) -> dict[str, str]:
         "index": _summary(entry),
         "layout": _summary(_file_to_dict(_file_layout_from_source(src))),
     }
+
+
+def matches_source(entry: Mapping[str, object], body: bytes) -> bool:
+    """任务和资料库均按同一份原始索引字段及实际交付字节校验。"""
+    binding = entry.get("source_binding")
+    return (
+        isinstance(binding, dict)
+        and binding.get("body") == hashlib.sha256(body).hexdigest()
+        and binding.get("index") == _summary({
+            k: v for k, v in entry.items() if k != "source_binding"
+        })
+    )
+
+
+def matches_layout(entry: Mapping[str, object], layout: CodeFileLayout) -> bool:
+    binding = entry.get("source_binding")
+    return (
+        isinstance(binding, dict)
+        and binding.get("layout") == _summary(_file_to_dict(layout))
+    )
 
 
 # ── 反序列化（宽松：坏行 / 坏文件跳过、不整份失败）────────────
@@ -303,7 +333,9 @@ def from_dict(data: object) -> CodeLayout | None:
             files.append(file_layout)
     if not files:
         return None
-    return CodeLayout(files=files)
+    return CodeLayout(
+        files=files, requires_binding=data.get("requires_binding") is True,
+    )
 
 
 # ── 磁盘 I/O（同步；async 调用方用 asyncio.to_thread 包裹）─────

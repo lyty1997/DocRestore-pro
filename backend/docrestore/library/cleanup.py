@@ -14,7 +14,7 @@ from .files import read_file
 from .objects import MAX_OBJECT
 from .schema import connect
 from .stage_views import operation_info
-from .staging import active, retire
+from .staging import active, fail_operation, retire
 from .store import Store
 
 logger = logging.getLogger(__name__)
@@ -93,6 +93,11 @@ def sweep(store: Store) -> None:
     with store.lock:
         with connect(store.path, write=True) as db:
             now = store.clock()
+            for (operation,) in db.execute(
+                "SELECT id FROM operations WHERE state='preparing' AND deadline<=?",
+                (now,),
+            ).fetchall():
+                fail_operation(db, operation, "LEASE_EXPIRED")
             expired = db.execute(
                 "SELECT id FROM stages WHERE outcome IS NULL AND expires<=?", (now,),
             ).fetchall()
@@ -122,7 +127,7 @@ def discard(
     owner = principal.owner_id
     hashed = key_hash(key)
     fingerprint = digest(canonical(stage))
-    with store.lock, connect(store.path, write=True) as db:
+    with store.transaction(write=True) as db:
         previous = replay(db, owner, "discard", hashed, fingerprint)
         if previous:
             operation = str(previous["operation_id"])

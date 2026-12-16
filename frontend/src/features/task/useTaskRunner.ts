@@ -13,31 +13,21 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import {
-  createTask,
-  getTask,
-  getTaskResults,
-  getWsProgressUrl,
-} from "../../api/client";
-import {
-  TaskProgressSchema,
-  type CropBox,
-  type ProcessingMode,
-  type TaskResultResponse,
-} from "../../api/schemas";
+import { createTask, getTaskResults, type CreateTaskBody } from "../../api/client";
+import type { ProcessingMode, TaskResponse, TaskResultResponse } from "../../api/schemas";
 import { fromUnknown, type LocalizedError } from "../../i18n";
 import {
   mergeProgressFrame,
   type ProgressBuckets,
 } from "./progressPhase";
-export type { LlmUnavailableWarning } from "./useTaskProgress";
+import { subscribeTask, type WsState } from "./taskSubscription";
 import type { LlmUnavailableWarning } from "./useTaskProgress";
+
+export { isConnectionLive, isPostCloseConfirmLive } from "./taskSubscription";
+export type { LlmUnavailableWarning } from "./useTaskProgress";
 
 /** 页面状态 */
 type TaskStatus = "idle" | "pending" | "processing" | "completed" | "failed";
-
-/** WS 连接状态 */
-type WsState = "connecting" | "open" | "closed" | "error";
 
 /** hook 返回值 */
 interface UseTaskRunnerReturn {
@@ -76,72 +66,15 @@ interface UseTaskRunnerReturn {
   startTask: (
     imageDir: string,
     outputDir?: string,
-    llm?: {
-      model?: string | undefined;
-      api_base?: string | undefined;
-      api_key?: string | undefined;
-      enable_refine?: boolean | undefined;
-    },
-    pii?: {
-      enable: boolean;
-      custom_sensitive_words?:
-        | readonly { word: string; code?: string | undefined }[]
-        | undefined;
-    },
-    ocr?: {
-      model?: string | undefined;
-      gpu_id?: string | undefined;
-      paddle_pipeline?: "basic" | "vl" | "structure" | undefined;
-      paddle_use_doc_unwarping?: boolean | undefined;
-      enable_content_crop?: boolean | undefined;
-      // 与实现签名（startTask）及调用链（TaskForm OCRConfig → createTask）对齐：
-      // 任务级排除的输入图（相对 image_dir），不带会造成对外契约与实现漂移。
-      exclude_images?: readonly string[] | undefined;
-    },
-    code?: {
-      enable: boolean;
-      secondary_column_ocr?: boolean | undefined;
-    },
-    ppt?: {
-      enable: boolean;
-      rectify?: boolean | undefined;
-    },
-    cropBoxes?: Record<string, CropBox>,
+    llm?: CreateTaskBody["llm"],
+    pii?: CreateTaskBody["pii"],
+    ocr?: CreateTaskBody["ocr"],
+    code?: CreateTaskBody["code"],
+    ppt?: CreateTaskBody["ppt"],
+    cropBoxes?: CreateTaskBody["crop_boxes"],
   ) => void;
   /** 重置到 idle */
   reset: () => void;
-}
-
-/** 轮询间隔（ms） */
-const POLL_INTERVAL = 1000;
-
-/** WS 连接超时（ms） */
-const WS_CONNECT_TIMEOUT = 5000;
-
-/**
- * per-connection 存活判定：某 WS 事件（open/message/close）来自 `eventWs`，
- * 只有在①组件未卸载 且 ②`currentWs` 仍指向本连接时才应处理。cleanup/reset 或
- * 新连接把 wsRef 换走后，旧连接的事件一律作废，避免污染已重置/已切换的任务状态。
- * 不能只靠组件级 isMounted（仅卸载时 false），否则旧连接会污染新任务界面（#26）。
- */
-export function isConnectionLive(
-  isMounted: boolean,
-  currentWs: WebSocket | undefined,
-  eventWs: WebSocket,
-): boolean {
-  return isMounted && currentWs === eventWs;
-}
-
-/**
- * close 后 REST 终态确认的存活判定：close handler 已把 wsRef 清成 undefined；
- * 确认期间若组件卸载、或新任务已 connectWs 让 wsRef 重新赋值（!== undefined），
- * 则放弃，不用旧任务终态覆盖新任务界面（#26）。
- */
-export function isPostCloseConfirmLive(
-  isMounted: boolean,
-  currentWs: WebSocket | undefined,
-): boolean {
-  return isMounted && currentWs === undefined;
 }
 
 export function useTaskRunner(): UseTaskRunnerReturn {
@@ -162,60 +95,35 @@ export function useTaskRunner(): UseTaskRunnerReturn {
   const [refineEnabled, setRefineEnabled] = useState(true);
   const [mode, setMode] = useState<ProcessingMode>("doc");
 
-  // 用 ref 保存清理函数，避免闭包陈旧
-  const wsRef = useRef<WebSocket | undefined>(undefined);
-  const pollTimerRef = useRef<ReturnType<typeof setInterval> | undefined>(
-    undefined,
-  );
-  const wsTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(
-    undefined,
-  );
-  const isMountedRef = useRef(true);
-
-  /** 清理所有连接/定时器 */
+  const unsubscribe = useRef<(() => void) | undefined>(undefined);
+  // 订阅结束后还可能正在获取分册，因此创建和结果交付也要核对本轮身份。
+  const generation = useRef(0);
   const cleanup = useCallback(() => {
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = undefined;
-    }
-    if (pollTimerRef.current !== undefined) {
-      clearInterval(pollTimerRef.current);
-      pollTimerRef.current = undefined;
-    }
-    if (wsTimeoutRef.current !== undefined) {
-      clearTimeout(wsTimeoutRef.current);
-      wsTimeoutRef.current = undefined;
-    }
+    generation.current += 1;
+    unsubscribe.current?.();
+    unsubscribe.current = undefined;
   }, []);
-
-  // 卸载时清理
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-      cleanup();
-    };
-  }, [cleanup]);
+  useEffect(() => cleanup, [cleanup]);
 
   /** 拉取最终结果。成功返回 true；失败（重试耗尽）setError + 返回 false，
    *  调用方据此**不**翻 completed（#48：原空 catch 静默吞 → 完成态空白无重试）。 */
-  const fetchResult = useCallback(async (tid: string): Promise<boolean> => {
+  const fetchResult = useCallback(async (tid: string, run: number): Promise<boolean> => {
     const maxAttempts = 3;
     let delay = 500;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (generation.current !== run) return false;
       try {
         const resp = await getTaskResults(tid);
-        if (isMountedRef.current) {
-          setAllResults(resp.results);
-          const first = resp.results[0];
-          if (first !== undefined) {
-            setResultMarkdown(first.markdown);
-            setTaskResult(first);
-          }
+        if (generation.current !== run) return false;
+        setAllResults(resp.results);
+        const first = resp.results[0];
+        if (first !== undefined) {
+          setResultMarkdown(first.markdown);
+          setTaskResult(first);
         }
         return true;
       } catch (error_: unknown) {
-        if (!isMountedRef.current) return false;
+        if (generation.current !== run) return false;
         console.error("拉取结果失败", error_);
         if (attempt < maxAttempts) {
           await new Promise<void>((resolve) => setTimeout(resolve, delay));
@@ -223,7 +131,7 @@ export function useTaskRunner(): UseTaskRunnerReturn {
         }
       }
     }
-    if (isMountedRef.current) {
+    if (generation.current === run) {
       setError({
         key: "errors.task.resultFetchFailed",
         fallback: "结果拉取失败，请稍后重试",
@@ -232,28 +140,20 @@ export function useTaskRunner(): UseTaskRunnerReturn {
     return false;
   }, []);
 
-  /** 处理轮询响应的终态判断 */
-  const handlePollResponse = useCallback(
-    async (resp: Awaited<ReturnType<typeof getTask>>, tid: string) => {
-      if (!isMountedRef.current) return;
-
-      if (resp.progress) {
-        const frame = resp.progress;
-        setProgresses((prev) => mergeProgressFrame(prev, frame));
-        if (frame.stage === "llm_unavailable") {
-          captureLlmUnavailable(frame, setLlmUnavailable);
-        }
-      }
+  /** 断连确认和轮询共用终态处理，首个终态清理同一轮的其他查询。 */
+  const handleStatus = useCallback(
+    async (resp: TaskResponse, tid: string, run: number) => {
+      if (generation.current !== run) return;
 
       switch (resp.status) {
         case "completed": {
           cleanup();
           setPollingEnabled(false);
-          // 必须先拉到结果再翻 completed：TaskResult 以 useState 初值一次性
-          // 吃 props（key=taskId 不变不会重挂载），若 status 先翻、allResults
-          // 仍为空，组件会卡在"暂无可用结果"直到换页重挂载。
+          // 必须先拉到结果再翻 completed，详情只在本次交付首次挂载时读取初值。
           // 拉取失败（重试耗尽）→ 翻 failed 而非 completed，避免空白完成态（#48）。
-          setStatus((await fetchResult(tid)) ? "completed" : "failed");
+          const delivery = generation.current;
+          const ok = await fetchResult(tid, delivery);
+          if (generation.current === delivery) setStatus(ok ? "completed" : "failed");
           break;
         }
         case "failed": {
@@ -283,180 +183,26 @@ export function useTaskRunner(): UseTaskRunnerReturn {
     [cleanup, fetchResult],
   );
 
-  /** 启动轮询 */
-  const startPolling = useCallback(
-    (tid: string) => {
-      if (pollTimerRef.current !== undefined) return; // 已在轮询
-      setPollingEnabled(true);
-
-      pollTimerRef.current = setInterval(() => {
-        void (async () => {
-          try {
-            const resp = await getTask(tid);
-            await handlePollResponse(resp, tid);
-          } catch (error_: unknown) {
-            // 下一拍重试；但不再完全静默——记录，避免持久失败（token 过期/任务
-            // 被删/后端宕机）或 handlePollResponse 内的编程 bug 表现为"卡在
-            // processing"却无任何线索。
-            console.error("任务轮询失败", error_);
-          }
-        })();
-      }, POLL_INTERVAL);
-    },
-    [handlePollResponse],
-  );
-
-  /** 建立 WS 连接 */
-  const connectWs = useCallback(
-    (tid: string) => {
-      setWsState("connecting");
-
-      const ws = new WebSocket(getWsProgressUrl(tid));
-      wsRef.current = ws;
-
-      // 连接超时
-      wsTimeoutRef.current = setTimeout(() => {
-        if (ws.readyState !== WebSocket.OPEN) {
-          ws.close();
-          if (isMountedRef.current) {
-            setWsState("error");
-            startPolling(tid);
-          }
-        }
-      }, WS_CONNECT_TIMEOUT);
-
-      ws.addEventListener("open", () => {
-        // per-connection 守卫：cleanup/reset 或新连接已把 wsRef 换走 → 本连接作废。
-        if (!isConnectionLive(isMountedRef.current, wsRef.current, ws)) return;
-        if (wsTimeoutRef.current !== undefined) {
-          clearTimeout(wsTimeoutRef.current);
-          wsTimeoutRef.current = undefined;
-        }
-        setWsState("open");
-      });
-
-      ws.addEventListener("message", (event: MessageEvent<unknown>) => {
-        // per-connection 守卫：旧连接的进度帧不得 setProgresses 污染新任务界面（#26）
-        if (!isConnectionLive(isMountedRef.current, wsRef.current, ws)) return;
-        try {
-          const data: unknown =
-            typeof event.data === "string"
-              ? (JSON.parse(event.data) as unknown)
-              : event.data;
-          const parsed = TaskProgressSchema.parse(data);
-          setProgresses((prev) => mergeProgressFrame(prev, parsed));
-          if (parsed.stage === "llm_unavailable") {
-            captureLlmUnavailable(parsed, setLlmUnavailable);
-          }
-          setStatus("processing");
-        } catch {
-          // schema 校验失败，降级到轮询
-          console.error("WS 消息校验失败，降级到轮询");
-          ws.close();
-          startPolling(tid);
-        }
-      });
-
-      ws.addEventListener("close", () => {
-        // per-connection 守卫（见 open/message）：reset/cleanup 已清 wsRef 或新连接
-        // 接管 → 本 close 属于旧连接，直接忽略；否则取消任务 reset 回 idle 后旧 WS 的
-        // close 会跑 REST 确认，把 UI 拉回"处理失败"弹框（#26）。
-        if (!isConnectionLive(isMountedRef.current, wsRef.current, ws)) return;
-        setWsState("closed");
-        wsRef.current = undefined;
-
-        // WS 关闭后通过 REST 确认终态
-        void (async () => {
-          try {
-            const resp = await getTask(tid);
-            // 确认期间组件卸载、或新任务已 connectWs 接管（wsRef 重新赋值）→ 放弃，
-            // 不用旧任务终态/结果覆盖新任务界面（#26）。
-            if (!isPostCloseConfirmLive(isMountedRef.current, wsRef.current)) {
-              return;
-            }
-
-            switch (resp.status) {
-              case "completed": {
-                cleanup();
-                // 同 handlePollResponse：先拉结果再翻 completed，避免
-                // TaskResult 以空 allResults 挂载后卡在"暂无可用结果"；
-                // 拉取失败则翻 failed 而非 completed（#48）。
-                setStatus((await fetchResult(tid)) ? "completed" : "failed");
-                break;
-              }
-              case "failed": {
-                setStatus("failed");
-                setError(
-            resp.error
-              ? {
-                  key: "errors.task.runFailedWithReason",
-                  params: { reason: resp.error },
-                  fallback: `任务失败：${resp.error}`,
-                }
-              : { key: "errors.task.runFailed", fallback: "任务失败" },
-          );
-                cleanup();
-                break;
-              }
-              default: {
-                // 未到终态，启动轮询
-                startPolling(tid);
-                break;
-              }
-            }
-          } catch {
-            // REST 也失败了，启动轮询兜底
-            startPolling(tid);
-          }
-        })();
-      });
-
-      ws.addEventListener("error", () => {
-        if (!isMountedRef.current) return;
-        setWsState("error");
-        // error 事件后通常会触发 close，由 close handler 处理降级
-      });
-    },
-    [cleanup, fetchResult, startPolling],
-  );
+  const connect = useCallback((tid: string, run: number) => {
+    unsubscribe.current = subscribeTask(tid, {
+      first: "connect",
+      onFrame(frame) {
+        setProgresses((prev) => mergeProgressFrame(prev, frame));
+        if (frame.stage === "llm_unavailable") captureLlmUnavailable(frame, setLlmUnavailable);
+      },
+      onStatus(info) { void handleStatus(info, tid, run); },
+      onSocket: setWsState,
+      onPolling: setPollingEnabled,
+    });
+  }, [handleStatus]);
 
   /** 启动任务 */
-  const startTask = useCallback(
-    (
-      imageDir: string,
-      outputDir?: string,
-      llm?: {
-        model?: string | undefined;
-        api_base?: string | undefined;
-        api_key?: string | undefined;
-        enable_refine?: boolean | undefined;
-      },
-      pii?: {
-        enable: boolean;
-        custom_sensitive_words?:
-          | readonly { word: string; code?: string | undefined }[]
-          | undefined;
-      },
-      ocr?: {
-        model?: string | undefined;
-        gpu_id?: string | undefined;
-        paddle_pipeline?: "basic" | "vl" | "structure" | undefined;
-        paddle_use_doc_unwarping?: boolean | undefined;
-        enable_content_crop?: boolean | undefined;
-        exclude_images?: readonly string[] | undefined;
-      },
-      code?: {
-        enable: boolean;
-        secondary_column_ocr?: boolean | undefined;
-      },
-      ppt?: {
-        enable: boolean;
-        rectify?: boolean | undefined;
-      },
-      cropBoxes?: Record<string, CropBox>,
-    ) => {
+  const startTask = useCallback<UseTaskRunnerReturn["startTask"]>(
+    (imageDir, outputDir, llm, pii, ocr, code, ppt, cropBoxes) => {
       // 重置状态
       cleanup();
+      const run = generation.current;
+      setTaskId(undefined);
       setStatus("pending");
       setProgresses({});
       setLlmUnavailable(undefined);
@@ -487,18 +233,18 @@ export function useTaskRunner(): UseTaskRunnerReturn {
             ppt,
             crop_boxes: cropBoxes,
           });
-          if (!isMountedRef.current) return;
+          if (generation.current !== run) return;
           setTaskId(resp.task_id);
           setStatus("processing");
-          connectWs(resp.task_id);
+          connect(resp.task_id, run);
         } catch (error_: unknown) {
-          if (!isMountedRef.current) return;
+          if (generation.current !== run) return;
           setStatus("failed");
           setError(fromUnknown(error_, "errors.task.createFailed"));
         }
       })();
     },
-    [cleanup, connectWs],
+    [cleanup, connect],
   );
 
   /** 重置 */

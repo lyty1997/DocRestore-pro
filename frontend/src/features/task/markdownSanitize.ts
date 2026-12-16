@@ -31,6 +31,10 @@ import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import type remarkParse from "remark-parse";
+
+import { inlineMath } from "./inlineMath";
+import { decodeTableMath } from "./protectedRegions";
 
 export const PREVIEW_SANITIZE_SCHEMA = {
   ...defaultSchema,
@@ -53,10 +57,42 @@ export const PREVIEW_SANITIZE_SCHEMA = {
  */
 const KATEX_OPTIONS = { throwOnError: false, strict: false as const };
 
+/** 和编辑器、插图定位使用相同的单美元规则，保留原有的公式渲染管线。 */
+function remarkDocumentMath(this: ThisParameterType<typeof remarkParse>): void {
+  remarkMath.call(this, { singleDollarTextMath: false });
+  (this.data().micromarkExtensions ??= []).push(inlineMath);
+}
+
 export const PREVIEW_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
   remarkGfm,
-  remarkMath,
+  remarkDocumentMath,
 ];
+
+/** 仅在真实 HTML 表格内改写公式文本。提前解码会把跨行公式里的示例识别为表格或图片。 */
+const decodeTableFormulas: ReturnType<typeof rehypeKatex> = (tree, file) => {
+  const source = file.toString();
+  if (!source.includes("&") || !source.includes("$") || !/<table(?=[\s>])/iu.test(source)) return;
+  function visit(nodes: typeof tree.children, inTable: boolean): void {
+    for (const node of nodes) {
+      if (node.type !== "element") continue;
+      const at = node.position?.start.offset;
+      // 行内公式的位置在 code 上，块级在外层 pre 上。排除围栏和手写的 HTML。
+      const code = node.tagName === "pre" ? node.children[0] : node;
+      if (inTable && at !== undefined && source[at] === "$"
+        && code?.type === "element" && code.tagName === "code") {
+        for (const child of code.children) {
+          if (child.type === "text") child.value = decodeTableMath(child.value);
+        }
+        continue;
+      }
+      const table = node.tagName === "table"
+        ? at !== undefined && /^<table(?=[\s>])/iu.test(source.slice(at, at + 7))
+        : inTable;
+      visit(node.children, table);
+    }
+  }
+  visit(tree.children, false);
+};
 
 /**
  * 顺序关键：`rehypeRaw`（解析不可信 HTML）→ `rehypeSanitize`（白名单过滤）→
@@ -66,5 +102,6 @@ export const PREVIEW_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
 export const PREVIEW_REHYPE_PLUGINS: NonNullable<Options["rehypePlugins"]> = [
   rehypeRaw,
   [rehypeSanitize, PREVIEW_SANITIZE_SCHEMA],
+  () => decodeTableFormulas,
   [rehypeKatex, KATEX_OPTIONS],
 ];

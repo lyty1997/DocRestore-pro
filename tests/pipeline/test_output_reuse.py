@@ -67,6 +67,13 @@ async def test_photo_pending_blocks_disk_deliverables(
         for item in ("result", "result.json", "results/0/result.json"):
             blocked = await api_client.get(f"/api/v1/tasks/photo/{item}")
             assert blocked.status_code == 409
+        saved = await api_client.put(
+            "/api/v1/tasks/photo/results/0", json={"markdown": "未核验不可覆盖"},
+        )
+        assert saved.status_code == 409
+        assert doc.read_text() == "unverified draft"
+        assert task.results[0].markdown == "unverified draft"
+        assert not (output / ".document.anchored.md").exists()
     else:
         report_path = output / ".quality_report.json"
         report_path.unlink()
@@ -152,6 +159,13 @@ async def test_photo_download_preserves_ready_sibling(
     assert not a["markdown"]
     assert b["markdown"] == task.results[1].markdown
     assert c["markdown"] == task.results[2].markdown
+    for index, status in enumerate((409, 200, 200)):
+        saved = await api_client.put(
+            f"/api/v1/tasks/photo/results/{index}", json={"markdown": "编辑"},
+        )
+        assert saved.status_code == status
+        expected = "document a" if index == 0 else "编辑"
+        assert task.results[index].output_path.read_text() == expected
 
 
 def test_private_workspace_recovers_killed_owner_only(

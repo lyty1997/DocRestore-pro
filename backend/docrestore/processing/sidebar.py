@@ -6,11 +6,14 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterator
+from itertools import accumulate
 
 from docrestore.models import LayoutRegion, PageOCR, TextLine
 from docrestore.output.exporters.html_table import TABLE_RE, parse_one_table
+from docrestore.output.markdown_refs import literal_ranges, markdown_lines
 
 _TREE = re.compile(r"^(?:[✓✔➜▶▼▸›>🔓]+\s*)")
 _HEADING = re.compile(r"^#{1,6}\s+")
@@ -106,7 +109,8 @@ def _table_entries(content: str) -> list[str]:
     if not (controls and search_icon and directory_icon):
         return []
     return [
-        line.strip() for row in rows for line in row[0][0].splitlines() if line.strip()
+        line.strip() for row in rows for line in markdown_lines(row[0][0])
+        if line.strip()
     ]
 
 
@@ -133,7 +137,7 @@ def _entries(region: LayoutRegion) -> list[str]:
         # OCR 会把多个菜单项折进同一单元格，解析器再把其中换行折成空格。
         max_length = 160 if rows and len(rows[0]) == 2 else 56
     else:
-        lines = [s.strip() for s in content.splitlines() if s.strip()]
+        lines = [s.strip() for s in markdown_lines(content) if s.strip()]
         max_length = 56
     # 多行块只当作完整的一组短标签；一旦包含正文或代码结构即整块退出。
     if any(len(s) > max_length or not any(c.isalnum() for c in s)
@@ -449,7 +453,7 @@ class SidebarFilter:
         confirmed = _verified_outline_regions(page, outline_evidence or [])
         self.unverified_outline_lines = sum(
             1 for index, supported in confirmed.items()
-            for line in regions[index].content.splitlines()
+            for line in markdown_lines(regions[index].content)
             if line.strip() and _key(line) not in supported
         )
         selected.update(confirmed)
@@ -505,31 +509,34 @@ def _verified_outline_regions(
     if not evidence:
         return {}
     selected: dict[int, set[LineKey]] = {}
+    positions = Counter(line.bbox for line in evidence)
     for index in _outline_regions(page):
         region = page.layout_regions[index]
         x0, y0, x1, y1 = region.bbox
         inside = [
-            line.text for line in evidence
-            if x0 <= (line.bbox[0] + line.bbox[2]) / 2 <= x1
+            line.text.strip() for line in evidence
+            if 0.45 <= line.score <= 1 and positions[line.bbox] == 1
+            and x0 <= (line.bbox[0] + line.bbox[2]) / 2 <= x1
             and y0 <= (line.bbox[1] + line.bbox[3]) / 2 <= y1
         ]
         if not any(re.match(r"^(?:大纲|outline)(?:\W|$)", x.strip(), re.I)
                    for x in inside):
             continue
         entries = _entries(region)
-        labels = _labels(entries)
-        values = set(labels)
-        matches = values & set(_labels(inside))
-        if len(matches) >= 8 and len(matches) * 2 >= len(values):
-            # 块里可能混入 PP 未识别的正文：只移除逐行匹配及已确认标题。
-            heading = labels[0]
+        # 文字核对不能沿用菜单发现时的大小写折叠或符号清除（mV / MV、> 等）。
+        support = Counter(inside)
+        counts = Counter(_key(entry) for entry in entries)
+        matches = {
+            _key(entry) for entry in entries
+            if support[entry] == 1 and counts[_key(entry)] == 1
+        }
+        if len(matches) >= 8 and len(matches) * 2 >= len(counts):
+            heading = entries[0].casefold()
             if (_PAIRED_OUTLINE.fullmatch(heading) or _PACKED_OUTLINE.fullmatch(heading)
                     or re.fullmatch(r"(?:大纲|outline)\s*□□", heading)):
-                matches.add(heading)
-            selected[index] = {
-                _key(entry) for entry, label in zip(entries, labels, strict=True)
-                if label in matches
-            }
+                if counts[_key(entries[0])] == 1:
+                    matches.add(_key(entries[0]))
+            selected[index] = matches
     return selected
 
 
@@ -585,22 +592,27 @@ def _remove_matched(
     for i, r in enumerate(regions):
         content = r.content.strip()
         keys = ([_key(content)] if TABLE_RE.fullmatch(content)
-                else [_key(s) for s in r.content.splitlines() if s.strip()])
+                else [_key(s) for s in markdown_lines(r.content) if s.strip()])
         if i in selected:
             if confirmed_outline is not None and i in confirmed_outline:
                 keys = [key for key in keys if key in confirmed_outline[i]]
             target.update(keys)
         else:
             others.update(keys)
-    lines = text.splitlines(keepends=True)
+    lines = markdown_lines(text, keepends=True)
     counts = Counter(
         _key(line) for line in lines if not TABLE_RE.fullmatch(line.strip())
     )
     counts.update(_key(match.group()) for match in TABLE_RE.finditer(text))
     allowed = {k for k, n in target.items() if counts[k] == n and k not in others}
-    removed = {i for i, key in _plain_lines(lines) if key in allowed}
+    starts = list(accumulate(map(len, lines), initial=0))
+    protected = {
+        i for start, stop in literal_ranges(text)
+        for i in range(bisect_right(starts, start) - 1, bisect_right(starts, stop - 1))
+    }
+    removed = {i for i, key in _plain_lines(lines) if key in allowed} - protected
     tables = [(start, end) for start, end, key in _plain_multiline_tables(lines)
-              if key in allowed]
+              if key in allowed and protected.isdisjoint(range(start, end))]
     if not removed and not tables:
         return text, 0
     # 仅收走被清理行后的空白，保留其余代码、段落和表格中的原始空白。

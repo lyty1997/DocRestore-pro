@@ -269,6 +269,23 @@ def tables_at(version: int) -> tuple[str, ...]:
     )
 
 
+def require_initial_database(path: Path, store_id: str) -> None:
+    """仅首个终点尚未发布的空初始库可以继续初建。"""
+    with connect(path) as db:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if not 2 <= version <= VERSION or not db.execute(
+            """SELECT 1 FROM library JOIN checkpoint USING(singleton)
+            WHERE store_id=? AND visibility=1 AND sequence=0 AND digest=''""",
+            (store_id,),
+        ).fetchone():
+            raise LibraryError("LIBRARY_ID_MISMATCH", 503)
+        for table in tables_at(version):
+            if table not in ("library", "checkpoint") and db.execute(
+                f"SELECT 1 FROM {table} LIMIT 1"  # noqa: S608 来自固定建表语句
+            ).fetchone():
+                raise LibraryError("LIBRARY_ID_MISMATCH", 503)
+
+
 def _backup(path: Path, target: Path) -> None:
     temporary = target.with_name(f".migration-{new_id()}")
     temporary.touch(mode=0o600, exist_ok=False)

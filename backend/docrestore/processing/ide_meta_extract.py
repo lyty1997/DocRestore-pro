@@ -67,35 +67,26 @@ EXT_TO_LANG: dict[str, str] = {
     "lua": "lua",
 }
 
-_EXT_PATTERN = "|".join(re.escape(e) for e in EXT_TO_LANG)
+_EXT_PATTERN = "|".join(
+    re.escape(e) for e in sorted(EXT_TO_LANG, key=len, reverse=True)
+)
 #: 匹配 "文件名.ext"。允许文件名段含 `_` `-` `.`（如 ``av1_decoder.cc``、
 #: ``my.config.yaml``）；扩展名严格在白名单内。
 #: lookahead 额外允许 ``.cc4×`` 形式（VSCode tab 文件状态计数 + close
 #: 按钮被 OCR 合并成无空格串）。
 FILENAME_RE = re.compile(
-    rf"([\w][\w\-]*(?:\.[\w\-]+)*\.(?:{_EXT_PATTERN}))"
-    r"(?=\d*\s*[×x]|[^\w]|$)",
+    rf"(?<![\w.\-])(\.?\w[\w\-]*(?:\.[\w\-]+)*\.(?:{_EXT_PATTERN}))"
+    r"(?=\d+[×x](?!\w)|[^\w.\-]|$)",
     re.IGNORECASE,
 )
 
 #: breadcrumb 段分隔符（容忍前后空格 + 重复 `>`）
 _BREADCRUMB_SPLIT_RE = re.compile(r"\s*>+\s*")
 
-#: tab/breadcrumb 段头部图标 OCR 误识噪声前缀（需要清洗）
-#: spike 实测有两种贴法：
-#:   1. ``C widget_status.h``（带空格）
-#:   2. ``Cgles2_..._translator.h``（无空格紧贴）
-#: 第 2 种容易误吞文件名首字符，需要 cross-validate"去前缀后是否更像有效文件名"
+#: 只把独立的图标当作噪声。紧贴的字母可能是文件名的首字符。
 _ICON_PREFIX_WITH_SPACE_RE = re.compile(
     r"^[\W_]*(?:C\+?|G\+?|H|J|S|T|TS|JS)\s+",
 )
-
-#: 紧贴 icon 前缀候选（C/G/H/Cgl 等，后面紧跟 lowercase 字母+下划线/数字）
-#: 仅在 cross-validate 通过时清洗
-_ATTACHED_ICON_RE = re.compile(
-    r"^(C\+?|G\+?|Cgl|H|J|S|T|TS|JS)([a-z][a-z0-9_])",
-)
-
 
 @dataclass
 class PathCandidate:
@@ -306,6 +297,11 @@ def _extract_for_column(idx: int, lines: list[TextLine]) -> IDEMeta:  # noqa: C9
                 flags=["code.filename_completed_from_tab"],
             ))
 
+    if candidates and candidates[0].source == "breadcrumb":
+        observed = candidates[0]
+        if not _complete_breadcrumb(observed, tab_filename):
+            observed.flags.append("code.meta.breadcrumb_incomplete")
+
     # 3. tab 仅在 breadcrumb 没解出 filename 时兜底；不允许 override
     if not filename:
         if tab_filename:
@@ -351,6 +347,29 @@ def _extract_for_column(idx: int, lines: list[TextLine]) -> IDEMeta:  # noqa: C9
         flags=flags,
         path_candidates=candidates,
         path_confidence=path_confidence,
+    )
+
+
+def _complete_breadcrumb(candidate: PathCandidate, tab_filename: str | None) -> bool:
+    """要求唯一完整文件名和逐段直读的目录，推测或截断仅作候选。"""
+    filename = candidate.filename
+    if not filename or not candidate.path or "/" not in candidate.path:
+        return False
+    if _looks_truncated_filename(filename) and tab_filename != filename:
+        return False
+    raw = candidate.raw_text
+    if FILENAME_RE.findall(raw) != [filename]:
+        return False
+    segments = candidate.path.split("/")
+    parts = _BREADCRUMB_SPLIT_RE.split(raw)
+    if parts[:len(segments) - 1] != segments[:-1] or len(parts) < len(segments):
+        return False
+    if any("..." in part or "…" in part or part in {".", ".."} for part in segments):
+        return False
+    name_part = parts[len(segments) - 1]
+    return name_part == filename or (
+        name_part.endswith(filename)
+        and _looks_like_icon_word(name_part.removesuffix(filename).strip())
     )
 
 
@@ -508,7 +527,7 @@ def _complete_via_tab_suffix(
     candidates: list[str] = []
     for ln in tab_lines:
         for m in FILENAME_RE.finditer(ln.text):
-            cand = _strip_attached_icon(m.group(1))
+            cand = m.group(1)
             if cand != partial and cand.endswith(partial):
                 candidates.append(cand)
     if not candidates:
@@ -546,7 +565,7 @@ def _parse_breadcrumb(text: str) -> tuple[str | None, str | None]:  # noqa: C901
         m = FILENAME_RE.search(parts[i])
         if m:
             file_idx = i
-            filename = _strip_attached_icon(m.group(1))
+            filename = m.group(1)
             file_match = m
             break
     if file_idx < 0 or filename is None or file_match is None:
@@ -593,7 +612,6 @@ def _clean_segment(seg: str) -> str:
 
 
 _VALID_PATH_SEGMENT_RE = re.compile(r"^[\w\-.]+$")
-_CAMELCASE_SYMBOL_RE = re.compile(r"^[A-Z][a-z]+[A-Z]")
 
 #: VSCode tab 图标 OCR 残留，长度短且大写为主，不是合法 dir 名。
 #: 单字符 ``C`` / ``H`` / ``J`` / ``S`` / ``T`` 也算（icon 残留）。
@@ -608,26 +626,8 @@ def _looks_like_icon_word(seg: str) -> bool:
 
 
 def _is_valid_path_segment(seg: str) -> bool:
-    """段看起来像合法路径段（vs symbol path 或 OCR 噪声）
-
-    路径段：纯字母数字 + ``_-.``，长度 ≤ 50。
-    排除：CamelCase 符号（``AllocateOmxC``）、过长段、含 ``{}()`` 等
-    """
-    if len(seg) > 50 or not _VALID_PATH_SEGMENT_RE.match(seg):
-        return False
-    return not _CAMELCASE_SYMBOL_RE.match(seg)
-
-
-def _strip_attached_icon(filename: str) -> str:
-    """紧贴的 icon 前缀（``Cgles2_x.h``）若去前缀后仍是合法文件名 → 清洗"""
-    m = _ATTACHED_ICON_RE.match(filename)
-    if not m:
-        return filename
-    stripped = filename[len(m.group(1)):]
-    # cross-validate：去前缀后仍含扩展名才接受清洗（避免误伤 `Cmake.cc` 等）
-    if FILENAME_RE.match(stripped):
-        return stripped
-    return filename
+    """文件名前的目录可以使用 CamelCase，文件名后的符号另行截断。"""
+    return len(seg) <= 50 and _VALID_PATH_SEGMENT_RE.fullmatch(seg) is not None
 
 
 #: VSCode 窗口标题/SSH 标识的噪声特征（不是文件 tab）
@@ -670,7 +670,7 @@ def _pick_best_tab_filename(  # noqa: C901 — tab 候选筛选 + hint 增强多
         for ln in active:
             m = FILENAME_RE.search(ln.text)
             if m:
-                return _strip_attached_icon(m.group(1))
+                return m.group(1)
 
     # 第三阶段：breadcrumb-row hint 消歧（无 active 标记时）
     if hint_lines:
@@ -679,7 +679,7 @@ def _pick_best_tab_filename(  # noqa: C901 — tab 候选筛选 + hint 增强多
             for ln in filtered:
                 m = FILENAME_RE.search(ln.text)
                 if m:
-                    cand = _strip_attached_icon(m.group(1))
+                    cand = m.group(1)
                     if cand == hint or cand.endswith(hint):
                         return cand
 
@@ -688,7 +688,7 @@ def _pick_best_tab_filename(  # noqa: C901 — tab 候选筛选 + hint 增强多
     for ln in filtered:
         m = FILENAME_RE.search(ln.text)
         if m:
-            return _strip_attached_icon(m.group(1))
+            return m.group(1)
     return None
 
 
@@ -697,7 +697,7 @@ def _collect_filename_hints(lines: list[TextLine]) -> list[str]:
     hints: list[str] = []
     for ln in lines:
         for m in FILENAME_RE.finditer(ln.text):
-            cand = _strip_attached_icon(m.group(1))
+            cand = m.group(1)
             if cand and cand not in hints:
                 hints.append(cand)
     return hints

@@ -40,11 +40,10 @@ DocRestore Pro modified this file after 2026-07-03.
 1. **行级 bbox 现成**：`SourceFile.pages[i].column.lines[j].bbox: tuple[int,int,int,int] | None`
    是每行在源图的像素框，`render_code_files` 落 files-index 时它仍在作用域 →
    **序列化它零额外计算**（数据本就算好被丢弃）。
-2. **重叠区归属**：`SourceFile.line_provenance: dict[int, str]`（line_no → 胜出页 stem）
-   决定同一 line_no 多页观测时该用哪张图的 bbox。
-3. **行号即锚点**：前端 `displayLineNumber(entry, i) = entry.line_no_range[0] + i`，
-   编辑器每行写 `data-line={displayLineNumber}` → **`data-line` 就是 OCR `line_no`**，
-   sidecar 按 `line_no` 建键、前端按 `data-line` 查表，**直接对齐、无任何换算**。
+2. **重叠区归属**。按 `SourceFile.line_selection` 中实际选定的栏与栏内序号取框。
+   若该行缺框，映射标空。仅没有逐行选择记录的旧来源按 `line_provenance` 查胜出页。
+3. **行号换算**。前端用 `entry.line_no_range[0] + i` 显示行号，经 §12 的行映射反查
+   OCR 原行号。折叠缺口时由归并时记录的行号序列换算。
 4. **页标识复用**：sidecar 的 `page` 用 `{page_stem}.col{column_index}`（与 files-index 的
    `source_pages` / `source_page_ranges` 同格式），前端现成
    `pageKeyBySourcePage: Map<sourcePage, CodeSourceImage>` 直接解析到源图文件名 + URL。
@@ -115,7 +114,7 @@ class CodeLayout:
 
 def build_code_layout(sources: list[SourceFile]) -> CodeLayout | None: ...
 # 对每个 SourceFile：遍历 pages[].column.lines，line.bbox 非空才收；
-# 同 line_no 多页时取 line_provenance[line_no] 指定的胜出页（缺省取首个有 bbox 的页）。
+# 同 line_no 多个观测时优先按 line_selection 精确定位。
 # 全部文件无任何行 bbox → None（调用方不落盘）。
 
 def to_dict(layout) -> dict[str, object]: ...
@@ -347,6 +346,13 @@ F5 截图复核（编辑态移动光标→放大镜跟随 + 行号高亮 + 缩�
 **精度原则「不放大优于错放邻行」**（本放大镜既定约定）：仅 `equal` 段（与原文逐字相同的未改动行）精确
 映回其原 `line_no`；`replace`/`insert`（改写 / 新增行）一律置 `None` → 不放大。切行用 `str.split("\n")`
 与前端 `splitEditorLines` 同口径（含末尾空行），保证下标对齐。
+
+[SequenceMatcher 在并列时选择较早的匹配](https://docs.python.org/3/library/difflib.html#difflib.SequenceMatcher.find_longest_match)。
+同文行在两版的出现次数或匹配次数不等时，无法证明匹配的次序，保留行号并将该组行框映射标空。
+同文行全部等序匹配时保持可用。新生成的版面顶层记录 `requires_binding`，
+读取时按文件复核索引的 `source_binding`，与[资料库](wiki-rag-admission.md)共用同版证明。
+文件已手改、索引缺件或框被替换时撤下受影响文件的定位，不影响其他可核对的文件。
+编辑草稿不同于磁盘稿时保留当前行高亮，停用旧框，撤销改动后恢复。保存手改稿不会重签原图证明。
 
 **三档零回归回退，全部退化为现有 identity**：①精修守恒（原文==精修文）→ `build_refined_line_map` 返回
 `[]`、sidecar 不落 `line_map` 键；②旧 sidecar 无 `line_map`（`_as_line_map` 缺键→`[]`、zod `.default([])`）；

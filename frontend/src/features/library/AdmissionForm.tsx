@@ -3,17 +3,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-import { newKey, reason, type Material, type Preview } from "../../api/library";
-import { admit, choose, compare, type Choice, type Comparison, type Receipt } from "../../api/revisions";
+import { newKey, type Material, type Preview } from "../../api/library";
+import { choose, compare, type Admission, type Choice, type Comparison } from "../../api/revisions";
 import { useTranslation } from "../../i18n";
 import { useEntries } from "./useEntries";
+import { useReadingError } from "./useReadingError";
 
 interface Props {
   readonly item: Preview;
   readonly libraryId: string;
-  readonly admitted: (receipt: Receipt) => void;
+  readonly removing: readonly string[];
+  readonly submit: (decision: Admission) => void;
   readonly cancel: () => void;
 }
 
@@ -28,45 +30,35 @@ function independent(assets: Material[], selected: string[]): string[] {
     (a.requires_original === null || originals.has(a.requires_original))).map((a) => a.ref.id);
 }
 
-interface ReviewProps extends Pick<Props, "item" | "admitted" | "cancel"> {
+interface ReviewProps extends Pick<Props, "item" | "submit" | "cancel"> {
   readonly choice: Choice;
-  readonly working: boolean;
-  readonly setWorking: (active: boolean) => void;
 }
 
-function Review({ choice, item, admitted, working, setWorking, cancel }: ReviewProps): React.JSX.Element {
+function Review({ choice, item, submit, cancel }: ReviewProps): React.JSX.Element {
   const { t } = useTranslation();
+  const report = useReadingError();
   const [comparison, setComparison] = useState<Comparison>();
   const [error, setError] = useState<string>();
   const [agreed, setAgreed] = useState(false);
-  const [key] = useState(newKey);
-  const active = useRef(false);
 
   useEffect(() => {
-    active.current = true;
     let closed = false;
     void compare(item.stage_id, choice).then((result) => {
       if (!closed) setComparison(result);
     }).catch((error_: unknown) => {
-      if (!closed) setError(reason(error_));
+      if (!closed) setError(report(error_));
     });
-    return () => { closed = true; active.current = false; };
-  }, [choice, item.stage_id]);
+    return () => { closed = true; };
+  }, [choice, item.stage_id, report]);
 
   const same = comparison?.same_hashes ?? [];
   const allowed = comparison !== undefined && (same.length === 0 || agreed);
-  async function confirm(): Promise<void> {
-    if (!allowed || working) return;
-    setWorking(true);
-    setError(undefined);
-    try {
-      const result = await admit(item, choice, same, key);
-      if (active.current) admitted(result);
-    } catch (error_: unknown) {
-      if (active.current) setError(reason(error_));
-    } finally {
-      if (active.current) setWorking(false);
-    }
+  function confirm(): void {
+    if (!allowed) return;
+    submit({
+      item: { stage_id: item.stage_id, operation_id: item.operation_id },
+      choice, hashes: same, key: newKey(),
+    });
   }
   return (
     <div className="lib-stack">
@@ -76,48 +68,52 @@ function Review({ choice, item, admitted, working, setWorking, cancel }: ReviewP
         </p>
       )}
       {same.length > 0 && <label className="lib-option lib-warning">
-        <input type="checkbox" checked={agreed} disabled={working}
+        <input type="checkbox" checked={agreed}
           onChange={(event) => { setAgreed(event.target.checked); }} />
         <span>{t("library.sharedBytes")} {same.map((hash) => hash.slice(0, 10)).join(" · ")}</span>
       </label>}
-      {error && <p role="alert">{error === "NETWORK_ERROR" && comparison
-        ? t("library.lostReply") : t("library.error", { reason: error })}</p>}
+      {error && <p role="alert">{t("library.error", { reason: error })}</p>}
       <div className="lib-row">
-        <button type="button" onClick={cancel} disabled={working}>{t("common.cancel")}</button>
-        <button className="lib-primary" type="button" disabled={working || !allowed}
-          onClick={() => { void confirm(); }}>
-          {t(working ? "library.working" : "library.confirmAdmission")}
+        <button type="button" onClick={cancel}>{t("common.cancel")}</button>
+        <button className="lib-primary" type="button" disabled={!allowed} onClick={confirm}>
+          {t("library.confirmAdmission")}
         </button>
       </div>
     </div>
   );
 }
 
-export function AdmissionForm({ item, libraryId, cancel, admitted }: Props): React.JSX.Element {
+export function AdmissionForm({ item, libraryId, removing, cancel, submit }: Props): React.JSX.Element {
   const { t } = useTranslation();
-  const { page, error, more, loading } = useEntries(libraryId);
+  const { page, error, more, loading, retry } = useEntries(libraryId);
   const assets = useMemo(() => item.units.flatMap((unit) => unit.assets), [item.units]);
   const originals = assets.filter((a) => a.retainable && a.ref.role === "original");
   const [ids, setIds] = useState(() => independent(assets, assets.filter((a) =>
     a.ref.role === "original" || a.ref.role === "attachment").map((a) => a.ref.id)));
   const [collections, setCollections] = useState<string[]>([]);
   const [source, setSource] = useState("");
-  const [working, setWorking] = useState(false);
-  const prior = page?.items.find((row) => row.source_id === source);
+  // 清单可能先于删除送达。晚到的删除回执不能让当前表单中的旧来源重新可选。
+  const [excluded] = useState(removing);
+  const available = useMemo(() => page?.items.filter((row) => !excluded.includes(row.source_id)), [excluded, page]);
+  const prior = available?.find((row) => row.source_id === source);
+  const missing = (source !== "" && prior === undefined) ||
+    collections.some((id) => !page?.collections.some((row) => row.id === id));
   const choice = useMemo(() => choose(libraryId, item, ids, page?.collections.filter((c) =>
     collections.includes(c.id)) ?? [], prior), [collections, ids, item, libraryId, page, prior]);
   const allOriginals = originals.every((a) => ids.includes(a.ref.id));
   return (
     <section className="lib-stack lib-actions lib-admission" aria-label={t("library.import")}>
       {error && <p role="alert">{t("library.error", { reason: error })}</p>}
+      {error && !page && <button type="button" onClick={retry}>{t("common.retry")}</button>}
       {loading && <p role="status">{t("common.loading")}</p>}
       {page && <>
-        <fieldset className="lib-stack" disabled={working}>
+        <fieldset className="lib-stack">
           <label>
             {t("library.destination")}
             <select value={source} onChange={(event) => { setSource(event.target.value); }}>
+              {source && !prior && <option disabled value={source}>{t("library.refreshNeeded")}</option>}
               <option value="">{t("library.newSource")}</option>
-              {page.items.map((row) => <option key={row.source_id} value={row.source_id}>
+              {available?.map((row) => <option key={row.source_id} value={row.source_id}>
                 {t("library.appendTo", { name: row.name, id: row.current_revision_id.slice(0, 10) })}
               </option>)}
             </select>
@@ -158,8 +154,11 @@ export function AdmissionForm({ item, libraryId, cancel, admitted }: Props): Rea
             </label>)}
           </div>
         </fieldset>
-        <Review key={JSON.stringify(choice)} choice={choice} item={item}
-          admitted={admitted} working={working} setWorking={setWorking} cancel={cancel} />
+        {missing ? <>
+          <p role="alert">{t("library.refreshNeeded")}</p>
+          <button type="button" onClick={cancel}>{t("common.cancel")}</button>
+        </> : <Review key={JSON.stringify(choice)} choice={choice} item={item}
+          submit={submit} cancel={cancel} />}
       </>}
       {!page && <button type="button" onClick={cancel}>{t("common.cancel")}</button>}
     </section>

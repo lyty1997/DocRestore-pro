@@ -116,7 +116,8 @@ export async function listStages(group: Group, cursor?: string): Promise<StagePa
 }
 
 export async function readStage(stage: string): Promise<Preview> {
-  return handleResponse(await request("/staged-documents/" + id.parse(stage)), previewSchema);
+  return handleResponse(await request("/staged-documents/" + id.parse(stage)),
+    previewSchema.extend({ stage_id: z.literal(stage) }));
 }
 
 export async function submitStage(data: unknown, key: string): Promise<string> {
@@ -135,18 +136,19 @@ export async function submitFile(file: File, encoding: string): Promise<z.infer<
 }
 
 export async function operation(op: string): Promise<LibraryItem> {
-  return handleResponse(await request("/operations/" + id.parse(op)), recordSchema);
+  return handleResponse(await request("/operations/" + id.parse(op)),
+    recordSchema.extend({ operation_id: z.literal(op) }));
 }
 
-export async function discard(stage: string): Promise<LibraryItem> {
+export async function discard(stage: string, key = newKey()): Promise<LibraryItem> {
   const response = await request("/staged-documents/" + id.parse(stage), "DELETE",
-    undefined, newKey());
+    undefined, key);
   return handleResponse(response, recordSchema);
 }
 
 export async function retryCleanup(op: string): Promise<LibraryItem> {
   const response = await request("/operations/" + id.parse(op) + "/cleanup", "POST");
-  return handleResponse(response, recordSchema);
+  return handleResponse(response, recordSchema.extend({ operation_id: z.literal(op) }));
 }
 
 export async function dismiss(op: string): Promise<void> {
@@ -193,4 +195,10 @@ export function reason(error: unknown): string {
 export function canRetrySubmission(error: unknown): boolean {
   if (!(error instanceof ApiError) || error.httpStatus === undefined) return true;
   return error.httpStatus >= 500 || [408, 425, 429].includes(error.httpStatus);
+}
+
+/** 只在连接中断或临时网关错误时保留已读页面。服务明确拒读时立即撤下。 */
+export function canKeepPage(error: unknown): boolean {
+  return error instanceof TypeError || (error instanceof ApiError &&
+    error.kind === "http" && !error.code && canRetrySubmission(error));
 }

@@ -192,14 +192,15 @@ async def test_code_line_repeat_is_reported_after_page_text_was_cleaned(
 
 
 @pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("same_stem", [False, True])
 async def test_direct_line_anchor_wins_tie_in_rendered_code_with_candidates(
-    tmp_path: Path, *, private: bool,
+    tmp_path: Path, *, private: bool, same_stem: bool,
 ) -> None:
     """重复误读行号会产生推断行；可信直读行胜出但两种来源都保留。"""
     class Engine(_BasicLineEngine):
         async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR:
             del output_dir
-            first = image_path.stem.endswith("1")
+            first = image_path.name == names[0]
             lines = [TextLine((30, 30, 200, 45), "src > sample.cc", 0.99)]
             for number in range(1, 7):
                 y = 70 + number * 18
@@ -214,7 +215,8 @@ async def test_direct_line_anchor_wins_tie_in_rendered_code_with_candidates(
 
     images = tmp_path / "images"
     images.mkdir()
-    for name in ("page1.png", "page2.png"):
+    names = ("page.jpg", "page.png") if same_stem else ("page1.png", "page2.png")
+    for name in names:
         Image.new("RGB", (400, 220), "white").save(images / name)
     output = tmp_path / "output"
     pipeline = Pipeline(PipelineConfig(debug=False, llm=LLMConfig(model="")))
@@ -225,6 +227,8 @@ async def test_direct_line_anchor_wins_tie_in_rendered_code_with_candidates(
     )
     index = json.loads((output / "files-index.json").read_text("utf-8"))
     source, = index
+    pages = [f"./{name}" if same_stem else Path(name).stem for name in names]
+    assert source["source_pages"] == [f"{page}.col0" for page in pages]
     content = (output / "files" / source["path"]).read_text("utf-8")
     assert "observed_line();" in content
     assert "inferred_wrong();" not in content
@@ -235,6 +239,10 @@ async def test_direct_line_anchor_wins_tie_in_rendered_code_with_candidates(
     }
     selected, = [item for item in conflict["alternatives"] if item["selected_by_merge"]]
     assert selected["text"] == "observed_line();"
+    assert selected["page"] == pages[1]
+    layout = json.loads((output / ".code_layout.json").read_text("utf-8"))
+    box, = [line for line in layout["files"][0]["lines"] if line["line_no"] == 3]
+    assert box["page"] == f"{pages[1]}.col0"
 
 
 @pytest.mark.parametrize("private", [False, True])

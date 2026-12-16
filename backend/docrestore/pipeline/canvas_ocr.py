@@ -69,6 +69,7 @@ class _CoordinateRegion(BaseModel):
     bbox: tuple[int, int, int, int]
     label: str
     text: str
+    crop_filtered: bool = False
 
 
 class _Coordinates(BaseModel):
@@ -78,6 +79,7 @@ class _Coordinates(BaseModel):
     image_size: tuple[int, int]
     input_sha256: str = Field(pattern=_HASH)
     result_sha256: str = Field(pattern=_HASH)
+    crop_sha256: dict[str, str] = Field(default_factory=dict)
     fingerprint: str
     coordinates: list[_CoordinateRegion]
 
@@ -243,23 +245,28 @@ def _verified_navigation(
     lines: Sequence[LineEvidence], boxes: set[tuple[int, int, int, int]], width: int,
 ) -> bool:
     """控件须来自同轮导航证据的同一栏。"""
-    if not boxes.intersection(line.bbox for line in lines):
+    if not boxes.issubset(line.bbox for line in lines):
         raise ValueError("画布导航框没有对应逐行证据")
     controls = re.compile(
         r"^[\W_]*(?:q\s*)?(搜索|首页|目录|search|home|contents)\W*$", re.I,
     )
-    names = {
-        match.group(1).casefold()
+    candidates = [
+        (line.bbox, match.group(1).casefold())
         for line in lines
         if line.score >= 0.45 and line.bbox[0] < 0.5 * width
-        and any(
-            left - 0.03 * width <= (line.bbox[0] + line.bbox[2]) / 2
-            <= right + 0.03 * width
-            for left, _, right, _ in boxes
-        )
         and (match := controls.fullmatch(line.text.strip()))
-    }
-    return len(names) >= 2
+    ]
+    # 每组控件必须共同对齐同一个导航框，且在纵向上相互独立。
+    for left, _, right, _ in boxes:
+        column = [
+            (box, name) for box, name in candidates if (
+                left - 0.03 * width <= (box[0] + box[2]) / 2 <= right + 0.03 * width
+            )
+        ]
+        if any(a != b and first[3] <= second[1]
+               for first, a in column for second, b in column):
+            return True
+    return False
 
 
 def confirmed_canvas_outline(

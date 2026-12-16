@@ -53,13 +53,24 @@ INCOMPLETE_ENTITY_NOTICE = (
 )
 
 
+def entity_check_notice_end(markdown: str) -> int | None:
+    """返回首段提示后的原串偏移，兼容旧稿的 BOM、空行及缩进。"""
+    first = markdown.lstrip().lstrip("\ufeff").lstrip()
+    if first.startswith(INCOMPLETE_ENTITY_NOTICE):
+        return len(markdown) - len(first) + len(INCOMPLETE_ENTITY_NOTICE)
+    return None
+
+
+def has_entity_check_notice(markdown: str) -> bool:
+    """交付和资料库共用首段提示判断。"""
+    return entity_check_notice_end(markdown) is not None
+
+
 def with_entity_check_notice(markdown: str, *, incomplete: bool) -> str:
     """未完成的交付稿在可见首段保留一次说明，兼容旧稿和人工编辑。"""
-    notice = INCOMPLETE_ENTITY_NOTICE
-    if (not incomplete or markdown == notice
-            or markdown.startswith((notice + "\n", notice + "\r\n"))):
+    if not incomplete or has_entity_check_notice(markdown):
         return markdown
-    return notice + "\n\n" + markdown
+    return INCOMPLETE_ENTITY_NOTICE + "\n\n" + markdown
 
 
 #: schema 版本：读到不匹配版本即视为无数据（fail-safe）。

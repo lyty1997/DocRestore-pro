@@ -252,6 +252,48 @@ def test_outline_title_with_extra_text_needs_full_line_support(confirmed: bool) 
     assert sidebar.unverified_outline_lines == int(not confirmed)
 
 
+@pytest.mark.parametrize(("vl", "pp"), [
+    ("电压 5 mV", "电压 5 MV"), ("> 5 mg", "5 mg"), ("A ≥ 5", "a ≥ 5"),
+    ("阈值 5 mg\n阈值 5 mg", "阈值 5 mg"),
+])
+def test_outline_requires_exact_and_unique_support_per_line(vl: str, pp: str) -> None:
+    page, evidence = _cropped_outline_with_pp_evidence()
+    page.layout_regions[-1].content += "\n" + vl
+    page.raw_text = "\n\n".join(region.content for region in page.layout_regions)
+    evidence.append(TextLine((810, 765, 910, 775), pp, 0.99))
+    sidebar = SidebarFilter()
+    selected, count = sidebar.clean(page, outline_evidence=evidence)
+    assert selected == [1]
+    assert vl in page.text
+    assert count == 11
+    assert sidebar.unverified_outline_lines == len(vl.splitlines())
+
+
+@pytest.mark.parametrize("kind", ["low_score", "same_position"])
+def test_outline_needs_independent_reliable_positions(kind: str) -> None:
+    page, evidence = _cropped_outline_with_pp_evidence()
+    for line in evidence:
+        if kind == "low_score":
+            line.score = 0.01
+        else:
+            line.bbox = evidence[0].bbox
+    assert SidebarFilter().clean(page, outline_evidence=evidence) == ([], 0)
+    assert page.text == page.raw_text
+
+
+@pytest.mark.parametrize("context", [
+    "<pre>\n{line}\n</pre>", "1. ~~~\n   {line}\n   ~~~",
+    "$$\n{line}\n$$", "例 $x\n{line}\n+y$ 结束",
+    "例 `x\n{line}\n尾`", "前文\u2028{line}", "前文\u2029{line}", "前文\x85{line}",
+])
+def test_unique_outline_text_inside_an_example_is_preserved(context: str) -> None:
+    page, evidence = _cropped_outline_with_pp_evidence()
+    code = context.format(line="导航章节 0")
+    page.raw_text = page.raw_text.replace("导航章节 0", code)
+    SidebarFilter().clean(page, outline_evidence=evidence)
+    assert code in page.text
+
+
 def test_cropped_outline_keeps_lines_not_supported_by_pp() -> None:
     """整块大纲中的额外短文本不能只因多数标签匹配而被删除。"""
     page, evidence = _cropped_outline_with_pp_evidence()

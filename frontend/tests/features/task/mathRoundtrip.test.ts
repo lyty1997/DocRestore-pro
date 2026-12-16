@@ -43,6 +43,15 @@ function editorRoundtrip(md: string): string {
 }
 
 describe("markdownToHtml 公式抽取", () => {
+  it.each(["![例](images/latent.jpg)", "![例](p_OCR/images/latent.jpg)", "[链接](example.txt)"])(
+    "行内公式中的示例不会在编辑器加载时生成真实节点 %s", (example) => {
+      const text = String.raw`一式 $\text{${example}}+1$`;
+      const doc = new DOMParser().parseFromString(markdownToHtml(text), "text/html");
+      expect(doc.querySelectorAll("img,a")).toHaveLength(0);
+      expect(editorRoundtrip(text).trim()).toBe(text);
+    },
+  );
+
   it("行内 $...$ → data-math-inline + data-latex（下标不被当强调破坏）", () => {
     const html = markdownToHtml("前 $a_b$ 后");
     expect(html).toContain("data-math-inline");
@@ -62,6 +71,38 @@ describe("markdownToHtml 公式抽取", () => {
 });
 
 describe("htmlToMarkdown 公式还原", () => {
+  it.each([
+    "x<y", "z>1", "a\u00A0b", String.raw`\text{A & B}`,
+    "<img src='images/sample.png'>", "<!-- page: other.png -->",
+  ])("反复打开无表头表格只解码一层公式文本 %s", (latex) => {
+    const cell = document.createElement("td");
+    cell.textContent = "甲\n$$\n" + latex + "\n$$\n乙";
+    let md = "<table><tr>" + cell.outerHTML + "</tr></table>\n\n正文 $a&amp;b$";
+    for (let i = 0; i < 3; i++) {
+      const html = markdownToHtml(md, ["other.png"]);
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      expect(doc.querySelector("img,[data-page]")).toBeNull();
+      expect([...doc.querySelectorAll<HTMLElement>("[data-latex]")].map((el) => el.dataset["latex"]))
+        .toEqual([latex, "a&amp;b"]);
+      md = htmlToMarkdown(html);
+      expect(md).not.toContain("data-latex");
+    }
+  });
+
+  it("无表头表格保留公式原文，公式里的标签不能生成真实资源", () => {
+    const latex = 'a<b & c + <img src="images/fake.png">';
+    const table = document.createElement("table");
+    const cell = table.insertRow().insertCell();
+    cell.innerHTML = '<span data-math-inline data-latex="x_1">∑</span>'
+      + '<div data-math-display>∑</div>';
+    cell.lastElementChild?.setAttribute("data-latex", latex);
+    const md = htmlToMarkdown(table.outerHTML);
+    expect(md).not.toContain("data-latex");
+    const doc = new DOMParser().parseFromString(md, "text/html");
+    expect(doc.querySelector("img")).toBeNull();
+    expect(doc.querySelector("td")?.textContent).toBe("$x_1$\n$$\n" + latex + "\n$$\n");
+  });
+
   it("data-math-inline → $...$（只读 data-latex）", () => {
     const md = htmlToMarkdown(
       '<p><span data-math-inline data-latex="a_b">x</span></p>',
@@ -95,6 +136,54 @@ describe("round-trip 保真（string 两端）", () => {
 });
 
 describe("round-trip 保真（经 Tiptap 全链路）", () => {
+  it.each([
+    ["> ", "> ", "blockquote"], ["- ", "  ", "ul li"], ["> 1. ", ">    ", "blockquote ol li"],
+  ])("多次编辑保留 %s 中的层级，公式不含引用和列表前缀", (start, more, selector) => {
+    for (const formula of ["式 $a\n+b\n+c$ 尾", "$$\na\n+b\n+c\n$$", "式 $$a\n+b\n+c$$ 尾"]) {
+      let md = start + formula.replaceAll("\n", "\n" + more) + "\n\n后文 $x$";
+      for (let i = 0; i < 3; i++) {
+        const doc = new DOMParser().parseFromString(markdownToHtml(md), "text/html");
+        const kind = formula.startsWith("$$") ? "[data-math-display]" : "[data-math-inline]";
+        expect(doc.querySelector<HTMLElement>(selector + " " + kind)?.dataset["latex"], md)
+          .toBe("a\n+b\n+c");
+        expect(doc.querySelectorAll("[data-latex]")).toHaveLength(2);
+        md = editorRoundtrip(md);
+      }
+    }
+  });
+
+  it("双美元行内公式仍能容纳单个美元，保留两侧正文和紧邻的数字", () => {
+    const md = "价格 $$a + b$$2 与 $$c$d$$ 结束";
+    expect(editorRoundtrip(md).trim()).toBe(md);
+  });
+
+  it.each(["\r\n", "\r", "\n"])("物理换行 %j 在列表和引用中只算一行", (eol) => {
+    for (const [start, continuation, selector] of [
+      ["> ", "> ", "blockquote"], ["- ", "  ", "li"], ["> 1. ", ">    ", "blockquote li"],
+    ] as const) {
+      for (const formula of ["式 $a\n+b\n+c$ 尾", "$$\na\n+b\n+c\n$$"]) {
+        const md = start + formula.replaceAll("\n", eol + continuation);
+        for (const saved of [stringRoundtrip(md), editorRoundtrip(md)]) {
+          const doc = new DOMParser().parseFromString(markdownToHtml(saved), "text/html");
+          const latex = doc.querySelector<HTMLElement>(selector + " [data-latex]")?.dataset["latex"];
+          expect(latex?.replaceAll(/\r\n?/gu, "\n"), saved).toBe("a\n+b\n+c");
+        }
+      }
+    }
+  });
+
+  it.each(["\u2028", "\u2029"])("行内分隔符 %j 不追加引用前缀", (separator) => {
+    const md = "> 公式 $a" + separator + "+b$ 尾";
+    expect(editorRoundtrip(md).trim()).toBe(md);
+  });
+
+  it("含空行的块级公式逐字保留，后续文字不被当作公式内容", () => {
+    const latex = "a_{i}<b\n\n+c & d";
+    const out = editorRoundtrip("$$\n" + latex + "\n$$\n\n第二段");
+    expect(out).toContain("$$\n" + latex + "\n$$");
+    expect(out.indexOf("第二段")).toBeGreaterThan(out.lastIndexOf("$$"));
+  });
+
   it("行内公式过编辑器后 LaTeX 不变", () => {
     const md = String.raw`设 $f(x)=x^2_0$ 为函数`;
     const out = editorRoundtrip(md);

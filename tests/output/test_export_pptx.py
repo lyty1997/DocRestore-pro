@@ -30,7 +30,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from docrestore.output.exporters.base import ExportToolUnavailable
+from docrestore.output.exporters.base import ExportToolUnavailable, export_to_cache
 from docrestore.output.exporters.pptx import (
     _EMU_PER_PT,
     PptxExporter,
@@ -50,6 +50,7 @@ from docrestore.output.ppt_layout import (
     region_box_emu,
     write_ppt_layout,
 )
+from docrestore.output.renderer import PUBLIC_IMAGES_FILENAME, write_image_manifest
 
 
 def _pptx_ready() -> bool:
@@ -111,6 +112,17 @@ class TestSplitAndExtract:
     def test_split_single_page(self) -> None:
         assert _split_pages("只有一段正文，无分隔") == ["只有一段正文，无分隔"]
 
+    @pytest.mark.parametrize("prefix", ["> ", "- ", "2. ", "> - ", "1. > "])
+    def test_standalone_media_has_no_empty_container(self, prefix: str) -> None:
+        table = "<table><tr><td>甲</td></tr></table>"
+        image = "![图](images/p.png)"
+        _, blocks = _parse_page(f"{prefix}{table}\n\n{prefix}{image}")
+        assert [type(b) for b in blocks] == [_TableBlock, _ImageBlock]
+        _, prose = _parse_page(f"甲 > 乙 {image} - {image}")
+        assert [b.lines for b in prose if isinstance(b, _TextBlock)] == [
+            ["甲 > 乙"], ["-"],
+        ]
+
     def test_parse_page_blocks_in_order(self) -> None:
         title, blocks = _parse_page(
             "# T标题\n\n正文行ABC\n\n<div>居中XYZ</div>\n\n"
@@ -144,6 +156,44 @@ class TestSplitAndExtract:
             ln for b in blocks if isinstance(b, _TextBlock) for ln in b.lines
         ]
         assert text_lines == ["纯正文一", "纯正文二"]
+
+    @pytest.mark.parametrize("media", [
+        "![图](images/p.png)", '<img src="images/p.png">',
+        "<table><tr><td>甲</td></tr></table>",
+    ])
+    def test_caption_after_media_is_not_a_heading(self, media: str) -> None:
+        caption = "# 同行说明 $x<t>c$"
+        title, blocks = _parse_page(f"{media} {caption}\n\n# 标题\n\n正文")
+        assert title == "标题"
+        assert blocks[1:] == [_TextBlock([caption, "正文"])]
+
+    def test_prose_keeps_comparisons_and_handles_quoted_attributes(self) -> None:
+        comparison = "if (a < b && c > d)"
+        title, blocks = _parse_page(
+            f'<pre data-name="1 > 0">{comparison}</pre>\n\nx<y && a>b',
+        )
+        assert title is None
+        assert blocks == [_TextBlock([comparison, "x<y && a>b"])]
+
+    def test_formula_markup_is_literal_on_the_slide(self) -> None:
+        inline = r"一式 $a<t+c>d$ 和 $\text{![](images/example.jpg)}$"
+        display = "$$\n\\text{<img src='images/p.jpg'>}\n\n---\n\n+1\n$$"
+        page = f"{inline}\n\n{display}\n\n![图](images/real.jpg)"
+        assert _split_pages(page) == [page]
+        _, blocks = _parse_page(page)
+        assert blocks == [
+            _TextBlock([inline, *display.splitlines()]), _ImageBlock("images/real.jpg"),
+        ]
+
+    def test_inline_delimiters_respect_source_blocks(self) -> None:
+        page = (
+            "甲 `示例\n\n- 乙`\n- `行内`\n\n"
+            "<pre>if a:\n    echo `date`\n</pre>\n末尾 `x`"
+        )
+        assert _parse_page(page) == (None, [
+            _TextBlock(["甲 `示例", "- 乙`", "- 行内", "if a:",
+                        "    echo `date`", "末尾 x"]),
+        ])
 
 
 class TestResolveImage:
@@ -180,6 +230,120 @@ class TestPptxFailClosed:
 class TestPptxExport:
     """真导出（需 python-pptx）：slide 数=页数 + 派生标题 + 图片 + 公式文本。"""
 
+    @pytest.mark.parametrize(("opening", "closing"), [
+        ("<code>", "</code>"), ("<pre>", "</pre>"),
+        ("<table><tr><td>", "</td></tr></table>"),
+    ])
+    @pytest.mark.parametrize("separator", ["---\n\n", ""])
+    def test_html_example_cannot_start_or_title_a_slide(
+        self, tmp_path: Path, opening: str, closing: str, separator: str,
+    ) -> None:
+        from pptx import Presentation
+
+        sample = "# 示例标题\n\n---\n\n示例正文"
+        doc = tmp_path / "document.md"
+        doc.write_text(
+            f"{opening}\n\n{sample}\n\n{closing}\n\n# {_TITLE_A}\n\n"
+            f"第一段\n\n{separator}# {_TITLE_B}\n\n第二段",
+        )
+        target = tmp_path / "presentation.pptx"
+        PptxExporter().export(doc, tmp_path / "images", target)
+        first, second = Presentation(target).slides
+        assert first.shapes[0].text == _TITLE_A
+        assert second.shapes[0].text == _TITLE_B
+        shape = first.shapes[1]
+        body = shape.table.cell(0, 0).text if shape.has_table else shape.text
+        assert all(line in body for line in sample.splitlines() if line)
+
+    @pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85", " "])
+    @pytest.mark.parametrize("boundary", ["---\n\n", ""])
+    def test_slide_and_reference_lines_follow_markdown(
+        self, tmp_path: Path, separator: str, boundary: str,
+    ) -> None:
+        from pptx import Presentation
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+        doc = _build_doc(tmp_path)
+        row = separator.join(("第一列", "第二列", "最后一列"))
+        sample = "<text>正文</text>"
+        source = (
+            f"# 首页\n\n{row}\n\n[图]: images/pic_0.png\n\n![图][图]\n\n"
+            f"{boundary}# 次页\n\n{row}\n~~~html\n{sample}\n~~~\n末段"
+        )
+        doc.write_text(source)
+        out = tmp_path / ".exports" / "lines.pptx"
+        export_to_cache(PptxExporter(), doc, doc.parent / "images", out)
+        first, second = list(Presentation(str(out)).slides)
+        assert [s.text for s in first.shapes if s.has_text_frame] == ["首页", row]
+        assert [s.text for s in second.shapes if s.has_text_frame] == [
+            "次页", f"{row}\n{sample}\n末段",
+        ]
+        assert [s.image.blob for s in first.shapes
+                if s.shape_type == MSO_SHAPE_TYPE.PICTURE] == [
+            (tmp_path / "images/pic_0.png").read_bytes(),
+        ]
+
+    @pytest.mark.parametrize(("name", "markup"), [
+        ("plain.png", "![ok](images/plain.png)"),
+        ("part (1).png", '![alt [deep]](<images/part (1).png> "title")'),
+        ("图&表.png", '<img src="images/图&amp;表.png" />'),
+        ("first.png", '<img src="images/first.png" src="images/ignored.png">'),
+        ("spaced.png", '<img src=" images/spaced.png ">'),
+        ("part red.png", "![alt](images/part%20red.png)"),
+        ("red(1).png", "![alt](images/red(1).png)"),
+        ("ref.png", "![alt][figure]\n\n[figure]: images/ref.png"),
+        ("raw.png", "<div><img alt='ok' src=images/raw.png></div>"),
+        ("quote.png", "> ![alt\n> line](images/quote.png)"),
+        ("dest.png", "> ![alt](\n> images/dest.png\n> )"),
+        ("title.png", '> ![alt](images/title.png\n> "title")'),
+        ("attr.png", '> <img\n> src="images/attr.png">'),
+        ("cell.png", "|项目|图片|\n|---|---|\n|1| 甲\\|乙 ![图](images/cell.png) |"),
+    ])
+    def test_export_uses_the_rendered_image(
+        self, tmp_path: Path, name: str, markup: str,
+    ) -> None:
+        """竖排导出与预览、资料库识别同一个图片节点，完整消费原文区间。"""
+        from pptx import Presentation
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+        doc = _build_doc(tmp_path)
+        path = tmp_path / "images" / name
+        Image.new("RGB", (121, 93), "red").save(path)
+        write_image_manifest(
+            tmp_path / PUBLIC_IMAGES_FILENAME, [f"images/{name}"],
+        )
+        doc.write_text(
+            f"# 示例\n\n{markup}\n\n后文\n\n![](images/pic_0.png)\n", encoding="utf-8",
+        )
+        out = tmp_path / ".exports" / "image.pptx"
+        export_to_cache(PptxExporter(), doc, path.parent, out)
+        slide, = list(Presentation(str(out)).slides)
+        images = [s.image.blob for s in slide.shapes
+                  if s.shape_type == MSO_SHAPE_TYPE.PICTURE]
+        assert images == [path.read_bytes()]
+        text = "\n".join(s.text for s in slide.shapes if s.has_text_frame)
+        assert "后文" in text
+        assert "images/" not in text
+        assert ".png" not in text
+
+    @pytest.mark.parametrize("heading", ["# {text}", "{text}\n==="])
+    def test_picture_inside_complete_heading(
+        self, tmp_path: Path, heading: str,
+    ) -> None:
+        from pptx import Presentation
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+        doc = _build_doc(tmp_path)
+        text = "甲![题图](images/pic_0.png)**乙**"
+        doc.write_text(heading.format(text=text) + "\n\n正文")
+        out = tmp_path / "title.pptx"
+        PptxExporter().export(doc, tmp_path / "images", out)
+        slide, = Presentation(out).slides
+        title, picture, body = slide.shapes
+        assert title.text == "甲乙"
+        assert picture.shape_type == MSO_SHAPE_TYPE.PICTURE
+        assert body.text == "正文"
+
     def test_source_example_remains_text_before_real_table_and_picture(
         self, tmp_path: Path,
     ) -> None:
@@ -200,6 +364,21 @@ class TestPptxExport:
         assert source.text_frame.text == sample
         assert data.table.cell(0, 0).text == "值"
         assert picture.shape_type == MSO_SHAPE_TYPE.PICTURE
+
+    def test_image_definition_on_different_slide(self, tmp_path: Path) -> None:
+        from pptx import Presentation
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+        doc = _build_doc(tmp_path)
+        doc.write_text(
+            "# 第一页\n\n![图][pic]\n\n---\n\n# 第二页\n\n[pic]: images/pic_0.png\n",
+            encoding="utf-8",
+        )
+        out = tmp_path / ".exports" / "refs.pptx"
+        PptxExporter().export(doc, tmp_path / "images", out)
+        first, last = list(Presentation(str(out)).slides)
+        assert any(s.shape_type == MSO_SHAPE_TYPE.PICTURE for s in first.shapes)
+        assert not any("images/" in s.text for s in last.shapes if s.has_text_frame)
 
     def test_roundtrip_two_slides(self, tmp_path: Path) -> None:
         from pptx import Presentation
@@ -283,15 +462,16 @@ def _positioned_doc(doc_dir: Path) -> Path:
 
 
 @pptx_required
+@pytest.mark.parametrize("prefix", ["", "\ufeff\r\n  "])
 def test_partial_positioned_presentation_keeps_notice_and_private_image_diagnostics(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, prefix: str,
 ) -> None:
     from pptx import Presentation
 
     from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE
 
     doc = _positioned_doc(tmp_path)
-    doc.write_text(INCOMPLETE_ENTITY_NOTICE + "\n\n" + doc.read_text())
+    doc.write_text(prefix + INCOMPLETE_ENTITY_NOTICE + "\n\n" + doc.read_text())
     layout = tmp_path / ".ppt_layout.json"
     missing = "SyntheticPrivateFigure"
     layout.write_text(layout.read_text().replace(_POS_IMG, f"images/{missing}.png"))

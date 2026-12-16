@@ -73,7 +73,7 @@ def operations(
 ) -> dict[str, object]:
     principal.require(store.id, write=True)
     scope = f"stages.{group}.{principal.purpose}.{int(principal.local)}"
-    with store.lock, connect(store.path, write=True) as db:
+    with store.transaction(write=True) as db:
         now = store.clock()
         position = page_position(db, principal, scope, cursor, now)
         rows = db.execute(
@@ -98,7 +98,7 @@ def operation_info(
     store: Store, principal: Principal, operation: str,
 ) -> dict[str, object]:
     principal.require(store.id, write=True)
-    with store.lock, connect(store.path) as db:
+    with store.transaction() as db:
         now = store.clock()
         row = db.execute(_LIST + " AND o.id=?", (
             now, principal.owner_id, operation,
@@ -110,7 +110,7 @@ def operation_info(
 
 def dismiss(store: Store, principal: Principal, operation: str) -> None:
     principal.require(store.id, write=True)
-    with store.lock, connect(store.path, write=True) as db:
+    with store.transaction(write=True) as db:
         if not db.execute(
             """UPDATE operations SET state='dismissed',reason=NULL
             WHERE owner=? AND id=? AND state='failed'""",
@@ -123,7 +123,7 @@ def load_stage(
     store: Store, principal: Principal, stage: str, *, allow_isolated: bool = False,
 ) -> tuple[sqlite3.Row, Candidate]:
     principal.require(store.id, write=True)
-    with connect(store.path) as db:
+    with store.transaction() as db:
         row = active(db, principal.owner_id, stage, store.clock())
         if row["state"] == "isolated" and not (allow_isolated and principal.local):
             raise LibraryError("STAGE_RESTRICTED", 403)
@@ -207,7 +207,7 @@ def export(
     with store.lock:
         _, item = load_stage(store, principal, stage)
         output = _assemble(store, stage, item)
-        with connect(store.path, write=True) as db:
+        with store.transaction(write=True) as db:
             row = active(db, owner, stage, store.clock())
             fingerprint = digest(canonical([stage, row["snapshot"]]))
             if not replay(db, owner, "export", hashed, fingerprint):

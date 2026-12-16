@@ -134,6 +134,7 @@ class _VLRegion(BaseModel):
     bbox: Box
     label: str
     text: str
+    crop_filtered: bool = False
 
 
 class _VLCoordinates(BaseModel):
@@ -143,6 +144,7 @@ class _VLCoordinates(BaseModel):
     image_size: tuple[PositiveInt, PositiveInt]
     input_sha256: str = Field(pattern=_HASH)
     result_sha256: str = Field(pattern=_HASH)
+    crop_sha256: dict[str, str] = Field(default_factory=dict)
     fingerprint: str
     coordinates: list[_VLRegion]
 

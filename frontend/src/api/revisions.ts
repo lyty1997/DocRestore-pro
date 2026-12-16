@@ -80,6 +80,12 @@ const receipt = z.object({
 });
 export type Receipt = z.infer<typeof receipt>;
 export type Target = Pick<Receipt, "source_id" | "revision_id">;
+export interface Admission {
+  readonly item: Pick<Preview, "stage_id" | "operation_id">;
+  readonly choice: Choice;
+  readonly hashes: string[];
+  readonly key: string;
+}
 
 export interface Choice {
   readonly library_id: string;
@@ -114,7 +120,7 @@ export async function compare(stage: string, choice: Choice): Promise<Comparison
 }
 
 export async function admit(
-  item: Preview, choice: Choice, hashes: string[], key: string,
+  item: Admission["item"], choice: Choice, hashes: string[], key: string,
 ): Promise<Receipt> {
   const path = "/staged-documents/" + id.parse(item.stage_id) + "/library-import";
   const granted = { ...choice, confirmed: true, acknowledged_hashes: hashes };

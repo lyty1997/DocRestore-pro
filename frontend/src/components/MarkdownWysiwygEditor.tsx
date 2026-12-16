@@ -41,6 +41,7 @@ import {
   Table, TableCell, TableHeader, TableRow,
 } from "@tiptap/extension-table";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { Selection } from "@tiptap/pm/state";
 import { EditorContent, useEditor, type Editor } from "@tiptap/react";
 import { StarterKit } from "@tiptap/starter-kit";
 import {
@@ -57,7 +58,7 @@ import {
   editorAssetUrlsToImages,
   editorImagesToAssetUrls,
 } from "../features/task/markdown";
-import { htmlToMarkdown, markdownToHtml } from "../features/task/markdownRoundtrip";
+import { htmlToMarkdown, isMediaPre, markdownToHtml } from "../features/task/markdownRoundtrip";
 import {
   MathBlock,
   MathInline,
@@ -74,6 +75,29 @@ import { FigureCropDialog } from "./FigureCropDialog";
 
 /** Tiptap 在 ``.wysiwyg-editor`` 与 ``.ProseMirror`` 之间插入的滚动容器类名。 */
 const SCROLL_CONTAINER_SELECTOR = ".wysiwyg-editor-content";
+
+/** 默认代码块只接收文字。含真实媒体的预排版段落还允许插图与链接。 */
+const MediaPre = TiptapNode.create({
+  name: "mediaPre",
+  group: "block",
+  content: "(text | image | hardBreak)*",
+  marks: "link",
+  code: true,
+  defining: true,
+  parseHTML() {
+    return [
+      {
+        tag: "pre", priority: 60, preserveWhitespace: "full",
+        getAttrs: (node) => isMediaPre(node) ? {} : false,
+      },
+      // 整块已有代码样式，行内 code 标记会排斥链接标记。
+      { tag: "code", context: "mediaPre/", priority: 60, skip: true },
+    ];
+  },
+  renderHTML() {
+    return ["pre", ["code", 0]];
+  },
+});
 
 /** 由 ``editor`` 反查其滚动容器（``.wysiwyg-editor-content``）。 */
 function getScrollContainer(editor: Editor | null): HTMLElement | undefined {
@@ -139,8 +163,8 @@ function pageAtCursor(editor: Editor): string | undefined {
   editor.state.doc.nodesBetween(0, from, (node) => {
     if (node.type.name === "pageAnchor") {
       const value: unknown = node.attrs["page"];
-      if (typeof value === "string" && value.trim() !== "") {
-        page = value.trim();
+      if (typeof value === "string" && value !== "") {
+        page = value;
       }
     }
     return true;
@@ -322,6 +346,7 @@ function Toolbar({ editor, t, onInsertFigure }: ToolbarProps): React.JSX.Element
 
 interface MarkdownWysiwygEditorProps {
   readonly value: string;
+  readonly pageNames?: readonly string[] | undefined;
   readonly onChange: (markdown: string) => void;
   /** 任务 ID：提供时启用图片渲染（images/ ↔ asset URL）与「插入截图」。 */
   readonly taskId?: string | undefined;
@@ -353,6 +378,7 @@ export const MarkdownWysiwygEditor = forwardRef<
 >(function MarkdownWysiwygEditor(
   {
     value,
+    pageNames,
     onChange,
     taskId,
     docDir,
@@ -372,9 +398,8 @@ export const MarkdownWysiwygEditor = forwardRef<
 
   /* markdown(value，相对 images/) → 编辑器 HTML（asset URL，能渲染图）。 */
   const valueToHtml = (md: string): string =>
-    markdownToHtml(
-      taskId === undefined ? md : editorImagesToAssetUrls(md, taskId, docDir),
-    );
+    markdownToHtml(md, pageNames, taskId === undefined
+      ? undefined : (text) => editorImagesToAssetUrls(text, taskId, docDir));
 
   /* 编辑器 HTML → markdown(相对 images/，供 onChange / 保存)。 */
   const htmlToValue = (html: string): string => {
@@ -385,13 +410,21 @@ export const MarkdownWysiwygEditor = forwardRef<
   const extensions: Extensions = [
     StarterKit.configure({
       heading: { levels: [1, 2, 3, 4] },
+      link: false,
     }),
-    Image.configure({ inline: false, allowBase64: false }),
-    Link.configure({ openOnClick: false, autolink: true }),
+    // 图片可在链接和段落内部，块级节点会拆段并丢失链接。
+    Image.configure({ inline: true, allowBase64: false }),
+    Link.configure({
+      openOnClick: false,
+      autolink: true,
+      // 仅在校验时明确本册图片的相对路径，链接和回写稿沿用原始地址。
+      isAllowedUri: (url, ctx) => ctx.defaultValidate(url.startsWith("images/") ? "./" + url : url),
+    }),
     Table.configure({ resizable: false }),
     TableRow,
     TableHeader,
     TableCell,
+    MediaPre,
     Placeholder.configure({ placeholder: t("editor.placeholder") }),
     PageAnchor,
     MathInline.configure({
@@ -447,6 +480,11 @@ export const MarkdownWysiwygEditor = forwardRef<
     if (value === lastEmittedRef.current) return;
     if (isMathEditing()) return;
     editor.commands.setContent(valueToHtml(value), { emitUpdate: false });
+    // 默认选区会整块选中开头的页标。首次键入和工具栏插图都可能直接替换该节点。
+    if (!editor.state.selection.empty) {
+      const cursor = Selection.findFrom(editor.state.doc.resolve(0), 1, true);
+      if (cursor) editor.commands.setTextSelection(cursor.from);
+    }
     lastEmittedRef.current = value;
     // valueToHtml 依赖 taskId/docDir，但二者随 value（切文档）一起变化，
     // 故只在 value 变时同步即可，无需进依赖数组（避免每次渲染重置内容）。
@@ -497,11 +535,10 @@ export const MarkdownWysiwygEditor = forwardRef<
   /* 「插入截图」确认：assetPath 为相对 images/manual_N.jpg，
      编辑器内用 asset URL 显示（保存时 htmlToValue 逆变换回相对路径）。 */
   const handleFigureConfirm = (assetPath: string): void => {
-    const prefix = docDir ? `${docDir}/` : "";
     const src =
       taskId === undefined
         ? assetPath
-        : getAssetUrl(taskId, `${prefix}${assetPath}`);
+        : getAssetUrl(taskId, assetPath, docDir);
     editor.chain().focus().setImage({ src }).run();
     setShowFigureDialog(false);
   };
@@ -526,6 +563,7 @@ export const MarkdownWysiwygEditor = forwardRef<
         <FigureCropDialog
           taskId={taskId}
           docDir={docDir}
+          pageNames={pageNames}
           cursorPage={cursorPage}
           onConfirm={handleFigureConfirm}
           onClose={() => { setShowFigureDialog(false); }}

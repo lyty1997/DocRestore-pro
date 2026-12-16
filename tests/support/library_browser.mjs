@@ -36,6 +36,10 @@ const page = await context.newPage();
 page.setDefaultTimeout(14_000);
 const failures = [];
 page.on("pageerror", (error) => failures.push(error.name));
+context.on("response", (response) => {
+  // 切换或刷新页面也会重新查询引擎状态。记录状态码即可，不保留请求内容。
+  if (response.status() >= 500) failures.push("HTTP " + response.status());
+});
 const button = (name) => page.getByRole("button", { name, exact: true });
 const tab = (text) => page.locator(".lib-tabs button").filter({ hasText: text });
 const item = (text) => page.locator(".lib-item").filter({ hasText: text });
@@ -66,11 +70,20 @@ async function before() {
   await paste("导出记录", input.query);
   await item("导出记录").waitFor();
   await page.locator(".lib-detail .lib-soon").waitFor();
+  const observer = await context.newPage();
+  await observer.goto(url);
+  await observer.locator(".lib-text").waitFor();
+  assert.equal(await observer.locator(".lib-text").textContent(), input.query);
   const file = page.waitForEvent("download");
   await page.locator(".lib-actions").getByText("仅导出").click();
   const download = await file;
   assert.equal(await readFile(await download.path(), "utf8"), input.query);
   await tab("仅导出").and(page.locator('[aria-pressed="true"]')).waitFor();
+  await observer.evaluate(() => globalThis.dispatchEvent(new Event("focus")));
+  await observer.locator('.lib-tabs button[aria-pressed="true"]').filter({ hasText: "仅导出" }).waitFor();
+  await observer.locator(".lib-text").waitFor();
+  assert.equal(await observer.locator(".lib-text").textContent(), input.query);
+  await observer.close();
   await paste("受限项", input.notice + "\n\n" + input.query);
   await page.locator(".lib-detail .lib-warning").waitFor();
   assert.equal(await page.locator(".lib-actions button").count(), 1);
@@ -112,9 +125,34 @@ async function after() {
   await tab("隔离核对").click();
   await page.locator(".lib-warning").waitFor();
   await capture("isolated");
+  const discards = [];
+  await page.route("**/api/v1/staged-documents/*", async (route) => {
+    if (route.request().method() !== "DELETE") return route.continue();
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    discards.push({
+      url: route.request().url(), key: await route.request().headerValue("idempotency-key"),
+      result: await response.json(),
+    });
+    if (discards.length === 1) await route.abort("connectionreset");
+    else await route.fulfill({ response });
+  });
   await button("丢弃").click();
   await page.locator(".lib-actions .lib-remove").click();
+  await page.locator(".lib [role=alert]").first().waitFor();
+  await tab("仅导出").click();
+  await item("导出记录").waitFor();
+  await tab("隔离核对").click();
+  await page.locator(".lib-empty").waitFor();
+  assert.equal(await page.locator(".lib-text").count(), 0);
+  assert.equal(discards.length, 1);
+  assert.equal(discards[0].result.state, "deleted");
+  await button("确认").click();
   await page.locator(".lib-message").getByText("已丢弃暂存").waitFor();
+  assert.equal(discards.length, 2);
+  assert.ok(discards[0].key);
+  assert.deepEqual(discards[0], discards[1]);
+  await page.unroute("**/api/v1/staged-documents/*");
   await add();
   await button("任务结果").click();
   const choice = page.locator(".lib-add select").first();
@@ -159,21 +197,31 @@ async function admission() {
   await capture("admission");
   const results = [];
   const keys = [];
+  const decisions = [];
   await page.route("**/api/v1/staged-documents/*/library-import", async (route) => {
     const response = await route.fetch();
     assert.equal(response.status(), 200);
     results.push(await response.json());
     keys.push(await route.request().headerValue("idempotency-key"));
+    decisions.push(route.request().postData());
     if (results.length === 1) await route.abort("connectionreset");
     else await route.fulfill({ response });
   }, { times: 2 });
   await button("确认录入").click();
   await page.locator(".lib-admission [role=alert]").getByText("未收到回执", { exact: false }).waitFor();
+  const view = page.waitForResponse("**/api/v1/operations/" + results[0].operation_id);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  assert.equal((await (await view).json()).state, "admitted");
+  await page.locator(".lib-detail h2").getByText("document", { exact: true }).waitFor({ state: "hidden" });
+  await page.locator(".lib-detail h2").waitFor();
+  assert.equal(await page.getByText("内容或权限已变化", { exact: false }).count(), 0);
+  await capture("admission-replay");
   await button("确认录入").click();
   const id = await revision(input.body);
   assert.equal(results.length, 2);
   assert.deepEqual(results[0], results[1]);
   assert.ok(keys[0] && keys[0] === keys[1]);
+  assert.equal(decisions[0], decisions[1]);
   assert.equal(id, results[0].revision_id);
   await capture("admitted-a");
   await button("暂存").click();
@@ -183,7 +231,25 @@ async function admission() {
   const original = page.locator(".lib-admission input[type=checkbox]").first();
   await original.waitFor();
   assert.equal(await original.isChecked(), true);
+  // 暂停回执，用户已改选另一项并调整保留范围。旧回执不能卸载新表单。
+  let resume;
+  const paused = new Promise((resolve) => { resume = resolve; });
+  await page.route("**/api/v1/staged-documents/*/library-import", async (route) => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    await paused;
+    await route.fulfill({ response });
+  }, { times: 1 });
   await button("确认录入").click();
+  await tab("仅导出").click();
+  await item("导出记录").waitFor();
+  await button("选择录入方式").click();
+  await button("取消全部原件").click();
+  resume();
+  await page.locator(".lib-message").getByText("先前操作", { exact: false }).waitFor();
+  assert.equal(await button("全选原件").count(), 1);
+  await button("已录入").click();
+  await item("manual.md").click();
   await revision(await readFile(input.manual, "utf8"));
   await page.locator(".lib-revision .lib-block details").last().locator("summary").click();
   await capture("admitted-b");
@@ -239,7 +305,8 @@ async function removeSource() {
   await button("确认备份").click();
   const status = page.locator(".lib-backup [role=status]");
   await status.getByText("已备份 3 个来源、4 个版本、3 份文件", { exact: false }).waitFor();
-  assert.match(await status.locator("code").textContent(), /^backups\/[a-f0-9]{32}\/$/u);
+  const directory = await status.locator("code").textContent();
+  assert.match(directory, /^backups\/[a-f0-9]{32}\/$/u);
   await capture("backup");
   await item("document").click();
   await page.locator(".lib-revision h2").getByText("document").waitFor();
@@ -250,11 +317,29 @@ async function removeSource() {
   await button("取消").click();
   await revision(input.body);
   await button("删除来源").click();
+  // 在服务器收到删除前重取清单。追加版本也不能选回用户刚确认删除的来源。
+  let resume;
+  const held = new Promise((resolve) => { resume = resolve; });
+  await page.route(/\/api\/v1\/sources\/[^/?]+\?expected_revision_id=/u, async (route) => {
+    await held;
+    await route.continue();
+  }, { times: 1 });
   await page.locator(".lib-actions .lib-remove").click();
+  await button("暂存").click();
+  await item("other.md").click();
+  await button("选择录入方式").click();
+  const targets = page.locator(".lib-admission select option");
+  await targets.filter({ hasText: "manual.md" }).waitFor({ state: "attached" });
+  const before = await targets.filter({ hasText: "document" }).count();
+  resume();
   await page.locator(".lib-message").getByText("已删除所有版本", { exact: false }).waitFor();
+  assert.deepEqual([before, await targets.filter({ hasText: "document" }).count()], [0, 0]);
+  assert.equal(await targets.filter({ hasText: "manual.md" }).count(), 1);
+  await button("已录入").click();
   assert.equal(await item("document").count(), 0);
   await item("manual.md").click();
   await revision(await readFile(input.manual, "utf8"));
+  assert.equal(await status.locator("code").textContent(), directory);
   await capture("survivor");
   console.log("取消后 A 仍在，随后删除两版 A，B 仍可回读");
 }

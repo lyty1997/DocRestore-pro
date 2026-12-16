@@ -137,6 +137,54 @@ async def test_update_status(db: TaskDatabase) -> None:
     assert row.error == "OCR 超时"
 
 
+async def test_output_owners_load_missing_legacy_rows_in_batches(
+    db: TaskDatabase, tmp_path: Path,
+) -> None:
+    """旧记录分批核对规范路径，已载入的任务和有工作根的任务不再扫描分册。"""
+    conn = db._get_db()
+    root = tmp_path / "books"
+    keys = {str(i) for i in range(501)}
+    await conn.executemany(
+        """INSERT INTO tasks(task_id,image_dir,output_dir,created_at,updated_at)
+           VALUES (?, 'input', 'alias', '2026', '2026')""",
+        [(k,) for k in keys],
+    )
+    await conn.executemany(
+        "INSERT INTO task_results(task_id,output_path) VALUES (?,?)",
+        [(k, str(root / k / "document.md")) for k in keys],
+    )
+    await conn.commit()
+    await db.insert_task("new", "completed", "input", "alias", output_root=str(root))
+    queries: list[bool] = []
+    await conn.set_trace_callback(lambda sql: queries.append("task_results" in sql))
+    try:
+        items = {r.task_id: r.expected_root for r in await db.output_owners()}
+        assert items == {k: str(root / k) for k in keys} | {"new": str(root)}
+        assert sum(queries) == 2
+        queries.clear()
+        assert len(await db.output_owners(keys)) == 1
+        assert not any(queries)
+    finally:
+        await conn.set_trace_callback(lambda _: None)
+
+
+async def test_page_keys_distinguish_legacy_and_damaged_registration(
+    db: TaskDatabase, caplog: pytest.LogCaptureFixture,
+) -> None:
+    await db.insert_task("registered", "pending", "input", "output")
+    digest = "1" * 64
+    await db.complete_task_with_results("registered", "completed", [
+        ("a/document.md", "", "a", "", "[]", None),
+        ("b/document.md", "", "b", "", "[]", None, f'["{digest}"]'),
+        ("c/document.md", "", "c", "", "[]", None, '["secret-page.jpg"]'),
+        ("d/document.md", "", "d", "", "[]", None, "[]"),
+    ])
+    results = await db.get_results("registered")
+    assert [r.page_keys for r in results] == [None, {digest}, set(), set()]
+    assert "页标登记损坏" in caplog.text
+    assert "secret-page.jpg" not in caplog.text
+
+
 async def test_insert_and_get_results(db: TaskDatabase) -> None:
     """插入结果后应能按 task_id 查询。"""
     await db.insert_task(
@@ -554,6 +602,50 @@ async def test_concurrent_writes_remain_consistent(db: TaskDatabase) -> None:
         else:
             assert row.status == "failed"
             assert results == []
+
+
+@pytest.mark.parametrize("read", ["task", "results", "list", "owners"])
+async def test_pending_writes_never_publish_uncommitted_rows(
+    db: TaskDatabase, monkeypatch: pytest.MonkeyPatch, read: str,
+) -> None:
+    """暂停最终提交并回滚。共享连接上的读者也只能读取已提交的版本。"""
+    await db.insert_task("t", "pending", "/in", "/out", output_claimed=False)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def fail_commit() -> None:
+        entered.set()
+        await asyncio.wait_for(release.wait(), 5)
+        raise sqlite3.OperationalError("合成提交故障")
+
+    async def inspect() -> None:
+        if read == "task":
+            row = await db.get_task("t")
+            assert row is not None
+            assert row.status == "pending"
+        elif read == "results":
+            assert not await db.get_results("t")
+        elif read == "list":
+            listing = await db.list_tasks(status="completed")
+            assert listing.total == 0
+            assert not listing.tasks
+        else:
+            assert not await db.output_owners()
+
+    monkeypatch.setattr(db._get_db(), "commit", fail_commit)
+    writer = asyncio.create_task(
+        db.claim_output("t", "/out", (), ()) if read == "owners"
+        else db.complete_task_with_results("t", "completed", [("/out/doc.md", "", "")]),
+    )
+    await asyncio.wait_for(entered.wait(), 5)
+    reader = asyncio.create_task(inspect())
+    try:
+        await asyncio.wait({reader}, timeout=0.05)
+    finally:
+        release.set()
+        with pytest.raises(sqlite3.OperationalError):
+            await writer
+    await reader
+    await inspect()
 
 
 async def test_write_failure_rolls_back_no_cross_writer_leak(

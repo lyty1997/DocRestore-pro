@@ -124,6 +124,23 @@ class TestCreateTaskCodeFlowsToManager:
     导致前端代码模式 checkbox 形同虚设；这条用例锁住链路不再悄悄断掉。
     """
 
+    @pytest.mark.parametrize("default", ["code", "ppt"])
+    async def test_mode_conflict_with_service_defaults(
+        self, api_client: AsyncClient, tmp_path: Path, default: str,
+    ) -> None:
+        manager = routes._get_manager()
+        getattr(manager.pipeline.config, default).enable = True
+        other = "ppt" if default == "code" else "code"
+        image_dir = tmp_path / "input"
+        image_dir.mkdir()
+        (image_dir / "page.png").touch()
+        response = await api_client.post("/api/v1/tasks", json={
+            "image_dir": str(image_dir), other: {"enable": True},
+        })
+        assert response.status_code == 400
+        assert "代码模式与 PPT 模式" in response.text
+        assert not manager._tasks
+
     @pytest.mark.asyncio
     async def test_code_enable_persists_to_task(
         self, api_client: AsyncClient, tmp_path: Path,

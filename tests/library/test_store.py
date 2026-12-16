@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from docrestore.api.app import create_app
 from docrestore.library import schema
 from docrestore.library.contracts import LibraryError, Principal, canonical, digest
+from docrestore.library.files import publish
 from docrestore.library.settings import LibrarySettings
 from docrestore.library.store import Store
 from docrestore.pipeline.config import PipelineConfig
@@ -177,6 +178,23 @@ def test_stale_initialization_record_does_not_create_missing_db(store: Store) ->
     assert not cfg.database.exists()
 
 
+@pytest.mark.parametrize("drop_db", [False, True])
+def test_stale_initialization_record_cannot_replace_lost_checkpoint(
+    store: Store, drop_db: bool,
+) -> None:
+    store.close()
+    cfg = store.settings
+    marker = cfg.control / "store.json"
+    (cfg.config_root / "library-init.json").write_bytes(marker.read_bytes())
+    cfg.head.unlink()
+    if drop_db:
+        cfg.database.unlink()
+    with pytest.raises(LibraryError, match="LIBRARY_ID_MISMATCH"):
+        Store(cfg).open()
+    assert not cfg.head.exists()
+    assert cfg.database.exists() != drop_db
+
+
 def test_interrupted_initialization(settings: LibrarySettings) -> None:
     with (
         patch(
@@ -190,4 +208,24 @@ def test_interrupted_initialization(settings: LibrarySettings) -> None:
     instance.open()
     instance.close()
     assert settings.database.exists()
+    assert not (settings.config_root / "library-init.json").exists()
+
+
+def test_resume_before_first_checkpoint(settings: LibrarySettings) -> None:
+    def interrupt(path: Path, payload: bytes) -> None:
+        if path == settings.head:
+            raise InterruptedError
+        publish(path, payload)
+
+    with (
+        patch("docrestore.library.store.publish", interrupt),
+        pytest.raises(InterruptedError),
+    ):
+        Store(settings).open()
+    assert settings.database.exists()
+    assert not settings.head.exists()
+    instance = Store(settings)
+    instance.open()
+    instance.close()
+    assert settings.head.exists()
     assert not (settings.config_root / "library-init.json").exists()

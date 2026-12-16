@@ -15,7 +15,7 @@ import pytest
 
 from docrestore.library.candidate import Policy, decide
 from docrestore.library.contracts import LibraryError, digest
-from docrestore.library.objects import Holder, Objects, Ref
+from docrestore.library.objects import LEASE_SECONDS, Holder, Objects, Ref
 from docrestore.library.settings import LibrarySettings
 from docrestore.library.store import Store
 from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE
@@ -120,6 +120,22 @@ def test_never_overwrite_unregistered_bytes(store: Store) -> None:
     assert store.objects.usage()["refs"] == 0
 
 
+@pytest.mark.parametrize("point", ["_install", "_register"])
+def test_recovery_preserves_changed_file_at_abandoned_location(
+    store: Store, point: str,
+) -> None:
+    objects = store.objects
+    with patch.object(objects, point, side_effect=Crash), pytest.raises(Crash):
+        objects.put(A, "body", DATA)
+    folder = objects.incoming if point == "_install" else objects.root
+    path, = folder.iterdir()
+    foreign = bytes(len(DATA))
+    path.write_bytes(foreign)
+    objects.recover()
+    assert path.read_bytes() == foreign
+    assert objects.usage()["extra"] == len(DATA)
+
+
 def test_stale_lease_rejected(store: Store, clock: Clock) -> None:
     class Late(io.BytesIO):
         def read(self, size: int | None = -1) -> bytes:
@@ -128,6 +144,40 @@ def test_stale_lease_rejected(store: Store, clock: Clock) -> None:
 
     with pytest.raises(LibraryError, match="LEASE_EXPIRED"):
         store.objects.publish(A, "body", Late(DATA), len(DATA))
+    assert not any(store.objects.usage().values())
+
+
+@pytest.mark.parametrize("point", ["_install", "_register"])
+def test_collect_refunds_stranded_lease_without_restart(
+    store: Store, clock: Clock, point: str,
+) -> None:
+    objects = store.objects
+    with (
+        patch.object(objects, point, side_effect=OSError()),
+        patch.object(objects, "_abandon", side_effect=OSError("cleanup failed")),
+        pytest.raises(OSError, match="cleanup failed"),
+    ):
+        objects.put(A, "body", DATA)
+    assert objects.usage()["reserved"] == len(DATA)
+    clock.now += LEASE_SECONDS
+    objects.collect()
+    assert not any(objects.usage().values())
+    ref = objects.put(B, "body", DATA)
+    assert objects.read(B, ref) == DATA
+
+
+def test_collect_respects_live_stream_even_after_deadline(
+    store: Store, clock: Clock,
+) -> None:
+    class Stalled(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            clock.now += LEASE_SECONDS
+            store.objects.collect()
+            assert store.objects.usage()["reserved"] == len(DATA)
+            return super().read(size)
+
+    with pytest.raises(LibraryError, match="LEASE_EXPIRED"):
+        store.objects.publish(A, "body", Stalled(DATA), len(DATA))
     assert not any(store.objects.usage().values())
 
 

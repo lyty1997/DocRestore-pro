@@ -10,10 +10,51 @@
 
 import { describe, expect, it } from "vitest";
 
-import { transformOutsideCode } from "../../../src/features/task/protectedRegions";
+import {
+  markdownEvents, separateTableBlocks, transformOutsideCode,
+} from "../../../src/features/task/protectedRegions";
 
 /** 测试用变换：把小写 x 标记成 [X]，便于观察哪些片段被处理。 */
 const mark = (s: string): string => s.replaceAll("x", "[X]");
+
+it.each(["\n", "\r\n", "\r"])("行内公式的每个物理换行都有独立结束事件 %j", (eol) => {
+  const formula = ["$a", "+b", "+c", "+d$"].join(eol);
+  const text = "前 " + formula + " 后" + eol + "正文 $x$";
+  const events = markdownEvents(text, { math: true });
+  const slices = (kind: string) => events.flatMap(([op, token]) =>
+    op === "enter" && token.type === kind ? [text.slice(token.start.offset, token.end.offset)] : []);
+  expect(slices("mathText")).toEqual([formula, "$x$"]);
+  expect(slices("lineEnding")).toEqual([eol, eol, eol, eol]);
+});
+
+describe("separateTableBlocks", () => {
+  const table = "<table><tr><td>真表</td></tr></table>";
+  const sample = "~~~html\n" + table + "\n代码\n~~~";
+  it.each([
+    table,
+    '<table title="</table>"><tr><td>图</td></tr></table>',
+    "<table>\n<!-- </table> -->\n<tr><td>图</td></tr>\n</table>",
+    "<table>\n\n<tr><td>图</td></tr>\n</table>",
+    "<table><tr><td>甲</td></tr>\n\n<tr><td>乙</td></tr></table>",
+    "<table><tr><td>\n" + table + "\n</td></tr></table>",
+  ])("只从外层闭合处恢复语法 %s", (first) => {
+    const body = first + "\n" + sample + "\n" + table + "\n说明";
+    const expected = first + "\n\n" + sample + "\n" + table + "\n\n说明";
+    expect(separateTableBlocks(body)).toBe(expected);
+    expect(separateTableBlocks(expected)).toBe(expected);
+  });
+  it.each([["- ", "  ", ""], ["> ", "> ", ">"], ["> 1. ", ">    ", ">"]])(
+    "保持列表与引用前缀 %s", (start, more, blank) => {
+      const raw = start + table + "\n" + more + "图注 $x$";
+      expect(separateTableBlocks(raw)).toBe(start + table + "\n" + blank + "\n" + more + "图注 $x$");
+    },
+  );
+  it.each([sample, "说明 " + table + "\n下一行", "<pre>\n" + table + "\n下一行\n</pre>"])(
+    "保留示例与同行文字 %s", (raw) => {
+      expect(separateTableBlocks(raw)).toBe(raw);
+    },
+  );
+});
 
 describe("transformOutsideCode", () => {
   it("无代码区时整段变换", () => {
@@ -27,9 +68,14 @@ describe("transformOutsideCode", () => {
   it("围栏代码块内逐字保留（含成对 $）", () => {
     const code = '```sh\nif [ "$a" = "$b" ] x\n```';
     // 代码块内的 x 不被标记，块外的 x 被标记
-    expect(transformOutsideCode("x " + code + " x", mark)).toBe(
-      "[X] " + code + " [X]",
+    expect(transformOutsideCode("x\n" + code + "\nx", mark)).toBe(
+      "[X]\n" + code + "\n[X]",
     );
+  });
+
+  it("正文末的三个反引号不开始围栏，下一处行首围栏才生效", () => {
+    const sample = 'x ```sh\nif [ "$a" = "$b" ] x\n``` x';
+    expect(transformOutsideCode(sample, mark)).toBe('[X] ```sh\nif [ "$a" = "$b" ] [X]\n``` x');
   });
 
   it("多个代码区交替，仅普通片段被变换", () => {

@@ -5,22 +5,36 @@
 
 import { useEffect, useState } from "react";
 
-import { reason } from "../../api/library";
+import { canKeepPage } from "../../api/library";
 import {
   downloadMaterial, readPage, sourceInfo, type ReadingPage, type Removal, type SourceDetails, type Target,
 } from "../../api/revisions";
 import { useTranslation } from "../../i18n";
 import { issues } from "./issues";
-import { LibraryBackup } from "./LibraryBackup";
+import { LibraryBackup, type BackupState } from "./LibraryBackup";
 import { PendingRemovals, SourceActions } from "./SourceActions";
 import { useEntries } from "./useEntries";
+import { useReadingError } from "./useReadingError";
 
-interface Props {
+export type ArchiveSelection = Target | "first" | "list";
+
+interface BrowseProps {
   readonly libraryId: string;
-  readonly target: Target | "first";
+  readonly target: ArchiveSelection;
+  readonly removing: readonly string[];
   readonly navigate: (next: Target) => void;
   readonly changed: (result: Removal) => void;
 }
+
+interface Props extends BrowseProps {
+  readonly version: number;
+  readonly backup: BackupState;
+  readonly updateBackup: (state: BackupState) => void;
+  readonly remove: (target: Target) => void;
+  readonly onAction: () => void;
+}
+
+type Actions = (info: SourceDetails) => React.ReactNode;
 
 function Locations({ block }: {
   readonly block: ReadingPage["blocks"][number];
@@ -54,6 +68,7 @@ function UnitReading({ page, unit }: {
   readonly unit: ReadingPage["units"][number];
 }): React.JSX.Element {
   const { t } = useTranslation();
+  const report = useReadingError();
   const [error, setError] = useState<string>();
   const blocks = page.blocks.filter((b) => b.unit_id === unit.unit_id);
   return (
@@ -77,7 +92,7 @@ function UnitReading({ page, unit }: {
           <small>{asset.ref.size.toLocaleString()} B</small>
           <button type="button" onClick={() => {
             setError(undefined);
-            void downloadMaterial(page, asset).catch((error_: unknown) => { setError(reason(error_)); });
+            void downloadMaterial(page, asset).catch((error_: unknown) => { setError(report(error_)); });
           }}>{t("library.download")}</button>
         </div>
       ))}
@@ -86,53 +101,71 @@ function UnitReading({ page, unit }: {
   );
 }
 
-function Revision({ target, navigate, changed }: {
+function Revision({ target, navigate, actions }: {
   readonly target: Target;
-  readonly changed: Props["changed"];
+  readonly actions: Actions;
   readonly navigate: Props["navigate"];
 }): React.JSX.Element {
   const { t, language } = useTranslation();
+  const report = useReadingError();
   const [info, setInfo] = useState<SourceDetails>();
   const [reading, setReading] = useState<ReadingPage>();
   const [error, setError] = useState<string>();
   const [working, setWorking] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const source = target.source_id;
   const revision = target.revision_id;
   useEffect(() => {
     let closed = false;
+    // 两个请求都可能先得知停读，另一个请求先断网也不能吞掉拒读结果。
+    function failed(error_: unknown): undefined {
+      if (!closed) setError(report(error_));
+    }
     void Promise.all([
-      sourceInfo(source), readPage({ source_id: source, revision_id: revision }),
+      sourceInfo(source).catch(failed),
+      readPage({ source_id: source, revision_id: revision }).catch(failed),
     ]).then(([details, page]) => {
-      if (closed) return;
+      if (closed || !details || !page) return;
       if (page.current !== (details.current_revision_id === revision)) {
         setError("REVISION_CHANGED");
         return;
       }
       setInfo(details);
       setReading(page);
-    }).catch((error_: unknown) => {
-      if (!closed) setError(reason(error_));
     });
     return () => { closed = true; };
-  }, [source, revision]);
+  }, [source, revision, attempt, report]);
   async function more(): Promise<void> {
     if (!reading?.next_cursor || working) return;
     setWorking(true);
+    setError(undefined);
     try {
       const page = await readPage(target, reading.next_cursor);
+      if (page.current !== reading.current) {
+        setReading(undefined);
+        setError("REVISION_CHANGED");
+        return;
+      }
       const seen = new Set(reading.units.map((unit) => unit.unit_id));
       setReading({
         ...page, blocks: [...reading.blocks, ...page.blocks],
         units: [...reading.units, ...page.units.filter((unit) => !seen.has(unit.unit_id))],
       });
     } catch (error_: unknown) {
-      setReading(undefined);
-      setError(reason(error_));
+      if (!canKeepPage(error_)) setReading(undefined);
+      setError(report(error_));
     } finally {
       setWorking(false);
     }
   }
-  if (error) return <p role="alert">{t("library.error", { reason: error })}</p>;
+  if (error && !reading) return <div className="lib-stack">
+    <p role="alert">{t("library.error", { reason: error })}</p>
+    <button type="button" onClick={() => {
+      setError(undefined);
+      setInfo(undefined);
+      setAttempt((last) => last + 1);
+    }}>{t("common.retry")}</button>
+  </div>;
   if (!info || !reading) return <p role="status">{t("common.loading")}</p>;
   const notes = issues({ units: reading.units, quality: reading.metadata.quality }, t);
   const { decision } = reading.metadata;
@@ -170,29 +203,35 @@ function Revision({ target, navigate, changed }: {
         <ul>{notes.map((note) => <li key={note}>{note}</li>)}</ul>
       </details>}
       {reading.units.map((unit) => <UnitReading key={unit.unit_id} unit={unit} page={reading} />)}
+      {error && <p role="alert">{t("library.error", { reason: error })}</p>}
       {reading.next_cursor && <button type="button" disabled={working}
         onClick={() => { void more(); }}>{t("library.more")}</button>}
-      {reading.current && <SourceActions info={info} changed={changed} />}
+      {reading.current && actions(info)}
     </article>
   );
 }
 
-export function Archive({ libraryId, target, navigate, changed }: Props): React.JSX.Element {
+function Catalogue({ libraryId, target, navigate, changed, actions, removing, backup }: BrowseProps & {
+  readonly actions: Actions;
+  readonly backup: React.ReactNode;
+}): React.JSX.Element {
   const { t, language } = useTranslation();
-  const { page, error, loading, more } = useEntries(libraryId);
-  const first = page?.items[0];
+  const { page, error, loading, more, retry } = useEntries(libraryId);
+  const rows = page?.items.filter((row) => !removing.includes(row.source_id));
+  const first = rows?.[0];
   const active = target === "first"
     ? first && { source_id: first.source_id, revision_id: first.current_revision_id }
-    : target;
+    : (target === "list" ? undefined : target);
   return (
     <>
     <PendingRemovals libraryId={libraryId} changed={changed} />
     <div className="lib-columns lib-archive">
       <div className="lib-stack lib-list">
         {error && <p role="alert">{t("library.error", { reason: error })}</p>}
+        {error && !page && <button type="button" onClick={retry}>{t("common.retry")}</button>}
         {loading && <p role="status">{t("common.loading")}</p>}
-        {page?.items.length === 0 && <p className="lib-note">{t("library.empty")}</p>}
-        {page?.items.map((row) => (
+        {rows?.length === 0 && <p className="lib-note">{t("library.empty")}</p>}
+        {page && rows?.map((row) => (
           <button type="button" key={row.source_id} className="lib-item"
             aria-pressed={active?.source_id === row.source_id}
             onClick={() => { navigate({ source_id: row.source_id, revision_id: row.current_revision_id }); }}>
@@ -203,10 +242,34 @@ export function Archive({ libraryId, target, navigate, changed }: Props): React.
           </button>
         ))}
         {page?.next_cursor && <button type="button" disabled={loading} onClick={more}>{t("library.more")}</button>}
-        {page && <LibraryBackup libraryId={libraryId} />}
+        {page && backup}
       </div>
-      {active && <Revision key={active.revision_id} target={active} navigate={navigate} changed={changed} />}
+      {page && active && !removing.includes(active.source_id) &&
+        <Revision key={active.revision_id} target={active} navigate={navigate} actions={actions} />}
+      {target === "list" && rows && rows.length > 0 && <p className="lib-note">{t("library.noSelection")}</p>}
     </div>
     </>
   );
+}
+
+/** 清理使两种游标失效。只保留当前面板里尚未确认的选择，清单和正文重新读取。 */
+export function Archive({ version, backup, updateBackup, remove, onAction, ...view }: Props): React.JSX.Element {
+  const [deleting, setDeleting] = useState<Target>();
+  const [confirm, setConfirm] = useState(false);
+  function select(target: Target): void {
+    setDeleting(undefined);
+    view.navigate(target);
+  }
+  function actions(info: SourceDetails): React.ReactNode {
+    const ask = deleting?.source_id === info.source_id && deleting.revision_id === info.current_revision_id;
+    return <SourceActions info={info} remove={remove} ask={ask} setAsk={(open) => {
+      onAction();
+      setDeleting(open ? { source_id: info.source_id, revision_id: info.current_revision_id } : undefined);
+    }} />;
+  }
+  // 确认期间首项可能被挤到下一页。关闭提示后恢复原有选择方式。
+  const target = view.target === "first" && deleting ? deleting : view.target;
+  return <Catalogue key={version} {...view} target={target} navigate={select} actions={actions}
+    backup={<LibraryBackup libraryId={view.libraryId} state={backup} changed={updateBackup}
+      confirm={confirm} setConfirm={(open) => { onAction(); setConfirm(open); }} />} />;
 }

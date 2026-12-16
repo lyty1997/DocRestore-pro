@@ -38,6 +38,9 @@ from typing import TYPE_CHECKING
 import aiofiles
 
 from docrestore.output.code_layout_sidecar import source_binding
+from docrestore.output.renderer import (
+    ANCHORED_DOCUMENT_FILENAME, PUBLIC_IMAGES_FILENAME, write_image_manifest,
+)
 
 if TYPE_CHECKING:
     from docrestore.processing.code_file_grouping import PageColumn, SourceFile
@@ -220,6 +223,10 @@ async def render_code_files(
     document_path = output_dir / _COMPAT_DOCUMENT_FILENAME
     async with aiofiles.open(document_path, "w", encoding="utf-8") as f:
         await f.write("\n\n".join(document_chunks) + "\n")
+    if not private:
+        # 代码只发布索引、源码和兼容正文，重启后也不能读回旧预览。
+        (output_dir / ANCHORED_DOCUMENT_FILENAME).unlink(missing_ok=True)
+        write_image_manifest(output_dir / PUBLIC_IMAGES_FILENAME, ())
 
     return CodeRenderResult(
         files_dir=files_dir,

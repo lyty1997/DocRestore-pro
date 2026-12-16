@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import math
 import sqlite3
 from datetime import UTC, datetime
 from typing import Literal
@@ -83,7 +82,7 @@ def reserve(
     operation = new_id()
     attempt = attempt_for(operation)
     with store.lock:
-        with connect(store.path) as db:
+        with store.transaction() as db:
             existing = _lookup(db, owner, hashed, fingerprint)
             if existing:
                 return existing
@@ -97,7 +96,7 @@ def reserve(
                 encoding="utf-8",
             )
         try:
-            with connect(store.path, write=True) as db:
+            with store.transaction(write=True) as db:
                 if isinstance(request, Upload):
                     descriptor = claim_upload(db, store, principal, request, attempt)
                 elif isinstance(request, Delivered):
@@ -124,7 +123,7 @@ def input_for(
     store: Store, operation: str,
 ) -> tuple[str, Uploaded | TaskInput] | None:
     """单一工作进程内同一项只认领一次。重启后舍去上次尚未提交的产物。"""
-    with store.lock, connect(store.path, write=True) as db:
+    with store.transaction(write=True) as db:
         row = db.execute(
             """SELECT * FROM operations WHERE id=? AND state='preparing'
             AND owner='owner'""", (operation,),
@@ -157,7 +156,7 @@ def publish_stage(store: Store, candidate: Candidate) -> str:
     with store.lock:
         for ref in candidate.refs:
             store.objects.read(holder, ref)
-        with connect(store.path, write=True) as db:
+        with store.transaction(write=True) as db:
             row = db.execute(
                 """SELECT days,deadline FROM operations
                 WHERE id=? AND state='preparing'""", (attempt.operation_id,),
@@ -186,13 +185,18 @@ def publish_stage(store: Store, candidate: Candidate) -> str:
     return stage
 
 
+def fail_operation(db: sqlite3.Connection, operation: str, code: str) -> None:
+    """失败或超时与发布争用同一行，后到的收尾不能影响已转授的引用。"""
+    if db.execute(
+        """UPDATE operations SET state='failed',descriptor=NULL,reason=?
+        WHERE id=? AND state='preparing'""", (code, operation),
+    ).rowcount:
+        drop_refs(db, attempt_for(operation).holder)
+
+
 def failure(store: Store, operation: str, code: str) -> None:
     with store.lock, connect(store.path, write=True) as db:
-        if db.execute(
-            """UPDATE operations SET state='failed',descriptor=NULL,reason=?
-            WHERE id=? AND state='preparing'""", (code, operation),
-        ).rowcount:
-            drop_refs(db, attempt_for(operation).holder)
+        fail_operation(db, operation, code)
     store.objects.collect()
 
 
@@ -257,5 +261,6 @@ def timing(row: sqlite3.Row, now: float) -> dict[str, object]:
     return {
         "published_at": timestamp(row["published"]), "expires_at": timestamp(end),
         "remind_at": timestamp(end - DAY), "expiring": now >= end - DAY,
-        "remaining_seconds": max(0, math.ceil(end - now)),
+        # 工作台用它计算停读时间。展示取整不能延长内容的可见期。
+        "remaining_seconds": max(0, end - now),
     }

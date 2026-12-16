@@ -172,6 +172,10 @@ class _Tags(HTMLParser):
         self.row = False
         self.cell: tuple[str, int, int, bool] | None = None
         self.rows: list[list[Physical]] = []
+        self.number = 0
+        self.header_ids: dict[str, int | None] = {}
+        self.explicit: dict[int, list[str]] = {}
+        self.row_headers: set[int] = set()
 
     def _position(self) -> tuple[int, int]:
         row, column = self.getpos()
@@ -180,8 +184,7 @@ class _Tags(HTMLParser):
         self.cursor = current
         return current, self.byte_cursor
 
-    @staticmethod
-    def _attributes(attrs: list[tuple[str, str | None]]) -> bool:
+    def _attributes(self, attrs: list[tuple[str, str | None]]) -> bool:
         values = dict(attrs)
         if len(values) != len(attrs):
             raise AmbiguousTable
@@ -189,9 +192,37 @@ class _Tags(HTMLParser):
             value = values.get(name, "1")
             if not value or not re.fullmatch(r"[1-9][0-9]{0,4}", value.strip()):
                 raise AmbiguousTable
-        return values.get("scope") in ("row", "rowgroup")
+        scope = (values.get("scope") or "").lower()
+        if scope not in ("", "row", "col"):
+            # 行组与列组的范围不能用单格所占的行列近似。
+            raise AmbiguousTable
+        self.number += 1
+        if "headers" in values:
+            self.explicit[self.number] = (values["headers"] or "").split()
+        if scope == "row":
+            self.row_headers.add(self.number)
+        return scope == "row"
+
+    def resolve_headers(self, table: Table) -> None:
+        """显式关联覆盖位置推断，引用必须唯一指向同表内的其他 th。"""
+        for number, names in self.explicit.items():
+            cell = table.cells[number - 1]
+            cell.headers.clear()
+            cell.row_keys.clear()
+            for name in dict.fromkeys(names):
+                target = self.header_ids.get(name)
+                if not target or target == number:
+                    raise AmbiguousTable
+                if target in self.row_headers:
+                    cell.row_keys.append(target)
+                else:
+                    cell.headers.append(target)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if name := dict(attrs).get("id"):
+            self.header_ids[name] = (
+                self.number + 1 if tag == "th" and name not in self.header_ids else None
+            )
         if tag == "table":
             if self.inside or self.finished:
                 raise AmbiguousTable
@@ -247,4 +278,6 @@ def html_table(lines: Lines, span: Span) -> Table:
     parser.close()
     if not parser.finished or parser.cell is not None or parser.inside:
         raise AmbiguousTable
-    return _build(parse_one_table(html), parser.rows)
+    table = _build(parse_one_table(html), parser.rows)
+    parser.resolve_headers(table)
+    return table

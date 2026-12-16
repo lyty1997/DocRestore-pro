@@ -219,6 +219,7 @@ async def test_text_only(
     if variant not in {"missing", "map"}:
         assert "CODE_MAPPING_UNVERIFIED" in unit.missing
         assert unit.assets == []
+        assert not unit.evidence.get("quality")
 
 
 @pytest.mark.parametrize(("variant", "reason"), [
@@ -276,6 +277,40 @@ async def test_partial_compatibility(
     assert len(item.refs) == 1
     saved = store.objects.read(item.attempt.holder, item.units[0].body)
     assert saved == path.read_bytes()
+
+
+@pytest.mark.parametrize("change", ["put", "file", "layout", "index", "missing"])
+async def test_task_layout_requires_matching_code_evidence(
+    tmp_path: Path, change: str,
+) -> None:
+    fx = await code_task(tmp_path)
+    directory = fx.task.results[0].output_path.parent
+    task_id = fx.task.task_id
+    with patch("docrestore.api.routes._get_manager", return_value=fx.manager):
+        payload = await routes.get_task_code_layout(task_id)
+        name = payload.files[0].path
+        path = directory / "files" / name
+        text = path.read_text("utf-8").upper()
+        if change == "put":
+            edit = UpdateCodeFileRequest(content=text)
+            await update_task_code_file(task_id, name, edit)
+        elif change == "file":
+            path.write_text(text, "utf-8")
+        elif change == "layout":
+            changed = json.loads((directory / CODE_LAYOUT_FILENAME).read_bytes())
+            changed["files"][0]["lines"][0]["bbox"][0] += 1
+            (directory / CODE_LAYOUT_FILENAME).write_bytes(canonical(changed))
+        elif change == "index":
+            changed = json.loads((directory / "files-index.json").read_bytes())
+            changed[0]["line_no_range"][0] += 1
+            (directory / "files-index.json").write_bytes(canonical(changed))
+        else:
+            (directory / "files-index.json").unlink()
+        with pytest.raises(ApiBusinessError) as error:
+            await routes.get_task_code_layout(task_id)
+        assert error.value.status_code == 404
+        sibling = await routes.get_task_code_layout(task_id, "left")
+        assert sibling.files[0].path == name
 
 
 async def test_declared_count_and_edit_lock(
@@ -337,6 +372,33 @@ async def test_sidecar_count_is_checked_per_item(
         WarningEntry("code_files_summary", {"files": "1"}),
     ]))
     assert len((await fx.prepare(store, owner, 1)).units) == 1
+
+
+async def test_code_edit_failure_restores_file_and_index(tmp_path: Path) -> None:
+    fx = await code_task(tmp_path)
+    root = fx.task.results[0].output_path.parent
+    index = root / "files-index.json"
+    file = root / "files/src/m.py"
+    before = file.read_bytes(), index.read_bytes()
+    edit = UpdateCodeFileRequest(content="x = 4\n")
+    put = fx.manager.storage.put
+    calls = 0
+
+    async def fail_second(key: str, data: bytes | Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("第二次写入失败")
+        await put(key, data)
+
+    with (
+        patch("docrestore.api.routes._get_manager", return_value=fx.manager),
+        patch.object(fx.manager.storage, "put", side_effect=fail_second),
+        pytest.raises(ApiBusinessError) as blocked,
+    ):
+        await update_task_code_file(fx.task.task_id, "src/m.py", edit)
+    assert blocked.value.status_code == 500
+    assert (file.read_bytes(), index.read_bytes()) == before
 
 
 async def test_code_edit_requires_output_ownership(tmp_path: Path) -> None:

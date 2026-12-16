@@ -54,6 +54,7 @@ from markdown_it import MarkdownIt
 
 from docrestore.output.markdown_refs import (
     VisibleHTMLText,
+    configure_markdown,
     rendered_inline_text,
     rendered_tables,
 )
@@ -79,7 +80,7 @@ _CELL_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _TAG_RE = re.compile(r"<[^>]+>")
-_TABLE_PARSER = MarkdownIt("commonmark").enable("table")
+_TABLE_PARSER = configure_markdown(MarkdownIt("commonmark").enable("table"))
 
 
 class HTMLTableRecords(HTMLParser):

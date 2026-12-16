@@ -133,6 +133,10 @@ class PageOCR:
     source_exact_overlap_review: dict[str, int] | None = None
     #: 清洗来源存在未经确认的长重复，模型处理须保留来源并跳过受影响阶段。
     repeat_review_required: bool = False
+    #: 引擎已核验的首遍输入字节摘要，侧栏二次识别和派生几何不改变此来源。
+    ocr_input_sha256: str | None = None
+    #: 本轮 OCR 实际生成的裁图。空表表示没有裁图，另有图片交付机制的输入不提供。
+    crop_sha256: dict[str, str] | None = None
 
     @property
     def artifact_stem(self) -> str:
@@ -286,6 +290,10 @@ class PipelineResult:
     # 允许前端按 doc 粒度展示"部分完成"状态：成功 doc 可正常预览，失败 doc
     # 只展示 error 文本 + 保留 doc_dir 供 resume 跳过。
     error: str = ""
+    # 分册渲染页名摘要 → PNG 摘要。历史任务及无渲染步骤的结果没有这份记录。
+    preview_pages: dict[str, str] | None = None
+    # 本次文档或幻灯片识别的原始页名摘要，不代表派生图或原件摘要。
+    page_keys: set[str] | None = None
 
     @property
     def entity_check_incomplete(self) -> bool:

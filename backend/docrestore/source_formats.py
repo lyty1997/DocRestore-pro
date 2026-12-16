@@ -3,11 +3,17 @@
 
 """上传、服务器选图、手动框选与 OCR 共用的照片格式。"""
 
+import hashlib
 from pathlib import Path
 
 from PIL import Image
 
 PHOTO_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"})
+
+
+def preview_key(name: str) -> str:
+    """按分册内实际页名核对登记，不向任务库写入文件名明文。"""
+    return hashlib.sha256(name.encode("utf-8", "surrogateescape")).hexdigest()
 
 
 def is_page_filename(name: str) -> bool:
@@ -29,6 +35,8 @@ def scan_images(image_dir: Path) -> list[Path]:
 def validate_single_page_images(images: list[Path]) -> None:
     """一个输入文件对应一页；多帧 TIFF 必须先拆页，不能静默丢帧。"""
     for path in images:
+        if len(path.name.splitlines()) != 1 or "-->" in path.name:
+            raise ValueError("页标文件名含换行或注释结束符，请更名后重试")
         if path.suffix.lower() not in {".tif", ".tiff"}:
             continue
         try:

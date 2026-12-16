@@ -34,12 +34,19 @@ import contextlib
 import hashlib
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Protocol, runtime_checkable
+
+from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE
+from docrestore.output.markdown_refs import markdown_blocks
+from docrestore.output.ppt_layout import PPT_LAYOUT_FILENAME
+from docrestore.output.renderer import published_images
 
 try:
     import resource as _resource
@@ -50,6 +57,7 @@ logger = logging.getLogger(__name__)
 
 #: 导出产物缓存目录名（落在每个 doc_dir 下，不进 asset 白名单、不裸打进 zip）
 EXPORT_CACHE_DIRNAME = ".exports"
+_BARE_CR = re.compile(rb"\r(?!\n)")
 
 #: 导出子进程资源限额（POSIX）：墙钟超时为主，rlimit 为辅
 _EXPORT_RLIMIT_CPU_SECONDS = 60
@@ -111,19 +119,103 @@ class Exporter(Protocol):
         ...
 
 
-def export_content_hash(doc_md: Path) -> str:
-    """以 ``document.md`` 内容的 sha256 前 16 位做缓存键。
+def _companions(
+    directory: Path, fmt: str, published: frozenset[str] | None,
+) -> Iterator[Path]:
+    """同一套文件既参与摘要，也决定导出工具能在工作目录找到哪些附件。"""
+    if published is None:
+        paths = sorted((directory / "images").rglob("*"))
+    else:
+        paths = [directory / name for name in sorted(published)]
+    if fmt == "pptx":
+        paths.append(directory / PPT_LAYOUT_FILENAME)
+    root = directory.resolve()
+    for path in paths:
+        if path.is_file() and path.resolve() == root / path.relative_to(directory):
+            yield path
 
-    内容不变即复用产物，避免每次下载都重跑导出子进程。
-    """
-    digest = hashlib.sha256(doc_md.read_bytes()).hexdigest()
-    return digest[:16]
+
+def export_content_hash(doc_md: Path, fmt: str = "") -> str:
+    """含图导出逐文件校验本轮输入，正文相同也能识别同名换图和版面变动。"""
+    data = doc_md.read_bytes()
+    digest = hashlib.sha256(data)
+    if fmt in ("pdf", "docx") and _BARE_CR.search(data):
+        digest.update(b"\0pandoc-lines-v1\0")
+    if fmt in ("pdf", "docx") and b"$$" in data:
+        digest.update(b"\0display-math-v2\0")
+    if fmt == "pptx":
+        digest.update(b"\0markdown-slides-v2\0")
+    if fmt == "xlsx" and any(c.encode() in data for c in "\x85\u2028\u2029"):
+        digest.update(b"\0markdown-lines-v1\0")
+    if fmt in ("pdf", "docx", "xlsx") and b"<table" in data.lower():
+        digest.update(b"\0complete-table-v1\0")
+    if fmt in ("pptx", "xlsx") and any(mark in data for mark in (b"$", rb"\(", rb"\[")):
+        digest.update(b"\0math-literals-v1\0")
+    if fmt in ("pptx", "xlsx") and INCOMPLETE_ENTITY_NOTICE.encode() in data:
+        digest.update(b"\0entity-notice-v2\0")
+    if fmt in ("pdf", "docx", "pptx"):
+        directory = doc_md.parent
+        published = published_images(directory, directory)
+        digest.update(b"\0published\0" if published is not None else b"\0legacy\0")
+        for path in _companions(directory, fmt, published):
+            digest.update(path.relative_to(directory).as_posix().encode() + b"\0")
+            with path.open("rb") as source:
+                digest.update(hashlib.file_digest(source, "sha256").digest())
+    return digest.hexdigest()[:16]
+
+
+def pandoc_source(doc_md: Path, temporary: Path) -> Path:
+    """在临时排版稿中隔开表格和后文，去掉会让 Pandoc 切断展示公式的空行。"""
+    data = doc_md.read_bytes()
+    # Pandoc 会直接丢弃单独的 CR，只在临时排版稿中按原行数换行。
+    normalized = _BARE_CR.sub(b"\n", data)
+    if normalized == data and b"$$" not in data and b"<table" not in data.lower():
+        return doc_md
+    source = normalized.decode("utf-8")
+    parts: list[str] = []
+    cursor = 0
+    for start, end, token in markdown_blocks(source, {"math_flow", "html_block"}):
+        block = source[start:end]
+        if token.type == "html_block":
+            if not token.meta.get("separate_after"):
+                continue
+            rendered = block + ("\r\n" if block.endswith("\r\n") else "\n")
+        else:
+            rendered = re.sub(r"(?m)^[ \t]*\r?\n", "", block)
+        if rendered != block:
+            parts.extend((source[cursor:start], rendered))
+            cursor = end
+    if not parts and normalized == data:
+        return doc_md
+    parts.append(source[cursor:])
+    path = temporary / "typeset.md"
+    path.write_bytes("".join(parts).encode("utf-8"))
+    return path
+
+
+@contextlib.contextmanager
+def _export_source(
+    doc_md: Path, assets_dir: Path, fmt: str,
+) -> Iterator[tuple[Path, Path]]:
+    """按清单准备相对引用。旧交付没有清单时沿用原来的资源目录。"""
+    directory = doc_md.parent
+    published = published_images(directory, directory)
+    if published is None or fmt not in ("pdf", "docx", "pptx"):
+        yield doc_md, assets_dir
+        return
+    with tempfile.TemporaryDirectory(prefix="docrestore-export-") as temporary:
+        root = Path(temporary)
+        (root / "images").mkdir()
+        shutil.copyfile(doc_md, root / "document.md")
+        for path in _companions(directory, fmt, published):
+            shutil.copyfile(path, root / path.relative_to(directory))
+        yield root / "document.md", root / "images"
 
 
 def export_cache_path(doc_dir: Path, suffix: str, content_hash: str) -> Path:
-    """按格式和内容复用缓存；旧 XLSX 未保留脱敏提示，必须重新生成。"""
+    """按格式和内容复用缓存。XLSX 旧版缺脱敏提示或未识别含空白的结束标签。"""
     if suffix == "xlsx":
-        content_hash = f"v2-{content_hash}"
+        content_hash = f"v3-{content_hash}"
     return doc_dir / EXPORT_CACHE_DIRNAME / f"{content_hash}.{suffix}"
 
 
@@ -153,7 +245,8 @@ def export_to_cache(
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        exporter.export(doc_md, assets_dir, tmp_path)
+        with _export_source(doc_md, assets_dir, exporter.suffix) as (body, images):
+            exporter.export(body, images, tmp_path)
         os.replace(tmp_path, cache)
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -164,7 +257,7 @@ def clear_export_caches(root: Path) -> int:
 
     续跑（resume）复用同一 ``output_dir`` 时，``document.md`` 可能字节不变（LLM
     缓存命中产出相同字节）而附属输入（图片 / ``.ppt_layout.json``）已变；导出缓存键
-    只哈希 ``document.md``（见 :func:`export_content_hash`），命中即返回 stale 产物。
+    早期只取正文摘要，不能跨轮复用旧缓存。
     续跑前清空缓存即关闭该窗口（#3），下次下载按新产物重新导出。
 
     逐目录删除：良性 race（``FileNotFoundError``，遍历途中消失）静默；其它

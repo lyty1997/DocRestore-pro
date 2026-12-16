@@ -10,7 +10,8 @@ import json
 from io import BytesIO
 from pathlib import Path
 from threading import Event
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 from zipfile import ZipFile
 
 import pytest
@@ -25,15 +26,19 @@ from docrestore.library.contracts import LibraryError, Principal, canonical, dig
 from docrestore.library.delivery import Delivery, Notice, current_delivery
 from docrestore.library.objects import MAX_OBJECT
 from docrestore.library.store import Store
-from docrestore.models import PipelineResult, PipelineWarning
+from docrestore.models import PageOCR, PipelineResult, PipelineWarning
+from docrestore.ocr.deepseek_ocr2 import DeepSeekOCR2Engine
+from docrestore.output.code_renderer import render_code_files
 from docrestore.output.doc_meta_sidecar import (
     INCOMPLETE_ENTITY_NOTICE, DocMeta, WarningEntry, write_doc_meta,
 )
 from docrestore.output.exporters.json_exporter import build_document_json
 from docrestore.output.geometry_reference import publish_geometry_reference
 from docrestore.output.original import ORIGINAL_FILENAME
-from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME
-from docrestore.pipeline.render import pptx_to_markdown
+from docrestore.output.renderer import (
+    ANCHORED_DOCUMENT_FILENAME, publish_manual_image, published_images,
+)
+from docrestore.pipeline.render import PdfRenderResult, pdf, pptx_to_markdown
 from docrestore.pipeline.task_manager import (
     OutputDirectoryBusyError, Task, TaskManager, TaskStatus,
 )
@@ -117,6 +122,445 @@ async def test_pdf_cannot_inherit_code_from_previous_delivery(
             assert not any(name.startswith("files/") for name in archive.namelist())
 
 
+@pytest.mark.parametrize("image", [
+    '<img src="images/visible.png" SRC="images/other.png">',
+    '<img src=" images/visible.png ">',
+])
+async def test_attachment_is_the_rendered_html_image(
+    tmp_path: Path, store: Store, owner: Principal, image: str,
+) -> None:
+    fx = fixture_task(tmp_path)
+    out = fx.sample.result.parent
+    visible, other = "images/visible.png", "images/other.png"
+    Image.new("RGB", (8, 8), "blue").save(out / visible)
+    Image.new("RGB", (8, 8), "red").save(out / other)
+    (out / ".public_images").write_text(f"{visible}\n{other}\n", encoding="utf-8")
+    (out / ANCHORED_DOCUMENT_FILENAME).write_text(image, encoding="utf-8")
+    fx.sample.result.write_text(image, encoding="utf-8")
+    fx.task.results[0].markdown = image
+    item = await fx.prepare(store, owner)
+    asset, = [a for a in item.units[0].assets if a.ref.role == "attachment"]
+    assert asset.name == visible
+    expected = (out / visible).read_bytes()
+    assert store.objects.read(item.attempt.holder, asset.ref) == expected
+
+
+@pytest.mark.parametrize("entry", ["zip", "asset", "json", "manual", "code"])
+async def test_new_delivery_does_not_publish_old_images(
+    tmp_path: Path, entry: str,
+) -> None:
+    fx = fixture_task(tmp_path)
+    out = fx.sample.result.parent
+    stale = "images/old.png"
+    old = out / stale
+    Image.new("RGB", (8, 8)).save(old)
+    if entry == "code":
+        (out / ANCHORED_DOCUMENT_FILENAME).write_text("上次正文", encoding="utf8")
+        await render_code_files([], out)
+        assert published_images(out, out) == frozenset()
+        assert not (out / ANCHORED_DOCUMENT_FILENAME).exists()
+    else:
+        (out / ".pptx_images").write_text(stale + "\n", encoding="utf8")
+        root = tmp_path / "new-pdf"
+        root.mkdir()
+        make_pdf(root / "volume.pdf", ["new"])
+        manager = TaskManager(_build_pipeline(), storage=fx.manager.storage)
+        task = manager.create_task(str(root), str(out))
+        await manager.run_task(task.task_id)
+        assert task.status is TaskStatus.COMPLETED
+        with patch.object(routes, "_get_manager", return_value=manager):
+            if entry == "zip":
+                reply = await routes.download_task_result(task.task_id)
+                with ZipFile(BytesIO(bytes(reply.body))) as archive:
+                    assert stale not in archive.namelist()
+            elif entry == "asset":
+                with pytest.raises(ApiBusinessError) as error:
+                    await routes.get_task_asset(task.task_id, stale)
+                assert error.value.status_code == 404
+            elif entry == "json":
+                payload = build_document_json(out / "document.md", out / "images")
+                assert payload["unreferenced_assets"] == []
+                assert "volume_page_0001.png" in str(payload["document"])
+            elif entry == "manual":
+                manual = "manual_789.jpg"
+                Image.new("RGB", (5, 7)).save(out / "images" / manual)
+                publish_manual_image(out, manual)
+                assert published_images(out, out) == frozenset({f"images/{manual}"})
+    assert old.exists()
+
+
+@pytest.mark.parametrize("failure", ["quality", "meta"])
+async def test_pdf_reuse_does_not_inherit_old_report_after_io_error(
+    tmp_path: Path, store: Store, owner: Principal, failure: str,
+) -> None:
+    fx = fixture_task(tmp_path)
+    root = tmp_path / "pdf"
+    root.mkdir()
+    make_pdf(root / "volume.pdf", ["new"])
+    output = fx.sample.result.parent
+    fx.task.image_dir = str(root)
+    write_doc_meta(output, DocMeta(warnings=[WarningEntry("stale_warning")]))
+    (output / ".quality_report.json").write_text('{"issues":[{"code":"stale_issue"}]}')
+    target = (
+        "docrestore.pipeline.quality_report._publish_report" if failure == "quality"
+        else "docrestore.output.doc_meta_sidecar.write_doc_meta"
+    )
+    with patch(target, side_effect=OSError("synthetic write failure")):
+        fx.task.results = await _build_pipeline().process_tree(root, output)
+    item = await fx.prepare(store, owner)
+    payload = build_document_json(fx.sample.result, output / "images")
+    assert "stale_warning" not in str(payload["warnings"])
+    assert "stale_warning" not in str(item.quality)
+    assert "stale_issue" not in str(item.quality)
+    assert item.quality["meta_present"] == (failure != "meta")
+    assert (item.quality["issues"] is None) == (failure == "quality")
+
+
+async def test_pdf_page_inside_fence_is_bound_to_render(
+    tmp_path: Path, store: Store, owner: Principal,
+) -> None:
+    fx = fixture_task(tmp_path)
+    root = tmp_path / "pdf"
+    root.mkdir()
+    original = root / "volume.pdf"
+    make_pdf(original, ["one", "two"])
+    output = fx.sample.result.parent
+    fx.task.image_dir = str(root)
+    pipe = _build_pipeline()
+    fence = chr(96) * 3
+    content = [f"{fence}python\nprint(1)", f"print(2)\n{fence}"]
+
+    async def ocr(path: Path, target: Path) -> PageOCR:
+        index = int(path.stem.rsplit("_", 1)[1]) - 1
+        return PageOCR(
+            image_path=path, image_size=(100, 100), raw_text=content[index],
+            ocr_input_sha256=digest(path.read_bytes()),
+        )
+
+    pipe.set_ocr_engine(MagicMock(ocr=AsyncMock(side_effect=ocr)))
+    fx.task.results = await pipe.process_tree(root, output)
+    assert (output / ORIGINAL_FILENAME).is_file()
+    names = sorted(p.name for p in root.glob("*.png"))
+    assert len(names) == 2
+    assert all(name in fx.task.results[0].markdown for name in names)
+    body = (output / "document.md").read_bytes()
+    assert not any(name.encode() in body for name in names)
+    item = await fx.prepare(store, owner)
+    unit, = item.units
+    pages = unit.evidence["pages"]
+    assert isinstance(pages, list)
+    assert [p["page"] for p in pages if isinstance(p, dict)] == names
+    asset, = unit.assets
+    assert asset.ref.sha256 == digest(original.read_bytes())
+
+
+async def test_pdf_render_uses_the_original_it_binds(
+    tmp_path: Path, store: Store, owner: Principal,
+) -> None:
+    """只在 PDFium 打开和读取时换入另一份同页数的原件，发布前已恢复。"""
+    fx = fixture_task(tmp_path)
+    inputs = tmp_path / "source"
+    inputs.mkdir()
+    source = inputs / "volume.pdf"
+    make_pdf(source, ["correct version"])
+    original = source.read_bytes()
+    pipe = _build_pipeline()
+    expected = pdf.render_pdf_to_dir(
+        source, tmp_path / "reference", cfg=pipe.config.pdf, name_prefix="volume_",
+    )
+    rasterize = pdf._rasterize
+
+    def briefly_replace(*args: Any, **kwargs: Any) -> tuple[int, dict[str, str]]:
+        try:
+            make_pdf(source, ["other version"])
+            return rasterize(*args, **kwargs)
+        finally:
+            source.write_bytes(original)
+
+    fx.task.image_dir = str(inputs)
+    with patch.object(pdf, "_rasterize", side_effect=briefly_replace):
+        fx.task.results = await pipe.process_tree(inputs, fx.sample.result.parent)
+    item = await fx.prepare(store, owner)
+    asset, = item.units[0].assets
+    assert asset.ref.sha256 == digest(original)
+    for name, sha in expected.pages:
+        assert digest((inputs / name).read_bytes()) == sha
+
+
+@pytest.mark.parametrize("step", ["manual", "rectify", "transformed", "unproven"])
+async def test_pdf_binding_checks_preprocessing_input(
+    tmp_path: Path, store: Store, owner: Principal, step: str,
+) -> None:
+    """原件、页图、裁剪输入和识别结果必须来自同一轮。"""
+    from docrestore.processing import content_crop, slide_rectify
+
+    fx = fixture_task(tmp_path)
+    inputs = tmp_path / "source"
+    inputs.mkdir()
+    source = inputs / "volume.pdf"
+    make_pdf(source, ["correct version"])
+    page = inputs / "volume_page_0001.png"
+    pipe = _build_pipeline()
+    pipe.config.ocr.model = "deepseek/DeepSeek-OCR-2"
+    pipe.config.ppt.enable = step == "rectify"
+    if step in {"manual", "transformed"}:
+        pipe.config.ocr.crop_boxes = {page.name: (0, 0, 100, 100)}
+    fx.task.image_dir = str(inputs)
+    output = fx.sample.result.parent
+    seen: list[str] = []
+
+    async def ocr(path: Path, target: Path) -> PageOCR:
+        if step == "transformed":
+            Image.new("RGB", (100, 100), "red").save(path)
+        with Image.open(path) as image:
+            color = image.convert("RGB").getpixel((50, 50))
+            seen.append("original" if color == (255, 255, 255) else "wrong")
+            return PageOCR(
+                image_path=path, image_size=image.size, raw_text=seen[-1],
+                ocr_input_sha256=(
+                    None if step == "unproven" else digest(path.read_bytes())
+                ),
+            )
+
+    pipe.set_ocr_engine(MagicMock(ocr=AsyncMock(side_effect=ocr)))
+    if step in {"manual", "rectify"}:
+        module, name = (
+            (content_crop, "crop_page_manual") if step == "manual"
+            else (slide_rectify, "rectify_page")
+        )
+        transform = getattr(module, name)
+
+        async def swap(*args: Any, **kwargs: Any) -> Path:
+            original = page.read_bytes()
+            try:
+                Image.new("RGB", (300, 300), "red").save(page)
+                result = await transform(*args, **kwargs)
+                assert isinstance(result, Path)
+                return result
+            finally:
+                page.write_bytes(original)
+
+        corners = slide_rectify.Quad((0, 0), (100, 0), (100, 100), (0, 100))
+        with (
+            patch.object(module, name, side_effect=swap),
+            patch.object(slide_rectify, "detect_slide_quad", return_value=corners),
+        ):
+            fx.task.results = await pipe.process_tree(inputs, output)
+        assert seen == ["original"]
+        item = await fx.prepare(store, owner)
+        asset, = item.units[0].assets
+        assert asset.ref.sha256 == digest(source.read_bytes())
+    elif step == "transformed":
+        with pytest.raises(ValueError, match="渲染页在识别期间发生变化"):
+            await pipe.process_tree(inputs, output)
+        assert not (output / ORIGINAL_FILENAME).exists()
+    else:
+        fx.task.results = await pipe.process_tree(inputs, output)
+        item = await fx.prepare(store, owner)
+        assert item.units[0].assets == []
+        assert "ORIGINAL_MISSING" in item.units[0].missing
+        assert not (output / ORIGINAL_FILENAME).exists()
+
+
+async def test_partial_pdf_without_inputs_cannot_offer_previews_as_originals(
+    tmp_path: Path, store: Store, owner: Principal,
+) -> None:
+    fx = fixture_task(tmp_path)
+    inputs = tmp_path / "source"
+    inputs.mkdir()
+    source = inputs / "volume.pdf"
+    make_pdf(source, ["one", "two"])
+    pipe = _build_pipeline()
+    pipe.config.ocr.model = "deepseek/DeepSeek-OCR-2"
+    pipe.config.ocr.exclude_images = ["volume_page_0002.png"]
+    fx.task.image_dir = str(inputs)
+    fx.task.results = await pipe.process_tree(inputs, fx.sample.result.parent)
+    source.unlink()
+    (inputs / ".render_done.json").unlink()
+    assert (inputs / "volume_page_0001.png").is_file()
+    item = await fx.prepare(store, owner)
+    assert item.units[0].assets == []
+    assert "ORIGINAL_MISSING" in item.units[0].missing
+
+
+async def test_old_pdf_page_hashes_alone_cannot_prove_the_render_input(
+    tmp_path: Path, store: Store, owner: Principal,
+) -> None:
+    fx = fixture_task(tmp_path)
+    inputs = tmp_path / "source"
+    inputs.mkdir()
+    source = inputs / "volume.pdf"
+    make_pdf(source, ["original"])
+    pipe = _build_pipeline()
+    output = fx.sample.result.parent
+    fx.task.image_dir = str(inputs)
+    fx.task.results = await pipe.process_tree(inputs, output)
+    marker = inputs / ".render_done.json"
+    data = json.loads(marker.read_bytes())
+    data.pop("from_snapshot", None)
+    marker.write_bytes(canonical(data))
+    item = await fx.prepare(store, owner)
+    assert "ORIGINAL_MISSING" in item.units[0].missing
+    fx.task.results = await pipe.process_tree(inputs, output)
+    asset, = (await fx.prepare(store, owner)).units[0].assets
+    assert asset.ref.sha256 == digest(source.read_bytes())
+    assert list(inputs.glob("*.png")) == [inputs / "volume_page_0001.png"]
+
+
+async def test_rerender_elsewhere_cannot_upgrade_legacy_pdf_binding(
+    tmp_path: Path, store: Store, owner: Principal,
+) -> None:
+    fx = fixture_task(tmp_path)
+    root = tmp_path / "pdf"
+    root.mkdir()
+    source = root / "volume.pdf"
+    make_pdf(source, ["replacement"])
+    pipe = _build_pipeline()
+    output = fx.sample.result.parent
+    fx.task.image_dir = str(root)
+    fx.task.results = await pipe.process_tree(root, output)
+    marker = root / ".render_done.json"
+    record = json.loads(marker.read_bytes())
+    record.pop("from_snapshot", None)
+    marker.write_bytes(canonical(record))
+    binding = output / ORIGINAL_FILENAME
+    data = json.loads(binding.read_bytes())
+    data["version"] = 1
+    binding.write_bytes(canonical(data))
+    before = await fx.prepare(store, owner)
+    assert not before.units[0].assets
+
+    # 另一任务重绘后，输入侧有了新版证明，但旧成稿没有核验过实际 OCR 输入。
+    await pipe.process_tree(root, tmp_path / "other-output")
+    old = await fx.prepare(store, owner)
+    assert old.units[0].body.sha256 == before.units[0].body.sha256
+    assert not old.units[0].assets
+    assert "ORIGINAL_MISSING" in old.units[0].missing
+    fx.task.results = await pipe.process_tree(root, output)
+    asset, = (await fx.prepare(store, owner)).units[0].assets
+    assert asset.ref.sha256 == digest(source.read_bytes())
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+async def test_pdf_deepseek_cache_tracks_rendered_bytes(
+    tmp_path: Path, store: Store, owner: Principal, batch: int,
+) -> None:
+    """只替换推理进程，保留真实缓存、渲染、成稿和暂存路径。"""
+    fx = fixture_task(tmp_path)
+    root = tmp_path / "pdf"
+    root.mkdir()
+    original = root / "volume.pdf"
+    output = fx.sample.result.parent
+    fx.task.image_dir = str(root)
+    pipe = _build_pipeline()
+    pipe.config.ocr.ocr_batch_size = batch
+    pipe.config.ocr.model = "deepseek/DeepSeek-OCR-2"
+    engine = DeepSeekOCR2Engine(pipe.config.ocr)
+    pipe.set_ocr_engine(engine)
+
+    def infer(path: Path, target: Path) -> dict[str, object]:
+        folder = target / f"{path.stem}_OCR"
+        folder.mkdir(exist_ok=True)
+        body = digest(path.read_bytes())
+        (folder / "result.mmd").write_text(body)
+        return {
+            "ok": True, "raw_text": body, "image_size": [100, 100],
+            "image_path": str(path), "ocr_dir": str(folder), "input_sha256": body,
+        }
+
+    async def worker(cmd: dict[str, object]) -> dict[str, object]:
+        target = Path(str(cmd["output_dir"]))
+        paths = cmd.get("image_paths")
+        if isinstance(paths, list):
+            return {"ok": True, "results": [infer(Path(p), target) for p in paths]}
+        return infer(Path(str(cmd["image_path"])), target)
+
+    page_bytes = b""
+    original_ocr = engine.ocr
+
+    async def swapped(path: Path, target: Path) -> PageOCR:
+        current = path.read_bytes()
+        try:
+            path.write_bytes(page_bytes)
+            return await original_ocr(path, target)
+        finally:
+            path.write_bytes(current)
+
+    with patch.object(engine, "_send_command", side_effect=worker) as send:
+        for label in ("first", "replacement"):
+            make_pdf(original, [label])
+            if page_bytes and batch == 1:
+                # 仅在缓存查验时临时出现旧页，绑定时磁盘已换回本轮页。
+                with (
+                    patch.object(engine, "ocr", side_effect=swapped),
+                    pytest.raises(ValueError, match="渲染页在识别期间发生变化"),
+                ):
+                    await pipe.process_tree(root, output)
+                send.assert_not_called()
+                assert not (output / ORIGINAL_FILENAME).exists()
+            fx.task.results = await pipe.process_tree(root, output)
+            page, = root.glob("*.png")
+            page_bytes = page.read_bytes()
+            item = await fx.prepare(store, owner)
+            unit, = item.units
+            asset, = unit.assets
+            assert asset.ref.sha256 == digest(original.read_bytes())
+            body = store.objects.read(item.attempt.holder, unit.body).decode()
+            assert digest(page_bytes) in body
+            send.reset_mock()
+            await pipe.process_tree(root, output)
+            send.assert_not_called()
+        cache, = output.rglob("result.mmd")
+        cache.write_text("changed")
+        result, = await pipe.process_tree(root, output)
+        assert digest(page.read_bytes()) in result.markdown
+        send.assert_called_once()
+        marker, = output.rglob(".deepseek-cache.json")
+        marker.unlink()
+        send.reset_mock()
+        await pipe.process_tree(root, output)
+        send.assert_called_once()
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_pdf_alternate_prefix_and_pre_manifest_pages(
+    tmp_path: Path, store: Store, owner: Principal, legacy: bool,
+) -> None:
+    fx = fixture_task(tmp_path)
+    root = tmp_path / "pdf"
+    root.mkdir()
+    original = root / "volume.pdf"
+    make_pdf(original, ["one", "two"])
+    pipe = _build_pipeline()
+    sentinel = root / ".render_done.json"
+    photo = root / f"{original.stem}_page_0002.png"
+    if legacy:
+        await pipe.process_tree(root, tmp_path / "baseline")
+        record = json.loads(sentinel.read_bytes())
+        for key in ("pages", "previous_pages", "from_snapshot"):
+            del record[key]
+        sentinel.write_bytes(canonical(record))
+    else:
+        Image.new("RGB", (24, 42)).save(photo)
+        pipe.config.ocr.exclude_images = [photo.name]
+    unchanged = photo.read_bytes()
+    fx.task.image_dir = str(root)
+    for _ in range(2):
+        fx.task.results = await pipe.process_tree(root, fx.sample.result.parent)
+        result, = fx.task.results
+        assert "pdf_mixed_inputs" not in {w.code for w in result.warnings}
+        assert result.markdown.count("<!-- page:") == 2
+        assert photo.read_bytes() == unchanged
+        item = await fx.prepare(store, owner)
+        asset, = item.units[0].assets
+        assert asset.ref.sha256 == digest(original.read_bytes())
+    if legacy:
+        Image.new("RGB", (42, 24)).save(photo)
+        result, = await pipe.process_tree(root, tmp_path / "changed")
+        assert photo.name in result.markdown
+        assert "pdf_mixed_inputs" in {w.code for w in result.warnings}
+
+
 async def test_pdf_retry_uses_only_current_render(
     tmp_path: Path, store: Store, owner: Principal,
 ) -> None:
@@ -139,6 +583,10 @@ async def test_pdf_retry_uses_only_current_render(
     assert isinstance(retry, Task)
     await fx.manager.run_task(retry.task_id)
     assert retry.status is TaskStatus.COMPLETED
+    with patch.object(routes, "_get_manager", return_value=fx.manager):
+        report = await routes.get_task_quality_report(retry.task_id)
+        expected = Path(retry.output_dir) / ".quality_report.json"
+        assert report == json.loads(expected.read_bytes())
     fx.task = retry
     item = await fx.prepare(store, owner)
     assert old_pages[0].name in retry.results[0].markdown
@@ -402,7 +850,10 @@ async def test_pptx_does_not_inherit_old_report(
              else "cleaner.repeat_review")
     (out / ".quality_report.json").write_bytes(canonical({"issues": [{"code": issue}]}))
     fx.task = fx.manager.create_task(str(root), str(out))
-    with patch("docrestore.pipeline.render.render_pptx_to_dir"):
+    preview = PdfRenderResult(
+        1, 1, source_pages=1, pages=(("deck_slide_0001.png", digest(b"preview")),),
+    )
+    with patch("docrestore.pipeline.render.render_pptx_to_dir", return_value=preview):
         await fx.manager.run_task(fx.task.task_id)
     assert fx.task.status == TaskStatus.COMPLETED
     assert not fx.task.results[0].warnings
@@ -454,10 +905,15 @@ async def test_pptx_reuse_is_scoped_to_current_publication(
     assert (out / stale).is_file()
 
 
+@pytest.mark.parametrize("alias", [False, True])
 async def test_ppt_original(
-    tmp_path: Path, store: Store, owner: Principal,
+    tmp_path: Path, store: Store, owner: Principal, *, alias: bool,
 ) -> None:
     fx = fixture_task(tmp_path)
+    if alias:
+        root = tmp_path / "input"
+        root.symlink_to(fx.photo.parent, target_is_directory=True)
+        fx.task.image_dir = str(root)
     presentation = Presentation()
     slide = presentation.slides.add_slide(presentation.slide_layouts[0])
     slide.shapes.title.text = fx.sample.query
@@ -496,6 +952,28 @@ async def test_ppt_original(
     assert preview.format == item.format
     assert preview.units[0].assets == []
     assert "ORIGINAL_MISSING" in preview.units[0].missing
+
+
+async def test_photo_page_spans_follow_code_with_literal_marker(
+    tmp_path: Path, store: Store, owner: Principal,
+) -> None:
+    fx = fixture_task(tmp_path)
+    first, second = fx.sample.pages
+    Image.new("RGB", (11, 7)).save(fx.photo.with_name(second))
+    top = "~~~md\n<!-- page: example.jpg -->\n\n\n节一"
+    bottom = "    节二\n~~~"
+    body = f"{top}\n{bottom}\n"
+    fx.sample.result.write_text(body, "utf8")
+    preview = f"<!-- page: {first} -->\n{top}\n<!-- page: {second} -->\n{bottom}\n"
+    fx.sample.result.with_name(ANCHORED_DOCUMENT_FILENAME).write_text(preview, "utf8")
+    item = await fx.prepare(store, owner)
+    unit, = item.units
+    assert [asset.name for asset in unit.assets] == [first, second]
+    assert unit.evidence["pages"] == [
+        {"page": first, "start": 0, "end": len(top.encode()), "precision": "candidate"},
+        {"page": second, "start": len(top.encode()) + 1, "end": len(body.encode()) - 1,
+         "precision": "candidate"},
+    ]
 
 
 async def test_blank_page_original_is_separate_from_anchor(
@@ -575,8 +1053,9 @@ async def test_photos_do_not_accumulate_before_save(
 
 
 @pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("alias", [False, True])
 async def test_pdf_version_is_bound_to_the_delivery(
-    tmp_path: Path, store: Store, owner: Principal, batch: bool,
+    tmp_path: Path, store: Store, owner: Principal, *, batch: bool, alias: bool,
 ) -> None:
     fx = fixture_task(tmp_path)
     root = tmp_path / "pdf"
@@ -585,6 +1064,9 @@ async def test_pdf_version_is_bound_to_the_delivery(
     make_pdf(original, ["first"])
     if batch:
         make_pdf(root / "second.pdf", ["other"])
+    if alias:
+        root = tmp_path / "input"
+        root.symlink_to(original.parent, target_is_directory=True)
     fx.task.image_dir = str(root)
     fx.task.results = await _build_pipeline().process_tree(
         root, fx.sample.result.parent,
@@ -638,10 +1120,16 @@ async def test_photo_name_is_not_render_evidence(
 
 
 @pytest.mark.parametrize("derived", [False, True])
+@pytest.mark.parametrize("alias", [False, True])
 async def test_photo_geometry_digest(
-    tmp_path: Path, store: Store, owner: Principal, derived: bool,
+    tmp_path: Path, store: Store, owner: Principal, *, derived: bool, alias: bool,
 ) -> None:
     fx = fixture_task(tmp_path)
+    if alias:
+        root = tmp_path / "input"
+        root.symlink_to(fx.photo.parent, target_is_directory=True)
+        fx.task.image_dir = str(root)
+        assert not (await fx.prepare(store, owner)).units[0].assets
     out = fx.sample.result.parent
     geometry = fx.photo
     if derived:
@@ -654,6 +1142,10 @@ async def test_photo_geometry_digest(
         coordinate_space="derived" if derived else "input",
     )
     first = await fx.prepare(store, owner)
+    if alias and derived:
+        assert not first.units[0].assets
+        assert "ORIGINAL_MISSING" in first.units[0].missing
+        return
     asset, = first.units[0].assets
     original = fx.photo.read_bytes()
     assert store.objects.read(first.attempt.holder, asset.ref) == original
@@ -701,6 +1193,47 @@ async def test_server_selected_original(
     else:
         assert unit.assets == []
         assert "ORIGINAL_MISSING" in unit.missing
+
+
+@pytest.mark.parametrize("source", [False, True])
+async def test_registration_checked_through_publication(
+    tmp_path: Path, store: Store, owner: Principal,
+    *, source: bool,
+) -> None:
+    fx = fixture_task(tmp_path)
+    root = fx.photo.parent if source else fx.sample.result.parent
+    alias = root.with_name("alias")
+    alias.symlink_to(root, target_is_directory=True)
+    if source:
+        fx.task.image_dir = str(alias)
+        publish_geometry_reference(
+            output_dir=fx.sample.result.parent, page_filename=fx.photo.name,
+            original_image_path=fx.photo, geometry_image_path=fx.photo,
+            geometry_sha256=digest(fx.photo.read_bytes()), image_size=(96, 64),
+            coordinate_space="input",
+        )
+    else:
+        fx.task.output_dir = str(alias)
+    other = root.with_name("other")
+    other.mkdir()
+    save = Delivery.save
+
+    def replace(delivery: Delivery, target: Store, attempt: Attempt) -> Candidate:
+        alias.unlink()
+        alias.symlink_to(other, target_is_directory=True)
+        return save(delivery, target, attempt)
+
+    with patch.object(Delivery, "save", replace):
+        with pytest.raises(LibraryError, match="SNAPSHOT_CHANGED"):
+            await fx.prepare(store, owner)
+    assert not any(store.objects.usage().values())
+    if source:
+        missing = await fx.prepare(store, owner)
+        assert not missing.units[0].assets
+        assert "ORIGINAL_MISSING" in missing.units[0].missing
+        return
+    with pytest.raises(LibraryError, match="RESULT_NOT_DELIVERED"):
+        await fx.prepare(store, owner)
 
 
 async def test_selector_link_change_during_snapshot(

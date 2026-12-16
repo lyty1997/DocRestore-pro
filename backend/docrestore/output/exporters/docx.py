@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -37,19 +44,59 @@ pandoc 是外部二进制（~150MB）：缺失 fail-closed（:class:`ExportToolU
 
 from __future__ import annotations
 
+import re
 import tempfile
+from html import escape
+from html.parser import HTMLParser
 from pathlib import Path
 
 from docrestore.output.exporters.base import (
     ExportToolUnavailable,
+    pandoc_source,
     resolve_tool,
     run_export_command,
 )
+from docrestore.output.markdown_refs import html_image_attributes, local_image_reference
 
 #: 第一遍 pandoc 输入格式：GFM + 美元号 TeX 数学
 _PANDOC_FROM = "gfm+tex_math_dollars"
 #: 中间 HTML 文件名（落临时目录，两遍转换之间传递）
 _INTERMEDIATE_HTML = "intermediate.html"
+
+
+class _DocxImages(HTMLParser):
+    """第二遍读取前消除本地图片路径两端的空白，防止 Pandoc 编成文件名。"""
+
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        self.text = text
+        self.starts = [0, *(m.end() for m in re.finditer("\n", text))]
+        self.parts: list[str] = []
+        self.cursor = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "img":
+            return
+        values = html_image_attributes(attrs)
+        src = values.get("src") or ""
+        if not local_image_reference(src) or (len(attrs) == len(values)
+                                               and ("src", src) in attrs):
+            return
+        row, col = self.getpos()
+        start = self.starts[row - 1] + col
+        fields = " ".join(
+            key if val is None else f'{key}="{escape(val)}"'
+            for key, val in reversed(values.items())
+        )
+        self.parts.extend((self.text[self.cursor:start], f"<img {fields}>"))
+        self.cursor = start + len(self.get_starttag_text() or "")
+
+    def normalize(self, path: Path) -> None:
+        self.feed(self.text)
+        self.close()
+        if self.parts:
+            self.parts.append(self.text[self.cursor:])
+            path.write_text("".join(self.parts), encoding="utf-8")
 
 
 class DocxExporter:
@@ -80,7 +127,7 @@ class DocxExporter:
             # 第一遍：markdown → HTML5（原始 <table>/<img> 内联、$..$ → MathML）
             run_export_command(
                 [
-                    pandoc, str(doc_md),
+                    pandoc, str(pandoc_source(doc_md, Path(tmp))),
                     "-f", _PANDOC_FROM,
                     "-t", "html5", "--mathml",
                     "-o", str(html_path),
@@ -88,6 +135,7 @@ class DocxExporter:
                 ],
                 cwd=doc_dir, tool=self.tool, fmt=self.suffix,
             )
+            _DocxImages(html_path.read_text(encoding="utf-8")).normalize(html_path)
             # 第二遍：HTML → docx（<table>/<img> 转原生、MathML → OMML）。
             # 必须显式 -t docx：out_path 可能是带 .tmp 后缀的原子写临时文件
             # （export_to_cache 传 ``{stem}.docx.tmp``），pandoc 靠扩展名推断会

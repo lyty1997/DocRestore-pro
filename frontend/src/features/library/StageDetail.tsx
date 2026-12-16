@@ -6,22 +6,31 @@
 import { useEffect, useRef, useState } from "react";
 
 import {
-  discard, downloadAsset, exportStage, operation, readStage, reason, type Group, type Preview,
+  canKeepPage, downloadAsset, newKey, operation, readStage, type Group, type Preview,
 } from "../../api/library";
-import type { Receipt } from "../../api/revisions";
+import type { Admission } from "../../api/revisions";
 import { useTranslation } from "../../i18n";
 import { issues } from "./issues";
 import { AdmissionForm } from "./AdmissionForm";
+import { DAY_MS, nextCheck, now, onResume, remainingMs, until, type Instant } from "./stageTime";
+import { useReadingError } from "./useReadingError";
+
+export type StageDecision = Admission | (Pick<Admission, "item" | "key"> & { readonly discard: true });
 
 interface Props {
   readonly id: string;
   readonly libraryId: string;
-  readonly admitted: (receipt: Receipt) => void;
+  readonly removing: readonly string[];
+  readonly submit: (decision: StageDecision) => void;
+  readonly onAction: () => void;
+  readonly awaitingReceipt: boolean;
+  readonly download: (stage: string) => Promise<void>;
   readonly changed: (target: Group, message: string, stage?: string) => void;
 }
 
 function Draft({ item }: { readonly item: Preview }): React.JSX.Element {
   const { t } = useTranslation();
+  const report = useReadingError();
   const notes = issues(item, t);
   const [failure, setFailure] = useState<string>();
   const [ordinal, setOrdinal] = useState(0);
@@ -62,7 +71,7 @@ function Draft({ item }: { readonly item: Preview }): React.JSX.Element {
             <button type="button" onClick={() => {
               setFailure(undefined);
               void downloadAsset(item.stage_id, asset.ref.id).catch((error: unknown) => {
-                setFailure(reason(error));
+                setFailure(report(error));
               });
             }}>{t("library.download")}</button>
           )}
@@ -73,85 +82,126 @@ function Draft({ item }: { readonly item: Preview }): React.JSX.Element {
   );
 }
 
-export function StageDetail({ id, libraryId, admitted, changed }: Props): React.JSX.Element {
+export function StageDetail({
+  id, libraryId, removing, submit, onAction, awaitingReceipt, changed, download,
+}: Props): React.JSX.Element {
   const { t, language } = useTranslation();
+  const report = useReadingError();
   const [item, setItem] = useState<Preview>();
   const [error, setError] = useState<string>();
+  const [refreshError, setRefreshError] = useState<string>();
   const [confirm, setConfirm] = useState(false);
   const [review, setReview] = useState(false);
   const [working, setWorking] = useState(false);
   const mounted = useRef(false);
+  const exporting = useRef(false);
+  const expires = useRef<Instant>({ wall: 0, monotonic: 0 });
   useEffect(() => {
     mounted.current = true;
     let closed = false;
+    const requested = now();
     void readStage(id).then((data) => {
-      if (!closed) setItem(data);
+      if (closed) return;
+      expires.current = until(requested, data.remaining_seconds * 1000);
+      if (remainingMs(expires.current, now()) <= 0) setError("STAGE_EXPIRED");
+      else setItem(data);
     }).catch((error_: unknown) => {
-      if (!closed) setError(reason(error_));
+      if (!closed) setError(report(error_));
     });
     return () => { closed = true; mounted.current = false; };
-  }, [id]);
+  }, [id, report]);
 
   useEffect(() => {
     if (item === undefined) return;
     let closed = false;
-    const expire = (): void => {
-      if (!closed) changed("cleanup", t("library.expired"));
+    // 保留首次获取时计算的截止时间。切换语言或提醒状态时不能重新起算。
+    let deadline: number | undefined;
+    const schedule = (): boolean => {
+      globalThis.clearTimeout(deadline);
+      if (closed) return false;
+      const current = now();
+      const remaining = remainingMs(expires.current, current);
+      if (remaining <= 0) {
+        closed = true;
+        changed("cleanup", t("library.expired"));
+        return false;
+      }
+      // 休眠或校时后，将较短的剩余时间同时用于两种时钟。
+      expires.current = until(current, remaining);
+      if (!item.expiring && remaining <= DAY_MS) setItem({ ...item, expiring: true });
+      deadline = globalThis.setTimeout(schedule, nextCheck(remaining));
+      return true;
     };
     const refresh = (): void => {
+      if (!schedule()) return;
+      const requested = now();
       void operation(item.operation_id).then((view) => {
         if (closed) return;
-        if (view.state === "expired") expire();
-        else if (view.state_version !== item.state_version) {
+        setRefreshError(undefined);
+        if (view.can_preview === false) {
+          changed(item.state, t("library.refreshNeeded"));
+          return;
+        }
+        if (view.remaining_seconds !== undefined) {
+          const limit = until(requested, view.remaining_seconds * 1000);
+          expires.current = {
+            wall: Math.min(expires.current.wall, limit.wall),
+            monotonic: Math.min(expires.current.monotonic, limit.monotonic),
+          };
+          if (!schedule()) return;
+        }
+        if (view.state === "exported" && exporting.current) return;
+        if (view.state === "expired") changed("cleanup", t("library.expired"));
+        // 操作终态不含版本或正式来源 ID。撤下预览，回执由工作台按原请求取回。
+        else if (view.state === "admitted") changed(item.state, "");
+        else if (view.state === "exported" && item.state !== "exported" && view.stage_id === id) {
+          changed("exported", t("library.refreshNeeded"), id);
+        } else if (view.state_version !== item.state_version) {
           changed("pending", t("library.refreshNeeded"));
-        } else if (view.expiring !== undefined && view.expiring !== item.expiring) {
+        } else if (view.expiring && !item.expiring) {
           setItem({ ...item, expiring: view.expiring,
             remaining_seconds: view.remaining_seconds ?? item.remaining_seconds });
         }
       }).catch((error_: unknown) => {
-        if (!closed) { setItem(undefined); setError(reason(error_)); }
+        if (closed) return;
+        if (canKeepPage(error_)) setRefreshError(report(error_));
+        else { setItem(undefined); setError(report(error_)); }
       });
     };
+    schedule();
     const timer = globalThis.setInterval(refresh, 30_000);
-    // 浏览器计时器最大间隔比默认 30 天短。长时段由服务器重查。
-    const deadline = item.remaining_seconds < 2_000_000
-      ? globalThis.setTimeout(expire, item.remaining_seconds * 1000) : undefined;
-    globalThis.addEventListener("focus", refresh);
+    const stop = onResume(refresh);
     return () => {
       closed = true;
       globalThis.clearInterval(timer);
       globalThis.clearTimeout(deadline);
-      globalThis.removeEventListener("focus", refresh);
+      stop();
     };
-  }, [changed, item, t]);
+  }, [changed, id, item, report, t]);
 
-  async function resolve(remove: boolean): Promise<void> {
+  async function exportDraft(): Promise<void> {
     if (working) return;
     setWorking(true);
     setError(undefined);
     try {
-      if (remove) {
-        const result = await discard(id);
-        if (!mounted.current) return;
-        if (result.state === "discarding") changed("cleanup", t("library.cleanupHint"));
-        else changed("pending", t("library.discarded"));
-      } else {
-        await exportStage(id);
-        if (mounted.current) changed("exported", t("library.downloaded"), id);
-      }
+      exporting.current = true;
+      await download(id);
+      if (mounted.current) changed("exported", t("library.downloaded"), id);
     } catch (error_: unknown) {
       if (mounted.current) {
-        const code = reason(error_);
+        const code = report(error_);
         if (code === "STAGE_EXPIRED") changed("cleanup", t("library.expired"));
         else setError(code);
       }
     } finally {
+      exporting.current = false;
       setWorking(false);
     }
   }
   return (
     <article className="lib-card lib-detail lib-stack">
       {error !== undefined && <p role="alert">{t("library.error", { reason: error })}</p>}
+      {refreshError !== undefined && <p role="alert">{t("library.error", { reason: refreshError })}</p>}
       {item === undefined && !error && <p role="status">{t("common.loading")}</p>}
       {item !== undefined && (
         <>
@@ -168,16 +218,18 @@ export function StageDetail({ id, libraryId, admitted, changed }: Props): React.
           </header>
           <Draft item={item} />
           {!review && item.state !== "isolated" && <p className="lib-note">{t("library.exportHint")}</p>}
-          {review && item.state !== "isolated" ? (
-            <AdmissionForm item={item} libraryId={libraryId} admitted={admitted}
+          {!awaitingReceipt && (review && item.state !== "isolated" ? (
+            <AdmissionForm item={item} libraryId={libraryId} removing={removing} submit={submit}
               cancel={() => { setReview(false); }} />
-          ) : <div className="lib-row lib-actions">
+          ) : <div className="lib-row lib-actions" onClickCapture={onAction}>
             {confirm ? (
               <>
                 <strong>{t("library.discardAsk")}</strong>
                 <button type="button" onClick={() => { setConfirm(false); }}>{t("common.cancel")}</button>
                 <button type="button" className="lib-remove" disabled={working}
-                  onClick={() => { void resolve(true); }}>{t("common.confirm")}</button>
+                  onClick={() => {
+                    submit({ discard: true, key: newKey(), item: { stage_id: id, operation_id: item.operation_id } });
+                  }}>{t("common.confirm")}</button>
               </>
             ) : (
               <>
@@ -186,14 +238,14 @@ export function StageDetail({ id, libraryId, admitted, changed }: Props): React.
                 {item.state !== "isolated" && (
                   <div className="lib-row">
                     <button type="button" disabled={working}
-                      onClick={() => { void resolve(false); }}>{t("library.export")}</button>
+                      onClick={() => { void exportDraft(); }}>{t("library.export")}</button>
                     <button type="button" disabled={working} className="lib-primary"
                       onClick={() => { setReview(true); }}>{t("library.import")}</button>
                   </div>
                 )}
               </>
             )}
-          </div>}
+          </div>)}
         </>
       )}
     </article>

@@ -29,9 +29,45 @@ def test_repairs_only_unique_same_column_numbered_blocks() -> None:
     assert [region.bbox[1] for region in page.layout_regions] == [250, 300]
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_numbered_items_following_a_table(newline: str) -> None:
+    first = "<table><tr><td>表</td></tr></table>" + newline
+    page = _page(first + "3. 上项" + newline * 2 + "2. 下项")
+    assert repair_numbered_order(page) == (1, 0)
+    assert page.text == first + "2. 下项" + newline * 2 + "3. 上项"
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_reverse_sequence_is_verified_as_a_whole(partial: bool) -> None:
+    page = _page("3. 上项\n\n2. 下项\n\n1. 首项" + ("续文" if partial else ""))
+    page.layout_regions.append(LayoutRegion((100, 180, 500, 220), "text", "1. 首项"))
+    positions = [r.bbox for r in page.layout_regions]
+    corrected, unresolved = repair_numbered_order(page)
+    if partial:
+        assert corrected == 0
+        assert unresolved > 0
+        assert page.text == page.raw_text
+        assert positions == [r.bbox for r in page.layout_regions]
+    else:
+        assert corrected > 0
+        assert unresolved == 0
+        assert page.text == "1. 首项\n\n2. 下项\n\n3. 上项"
+        assert positions[::-1] == [r.bbox for r in page.layout_regions]
+
+
+def test_distinct_list_markers_do_not_prove_a_shared_sequence() -> None:
+    page = _page("3. 上项\n\n2) 下项")
+    page.layout_regions[1].content = "2) 下项"
+    assert repair_numbered_order(page) == (0, 0)
+    assert page.text == page.raw_text
+
+
 @pytest.mark.parametrize("text", [
     "~~~text\n3. 上项\n\n2. 下项\n~~~",
+    "$$\n\n3. 上项\n\n2. 下项\n\n$$",
+    "<code>\n\n3. 上项\n\n2. 下项\n\n</code>",
     "<div>\n3. 上项\n\n2. 下项\n</div>",
+    "<table><tr><td>\n\n3. 上项\n\n2. 下项\n\n</td></tr></table>",
 ])
 def test_literal_and_html_blocks_are_not_reordered(text: str) -> None:
     page = _page(text)

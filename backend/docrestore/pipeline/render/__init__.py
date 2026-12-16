@@ -21,6 +21,9 @@
 
 """输入源渲染层：把非图片输入（PDF 等）逐页渲染成 PNG，供既有图片链路消费。"""
 
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+
 from docrestore.pipeline.render.pdf import (
     PdfRenderResult,
     is_pdf_rendered_dir,
@@ -40,6 +43,7 @@ from docrestore.pipeline.render.pptx_slides import (
 )
 
 __all__ = [
+    "document_stems",
     "PdfRenderResult",
     "is_pdf_rendered_dir",
     "render_pdf_to_dir",
@@ -52,3 +56,16 @@ __all__ = [
     "render_pptx_to_dir",
     "soffice_available",
 ]
+
+
+def document_stems(paths: Iterable[Path]) -> Iterator[tuple[Path, str]]:
+    """预检、摄取与资料库按同一输入顺序生成分册名，净化后重名则追加序号。"""
+    used: set[str] = set()
+    for path in paths:
+        clean = safe_pptx_stem if path.suffix.lower() == ".pptx" else safe_pdf_stem
+        base = clean(path.name)
+        stem, suffix = base, 2
+        while stem in used:
+            stem, suffix = f"{base}_{suffix}", suffix + 1
+        used.add(stem)
+        yield path, stem

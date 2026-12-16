@@ -371,6 +371,28 @@ async def test_authoritative_code_layout_rejects_ambiguous_source_stem(
 
 
 @pytest.mark.asyncio
+async def test_authoritative_code_layout_resolves_explicit_filenames(
+    api_client: AsyncClient,
+    tmp_path: Path,
+) -> None:
+    """同名多张照片逐一按完整页名核验，不可借同 stem 的另一份凭据。"""
+    out, sources = tmp_path / "out", tmp_path / "sources"
+    out.mkdir()
+    lines = []
+    for i, name in enumerate(("scan.jpg", "scan.png"), 1):
+        source = sources / name
+        _save_image(source, "white")
+        _publish_input_geometry(out, source, source)
+        lines.append(CodeLineBox(i, f"./{name}.col0", (0, 0, 20, 20)))
+    write_code_layout(out, CodeLayout(files=[CodeFileLayout("foo.py", lines)]))
+    _inject_task("explicit", out, sources)
+    url = "/api/v1/tasks/explicit/code-layout"
+    assert (await api_client.get(url)).status_code == 200
+    _save_image(sources / "scan.png", "blue")
+    assert (await api_client.get(url)).status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_authoritative_code_layout_accepts_dotted_source_stem(
     api_client: AsyncClient,
     tmp_path: Path,

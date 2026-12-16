@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-
+import pytest
 
 from docrestore.processing.code_assembly import CodeColumn, CodeLine
 from docrestore.processing.code_file_grouping import (
@@ -93,6 +93,43 @@ def _pc(stem: str, col_idx: int, meta: IDEMeta, column: CodeColumn) -> PageColum
 
 
 # ---------- 单元测试 ----------
+
+@pytest.mark.parametrize(("first", "second"), [
+    ("Client.ts", "Client.ts"[1:]), ("App.tsx", "App.ts"),
+    ("HttpServer > mod.py", "HttpClient > mod.py"),
+    (".config.py", "config.py"),
+])
+def test_exact_breadcrumb_preserves_distinct_literal_paths(
+    first: str, second: str,
+) -> None:
+    columns = []
+    expected = {}
+    for i, tail in enumerate((first, second)):
+        layout = _make_layout_with_above([
+            _line((100, 100, 1500, 130), f"src > {tail}"),
+        ])
+        meta, = extract_ide_metas(layout)
+        expected["src/" + tail.replace(" > ", "/")] = f"row{i}"
+        columns.append(_pc(str(i), 0, meta, _column((1, f"row{i}", 0))))
+    files = group_into_files(columns)
+    assert {source.path: source.merged_text for source in files} == expected
+
+
+@pytest.mark.parametrize("header", [
+    "src > _client.cc", "src > file.cc > cls  src > next.h",
+    "... > src > mod.py", "src > code.cc.tmp", "a > … > src > idx.js",
+    "x.cc > Symbol",
+])
+def test_repeated_uncertain_breadcrumb_does_not_merge(header: str) -> None:
+    columns = []
+    for i in (1, 2):
+        layout = _make_layout_with_above([_line((100, 100, 1500, 130), header)])
+        meta, = extract_ide_metas(layout)
+        columns.append(_pc(str(i), 0, meta, _column((1, f"row{i}", 0))))
+    files = group_into_files(columns)
+    assert {source.merged_text for source in files} == {"row1", "row2"}
+    assert all("code.group.identity_unconfirmed" in source.flags for source in files)
+
 
 def test_tab_completed_breadcrumb_is_not_a_file_identity() -> None:
     names = ["alpha_network_client.cc", "beta_persistent_client.cc"]

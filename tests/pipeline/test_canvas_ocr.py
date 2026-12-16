@@ -193,7 +193,10 @@ def test_canvas_outline_does_not_trust_one_control_label(tmp_path: Path) -> None
     assert canvas_ocr.confirmed_canvas_outline(run, original, page) == []
 
 
-def test_canvas_outline_controls_must_share_navigation_column(tmp_path: Path) -> None:
+@pytest.mark.parametrize("listed", [False, True])
+def test_canvas_outline_controls_must_share_navigation_column(
+    tmp_path: Path, listed: bool,
+) -> None:
     """正文其他列的同名短文字不能与导航列拼成界面证据。"""
     run, original, page = _outline_run(tmp_path)
     manifest_path = run.preocr / "manifest.json"
@@ -202,6 +205,8 @@ def test_canvas_outline_controls_must_share_navigation_column(tmp_path: Path) ->
     evidence_path = run.preocr / item["layout_evidence"]
     evidence = json.loads(evidence_path.read_text())
     evidence["lines"][1]["bbox"] = [35, 12, 43, 17]
+    if listed:
+        item["evidence"]["navigation_boxes"].append(evidence["lines"][1]["bbox"])
     evidence_path.write_text(json.dumps(evidence, ensure_ascii=False))
     item["layout_evidence_sha256"] = _sha(evidence_path)
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False))

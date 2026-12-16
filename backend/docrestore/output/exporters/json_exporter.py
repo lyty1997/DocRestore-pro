@@ -17,7 +17,11 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_left, bisect_right
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, replace
+from heapq import merge
+from operator import itemgetter
 from pathlib import Path
 from typing import Literal
 
@@ -26,6 +30,7 @@ from docrestore.output.code_renderer import CODE_MODE_MARKER_FILENAME
 from docrestore.output.doc_meta_sidecar import (
     DocMeta,
     WarningEntry,
+    has_entity_check_notice,
     load_doc_meta,
     with_entity_check_notice,
 )
@@ -33,11 +38,16 @@ from docrestore.output.doc_meta_sidecar import to_dict as _doc_meta_to_dict
 from docrestore.output.layout_sidecar import DOC_LAYOUT_FILENAME
 from docrestore.output.layout_sidecar import from_dict as parse_doc_layout
 from docrestore.output.layout_sidecar import to_dict as doc_layout_dict
+from docrestore.output.markdown_refs import (
+    html_example_rows, markdown_blocks, page_marker_names, placed_images,
+    registered_page_names, rendered_tables,
+)
 from docrestore.output.ppt_layout import PPT_LAYOUT_FILENAME
 from docrestore.output.ppt_layout import from_dict as parse_ppt_layout
 from docrestore.output.ppt_layout import to_dict as ppt_layout_dict
 from docrestore.output.renderer import (
-    ANCHORED_DOCUMENT_FILENAME, PageReferences, published_images,
+    ANCHORED_DOCUMENT_FILENAME, PUBLISHED_IMAGES_FILENAME, PageReferences,
+    aligned_page_starts, published_images, split_page_markers,
 )
 from docrestore.output.sidecar_common import load_json_sidecar
 
@@ -54,16 +64,9 @@ _CODE_MARKERS: tuple[str, ...] = (
 #: 输出粒度：full=超集；content=省 layout + 块级 geometry（轻量体）
 Detail = Literal["full", "content"]
 
-_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
-_HTML_IMAGE_RE = re.compile(
-    r"<img\s[^>]*?src=[\"']([^\"']+)[\"'][^>]*?>", re.IGNORECASE,
-)
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
-_FENCE_RE = re.compile(r"^```([^`]*)\s*$")
-_TABLE_START_RE = re.compile(r"<table\b", re.IGNORECASE)
-_TABLE_END_RE = re.compile(r"</table>", re.IGNORECASE)
-#: 页锚点标记（镜像 ``pipeline._PAGE_MARKER_RE``）
-_PAGE_MARKER_RE = re.compile(r"<!--\s*page:\s*(.+?)\s*-->")
+# CRLF 不可回溯成两个换行，否则段内的一次硬换行就会拆段。
+_EMPTY_LINE = re.compile(r"(?:\r\n?+|\n)(?:[ \t]*(?:\r\n?+|\n))+")
 
 
 class JsonExportNotAvailable(Exception):
@@ -88,189 +91,118 @@ class _Block:
     page: str | None  # 页锚点解析出的精确源图文件名
 
 
-def _image_refs(text: str) -> list[ImageRef]:
-    """提取 markdown ``![](...)`` 与 HTML ``<img src>`` 两类图片引用（保序）。"""
-    refs: list[ImageRef] = [
-        ImageRef(alt=m.group(1), path=m.group(2)) for m in _MD_IMAGE_RE.finditer(text)
-    ]
-    refs.extend(
-        ImageRef(alt="", path=m.group(1)) for m in _HTML_IMAGE_RE.finditer(text)
-    )
-    return refs
+class _Images:
+    """按全篇解析出的原文区间分派插图，不能在分块后重新解释语法。"""
+
+    def __init__(self, text: str) -> None:
+        self.refs: list[ImageRef] = []
+        self.text = text
+        self.starts: list[int] = []
+        self.items: list[tuple[int, int, ImageRef]] = []
+        for _, start, end, path, alt in placed_images(text):
+            ref = ImageRef(alt, path)
+            self.refs.append(ref)
+            if start is not None and end is not None and end > start:
+                self.starts.append(start)
+                self.items.append((start, end, ref))
+
+    def attach(self, block: _Block, first: int, stop: int) -> None:
+        low = bisect_left(self.starts, first)
+        high = bisect_left(self.starts, stop)
+        if low == high or block.type == "code":
+            return
+        parts = []
+        cursor = first
+        images = []
+        for start, end, ref in self.items[low:high]:
+            images.append(ref.__dict__)
+            parts.append(self.text[cursor:start])
+            cursor = end
+        parts.append(self.text[cursor:stop])
+        block.payload["images"] = images
+        prose = "".join(parts).strip()
+        if block.type == "heading":
+            heading = _HEADING_RE.match(prose)
+            prose = heading[2] if heading else ""
+        elif block.type == "paragraph" and not prose:
+            block.type = "image"
+            del block.payload["text"]
+        block.match_text = prose
 
 
-def _strip_images(text: str) -> str:
-    """去掉 markdown / HTML 图片标记，留下纯正文（判定 image-only 块 + 匹配去噪）。"""
-    return _HTML_IMAGE_RE.sub("", _MD_IMAGE_RE.sub("", text))
-
-
-def _make_paragraph(text: str, page: str | None) -> _Block:
-    """把累积正文构造为 paragraph 或 image 块（纯图片无正文 → image）。"""
-    refs = _image_refs(text)
-    prose = _strip_images(text).strip()
-    if refs and not prose:
-        return _Block(
-            type="image",
-            payload={"images": [ref.__dict__ for ref in refs]},
-            match_text="",
-            page=page,
+def _special_blocks(markdown: str) -> Iterator[tuple[int, int, _Block]]:
+    """使用解析器的完整块边界，保留围栏内的短闭合符、字面页标和空行。"""
+    kinds = {"fence", "code_block", "heading_open", "math_flow"}
+    examples = html_example_rows(markdown)
+    for start, end, token in markdown_blocks(markdown, kinds):
+        if token.map and token.map[0] in examples:
+            continue
+        if token.type == "math_flow":
+            text = markdown[start:end].rstrip("\r\n")
+            yield start, end, _Block("paragraph", {"text": text}, text.strip(), None)
+            continue
+        if token.type == "heading_open":
+            heading = _HEADING_RE.match(markdown[start:end].strip())
+            if heading:
+                title = heading[2]
+                payload = {"level": len(heading[1]), "text": title}
+                yield start, end, _Block("heading", payload, title, None)
+            continue
+        code = token.content.removesuffix("\n")
+        yield start, end, _Block(
+            "code", {"language": token.info.strip(), "text": code}, code, None,
         )
-    payload: dict[str, object] = {"text": text}
-    if refs:
-        payload["images"] = [ref.__dict__ for ref in refs]
-    return _Block(type="paragraph", payload=payload, match_text=prose, page=page)
 
 
-def _strip_page_marker(
-    line: str, current_page: str | None,
-) -> tuple[str, str | None]:
-    """剥除行内 ``<!-- page: -->`` 标记，返回 (纯正文, 更新后的当前页)。"""
-    markers = _PAGE_MARKER_RE.findall(line)
-    if not markers:
-        return line, current_page
-    return _PAGE_MARKER_RE.sub("", line), markers[-1].strip()  # 同行多标记取最后
-
-
-def _heading_block(match: re.Match[str], page: str | None) -> _Block:
-    """标题行 → heading 块。"""
-    title = match.group(2)
-    return _Block(
-        type="heading",
-        payload={"level": len(match.group(1)), "text": title},
-        match_text=title,
-        page=page,
-    )
-
-
-def _clean_inner_line(
-    raw: str, page: str | None,
-) -> tuple[str | None, str | None]:
-    """剥除块内跨页锚点：返回 (待收行 | None 表示纯锚点行跳过, 更新后的页)。
-
-    围栏 / 表格内的 ``<!-- page: -->`` 是跨页插入的锚点（非源码/表格内容），
-    需逐行剥除并追踪当前页，避免锚点泄漏进 ``blocks[].text/html`` 且块后正文
-    继承正确页（#5 审查 F4）。纯锚点行返回 None，避免向块内注入空行。
-    """
-    clean, new_page = _strip_page_marker(raw, page)
-    if clean != raw and clean.strip() == "":
-        return None, new_page
-    return clean, new_page
-
-
-def _consume_code_fence(
-    lines: list[str], start: int, language: str, page: str | None,
-) -> tuple[_Block, int, str | None]:
-    """从 ``start`` 围栏起消费到闭合围栏，返回 (code 块, 下一行下标, 末尾页)。"""
-    code_lines: list[str] = []
-    cur = page
-    i = start + 1
-    while i < len(lines) and not lines[i].startswith("```"):
-        clean, cur = _clean_inner_line(lines[i], cur)
-        if clean is not None:
-            code_lines.append(clean)
-        i += 1
-    code_text = "\n".join(code_lines)
-    block = _Block(
-        type="code",
-        payload={"language": language, "text": code_text},
-        match_text=code_text,
-        page=page,  # 块归属起始页；cur 供块后正文续用
-    )
-    return block, i + 1, cur
-
-
-def _consume_table(
-    lines: list[str], start: int, first_line: str, page: str | None,
-) -> tuple[_Block, int, str | None]:
-    """从 ``<table>`` 起消费到 ``</table>``，返回 (块, 下一行下标, 末尾页)。"""
-    first_clean, cur = _strip_page_marker(first_line, page)
-    table_lines = [first_clean]
-    if _TABLE_END_RE.search(first_clean):
-        html = "\n".join(table_lines)
-        block = _Block(
-            type="html_table",
-            payload={"html": html},
-            match_text=_strip_images(html),
-            page=page,
-        )
-        return block, start + 1, cur
-    i = start + 1
-    while i < len(lines) and not _TABLE_END_RE.search(lines[i]):
-        clean, cur = _clean_inner_line(lines[i], cur)
-        if clean is not None:
-            table_lines.append(clean)
-        i += 1
-    if i < len(lines):
-        clean, cur = _strip_page_marker(lines[i], cur)  # 收尾行含 </table>，保留
-        table_lines.append(clean)
-        i += 1
-    html = "\n".join(table_lines)
-    block = _Block(
-        type="html_table",
-        payload={"html": html},
-        match_text=_strip_images(html),
-        page=page,  # 块归属起始页；cur 供块后正文续用
-    )
-    return block, i, cur
-
-
-def _parse_blocks(markdown: str) -> list[_Block]:
-    """把 markdown 解析为块列表；``<!-- page: -->`` 锚点更新当前源页并从正文剥除。
-
-    每块记录解析时的当前页（精确源页）。锚点可独占一行或内联，均先剥除再解析。
-    """
-    lines = markdown.splitlines()
+def _parse_blocks(
+    markdown: str, images: _Images | None = None,
+    *, starts: list[tuple[int, str]] | None = None,
+) -> list[_Block]:
+    """成稿上按字符位置分块。跨页大块归起始页，块后使用最新的页标。"""
+    if starts is None:
+        # 直接解析内部带标记的材料时，调用方已登记全部独立页标。
+        markdown, starts = split_page_markers(markdown, page_marker_names(markdown))
+    index = images or _Images(markdown)
+    positions = [pos for pos, _ in starts]
+    names = [name for _, name in starts]
     blocks: list[_Block] = []
-    paragraph_lines: list[str] = []
-    current_page: str | None = None
 
-    def flush() -> None:
-        text = "\n".join(pl.rstrip() for pl in paragraph_lines).strip()
-        paragraph_lines.clear()
-        if text:
-            blocks.append(_make_paragraph(text, current_page))
+    def page_at(pos: int) -> str | None:
+        page = bisect_right(positions, pos) - 1
+        return names[page] if page >= 0 else None
 
-    i = 0
-    while i < len(lines):
-        line, new_page = _strip_page_marker(lines[i], current_page)
-        # 页切换前先按“旧页”冲刷挂起段落，避免上一页尾段被错记到新页
-        # （#5 审查 F3：dedup 逐页 marker+body 无空行相接，标记行会串页）。
-        if new_page != current_page:
-            flush()
-            current_page = new_page
-
-        fence = _FENCE_RE.match(line)
-        if fence is not None:
-            flush()
-            lang = fence.group(1).strip()
-            block, i, current_page = _consume_code_fence(
-                lines, i, lang, current_page,
-            )
+    def paragraph(first: int, stop: int) -> None:
+        text = markdown[first:stop].strip("\r\n")
+        if text.strip():
+            block = _Block("paragraph", {"text": text}, text.strip(), page_at(first))
+            index.attach(block, first, stop)
             blocks.append(block)
+
+    def paragraphs(first: int, stop: int) -> None:
+        # 页间不一定留空行，页面变化仍须切开；不改写段内行末两个空格。
+        ends = positions[bisect_right(positions, first):bisect_right(positions, stop)]
+        for end in [*ends, stop]:
+            for gap in _EMPTY_LINE.finditer(markdown, first, end):
+                paragraph(first, gap.start())
+                first = gap.end()
+            paragraph(first, end)
+            first = end
+
+    tables = (
+        (m.start(), m.end(), _Block("html_table", {"html": m[0]}, m[0], None))
+        for m in rendered_tables(markdown)
+    )
+    cursor = 0
+    ranges = merge(_special_blocks(markdown), tables, key=itemgetter(0))
+    for start, end, block in ranges:
+        if start < cursor:
             continue
-
-        heading = _HEADING_RE.match(line)
-        if heading is not None:
-            flush()
-            blocks.append(_heading_block(heading, current_page))
-            i += 1
-            continue
-
-        if _TABLE_START_RE.search(line):
-            flush()
-            block, i, current_page = _consume_table(lines, i, line, current_page)
-            blocks.append(block)
-            continue
-
-        if line.strip() == "":
-            flush()
-            i += 1
-            continue
-
-        paragraph_lines.append(line)
-        i += 1
-
-    flush()
+        paragraphs(cursor, start)
+        block.page = page_at(start)
+        index.attach(block, start, end)
+        blocks.append(block)
+        cursor = end
+    paragraphs(cursor, len(markdown))
     return blocks
 
 
@@ -551,7 +483,7 @@ def _block_to_dict(
 
 def build_document_json(
     doc_md: Path, assets_dir: Path, *, detail: Detail = "full",
-    incomplete: bool = False,
+    incomplete: bool = False, page_keys: Collection[str] | None = None,
 ) -> dict[str, object]:
     """从最终产物构建机器可读 JSON payload（内容 ⊕ 几何 ⊕ 语义 三层重组）。
 
@@ -565,28 +497,33 @@ def build_document_json(
     if not doc_md.is_file():
         raise JsonExportNotAvailable("缺少 document.md")
 
+    # 页标核验和资料库坐标都基于落盘原文，不经过文本模式的通用换行转换。
+    body = doc_md.read_bytes().decode("utf-8")
+    incomplete = incomplete or has_entity_check_notice(body)
     meta = load_doc_meta(doc_dir) or DocMeta()
     if any(w.code == "pii_entity_check_incomplete" for w in meta.warnings):
         incomplete = True
     elif incomplete:
         meta.warnings.append(WarningEntry("pii_entity_check_incomplete"))
-    markdown = with_entity_check_notice(
-        doc_md.read_text(encoding="utf-8"), incomplete=incomplete,
-    )
-    # 块解析优先用带页锚点的预览版（定精确源页），缺失退剥除版 document.md
+    markdown = with_entity_check_notice(body, incomplete=incomplete)
     anchored = doc_dir / ANCHORED_DOCUMENT_FILENAME
-    block_source = (
-        anchored.read_text(encoding="utf-8") if anchored.is_file() else markdown
-    )
-    block_source = with_entity_check_notice(block_source, incomplete=incomplete)
+    preview = anchored.read_bytes().decode("utf-8") if anchored.is_file() else ""
+    registered = registered_page_names(preview, page_keys)
+    starts = aligned_page_starts(body, preview, registered)
     published = published_images(doc_dir, doc_dir)
-    references = PageReferences(private=published is not None)
-    if references.private:
-        block_source = _PAGE_MARKER_RE.sub(
-            lambda m: f"<!-- page: {references.page_key(m[1].strip())} -->",
-            block_source,
-        )
-    blocks = _parse_blocks(block_source)
+    references = PageReferences(private=(doc_dir / PUBLISHED_IMAGES_FILENAME).is_file())
+    source = markdown
+    if starts:
+        shift = len(markdown) - len(body)  # 必要时首段添加的未完成提示。
+        starts = [(pos + shift, name) for pos, name in starts]
+    elif page_keys is None:
+        source, starts = split_page_markers(markdown)
+    elif names := registered_page_names(markdown, page_keys):
+        # 编辑后预览与成稿相同。未登记或重复的同形注释仍属于正文。
+        source, starts = split_page_markers(markdown, set(names))
+    starts = [(pos, references.page_key(name)) for pos, name in starts]
+    images = _Images(source)
+    blocks = _parse_blocks(source, images, starts=starts)
     include_geometry = detail == "full"
     geo, layout = _load_geometry(
         doc_dir, mode, references, include_layout=include_geometry,
@@ -596,8 +533,7 @@ def build_document_json(
         for i, b in enumerate(blocks)
     ]
 
-    refs = _image_refs(markdown)
-    assets, referenced = _asset_records(doc_dir, refs, published)
+    assets, referenced = _asset_records(doc_dir, images.refs, published)
     meta_dict = _doc_meta_to_dict(meta)
 
     result: dict[str, object] = {

@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -78,6 +85,38 @@ class TestDocxEnsureAvailable:
 @pandoc_required
 class TestDocxExport:
     """真转换（需 pandoc）：round-trip 派生关键内容。"""
+
+    @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+    def test_display_math_across_page_gap(self, tmp_path: Path, newline: str) -> None:
+        docx = pytest.importorskip("docx")
+        path = _build_doc(tmp_path)
+        math = "$$\na+b\n\n=c\n$$"
+        source = f"~~~md\n{math}\n~~~\n\n{math}\n\n末段\n"
+        encoded = source.replace("\n", newline).encode()
+        path.write_bytes(encoded)
+        out = tmp_path / "book.docx"
+        DocxExporter().export(path, tmp_path / "images", out)
+        document = docx.Document(str(out))
+        assert "oMath" in document.element.xml
+        assert math in document.paragraphs[0].text
+        assert document.paragraphs[-1].text == "末段"
+        assert path.read_bytes() == encoded
+
+    def test_local_html_src_uses_browser_whitespace_rules(self, tmp_path: Path) -> None:
+        docx = pytest.importorskip("docx")
+        doc_md = _build_doc(tmp_path)
+        images = tmp_path / "images"
+        (images / "图 1&2.png").write_bytes(_PNG_1X1)
+        image = '<img ALT="配图 &amp; 标签" src=" images/图 1&amp;2.png " width="32">'
+        source = f"`{image}`\n\n{image}\n"
+        doc_md.write_text(source, encoding="utf-8")
+        out = tmp_path / "out.docx"
+        DocxExporter().export(doc_md, images, out)
+        document = docx.Document(str(out))
+        assert len(document.inline_shapes) == 1
+        assert "配图 &amp; 标签" in document.element.xml
+        assert image in document.paragraphs[0].text
+        assert doc_md.read_text(encoding="utf-8") == source
 
     def test_roundtrip_derived_content(self, tmp_path: Path) -> None:
         docx = pytest.importorskip("docx")

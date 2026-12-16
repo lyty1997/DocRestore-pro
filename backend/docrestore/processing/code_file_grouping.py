@@ -36,6 +36,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from decimal import Decimal
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING
 
@@ -207,6 +208,8 @@ def _observed_path(pc: PageColumn) -> str | None:
     observed = [candidate for candidate in meta.path_candidates
                 if candidate.source == "breadcrumb"]
     if observed:
+        if len(observed) != 1 or "code.meta.breadcrumb_incomplete" in observed[0].flags:
+            return None
         return observed[0].path
     if any(flag in meta.flags for flag in (
         "code.path_inferred_from_peer", "code.path_segments_recovered",
@@ -777,17 +780,43 @@ def _format_gap_marker(missing_count: int, language: str | None) -> str:
     return f"{prefix}... ({missing_count} lines missing, see flags) ..."
 
 
-_NUMERIC_TOKEN = re.compile(
-    r"[-+]?(?:0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|"
-    r"(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][-+]?\d[\d_]*)?)"
-    # 保留紧邻的单位、类型和用户自定义后缀，含 µ、中文单位及百分号等。
-    r"[\w%‰°℃℉]*"
-    # OCR 可能在符号、括号和数值之间插入空格。独立符号也按顺序比对。
-    r"|[-+−＋－]"
+# 不按扩展名猜测语言。前后缀都可能决定字面量语义，包括 Ruby 的冒号。
+_QUOTED_TOKEN = re.compile(
+    r'''(?:(?<![\w$@#])[\w$@#]*|:)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')[\w$@#]*:?''',
 )
-_QUOTED_TOKEN = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''', re.X)
+_SPECIAL_NUMBER = re.compile(r"\b(?:nan|inf(?:inity)?)\b|∞", re.IGNORECASE)
+_COMMENT_START = re.compile(r"//|/\*|#|--|^\s*\*")
+_RUBY_UNQUOTED = re.compile(r"(?<!\w)\?[^ \t\r\n\f\v]|(?<![:\w]):[^:\s]")
+
+
+def _mask_quoted_tokens(text: str) -> str:
+    """在原位置遮住字符串，避免内部示例被当作行内语法。"""
+    return _QUOTED_TOKEN.sub(lambda m: "x" * len(m[0]), text)
+
+
+def _numeric_evidence(text: str) -> list[str]:
+    """保护数值、表达式尾部和同一行的量值注释，不用单位白名单猜测量纲。"""
+    evidence: list[str] = []
+    for statement in text.split(";"):
+        special = _SPECIAL_NUMBER.search(statement)
+        for start, char in enumerate(statement):
+            if char.isnumeric() or (special and start == special.start()):
+                # 负号、比较符、括号和空白均可能属于此值。
+                while start and not statement[start - 1].isalnum():
+                    start -= 1
+                evidence.append(statement[start:])
+                break
+    # 注释里可能先标单位再给数值，也可能隔着分号描述前面的量。无法确定时保留原票序。
+    if evidence:
+        # URL、标签和字符串示例里的注释符号不能遮住后面的参数，保留原文偏移。
+        outside = _mask_quoted_tokens(text)
+        if comment := _COMMENT_START.search(outside):
+            evidence.append(text[comment.start():])
+    return evidence
+
+
 _MIN_DIRECT_CONFIDENCE = 0.8
-_MIN_CONFIDENCE_GAP = 0.05
+_MIN_CONFIDENCE_GAP = Decimal("0.05")
 _LineObservation = tuple[str, str, PageColumn, int]
 
 
@@ -812,21 +841,58 @@ def _line_entry_for_observation(
     return entry
 
 
-def _safe_for_confidence_choice(first: str, second: str) -> bool:
+def _quoted_evidence(text: str) -> list[str] | None:
+    """遇到可能嵌套同种引号的插值时，连同内层引号间的文字整体比对。"""
+    tokens: list[str] = []
+    start = end = 0
+    for match in _QUOTED_TOKEN.finditer(text):
+        gap = text[end:match.start()]
+        if '"' in gap or "'" in gap:
+            return None
+        if not end:
+            start = match.start()
+        elif not gap.strip() or "/*" in gap:
+            # "ab" "cd" 可以是一个字符串，不能仅比较引号而忽略中间新增的逗号。
+            tokens.append(gap)
+        end = match.end()
+        tokens.append(match.group())
+    if '"' in text[end:] or "'" in text[end:]:
+        return None
+    if len(tokens) > 1 and re.search(r"\{|\\#*\(", text[start:end]):
+        return [text[start:end]]
+    return tokens
+
+
+def _literal_positions(text: str, language: str | None) -> tuple[str, str]:
+    """保留各字面量之前的分隔符，防止相同值被高分候选移到另一条语句或实参。"""
+    delimiters = ",;()[]{}"
+    suffix = ""
+    if (language == "ruby"
+            and (literal := _RUBY_UNQUOTED.search(_mask_quoted_tokens(text)))):
+        # ?x、?\C-a 和 :name 没有闭合引号。保留完整后文，不猜测转义的终点。
+        text, suffix = text[:literal.start()], text[literal.start():]
+    # 值及其内部内容另有精确比对。此处只关心位置，忽略普通标识符和末尾无关语句。
+    positions = "".join(
+        c for c in _SPECIAL_NUMBER.sub("0", text)
+        if c in delimiters or c in "\"'" or c.isnumeric()
+    )
+    return (positions, suffix) if suffix else (positions.rstrip(delimiters), "")
+
+
+def _safe_for_confidence_choice(first: str, second: str, language: str | None) -> bool:
     """分数不能决定数值、字符串或单纯缩进差异。"""
     # 单行无法可靠区分嵌套模板、插值、转义与跨行原始字符串。
     if "`" in first or "`" in second:
         return False
     if "".join(first.split()) == "".join(second.split()):
         return False
-    if _NUMERIC_TOKEN.findall(first) != _NUMERIC_TOKEN.findall(second):
+    if (_literal_positions(first, language) != _literal_positions(second, language)
+            or _numeric_evidence(first) != _numeric_evidence(second)):
         return False
-    if _QUOTED_TOKEN.findall(first) != _QUOTED_TOKEN.findall(second):
+    if re.findall(r"[-+−＋－±∓]", first) != re.findall(r"[-+−＋－±∓]", second):
         return False
-    return not any(
-        char in _QUOTED_TOKEN.sub("", text) for text in (first, second)
-        for char in "\"'"
-    )
+    quoted = _quoted_evidence(first)
+    return quoted is not None and quoted == _quoted_evidence(second)
 
 
 def _prefer_tied_observation(
@@ -846,21 +912,26 @@ def _prefer_tied_observation(
     if first.anchor_trustable != second.anchor_trustable:
         index = 0 if first.anchor_trustable else 1
         chosen = first if index == 0 else second
-        if chosen.confidence >= _MIN_DIRECT_CONFIDENCE:
+        _, _, other, line_index = observations[1 - index]
+        if (other.column.lines[line_index].is_inferred_line_no
+                and chosen.confidence >= _MIN_DIRECT_CONFIDENCE):
             return observations[index], {
                 "method": "trusted_anchor", "selected_confidence": chosen.confidence,
             }
         return None
-    gap = round(abs(first.confidence - second.confidence), 4)
+    gap = abs(Decimal(str(first.confidence)) - Decimal(str(second.confidence)))
     if (allow_scores and first.anchor_trustable and second.anchor_trustable
             and gap >= _MIN_CONFIDENCE_GAP
             and max(first.confidence, second.confidence) >= _MIN_DIRECT_CONFIDENCE
-            and _safe_for_confidence_choice(observations[0][0], observations[1][0])):
+            and _safe_for_confidence_choice(
+                observations[0][0], observations[1][0],
+                observations[0][2].meta.language,
+            )):
         index = 0 if first.confidence > second.confidence else 1
         chosen = first if index == 0 else second
         return observations[index], {
             "method": "ocr_confidence", "selected_confidence": chosen.confidence,
-            "confidence_gap": round(gap, 4),
+            "confidence_gap": float(gap),
         }
     return None
 
@@ -893,14 +964,99 @@ _RAW_STRING_DELIMITER = re.compile(
 )
 
 
-def _may_span_lines(text: str) -> bool:
+def _may_span_lines(text: str, language: str) -> bool:
     """来源可能缺行或只有半个定界符，整组保守禁用分数暂选。"""
+    if language == "lua" and re.search(r"\[=*\[|\]=*\]", text):
+        return True
+    if language == "ruby" and ("<<" in text or "%" in text):
+        return True
+    if language == "javascript" and re.search(
+        r"</|<>|<[A-Za-z_$][\w.$:-]*(?:/?>|\s[^<>]*>|$)", text,
+    ):
+        return True
     return (
         any(text.count(quote) % 2 for quote in ("`", "'", '"'))
         or "\\`" in text or text.endswith("\\")
         or '"""' in text or "'''" in text
-        or _RAW_STRING_DELIMITER.search(text) is not None
+        or any(char in text for char in "“”‘’«»‹›「」『』＂＇")
+        or (language in {"c", "cpp", "rust", "swift"}
+            and _RAW_STRING_DELIMITER.search(text) is not None)
     )
+
+
+def _can_compare_scores(group: list[PageColumn]) -> bool:
+    """仅对语言提示一致、能分辨普通字符串边界的来源比较分数。"""
+    languages = {pc.meta.language for pc in group}
+    if len(languages) != 1:
+        return False
+    language = languages.pop()
+    if language is None or language not in {
+        "c", "cpp", "python", "gn", "javascript", "typescript", "rust", "go",
+        "java", "kotlin", "ruby", "json", "toml", "protobuf", "swift", "dart", "lua",
+    }:
+        return False
+    return not any(
+        (pc.meta.filename or "").lower().endswith((".tsx", ".jsx"))
+        or any(_may_span_lines(line.text, language) for line in pc.column.lines)
+        for pc in group
+    )
+
+
+_COMMENT_EDGE = re.compile(r"/\*|\*/")
+_CODE_EDGE = re.compile(r"//|/\*|\*/|" + _QUOTED_TOKEN.pattern)
+
+
+def _comment_boundary(text: str, depth: int, language: str) -> tuple[bool, int]:
+    """返回是否缺失前面的开头以及行末深度。块内的引号与行注释不再生效。"""
+    if language == "ruby":
+        if re.match(r"=end(?:\s|$)", text):
+            return not depth, 0
+        return False, 1 if re.match(r"=begin(?:\s|$)", text) else depth
+    if "/*" not in text and "*/" not in text:
+        return False, depth
+    missing = False
+    offset = 0
+    while edge := (_COMMENT_EDGE if depth else _CODE_EDGE).search(text, offset):
+        offset = edge.end()
+        if edge[0] == "//":
+            break
+        if edge[0] == "*/":
+            if depth:
+                depth -= 1
+            else:
+                missing = True
+        elif edge[0] == "/*" and (
+            not depth or language in {"rust", "kotlin", "swift", "dart"}
+        ):
+            depth += 1
+    return missing, depth
+
+
+def _block_comment_lines(
+    observations: dict[int, list[_LineObservation]], language: str | None,
+) -> set[int]:
+    """按原行号核对跨栏注释，不能先按分数选择定界符再推断哪些行可以比较。"""
+    if language is None or language in {"python", "gn", "lua", "toml"}:
+        return set()
+    protected: set[int] = set()
+    missing_until: int | None = None
+    depth = 0
+    for number in sorted(observations):
+        ends = {
+            _comment_boundary(obs[0], depth, language) for obs in observations[number]
+        }
+        if len(ends) != 1:
+            return set(observations)
+        missing, end = ends.pop()
+        if missing:
+            # 截图可能从注释中间开始，结束后同一行还可能开启下一段。
+            missing_until = number
+        if depth or end:
+            protected.add(number)
+        depth = end
+    if missing_until is not None:
+        protected.update(n for n in observations if n <= missing_until)
+    return protected
 
 
 def _merge_columns_by_line_no(
@@ -937,12 +1093,12 @@ def _merge_columns_by_line_no(
     selections: dict[int, tuple[PageColumn, int]] = {}
     selection_evidence: dict[int, dict[str, str | float]] = {}
     disagreements = 0
-    allow_scores = not any(
-        _may_span_lines(line.text) for pc in group for line in pc.column.lines
-    )
+    allow_scores = bool(ledgers) and _can_compare_scores(group)
+    comments = _block_comment_lines(observations, language) if allow_scores else set()
     for line_no, obs in observations.items():
         (text, stem, page, index), evidence = _select_line_observation(
-            obs, line_no, ledgers or {}, allow_scores=allow_scores,
+            obs, line_no, ledgers or {},
+            allow_scores=allow_scores and line_no not in comments,
         )
         by_line_no[line_no] = text
         provenance[line_no] = stem

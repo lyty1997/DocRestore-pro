@@ -8,17 +8,16 @@ from __future__ import annotations
 import codecs
 import re
 import sqlite3
-from html.parser import HTMLParser
 from pathlib import PurePosixPath
 from typing import BinaryIO, Literal
 
-from markdown_it import MarkdownIt
 from pydantic import Field, JsonValue
+
+from docrestore.output.markdown_refs import image_references
 
 from .candidate import Asset, Attempt, Candidate, Policy, Unit, decide
 from .contracts import Contract, LibraryError, Principal, new_id
 from .objects import LEASE_SECONDS, MAX_OBJECT, Holder, Ref, transfer
-from .schema import connect
 from .spans import ReadingBudget
 from .store import Store
 
@@ -31,7 +30,7 @@ _SIGNATURES = (
 )
 _ENCODINGS = {encoding for _, encoding in _SIGNATURES} | {"gb18030"}
 _LINE_ENDING = re.compile(r"\r\n?|\n")
-_MARKDOWN = MarkdownIt("commonmark").enable("table")
+_EXTERNAL_IMAGE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:|//)")
 
 
 class TextInput(Contract):
@@ -98,27 +97,13 @@ def decode(data: bytes, encoding: str | None) -> tuple[str, dict[str, JsonValue]
     }
 
 
-class _Images(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.missing: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        src = dict(attrs).get("src")
-        if tag == "img" and src:
-            self.missing.append(
-                "EXTERNAL_IMAGE_NOT_FETCHED" if src.startswith(
-                    ("http://", "https://", "//", "data:")
-                ) else "ATTACHMENT_NOT_PROVIDED"
-            )
-
-
 def _missing_images(body: str) -> list[str]:
     """解析语法得到缺件，不访问 URL，也不解析为服务器路径。"""
-    images = _Images()
-    images.feed(_MARKDOWN.render(body))
-    images.close()
-    return images.missing
+    return [
+        "EXTERNAL_IMAGE_NOT_FETCHED" if _EXTERNAL_IMAGE.match(src)
+        else "ATTACHMENT_NOT_PROVIDED"
+        for _, src, _ in image_references(body)
+    ]
 
 
 def upload(
@@ -133,14 +118,16 @@ def upload(
         raise LibraryError("UNSUPPORTED_INPUT", 422)
     if origin == "unknown":
         policy = policy.model_copy(update={"local_only": True})
-    holder = Holder("upload", new_id())
+    # 流式传输不持有实例锁。开始和交付回执时分别核实，避免跨越未完成的停读。
+    with store.transaction():
+        holder = Holder("upload", new_id())
     ref = store.objects.publish(holder, "original", stream, size)
     try:
         record = Uploaded(
             name=name, format="txt" if ext == ".txt" else "markdown", ref=ref,
             origin=origin, policy=policy, encoding=encoding,
         )
-        with connect(store.path, write=True) as db:
+        with store.transaction(write=True) as db:
             db.execute(
                 """INSERT INTO uploads SELECT ?,?,?,expires FROM refs
                 WHERE id=? AND expires>?""",
@@ -206,7 +193,7 @@ def prepare_text(
     owned: list[Ref] = []
     try:
         if isinstance(request, UploadInput):
-            with store.lock, connect(store.path, write=True) as db:
+            with store.transaction(write=True) as db:
                 record = claim_upload(db, store, principal, request, attempt)
             owned.append(record.ref)
         else:

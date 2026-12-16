@@ -7,7 +7,7 @@
  * DocRestore Pro modified this file after 2026-07-03.
  */
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -158,6 +158,24 @@ describe("CodeViewer", () => {
     expect(imageAnchor.querySelector("img")?.getAttribute("alt")).toBe(
       "raw/page2.JPG",
     );
+  });
+
+  it.each([
+    { pages: ["./scan.png.col0", "./scan.jpg.col0"], expected: ["scan.png", "scan.jpg"] },
+    { pages: ["scan.col0"], expected: [] },
+  ])("精确反查同名照片，旧键歧义时关闭定位 $pages", async ({ pages, expected }) => {
+    renderViewer(FilesIndexSchema.parse([{
+      path: "src/foo.cc",
+      filename: "foo.cc",
+      source_pages: pages,
+    }]), undefined, ["raw/scan.jpg", "raw/scan.png"]);
+
+    await screen.findByText("src/foo.cc");
+    await waitFor(() => {
+      expect(document.querySelector(".code-content-text")).not.toBeNull();
+    });
+    const thumbnails = document.querySelectorAll<HTMLElement>(".code-source-thumbs-list [data-page]");
+    expect(Array.from(thumbnails, (cell) => cell.dataset["page"])).toEqual(expected);
   });
 
   it("含点 stem 的来源页仍解析出原图（剥尾 .colN，非按首个点切）", async () => {
@@ -541,6 +559,112 @@ describe("CodeViewer", () => {
     ).toBeTruthy();
   });
 
+  const twoFiles = FilesIndexSchema.parse([
+    { path: "src/first.cc", filename: "first.cc" },
+    { path: "src/second.cc", filename: "second.cc" },
+  ]);
+
+  it.each(["loading", "failed"])("切换文件时不能把上个文件当作新稿保存 %s", async (state) => {
+    getCodeFileContentMock.mockResolvedValueOnce("first");
+    if (state === "loading") getCodeFileContentMock.mockImplementationOnce(() => new Promise<string>(() => {
+      // 故意悬置，检查取得正文之前能否误编辑。
+    }));
+    else getCodeFileContentMock.mockRejectedValueOnce(new Error("read failed"));
+    renderViewer(twoFiles);
+    await screen.findByText("first");
+    fireEvent.click(screen.getByText("second.cc"));
+    await screen.findByText("src/second.cc");
+    if (state === "failed") await screen.findByText(/read failed/u);
+    const button = screen.getByRole<HTMLButtonElement>("button", { name: "编辑" });
+    expect(button.disabled).toBe(true);
+    expect(updateCodeFileContentMock).not.toHaveBeenCalled();
+  });
+
+  it("保存期间切换文件或继续输入不能造成晚到响应串稿", async () => {
+    let complete!: () => void;
+    updateCodeFileContentMock.mockImplementationOnce(() => new Promise((resolve) => {
+      complete = () => { resolve({ task_id: "task-1" }); };
+    }));
+    getCodeFileContentMock.mockResolvedValueOnce("first").mockResolvedValueOnce("second");
+    renderViewer(twoFiles);
+    await screen.findByText("first");
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    const area = screen.getByRole<HTMLTextAreaElement>("textbox");
+    fireEvent.change(area, { target: { value: "saved" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    fireEvent.click(screen.getByText("second.cc"));
+    expect(getCodeFileContentMock).toHaveBeenCalledTimes(1);
+    expect(area.readOnly || area.disabled).toBe(true);
+    act(() => { complete(); });
+    await screen.findByText("saved");
+    fireEvent.click(screen.getByText("second.cc"));
+    await screen.findByText("second");
+    expect(screen.queryByText("saved")).toBeNull();
+  });
+
+  it("切换前未保存的草稿保留在原任务原文件内", async () => {
+    getCodeFileContentMock.mockResolvedValueOnce("first")
+      .mockResolvedValueOnce("second").mockResolvedValueOnce("first");
+    renderViewer(twoFiles);
+    await screen.findByText("first");
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "edited" } });
+    fireEvent.click(screen.getByText("second.cc"));
+    await screen.findByText("second");
+    fireEvent.click(screen.getByText("first.cc"));
+    await screen.findByDisplayValue("edited");
+    expect(updateCodeFileContentMock).not.toHaveBeenCalled();
+  });
+
+  it("草稿底稿换版时保留可复制内容并防止覆盖", async () => {
+    getCodeFileContentMock.mockResolvedValueOnce("first")
+      .mockResolvedValueOnce("second").mockResolvedValueOnce("new");
+    renderViewer(FilesIndexSchema.parse([{
+      ...twoFiles[0], compile_status: "failed", compile_error: "stale", compile_failing_lines: [1],
+    }, twoFiles[1]]));
+    await screen.findByText("first");
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "edited" } });
+    fireEvent.click(screen.getByText("second.cc"));
+    await screen.findByText("second");
+    fireEvent.click(screen.getByText("first.cc"));
+    const area = await screen.findByDisplayValue<HTMLTextAreaElement>("edited");
+    expect(area.readOnly).toBe(true);
+    expect(screen.getByRole("alert").textContent).toContain("文件已更新");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(updateCodeFileContentMock).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    await screen.findByText("new");
+    expect(document.querySelector(".compile-failed")).toBeNull();
+    expect(document.querySelector(".has-syntax-diagnostic")).toBeNull();
+  });
+
+  it("实时诊断不能回落到旧稿，保存后也要清除之前的错误", async () => {
+    renderViewer(FilesIndexSchema.parse([{
+      path: "src/foo.cc", filename: "foo.cc", compile_status: "failed",
+      compile_failing_lines: [1], compile_error: "stale",
+    }]), "bad");
+    await screen.findByText("bad");
+    expect(getRequiredElement('.code-line[title="syntax: stale"]')).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "changed" } });
+    expect(screen.queryByText(/syntax: stale/u)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByText("changed");
+    expect(document.querySelector(".has-syntax-diagnostic")).toBeNull();
+    expect(document.querySelector(".compile-failed")).toBeNull();
+  });
+
+  it("诊断行号同时落入文件行和显示行区间时仅按文件行定位", async () => {
+    renderViewer(FilesIndexSchema.parse([{
+      path: "src/foo.cc", filename: "foo.cc", line_count: 4, line_no_range: [3, 6],
+      compile_failing_lines: [3], compile_status: "failed", compile_error: "line three",
+    }]), "one\ntwo\nthree\nfour");
+    await screen.findByText("one");
+    const marked = document.querySelectorAll<HTMLElement>(".code-line.has-syntax-diagnostic");
+    expect(Array.from(marked, (row) => row.dataset["line"])).toEqual(["5"]);
+  });
+
   it("支持在线编辑并保存当前代码文件", async () => {
     const user = userEvent.setup();
     renderViewer([
@@ -711,6 +835,37 @@ describe("CodeViewer", () => {
         )?.textContent,
       ).toBe("1");
     });
+  });
+
+  it.each(["draft", "saved"])("手改内容不再套用原始行框 %s", async (phase) => {
+    const user = userEvent.setup();
+    getTaskCodeLayoutMock.mockResolvedValue({
+      processed: false,
+      files: [{
+        path: "src/foo.cc",
+        lines: [{ line_no: 1, page: "page1.col0", bbox: [0, 0, 10, 10] }],
+        line_map: [],
+      }],
+    });
+    renderViewer(FilesIndexSchema.parse([{
+      path: "src/foo.cc", filename: "foo.cc",
+      source_pages: ["page1.col0"], line_no_range: [1, 1],
+    }]), "a");
+    await screen.findByText("src/foo.cc");
+    const active = ".code-source-thumbs-list .source-image-cell.active";
+    const line = '.code-content-text [data-line="1"]';
+    fireEvent.mouseMove(await waitFor(() => getRequiredElement(line)));
+    await waitFor(() => { expect(document.querySelector(active)).not.toBeNull(); });
+    await user.click(screen.getByRole("button", { name: "编辑" }));
+    const textarea = screen.getByLabelText("编辑代码文件内容");
+    await user.clear(textarea);
+    await user.type(textarea, "b");
+    if (phase === "saved") {
+      await user.click(screen.getByRole("button", { name: "保存" }));
+      await screen.findByText("b");
+      fireEvent.mouseMove(getRequiredElement(line));
+    }
+    expect(document.querySelector(active)).toBeNull();
   });
 
   it("切换到编辑态清空只读悬停的活动行，首次落光标后才高亮（无幽灵当前行）", async () => {

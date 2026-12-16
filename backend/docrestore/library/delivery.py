@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -16,9 +17,7 @@ from pydantic import BaseModel, Field, JsonValue, ValidationError
 from docrestore.models import PipelineResult
 from docrestore.output.code_renderer import CODE_MODE_MARKER_FILENAME
 from docrestore.output.doc_meta_sidecar import DOC_META_FILENAME
-from docrestore.output.renderer import (
-    ANCHORED_DOCUMENT_FILENAME, PPTX_IMAGES_FILENAME, PUBLISHED_IMAGES_FILENAME,
-)
+from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME, IMAGE_MANIFESTS
 from docrestore.pipeline.quality_report import document_delivery_ready
 from docrestore.pipeline.task_manager import (
     OutputDirectoryBusyError, OutputOwnershipUnavailable, Task, TaskManager, TaskStatus,
@@ -75,10 +74,22 @@ class Sidecar(BaseModel):
 class WatchedFiles:
     """只登记本项允许读取的相对文件，不遍历任务树、调试目录或缓存。"""
 
-    def __init__(self) -> None:
+    def __init__(self, registered_root: Path, output_root: Path) -> None:
+        self._roots = [(registered_root, output_root)]
         self._observed: dict[Path, tuple[int, int, int, str] | None] = {}
         self._selections: dict[Path, SelectedInputs] = {}
         self._links: dict[Path, str] = {}
+
+    def watch_input(self, registered: Path) -> Path | None:
+        """只解析任务登记的输入根。与输出一样，后续核对实际文件和根路径的指向。"""
+        try:
+            root = registered.resolve(strict=True)
+            if not root.is_dir():
+                return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+        self._roots.append((registered, root))
+        return root
 
     def _observe(self, path: Path) -> bytes | None:
         if path.resolve() != path or path.is_symlink():
@@ -139,6 +150,12 @@ class WatchedFiles:
             return None
 
     def verify(self) -> str:
+        # 文件都从规范目录读取。登记根改指时旧文件可以完全没变，须独立复核。
+        try:
+            if any(path.resolve(strict=True) != root for path, root in self._roots):
+                raise LibraryError("SNAPSHOT_CHANGED")
+        except (OSError, RuntimeError, ValueError):
+            raise LibraryError("SNAPSHOT_CHANGED") from None
         for path in self._observed:
             self._observe(path)
         for link, expected in self._links.items():
@@ -176,17 +193,24 @@ class ReadingUnit:
 @dataclass
 class Delivery:
     directory: Path
-    source_root: Path | None
+    registered_input: Path | None
     result: PipelineResult
     request: TaskInput
     private: bool
     format: Format
-    files: WatchedFiles = field(default_factory=WatchedFiles)
+    files: WatchedFiles
     units: list[ReadingUnit] = field(default_factory=list)
     quality: dict[str, JsonValue] = field(default_factory=dict)
     codes: set[str] = field(default_factory=set)
     texts: list[str] = field(default_factory=list)
     seal: str = ""
+
+    @cached_property
+    def source_root(self) -> Path | None:
+        """仅在交付允许核验原件时访问输入目录，保留同一个实际落点。"""
+        if self.registered_input is None:
+            return None
+        return self.files.watch_input(self.registered_input)
 
     def decision(self) -> Decision:
         return decide(
@@ -236,8 +260,8 @@ class Delivery:
     def inspect(self, task: Task) -> None:
         self.ready()
         warnings = self.inspect_quality()
-        self.files.read(self.directory / PUBLISHED_IMAGES_FILENAME)
-        self.files.read(self.directory / PPTX_IMAGES_FILENAME)
+        for name in IMAGE_MANIFESTS:
+            self.files.read(self.directory / name)
         body = self.files.read(self.directory / "document.md")
         anchored = self.files.read(self.directory / ANCHORED_DOCUMENT_FILENAME)
         self.texts = [self.result.markdown]
@@ -335,9 +359,11 @@ def _select(manager: TaskManager, task: Task, request: TaskInput) -> Delivery:
         or sum(item.doc_dir == result.doc_dir for item in task.results) != 1
     ):
         raise LibraryError("RESULT_NOT_DELIVERED")
-    root = Path(task.output_dir)
+    # 只还原任务登记根。根以下仍须逐段与工作区实际交付路径一致。
+    registered = Path(task.output_dir)
+    prefix = manager.storage.key_for_path(StorageArea.OUTPUTS, registered)
+    root = manager.storage.path_for_key(prefix)
     directory = root / rel
-    manager.storage.key_for_path(StorageArea.OUTPUTS, root)
     if (
         directory.resolve() != directory or not directory.is_dir()
         or result.output_path != directory / "document.md"
@@ -349,6 +375,7 @@ def _select(manager: TaskManager, task: Task, request: TaskInput) -> Delivery:
     return Delivery(
         directory, Path(task.image_dir) if task.image_dir else None,
         result, request, private, "code" if code else "ppt" if ppt else "document",
+        WatchedFiles(registered, root),
     )
 
 

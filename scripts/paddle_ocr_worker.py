@@ -45,15 +45,156 @@ import stat
 import struct
 import sys
 import sysconfig
+from copy import copy
+from html.parser import HTMLParser
 from pathlib import Path
 from pathlib import PurePosixPath
 from typing import Protocol, cast
+from uuid import uuid4
 
 import yaml  # type: ignore[import-untyped]
 from packaging.version import InvalidVersion, Version
 
 # 禁用 PaddleOCR 的模型源连接检查，加速启动
 os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
+
+
+# 独立客户端无法导入控制进程。与 output.markdown_refs 的定界符做跨进程对照。
+_MATH = re.compile(
+    r"(?P<display>\$\$(?:[^$\\]++|\\[\s\S]|\$(?!\$))++\$\$"
+    r"|\\\[(?:[^\\]++|\\[^\[\]])++\\\])"
+    r"|(?P<inline>\$(?![\s$])(?:[^$\\\r\n]++|\\[^\r\n]"
+    r"|(?:\r\n?+|\n)(?![ \t]*[\r\n]))++(?<!\s)\$(?!\d)"
+    r"|\\\((?:[^\\]++|\\[^()])++\\\))", re.ASCII,
+)
+
+
+class _TableEnd(HTMLParser):
+    """独立部署时与成稿端采用相同的外层表格边界，忽略标签属性和字面量。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth = 0
+        self.finished = False
+        self.literal: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        del attrs
+        if tag in {"code", "pre", "textarea", "template", "title", "script", "style"}:
+            self.literal.append(tag)
+        elif tag == "table" and not self.literal:
+            self.depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.literal:
+            if tag == self.literal[-1]:
+                self.literal.pop()
+        elif tag == "table" and self.depth:
+            self.depth -= 1
+            self.finished = self.depth == 0
+
+
+def _render_image_order(text: str) -> str:
+    """保留实际图片的顺序，公式示例和代码只作为文字送给 HTML 解析器。"""
+    from markdown_it import MarkdownIt
+    from markdown_it.rules_block import StateBlock, html_block
+    from markdown_it.rules_block.fence import make_fence_rule
+    from markdown_it.rules_inline import StateInline
+
+    fence = make_fence_rule(
+        markers=("$",), min_markers=2, exact_match=True,
+        token_type="code_block", disallow_marker_in_info=("$",),  # noqa: S106
+    )
+
+    def display(state: StateBlock, start: int, stop: int, silent: bool) -> bool:
+        pos = state.bMarks[start] + state.tShift[start]
+        if state.level or state.src[pos:state.eMarks[start]].rstrip(" \t") != "$$":
+            return False
+        # 代码围栏可以自动闭合。公式只有找到独占行的结束符时才能遮住后续图片。
+        trial = copy(state)
+        trial.tokens = []
+        if not fence(trial, start, stop, False):
+            return False
+        last = trial.line - 1
+        end = state.bMarks[last] + state.tShift[last]
+        if (last <= start + 1 or state.is_code_block(last)
+                or not trial.tokens[0].content.strip()
+                or state.src[end:state.eMarks[last]].rstrip(" \t") != "$$"):
+            return False
+        if not silent:
+            state.line = trial.line
+            state.tokens.extend(trial.tokens)
+        return True
+
+    def inline(state: StateInline, silent: bool) -> bool:
+        match = _MATH.match(state.src, state.pos, state.posMax)
+        if not match:
+            return False
+        if not silent:
+            state.push("code_inline", "code", 0).content = match[0]
+        state.pos = match.end()
+        return True
+
+    table_start = re.compile(r"<table(?=[\t >]|$)", re.I)
+
+    def _table_limit(state: StateBlock, start: int, stop: int) -> int | None:
+        """只限制表格最后一段的终点。空行和独立页标仍由原解析器分块。"""
+        if state.tokens:
+            pending = state.tokens[-1].meta.get("table_limit")
+            if isinstance(pending, int) and start < pending <= stop:
+                return pending
+        pos = state.bMarks[start] + state.tShift[start]
+        if not table_start.match(state.src, pos, state.eMarks[start]):
+            return None
+        tags = _TableEnd()
+        for row in range(start, stop):
+            if state.isEmpty(row):
+                continue
+            if state.sCount[row] < state.blkIndent:
+                break
+            # 空行后重新起表由下一块处理，不能重复扫描后续全文或越过普通正文和围栏。
+            if row > start and state.isEmpty(row - 1):
+                pos = state.bMarks[row] + state.tShift[row]
+                if (table_start.match(state.src, pos, state.eMarks[row])
+                        or not html_block(state, row, stop, True)):
+                    break
+            tags.feed(state.getLines(row, row + 1, state.blkIndent, True))
+            if tags.finished and not tags.depth and not tags.literal:
+                return row + 1
+        return None
+
+    def table(state: StateBlock, start: int, stop: int, silent: bool) -> bool:
+        """独立的 OCR 表格以最外层闭合行结束。其余 HTML 仍遵循原解析器。"""
+        if silent or state.is_code_block(start):
+            return False
+        limit = _table_limit(state, start, stop)
+        if limit is None or not html_block(state, start, limit, False):
+            return False
+        if state.line < limit:
+            state.tokens[-1].meta["table_limit"] = limit
+        return True
+
+    parser = MarkdownIt("commonmark").enable("table")
+    parser.inline.ruler.before("escape", "math_inline", inline)
+    parser.block.ruler.before("html_block", "complete_table", table)
+    parser.block.ruler.before("fence", "math_flow", display, {"alt": ["paragraph", "reference"]})
+    return cast(str, parser.render(text))
+
+
+class _ImageOrder(HTMLParser):
+    """记录渲染后可见图片的源引用序号，避免重写围栏及行内代码。"""
+
+    def __init__(self, marker: str) -> None:
+        super().__init__()
+        self.marker = marker
+        self.indices: list[int] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # 独立运行的 worker 与成稿解析保持一致，只看首个 src 的有效目标。
+        src = (dict(reversed(attrs)).get("src") or "").strip(" \t\n\r\f")
+        if tag == "img" and src.startswith(self.marker):
+            self.indices.append(int(src[len(self.marker):].split("/", 1)[0]))
+
 
 _BASIC_CACHE_FILENAME = "basic_cache.json"
 _BASIC_CACHE_TMP_FILENAME = ".basic_cache.tmp.json"
@@ -341,6 +482,12 @@ def _sha256_file(path: Path) -> str:
         while chunk := handle.read(1 << 20):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _input_version(path: Path) -> tuple[int, int, int, int, int]:
+    """模型自行按路径读图。除摘要外，核对期间换回同内容的改写或替换。"""
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _reject_git_lfs_pointer(path: Path) -> None:
@@ -1414,13 +1561,17 @@ def _extract_quality_evidence(
 def _finalize_geometry_cache_fingerprint(
     config_fingerprint: str,
     runtime_versions: dict[str, str],
+    *, pipeline: str,
 ) -> str:
-    """把配置指纹与运行时版本合成为最终几何缓存指纹。"""
+    """配置、运行时和实际参与正文生成的图片规则共同决定能否复用。"""
+    payload: dict[str, object] = {
+        "config_fingerprint": config_fingerprint,
+        "runtime_versions": runtime_versions,
+    }
+    if pipeline != "basic":
+        payload["image_references"] = 3
     canonical = json.dumps(
-        {
-            "config_fingerprint": config_fingerprint,
-            "runtime_versions": runtime_versions,
-        },
+        payload,
         ensure_ascii=True,
         sort_keys=True,
         separators=(",", ":"),
@@ -1466,6 +1617,7 @@ class Worker:
         final_fingerprint = _finalize_geometry_cache_fingerprint(
             config_fingerprint,
             runtime_versions,
+            pipeline=self._pipeline_kind,
         )
         self._geometry_cache_fingerprint = final_fingerprint
         return {
@@ -1834,6 +1986,9 @@ class Worker:
             # 推理前必须清空上一轮正文、Paddle 临时产物和几何 commit；任一
             # 清理失败都停止推理，不能让新 bbox/新识别结果绑定旧正文。
             self._remove_previous_ocr_artifacts(ocr_dir)
+            version = _input_version(img_path)
+            input_sha256 = _sha256_file(img_path)
+            crop_sha256: dict[str, str] = {}
 
             effective_unwarping = False
             # 非 basic 每次推理都显式传方向分类与去畸变开关，禁止 PaddleX
@@ -1914,6 +2069,9 @@ class Worker:
                 )
 
             # vl: 整理 markdown + 图片；basic: 跳过（无 markdown 产物）
+            if (_sha256_file(img_path) != input_sha256
+                    or _input_version(img_path) != version):
+                raise ValueError("OCR 输入在推理期间发生变化")
             if pipeline_kind == "basic":
                 # 与 vl 分支统一用 "result.mmd"：paddle_ocr.py 的 OCR 缓存
                 # 检查 (`if result_mmd.exists()`) 和 cleaner 的读取路径都靠
@@ -1933,14 +2091,22 @@ class Worker:
                 )
                 markdown_content = raw_text
             else:
+                image_labels = {"image", "chart"}
+                if pipeline_kind == "structure":
+                    image_labels.update({"figure", "table"})
                 md_path, image_count = self._reorganize_output(
                     ocr_dir,
                     stem,
                     min_image_size,
+                    image_regions=[item for item in geometry_coordinates
+                                   if item["label"] in image_labels],
                 )
                 # _reorganize_output 已证明这是本轮 save_to_markdown 新建并
                 # 提交的普通文件；禁止退回 res.text 或复用旧 result.mmd。
                 markdown_content = md_path.read_text(encoding="utf-8")
+                for index in range(image_count):
+                    name = f"images/{index}.jpg"
+                    crop_sha256[name] = _sha256_file(ocr_dir / name)
                 geometry = (
                     self._persist_coordinate_artifacts(
                         geometry_result,
@@ -1949,6 +2115,7 @@ class Worker:
                         md_path,
                         img_path,
                         effective_unwarping=effective_unwarping,
+                        expected_input=input_sha256, crop_sha256=crop_sha256,
                     )
                     if geometry_result is not None and md_path.is_file()
                     else None
@@ -1982,14 +2149,20 @@ class Worker:
                     lines_path,
                     img_path,
                     image_size,
+                    input_sha256,
                 )
 
             # CPU profile 不触碰 torch/cuda；GPU/VL 路径才清理 CUDA cache。
             if self._device != "cpu":
                 self._clear_gpu_cache()
 
+            if (_sha256_file(img_path) != input_sha256
+                    or _input_version(img_path) != version):
+                raise ValueError("OCR 输入在返回前发生变化")
             response: dict[str, object] = {
                 "ok": True,
+                "input_sha256": input_sha256,
+                "crop_sha256": crop_sha256,
                 "raw_text": markdown_content,
                 "image_size": list(image_size),
                 "image_count": image_count,
@@ -2303,6 +2476,7 @@ class Worker:
         text_lines_path: Path | None,
         input_path: Path,
         image_size: tuple[int, int],
+        input_sha256: str,
     ) -> bool:
         """绑定 basic 输入/正文/行级输出，并以 manifest 作为最后提交标记。"""
         manifest_path = ocr_dir / _BASIC_CACHE_FILENAME
@@ -2331,9 +2505,7 @@ class Worker:
             manifest = {
                 "schema_version": 1,
                 "image_size": [width, height],
-                "input_sha256": hashlib.sha256(
-                    input_path.read_bytes(),
-                ).hexdigest(),
+                "input_sha256": input_sha256,
                 "fingerprint": self._geometry_cache_fingerprint,
                 "result_sha256": hashlib.sha256(
                     result_path.read_bytes(),
@@ -2392,6 +2564,8 @@ class Worker:
         input_path: Path,
         *,
         effective_unwarping: bool,
+        expected_input: str,
+        crop_sha256: dict[str, str],
     ) -> tuple[str, Path, tuple[int, int]] | None:
         """在正文完成后事务式保存 geometry manifest 与必要的派生坐标图。
 
@@ -2436,6 +2610,8 @@ class Worker:
                 raise OSError("本轮 OCR 输入不是可读取文件")
             input_bytes = input_path.read_bytes()
             input_sha256 = hashlib.sha256(input_bytes).hexdigest()
+            if input_sha256 != expected_input:
+                raise ValueError("OCR 输入与本轮推理不符")
             coordinate_space = (
                 "input"
                 if self._geometry_matches_input(
@@ -2472,6 +2648,8 @@ class Worker:
                 ).hexdigest(),
                 "coordinates": coordinates,
             }
+            if crop_sha256:
+                manifest["crop_sha256"] = crop_sha256
             if coordinate_space == "derived":
                 manifest["coordinate_image"] = image_path.name
                 manifest["coordinate_image_sha256"] = coordinate_image_sha256
@@ -2526,6 +2704,8 @@ class Worker:
         ocr_dir: Path,
         stem: str,
         min_image_size: int = 0,
+        *,
+        image_regions: list[dict[str, object]] | None = None,
     ) -> tuple[Path, int]:
         """整理 PaddleOCR 输出为 OCREngine 约定格式。
 
@@ -2558,13 +2738,16 @@ class Worker:
                 if dst_imgs.is_symlink() or not dst_imgs.is_dir():
                     raise OSError("PaddleOCR images 产物不是普通目录")
                 shutil.rmtree(dst_imgs)
-            src_imgs.rename(dst_imgs)
+            dst_imgs.mkdir()
 
             # 过滤小图标 + 重命名
             img_files, removed_names, old_to_new = Worker._filter_and_rename_images(
+                src_imgs,
                 dst_imgs,
                 min_image_size,
             )
+            if not any(src_imgs.iterdir()):
+                src_imgs.rmdir()
             image_count = len(img_files)
 
             # 更新 markdown 中的图片引用
@@ -2574,13 +2757,14 @@ class Worker:
                     md_text,
                     removed_names,
                     old_to_new,
+                    image_regions=image_regions,
                 )
                 dst_md.write_text(md_text, encoding="utf-8")
 
         elif dst_md.exists():
             # 没有图片目录，只清理 markdown 中的引用路径
             md_text = dst_md.read_text(encoding="utf-8")
-            md_text = md_text.replace("imgs/", "images/")
+            md_text = Worker._update_image_refs_in_markdown(md_text, set(), {})
             dst_md.write_text(md_text, encoding="utf-8")
             if dst_imgs.is_symlink() or (dst_imgs.exists() and not dst_imgs.is_dir()):
                 raise OSError("PaddleOCR images 产物不是普通目录")
@@ -2594,6 +2778,7 @@ class Worker:
     @staticmethod
     def _filter_and_rename_images(
         images_dir: Path,
+        destination: Path,
         min_image_size: int,
     ) -> tuple[list[Path], set[str], dict[str, str]]:
         """过滤小图标并重命名为 0.jpg, 1.jpg, ...
@@ -2631,8 +2816,8 @@ class Worker:
         for idx, img_file in enumerate(img_files):
             new_name = f"{idx}.jpg"
             old_to_new[img_file.name] = new_name
-            if img_file.name != new_name:
-                img_file.rename(images_dir / new_name)
+            # 在另一个空目录内接收数字新名，不能覆盖尚未移动的同名图片。
+            img_files[idx] = img_file.rename(destination / new_name)
 
         return img_files, removed_names, old_to_new
 
@@ -2641,27 +2826,51 @@ class Worker:
         md_text: str,
         removed_names: set[str],
         old_to_new: dict[str, str],
+        *,
+        image_regions: list[dict[str, object]] | None = None,
     ) -> str:
-        """更新 markdown 中的图片引用：替换路径 + 移除被过滤的引用。"""
-        # 替换 imgs/ → images/ 的引用
-        md_text = md_text.replace("imgs/", "images/")
-        # 移除被过滤图片的整行引用（含外层 div）
-        for name in removed_names:
-            md_text = Worker._remove_image_ref(
-                md_text,
-                f"imgs/{name}",
-            )
-            md_text = Worker._remove_image_ref(
-                md_text,
-                f"images/{name}",
-            )
-        # 替换旧文件名为新文件名
-        for old_name, new_name in old_to_new.items():
-            md_text = md_text.replace(
-                f"images/{old_name}",
-                f"images/{new_name}",
-            )
-        return md_text
+        """按真实引用一次映射旧名，正文中的示例和已改完的新名不参加替换。"""
+        pattern = re.compile(
+            r"""(?:imgs|images)/(?P<name>[^/"'<>\r\n]+?\.(?:jpe?g|png))(?=[)"'>\s]|$)""",
+            re.I,
+        )
+        matches = list(pattern.finditer(md_text))
+        if not matches:
+            return md_text
+        # Worker 在独立的 Paddle 环境中，不能导入后端包。只在临时解析副本
+        # 加唯一的路径前缀，原目标保留，避免把原本语法无效的文字改成图片。
+        marker = f"images/{uuid4().hex}/"
+        order = _ImageOrder(marker)
+        indexes = iter(range(len(matches)))
+        marked = pattern.sub(lambda m: f"{marker}{next(indexes)}/{m[0]}", md_text)
+        order.feed(_render_image_order(marked))
+        order.close()
+        if image_regions and len(order.indices) == len(image_regions):
+            for region, index in zip(image_regions, order.indices, strict=True):
+                if matches[index]["name"] in removed_names:
+                    region["crop_filtered"] = True
+
+        parts: list[str] = []
+        cursor = 0
+        filtered = marker + "filtered"
+        for index in sorted(set(order.indices)):
+            target = matches[index]
+            name = target["name"]
+            if name in removed_names:
+                replacement = filtered
+            elif name in old_to_new:
+                replacement = "images/" + old_to_new[name]
+            elif old_to_new or removed_names:
+                raise ValueError("图片引用缺少对应的本轮裁图")
+            else:
+                replacement = "images/" + name
+            parts.extend((md_text[cursor:target.start()], replacement))
+            cursor = target.end()
+        parts.append(md_text[cursor:])
+        updated = "".join(parts)
+        if filtered in updated:
+            updated = Worker._remove_image_ref(updated, filtered)
+        return updated
 
     @staticmethod
     def _is_image_too_small(
@@ -2679,31 +2888,19 @@ class Worker:
             return False
 
     @staticmethod
-    def _remove_image_ref(
-        md_text: str,
-        image_ref: str,
-    ) -> str:
-        """从 markdown 中移除包含指定图片引用的整行（含外层 div 包裹）。
-
-        匹配两种格式：
-        - <div ...><img src="image_ref" ...></div> （含前后空行）
-        - ![...](image_ref) （含前后空行）
-        """
-        import re
-
-        # HTML div 包裹格式
+    def _remove_image_ref(md_text: str, image_ref: str) -> str:
+        """仅移除已核验的图标，不吞掉相邻正文或下一段代码的缩进。"""
         escaped = re.escape(image_ref)
+        img = rf"<img\b[^>]*{escaped}[^>]*>"
         md_text = re.sub(
-            r"\n*<div[^>]*><img[^>]*" + escaped + r"[^>]*/>\s*</div>\s*\n*",
-            "\n",
-            md_text,
+            rf"<div\b[^>]*>\s*{img}\s*</div>|{img}", "", md_text, flags=re.I,
         )
-        # markdown 格式
-        return re.sub(
-            r"\n*!\[[^\]]*\]\(" + escaped + r"\)\s*\n*",
-            "\n",
-            md_text,
+        md_text = re.sub(
+            rf"""!\[[^\]\r\n]*\]\(\s*<?{escaped}>?(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)""",
+            "", md_text,
         )
+        # 引用式图片可能共享一个定义，保留图注，目标置空。
+        return md_text.replace(f"<{image_ref}>", "<>").replace(image_ref, "<>")
 
     @staticmethod
     def _get_image_size(

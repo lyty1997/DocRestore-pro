@@ -5,7 +5,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { newKey, type Preview } from "../../src/api/library";
+import { newKey, operation, readStage, retryCleanup, type Preview } from "../../src/api/library";
 import { admit, choose, compare, readPage, type Entry } from "../../src/api/revisions";
 
 afterEach(() => { vi.unstubAllGlobals(); });
@@ -24,6 +24,18 @@ function preview(): Preview {
 }
 
 describe("固定版本录入", () => {
+  it("暂存预览、轮询、清理回执都必须属于请求的标识", async () => {
+    const stamp = "2026-07-04T00:00:00Z";
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({
+      ...preview(), published_at: stamp, expires_at: stamp, remind_at: stamp,
+    })).mockResolvedValueOnce(Response.json({ operation_id: newKey(), state: "pending" }))
+      .mockResolvedValueOnce(Response.json({ operation_id: newKey(), state: "deleted" }));
+    vi.stubGlobal("fetch", fetch);
+    await expect(readStage(newKey())).rejects.toThrow();
+    await expect(operation(newKey())).rejects.toThrow();
+    await expect(retryCleanup(newKey())).rejects.toThrow();
+  });
+
   it("比较与确认共用同一选择，显式空清单和审批同文，不回传预览正文", async () => {
     const item = preview();
     const prior: Entry = {

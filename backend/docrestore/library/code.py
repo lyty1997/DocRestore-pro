@@ -10,6 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
 
+from docrestore.output.code_layout_sidecar import matches_source
 from docrestore.output.code_renderer import code_file_path
 
 from .contracts import LibraryError, canonical, digest
@@ -159,16 +160,13 @@ def _inspect_file(
         raise LibraryError("CODE_FILE_INVALID", 422)
     delivery.texts.append(text)
     unit = ReadingUnit(entry.path, body, {
-        "precision": "file_line", "quality": entry.quality,
+        "precision": "file_line",
         "flags": list(entry.flags), "boxes": [],
     }, missing=["ORIGINAL_MISSING"])
-    fields = {k: v for k, v in raw.items() if k != "source_binding"}
-    if (
-        entry.source_binding.get("body") != digest(body)
-        or entry.source_binding.get("index") != digest(canonical(fields))
-    ):
+    if not matches_source(raw, body):
         unit.missing.append("CODE_MAPPING_UNVERIFIED")
         return unit
+    unit.evidence["quality"] = entry.quality
     unit.evidence["source_ranges"] = list(entry.source_page_ranges)
     unit.evidence["aligned_body"] = digest(body)
     if entry.line_conflicts:

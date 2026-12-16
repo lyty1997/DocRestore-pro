@@ -15,6 +15,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   ApiError,
+  type CreateTaskBody,
   getNerSetupStatus,
   getNerStatus,
   getOcrStatus,
@@ -130,13 +131,7 @@ export interface CodeRestoreConfig {
 }
 
 /** PPT 屏摄还原模式配置 */
-export interface PowerPointRestoreConfig {
-  enable: boolean;
-  /** PPT 输入图的自动透视矫正；任务级显式传值。 */
-  rectify?: boolean | undefined;
-  /** 矫正时是否上扩以保留深色标题栏。 */
-  rectify_top_extend_ratio?: number | undefined;
-}
+export type PowerPointRestoreConfig = NonNullable<CreateTaskBody["ppt"]>;
 
 /** 处理模式三选一 */
 type ProcessingMode = "doc" | "code" | "ppt";

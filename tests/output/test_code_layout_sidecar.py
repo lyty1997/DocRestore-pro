@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -125,6 +132,28 @@ def test_overlap_prefers_provenance_winner() -> None:
     assert len(lines) == 1
     assert lines[0].page == "pb.col0"
     assert lines[0].bbox == (9, 9, 9, 9)
+
+
+def test_layout_uses_selected_observation_even_with_duplicate_numbers() -> None:
+    page = _page("a", 0, [_line(5, (0, 0, 8, 2)), _line(5, (0, 8, 8, 10))])
+    src = _source("a.py", [page], provenance={5: "a"})
+    src.line_selection[5] = (page, 1)
+    layout = build_code_layout([src])
+    assert layout is not None
+    assert layout.files[0].lines[0].bbox == (0, 8, 8, 10)
+
+
+def test_layout_does_not_attribute_missing_box_to_other_candidate() -> None:
+    page = _page("a", 0, [_line(5, None), _line(6, (0, 8, 8, 10))])
+    other = _page("b", 0, [_line(5, (0, 0, 8, 2))])
+    src = _source("a.py", [page, other], provenance={5: "a"})
+    src.line_selection[5] = (page, 0)
+    src.line_no_range = (5, 6)
+    src.line_count = 2
+    layout = build_code_layout([src])
+    assert layout is not None
+    assert [box.line_no for box in layout.files[0].lines] == [6]
+    assert layout.files[0].line_map == [None, 6]
 
 
 def test_overlap_winner_without_bbox_falls_back() -> None:

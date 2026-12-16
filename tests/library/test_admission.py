@@ -118,10 +118,17 @@ async def test_confirm_same_bytes_after_export(
 
 
 @pytest.mark.parametrize("keep", [True, False])
+@pytest.mark.parametrize("alias", [True, False])
 async def test_photo(
     desk: AsyncClient, tmp_path: Path, store: Store, library_app: FastAPI, keep: bool,
+    alias: bool,
 ) -> None:
     fx = fixture_task(tmp_path)
+    if alias:
+        root = fx.sample.result.parent
+        registered = root.with_name("alias")
+        registered.symlink_to(root, target_is_directory=True)
+        fx.task.output_dir = str(registered)
     library_app.state.task_manager = fx.manager
     with patch.object(fx.manager.pipeline, "process_tree") as ocr:
         item = await prepare(desk, fx.request().model_dump())

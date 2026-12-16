@@ -13,7 +13,7 @@
  * 从 TaskHistory 中提取，作为右侧主内容区查看历史任务的入口。
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import {
   cancelTask,
@@ -25,29 +25,24 @@ import {
   retryTask,
 } from "../api/client";
 import type {
-  ProcessingMode,
-  TaskListItem,
+  TaskResponse,
   TaskResultResponse,
 } from "../api/schemas";
 import { useTaskProgress } from "../features/task/useTaskProgress";
 import { useTranslation } from "../i18n";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { DocCodePreview } from "./DocCodePreview";
 import { DownloadControls } from "./DownloadControls";
 import { TaskProgress } from "./TaskProgress";
-
-/** 格式化时间（locale 由 i18n 提供） */
-function formatTime(iso: string, locale: string): string {
-  try {
-    return new Date(iso).toLocaleString(locale);
-  } catch {
-    return iso;
-  }
-}
+import { TaskResult } from "./TaskResult";
 
 interface TaskDetailProps {
   /** 要查看的任务 ID */
   readonly taskId: string;
+  /** 同一任务只改变操作栏，分册和编辑器按任务挂载。 */
+  readonly recent?: boolean;
+  readonly initialResults?: TaskResultResponse[] | undefined;
+  /** 打开资料库时当前任务仍挂载，旧操作完成后不能再自动切换。 */
+  readonly active?: boolean;
   /** 任务被删除后回调（回到新建模式） */
   readonly onDeleted: () => void;
   /** 侧边栏任务列表刷新回调 */
@@ -68,59 +63,55 @@ interface ConfirmState {
 
 export function TaskDetail({
   taskId,
+  recent = false,
+  initialResults,
+  active = true,
   onDeleted,
   onTaskListRefresh,
   onSelectTask,
 }: TaskDetailProps): React.JSX.Element {
   const { t } = useTranslation();
   /* 任务元信息 */
-  const [task, setTask] = useState<TaskListItem | undefined>();
-  const [taskLoading, setTaskLoading] = useState(true);
-  const [taskError, setTaskError] = useState<string | undefined>();
-  /* 任务级精修开关 + 模式（来自 getTask），供进度区隐藏/改名第二轨 */
-  const [taskRefine, setTaskRefine] = useState(true);
-  const [taskMode, setTaskMode] = useState<ProcessingMode>("doc");
+  const [task, setTask] = useState<TaskResponse>();
+  const [preloaded] = useState(initialResults !== undefined);
+  const [taskLoading, setTaskLoading] = useState(!preloaded);
+  const infoRequest = useRef(0);
+  const [taskError, setTaskError] = useState<string>();
+  const [recovering, setRecovering] = useState(false);
+  const visit = useRef(0);
+  useLayoutEffect(() => () => { visit.current += 1; }, [active, taskId]);
 
   /* 文档结果（DocCodePreview 内部维持 selectedIdx / source-images / 代码模式
      探测 / 编辑状态，TaskDetail 只持有 results 顶层数组以便 retry 后刷新）。 */
-  const [docResults, setDocResults] = useState<TaskResultResponse[]>([]);
-  const [resultsLoading, setResultsLoading] = useState(false);
+  const [docResults, setDocResults] = useState<TaskResultResponse[]>(initialResults ?? []);
+  const [resultsLoading, setResultsLoading] = useState(!preloaded);
   // 结果拉取的真实失败（非 404）：单独成态，避免把 500/网络/鉴权失败伪装成
   // 「暂无可用结果」空态（#30 U14，不埋雷：失败信号必须透到用户侧）。
-  const [resultsError, setResultsError] = useState<string | undefined>();
+  const [resultsError, setResultsError] = useState(false);
 
   /* 确认弹窗 */
   const [confirm, setConfirm] = useState<ConfirmState | undefined>();
 
   /** 加载任务元信息 */
   const fetchTaskInfo = useCallback(async () => {
+    const request = ++infoRequest.current;
     setTaskLoading(true);
     setTaskError(undefined);
     try {
       const resp = await getTask(taskId);
-      /* getTask 返回 TaskResponse，手动构造 TaskListItem 兼容字段 */
-      setTask({
-        task_id: resp.task_id,
-        status: resp.status,
-        image_dir: "",
-        output_dir: "",
-        error: resp.error ?? undefined,
-        created_at: "",
-        result_count: 0,
-      });
-      setTaskRefine(resp.enable_refine);
-      setTaskMode(resp.mode);
+      if (request !== infoRequest.current) return;
+      setTask(resp);
     } catch {
-      setTaskError(t("taskDetail.loadError"));
+      if (request === infoRequest.current) setTaskError("taskDetail.loadError");
     } finally {
-      setTaskLoading(false);
+      if (request === infoRequest.current) setTaskLoading(false);
     }
-  }, [taskId, t]);
+  }, [taskId]);
 
   /** 加载结果（源图 / 代码模式探测在 DocCodePreview 内完成） */
   const fetchResults = useCallback(async () => {
     setResultsLoading(true);
-    setResultsError(undefined);
+    setResultsError(false);
     try {
       const results = await getTaskResults(taskId);
       setDocResults(results.results);
@@ -130,29 +121,35 @@ export function TaskDetail({
       // 拉取失败当成正常空画面（#30 U14）。
       if (!isNotFoundError(error_)) {
         console.error("加载任务结果失败", error_);
-        setResultsError(t("taskDetail.resultsError"));
+        setResultsError(true);
       }
     } finally {
       setResultsLoading(false);
     }
-  }, [taskId, t]);
+  }, [taskId]);
 
   useEffect(() => {
-    void fetchTaskInfo();
-    void fetchResults();
-  }, [fetchTaskInfo, fetchResults]);
+    if (!preloaded) void fetchTaskInfo();
+  }, [fetchTaskInfo, preloaded]);
 
   /* 实时进度订阅：pending/processing 时建 WS，终态自动停 + 刷新任务信息/结果 */
-  const taskStatus = task?.status ?? "unknown";
-  const isLive = taskStatus === "pending" || taskStatus === "processing";
+  const status = preloaded ? "completed" : task?.status ?? "unknown";
+  const isLive = status === "pending" || status === "processing";
+  const terminal = status === "completed" || status === "failed";
+  useEffect(() => {
+    // 并发首查可能先得到尚无结果的 404，再得到已完成的任务状态。
+    if (terminal && !preloaded) void fetchResults();
+  }, [terminal, fetchResults, preloaded]);
   const handleTerminal = useCallback(
-    (_kind: "completed" | "failed"): void => {
-      /* 收到终态 → 重新拉任务元信息 + 结果 + 刷新侧边栏（状态徽章要更新） */
-      void fetchTaskInfo();
-      void fetchResults();
+    (info: TaskResponse): void => {
+      // 订阅的终态已由 REST 核实，旧的查询不能再覆盖它或误报加载失败。
+      infoRequest.current += 1;
+      setTask(info);
+      setTaskLoading(false);
+      setTaskError(undefined);
       onTaskListRefresh();
     },
-    [fetchTaskInfo, fetchResults, onTaskListRefresh],
+    [onTaskListRefresh],
   );
   const {
     progresses,
@@ -179,46 +176,38 @@ export function TaskDetail({
         onDeleted();
       }
     } catch {
-      setTaskError(confirm.action === "cancel" ? t("taskDetail.cancelFailed") : t("taskDetail.deleteFailed"));
+      setTaskError(confirm.action === "cancel" ? "taskDetail.cancelFailed" : "taskDetail.deleteFailed");
     } finally {
       setConfirm(undefined);
     }
   };
 
-  const handleRetry = async (): Promise<void> => {
+  const recover = async (action: "retry" | "resume"): Promise<void> => {
+    const origin = visit.current;
+    setRecovering(true);
+    setTaskError(undefined);
     try {
-      const resp = await retryTask(taskId);
+      const resp = await (action === "retry" ? retryTask(taskId) : resumeTask(taskId));
       onTaskListRefresh();
-      /* 切到新建的 task，让详情页自动订阅进度 */
-      onSelectTask(resp.task_id);
+      if (active && origin === visit.current) onSelectTask(resp.task_id);
     } catch {
-      setTaskError(t("taskDetail.retryFailed"));
-    }
-  };
-
-  const handleResume = async (): Promise<void> => {
-    try {
-      const resp = await resumeTask(taskId);
-      onTaskListRefresh();
-      onSelectTask(resp.task_id);
-    } catch {
-      setTaskError(t("taskDetail.resumeFailed"));
+      setTaskError(action === "retry" ? "taskDetail.retryFailed" : "taskDetail.resumeFailed");
+    } finally {
+      setRecovering(false);
     }
   };
 
   /* 加载中 */
-  if (taskLoading) {
+  if (taskLoading && task === undefined) {
     return <div className="task-detail-loading">{t("taskDetail.loadingTask")}</div>;
   }
 
-  if (taskError !== undefined) {
-    return <div className="task-detail-error">{taskError}</div>;
+  if (taskError !== undefined && task === undefined && !preloaded) {
+    return <div className="task-detail-error" role="alert">{t(taskError)}</div>;
   }
 
-  const status = task?.status ?? "unknown";
-
   return (
-    <div className="task-detail">
+    <div className={recent ? "section-result" : "task-detail"}>
       {/* 确认弹窗 */}
       {confirm !== undefined && (
         <ConfirmDialog
@@ -232,98 +221,100 @@ export function TaskDetail({
       )}
 
       {/* 任务信息头 */}
-      <div className="task-detail-header">
-        <h2>{t("taskDetail.title")}</h2>
-        <div className="task-detail-meta">
-          <span className="task-detail-id">{t("taskDetail.idLabel", { taskId })}</span>
-          <span className={`status-badge status-${status}`}>
-            {t(`status.${status}`)}
-          </span>
-          {task?.created_at !== undefined && task.created_at !== "" && (
-            <span className="task-detail-time">
-              {formatTime(task.created_at, t("common.dateLocale"))}
+      {!recent && (
+        <div className="task-detail-header">
+          <h2>{t("taskDetail.title")}</h2>
+          <div className="task-detail-meta">
+            <span className="task-detail-id">{t("taskDetail.idLabel", { taskId })}</span>
+            <span className={`status-badge status-${status}`}>
+              {t(`status.${status}`)}
             </span>
-          )}
-        </div>
+          </div>
 
-        {/* 操作按钮 */}
-        <div className="task-detail-actions">
-          {(status === "pending" || status === "processing") && (
-            <button
-              type="button"
-              className="action-btn btn-cancel"
-              onClick={() => {
-                setConfirm({
-                  action: "cancel",
-                  title: t("taskDetail.cancelTask"),
-                  message: t("taskDetail.cancelConfirm", { taskId }),
-                });
-              }}
-            >
-              {t("taskDetail.cancelTask")}
-            </button>
-          )}
-
-          {status === "completed" && (
-            <>
-              <DownloadControls
-                taskId={taskId}
-                downloadLabelKey="taskDetail.downloadZip"
-              />
+          {/* 操作按钮 */}
+          <div className="task-detail-actions">
+            {isLive && (
               <button
                 type="button"
-                className="action-btn btn-delete"
+                className="action-btn btn-cancel"
                 onClick={() => {
                   setConfirm({
-                    action: "delete",
-                    title: t("taskDetail.deleteTask"),
-                    message: t("taskDetail.deleteConfirm", { taskId }),
+                    action: "cancel",
+                    title: t("taskDetail.cancelTask"),
+                    message: t("taskDetail.cancelConfirm", { taskId }),
                   });
                 }}
               >
-                {t("common.delete")}
+                {t("taskDetail.cancelTask")}
               </button>
-            </>
-          )}
+            )}
 
-          {status === "failed" && (
-            <>
-              <button
-                type="button"
-                className="action-btn btn-resume"
-                onClick={() => void handleResume()}
-                title={t("taskDetail.resumeHint")}
-              >
-                {t("taskDetail.resumeTask")}
-              </button>
-              <button
-                type="button"
-                className="action-btn btn-retry"
-                onClick={() => void handleRetry()}
-                title={t("taskDetail.retryHint")}
-              >
-                {t("common.retry")}
-              </button>
-              <button
-                type="button"
-                className="action-btn btn-delete"
-                onClick={() => {
-                  setConfirm({
-                    action: "delete",
-                    title: t("taskDetail.deleteTask"),
-                    message: t("taskDetail.deleteConfirm", { taskId }),
-                  });
-                }}
-              >
-                {t("common.delete")}
-              </button>
-            </>
-          )}
+            {status === "completed" && (
+              <>
+                <DownloadControls
+                  taskId={taskId}
+                  downloadLabelKey="taskDetail.downloadZip"
+                />
+                <button
+                  type="button"
+                  className="action-btn btn-delete"
+                  onClick={() => {
+                    setConfirm({
+                      action: "delete",
+                      title: t("taskDetail.deleteTask"),
+                      message: t("taskDetail.deleteConfirm", { taskId }),
+                    });
+                  }}
+                >
+                  {t("common.delete")}
+                </button>
+              </>
+            )}
+
+            {status === "failed" && (
+              <>
+                <button
+                  type="button"
+                  className="action-btn btn-resume"
+                  disabled={recovering}
+                  onClick={() => void recover("resume")}
+                  title={t("taskDetail.resumeHint")}
+                >
+                  {t("taskDetail.resumeTask")}
+                </button>
+                <button
+                  type="button"
+                  className="action-btn btn-retry"
+                  disabled={recovering}
+                  onClick={() => void recover("retry")}
+                  title={t("taskDetail.retryHint")}
+                >
+                  {t("common.retry")}
+                </button>
+                <button
+                  type="button"
+                  className="action-btn btn-delete"
+                  onClick={() => {
+                    setConfirm({
+                      action: "delete",
+                      title: t("taskDetail.deleteTask"),
+                      message: t("taskDetail.deleteConfirm", { taskId }),
+                    });
+                  }}
+                >
+                  {t("common.delete")}
+                </button>
+              </>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* 错误信息 */}
-      {task?.error !== undefined && task.error !== "" && (
+      {taskError !== undefined && (
+        <div className="task-detail-error" role="alert">{t(taskError)}</div>
+      )}
+      {task?.error && (
         <div className="task-detail-error-box">
           <strong>{t("taskDetail.errorLabel")}</strong>
           {task.error}
@@ -339,42 +330,37 @@ export function TaskDetail({
             wsState={wsState}
             pollingEnabled={pollingEnabled}
             llmUnavailable={llmUnavailable}
-            refineEnabled={taskRefine}
-            mode={taskMode}
+            refineEnabled={task?.enable_refine ?? true}
+            mode={task?.mode ?? "doc"}
           />
         </section>
       )}
 
       {/* 结果加载中 */}
-      {resultsLoading && (
+      {terminal && resultsLoading && (
         <div className="task-detail-loading">{t("taskDetail.loadingResults")}</div>
       )}
 
       {/* 文档/代码模式预览（共享组件） */}
       {docResults.length > 0 && (
-        <div className="task-detail-preview">
-          <div className="preview-header">
-            <h3>{t("taskDetail.docPreview")}</h3>
-          </div>
-          <DocCodePreview
-            taskId={taskId}
-            results={docResults}
-            onResultsChange={(next) => { setDocResults([...next]); }}
-            failedDocStyle="panel"
-          />
-        </div>
+        <TaskResult
+          recent={recent}
+          taskId={taskId}
+          results={docResults}
+          onResultsChange={(next) => { setDocResults([...next]); }}
+        />
       )}
 
       {/* 结果拉取真实失败：透出错误，不伪装成空态（#30 U14） */}
-      {!resultsLoading && resultsError !== undefined && (
+      {!resultsLoading && resultsError && (
         <div className="task-detail-error" role="alert">
-          {resultsError}
+          {t("taskDetail.resultsError")}
         </div>
       )}
 
       {/* 无结果提示（非加载中、无结果、且不是拉取失败） */}
       {!resultsLoading &&
-        resultsError === undefined &&
+        !resultsError &&
         docResults.length === 0 &&
         status !== "pending" &&
         status !== "processing" && (

@@ -138,7 +138,7 @@ async def _read_crop(
         path=observed.path, filename=observed.filename,
         language=observed.language, source="anchor_ocr",
         confidence=observed.confidence, raw_text=observed.raw_text,
-        flags=[f"code.meta.anchor_ocr_{variant}"],
+        flags=[f"code.meta.anchor_ocr_{variant}", *observed.flags],
     )
 
 
@@ -148,6 +148,8 @@ def _select_consensus(
     first, second = candidates
     if (
         first is None or second is None or not first.path
+        or "code.meta.breadcrumb_incomplete" in first.flags
+        or "code.meta.breadcrumb_incomplete" in second.flags
         or first.path != second.path
         or first.filename != first.path.rsplit("/", 1)[-1]
         or second.filename != first.filename

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import sqlite3
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -24,7 +25,7 @@ from docrestore.library import code as code_reader
 from docrestore.library import preparation
 from docrestore.library.candidate import Candidate
 from docrestore.library.cleanup import sweep
-from docrestore.library.contracts import Principal, new_id
+from docrestore.library.contracts import LibraryError, Principal, new_id
 from docrestore.library.objects import LEASE_SECONDS, Objects
 from docrestore.library.schema import connect
 from docrestore.library.staging import DAY, Paste, publish_stage, reserve
@@ -37,6 +38,30 @@ from .stage_support import assert_unadmitted, counts, pasted, prepare, wait_item
 from .task_support import fixture_task
 
 STAGES = "staged-documents/"
+
+
+@pytest.mark.parametrize("exported", [False, True])
+async def test_subsecond_expiry_is_not_rounded_up(
+    desk: AsyncClient, clock: Clock, *, exported: bool,
+) -> None:
+    clock.now += 0.125
+    item = await prepare(desk, pasted("即将到期", 1))
+    path = STAGES + item["stage_id"]
+    if exported:
+        reply = await desk.post(
+            path + "/exports", headers={"Idempotency-Key": new_id()},
+        )
+        assert reply.status_code == 200
+    group = "exported" if exported else "pending"
+    clock.now += DAY - 0.125
+    preview = (await desk.get(path)).json()
+    operation = (await desk.get("operations/" + item["operation_id"])).json()
+    row, = (await desk.get(STAGES[:-1], params={"group": group})).json()["items"]
+    for view in (row, operation, preview):
+        assert view["state"] == group
+        assert view["remaining_seconds"] == 0.125
+    clock.now += 0.125
+    assert (await desk.get(path)).status_code == 410
 
 
 async def test_publication_and_ttl(
@@ -232,6 +257,57 @@ async def test_restart_and_cursor(
         assert_unadmitted(again)
     finally:
         await again.shutdown()
+
+
+async def test_transient_failure_to_record_preparation_result(
+    store: Store, desk: AsyncClient, owner: Principal,
+) -> None:
+    op = reserve(store, owner, Paste.model_validate(pasted(new_id())), None)
+    with (
+        patch.object(
+            preparation, "read_text",
+            side_effect=LibraryError("READING_LIMIT_EXCEEDED"),
+        ),
+        patch.object(preparation, "failure", side_effect=sqlite3.OperationalError()),
+    ):
+        store.preparations.enqueue(op, None)
+        await store.preparations._active[op]
+    assert (await desk.get("operations/" + op)).json()["state"] == "preparing"
+    await store.preparations._scan_once()
+    failed = (await desk.get("operations/" + op)).json()
+    assert failed["state"] == "failed"
+    assert failed["reason"] == "READING_LIMIT_EXCEEDED"
+    assert not counts(store)["stages"]
+    assert not any(store.objects.usage().values())
+
+
+async def test_scanner_closes_orphan_at_lease_deadline(
+    store: Store, desk: AsyncClient, owner: Principal, clock: Clock,
+) -> None:
+    op = reserve(store, owner, Paste.model_validate(pasted(new_id())), None)
+    clock.now += LEASE_SECONDS - 1
+    sweep(store)
+    assert (await desk.get("operations/" + op)).json()["state"] == "preparing"
+    clock.now += 1
+    await store.preparations._scan_once()
+    failed = (await desk.get("operations/" + op)).json()
+    assert failed["state"] == "failed"
+    assert failed["reason"] == "LEASE_EXPIRED"
+    with connect(store.path) as db:
+        assert db.execute("SELECT descriptor FROM operations").fetchone()[0] is None
+    assert not any(store.objects.usage().values())
+
+
+async def test_removal_scan_interruption_does_not_defer_stage_expiry(
+    store: Store, desk: AsyncClient, clock: Clock,
+) -> None:
+    staged = await prepare(desk, pasted(new_id()))
+    clock.now += 30 * DAY
+    error = LibraryError("LIBRARY_HEAD_UNCERTAIN")
+    with patch.object(preparation, "clean", side_effect=error):
+        await store.preparations._scan_once()
+    assert (await desk.get(STAGES + staged["stage_id"])).status_code == 410
+    assert not any(store.objects.usage().values())
 
 
 async def test_expired_operation_and_failure(

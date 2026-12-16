@@ -133,6 +133,34 @@ async def test_disagreement_or_wrong_pixel_space_never_becomes_file_identity(
     assert not list(tmp_path.glob(".code-meta-ocr-*"))
 
 
+@pytest.mark.parametrize("header", [
+    "src > left.cc > symbol  src > right.h", "src > _client.cc",
+    "src > ... > util.h", "other.cc > Symbol",
+])
+async def test_matching_ambiguous_retries_cannot_supply_identity(
+    tmp_path: Path, header: str,
+) -> None:
+    class AmbiguousEngine(_HeaderEngine):
+        async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR:
+            page = await super().ocr(image_path, output_dir)
+            page.text_lines[0].text = header
+            return page
+
+    image_path = tmp_path / "input.png"
+    Image.new("RGB", (400, 200), "white").save(image_path)
+    layout = _layout()
+    metas = extract_ide_metas(layout)
+    engine = AmbiguousEngine()
+    await retry_crossed_metadata(
+        _page(image_path), layout, metas, engine, tmp_path,  # type: ignore[arg-type]
+    )
+    assert engine.calls == 4
+    for meta in metas:
+        assert meta.path is None
+        assert "code.meta.cross_column_unresolved" in meta.flags
+        assert any(candidate.raw_text == header for candidate in meta.path_candidates)
+
+
 def test_adjacent_tabs_or_single_name_do_not_trigger_retry() -> None:
     layout = _layout()
     layout.above_code = [

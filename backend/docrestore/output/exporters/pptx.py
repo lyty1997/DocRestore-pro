@@ -42,8 +42,9 @@ from __future__ import annotations
 import html
 import logging
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
-from heapq import merge
+from itertools import accumulate
 from pathlib import Path
 from typing import Any, TypeAlias  # python-pptx 运行期对象无类型存根，边界处标 Any
 
@@ -62,8 +63,13 @@ from docrestore.output.exporters.html_table import (
     grid_dimensions,
     parse_one_table,
 )
-from docrestore.output.markdown_refs import rendered_image_matches, rendered_tables
-from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE
+from docrestore.output.markdown_refs import (
+    configure_markdown, html_example_rows, image_spans, local_image_reference,
+    markdown_lines, rendered_tables,
+)
+from docrestore.output.doc_meta_sidecar import (
+    INCOMPLETE_ENTITY_NOTICE, entity_check_notice_end,
+)
 from docrestore.output.ppt_layout import (
     PptLayout,
     PptLayoutPage,
@@ -74,21 +80,17 @@ from docrestore.privacy.sanitization import stable_failure_summary
 
 logger = logging.getLogger(__name__)
 
-_MARKDOWN = MarkdownIt("commonmark")
-_ATX = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-_MD_IMAGE = re.compile(r"!\[[^\]]*\]\((?P<target>[^)]+)\)")
-_HTML_IMAGE = re.compile(
-    r"""<img\b[^>]*\bsrc\s*=\s*["'](?P<target>[^"']+)["'][^>]*>""",
-    re.DOTALL | re.IGNORECASE,
+_MARKDOWN = configure_markdown(MarkdownIt("commonmark", {"inline_definitions": True}))
+# 真实图片已按整页定位。剩余片段里形似图片的文字（如 HTML 示例）不能再变成图片。
+_PROSE = configure_markdown(MarkdownIt("commonmark")).disable(
+    ["image", "link", "emphasis"],
 )
-#: ``<br>`` → 换行
-_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
-#: 块级闭合标签 → 换行（保留分行语义）
-_BLOCK_END_RE = re.compile(
-    r"</(?:div|p|li|tr|h[1-6]|blockquote)\s*>", re.IGNORECASE,
+_HTML = configure_markdown(
+    MarkdownIt("zero", {"html": True}).enable(["html_inline", "entity"]),
 )
-#: 其余 HTML 标签 → 删除（保留内部文本）
-_TAG_RE = re.compile(r"<[^>]+>")
+_HTML_BREAK = re.compile(r"<br(?=[\s/>])|</(?:div|p|li|tr|h[1-6]|blockquote)\s*>", re.I)
+_MEDIA_PREFIX = re.compile(r"[ \t]*(?:(?:>|(?:[-+*]|[0-9]{1,9}[.)])(?=[ \t]))[ \t]*)+")
+_LINE_END = re.compile(r"[ \t]*(?:[\r\n]|$)")
 
 # ── 版式常量（EMU；1 inch = 914400 EMU；16:9 = 13.333in × 7.5in）──────────
 _EMU_PER_PT = 12700
@@ -139,10 +141,25 @@ class _ImageBlock:
 _Block: TypeAlias = _TextBlock | _TableBlock | _ImageBlock
 
 
-def _split_pages(markdown: str) -> list[str]:
+@dataclass(frozen=True)
+class _Heading:
+    """标题占用整行，题内的图仍按原位置独立投放。"""
+
+    text: str
+
+
+def _split_pages(markdown: str, env: dict[str, object] | None = None) -> list[str]:
     """按真正的顶层水平线、其次 H1 切页；代码中的同形行属于其源码。"""
-    lines = markdown.splitlines(keepends=True)
-    blocks = _MARKDOWN.parse(markdown)
+    lines = markdown_lines(markdown, keepends=True)
+    examples = html_example_rows(markdown)
+    blocks = [t for t in _MARKDOWN.parse(markdown, env)
+              if t.map and t.map[0] not in examples]
+    for token in blocks:
+        if (token.type == "definition" and token.map
+                and local_image_reference(token.meta["url"])):
+            # 定义已保存在全篇的引用表中，不把声明文字放进幻灯片。
+            start, end = token.map
+            lines[start:end] = ["\n"] * (end - start)
     cuts = [t.map for t in blocks if t.type == "hr" and t.level == 0 and t.map]
     pages = ["".join(lines[start:end]).strip("\r\n")
              for start, end in zip([0, *(c[1] for c in cuts)],
@@ -157,103 +174,131 @@ def _split_pages(markdown: str) -> list[str]:
             if (page := "".join(lines[a:b]).strip("\r\n")).strip()]
 
 
-def _strip_html(text: str) -> str:
-    """剥 HTML 标签保留内部文本：``<br>``/块级闭合 → 换行，其余标签删，实体解码。"""
-    text = _BR_RE.sub("\n", text)
-    text = _BLOCK_END_RE.sub("\n", text)
-    text = _TAG_RE.sub("", text)
-    return html.unescape(text)
-
-
-def _prose_lines(prose: str) -> list[str]:
-    """块 token 之间的散文 → 去标签、按行拆、丢空行。"""
-    return [ln.strip() for ln in _strip_html(prose).splitlines() if ln.strip()]
+def _prose_lines(prose: str, *, raw_html: bool) -> list[str]:
+    """只解释行内语法。媒体右侧的井号、空格不能变成标题或缩进代码块。"""
+    if raw_html:
+        pre = re.match(r"\s*<pre(?=[\s>])", prose, re.I)
+        prose = _inline_text(_HTML.parseInline(prose)[0])
+        if pre:
+            return markdown_lines(prose.removeprefix("\n").removesuffix("\n"))
+    elif any(mark in prose for mark in ("<", "`", "$", r"\(", r"\[")):
+        prose = _inline_text(_PROSE.parseInline(prose)[0])
+    else:
+        prose = html.unescape(prose)
+    return [ln.strip() for ln in markdown_lines(prose) if ln.strip()]
 
 
 def _inline_text(token: Token) -> str:
     """拼接展示文字；行内代码原样保留，HTML 控件只取正文。"""
     parts = []
     for child in token.children or []:
-        if child.type in {"text", "code_inline"}:
+        if child.type in {"text", "code_inline", "math_inline"}:
             parts.append(child.content)
         elif child.type in {"softbreak", "hardbreak"}:
             parts.append("\n")
-        elif child.type == "html_inline":
-            parts.append(_strip_html(child.content))
+        elif child.type == "html_inline" and _HTML_BREAK.match(child.content):
+            parts.append("\n")
     return "".join(parts)
 
 
-def _collect_plain_prose(chunk: str, title: str | None, lines: list[str]) -> str | None:
-    """沿用散文、TeX 和列表的原文排版，仅去 HTML 标签并提升首标题。"""
-    for line in _prose_lines(chunk):
-        if heading := _ATX.match(line):
-            line = heading.group(2).strip()
-            if title is None:
-                title = line
-                continue
-        lines.append(line)
-    return title
+def _heading_text(token: Token, env: dict[str, object] | None) -> str:
+    """行内图片没有文字，标题内的原生表格同样不重复写入标题框。"""
+    if "<table" in token.content.lower():
+        text = token.content
+        for table in reversed(list(rendered_tables(text))):
+            if parse_one_table(table[0]):
+                text = text[:table.start()] + text[table.end():]
+        token = _MARKDOWN.parseInline(text, env)[0]
+    return _inline_text(token).strip()
 
 
-def _collect_prose(chunk: str, title: str | None, lines: list[str]) -> str | None:
-    """在源码段绕开散文的去标签和标题处理，按原序插入文本框。"""
-    raw_lines = chunk.splitlines(keepends=True)
-    cursor = 0
-    tokens = _MARKDOWN.parse(chunk)
+def _page_elements(
+    page: str, env: dict[str, object] | None,
+) -> list[tuple[int, int, _Block | _Heading | Token]]:
+    """先按整页确定顶层标题和边界，再合并表格、图片的位置。"""
+    elements: list[tuple[int, int, _Block | _Heading | Token]] = []
+    starts = list(accumulate(map(len, markdown_lines(page, keepends=True)), initial=0))
+    examples = html_example_rows(page)
+    tokens = _MARKDOWN.parse(page, env)
     for index, token in enumerate(tokens):
-        if token.map is None:
+        if not token.map:
             continue
-        literal = token.type in {"fence", "code_block"}
-        if not literal and not any(
-            child.type == "code_inline" for child in token.children or []
-        ):
+        start, end = (starts[row] for row in token.map)
+        if token.type in {"inline", "html_block"}:
+            # 只标记原始段落边界，内部图片和表格另按字符位置切出。
+            elements.append((start, start, token))
+        elif token.map[0] in examples:
             continue
-        start, end = token.map
-        title = _collect_plain_prose("".join(raw_lines[cursor:start]), title, lines)
-        if literal:
-            lines.extend(token.content.splitlines())
-        elif index and tokens[index - 1].type == "heading_open" and title is None:
-            title = _inline_text(token)
-        else:
-            lines.extend(_inline_text(token).splitlines())
-        cursor = end
-    return _collect_plain_prose("".join(raw_lines[cursor:]), title, lines)
-
-
-def _page_media(page: str) -> list[tuple[int, int, _Block]]:
-    """按源码位置归并可见表格与插图；表格拥有它里面的内容。"""
-    media: list[tuple[int, int, _Block]] = []
+        elif token.type == "heading_open" and token.level == 0:
+            heading = _Heading(_heading_text(tokens[index + 1], env))
+            elements.append((start, end, heading))
+        elif token.type in {"fence", "code_block", "math_flow"}:
+            text = page[start:end] if token.type == "math_flow" else token.content
+            elements.append((start, end, _TextBlock(markdown_lines(text))))
     for table in rendered_tables(page):
         rows = parse_one_table(table[0])
         if rows:
-            media.append((table.start(), table.end(), _TableBlock(rows)))
-    candidates = merge(_MD_IMAGE.finditer(page), _HTML_IMAGE.finditer(page),
-                       key=lambda match: match.start())
-    for image in rendered_image_matches(page, candidates):
-        media.append((image.start(), image.end(), _ImageBlock(image["target"].strip())))
-    return sorted(media, key=lambda item: item[0])
+            elements.append((table.start(), table.end(), _TableBlock(rows)))
+    for start, end, src in image_spans(page, env):
+        elements.append((start, end, _ImageBlock(src)))
+    return sorted(elements, key=lambda item: item[0])
 
 
-def _parse_page(page: str) -> tuple[str | None, list[_Block]]:
-    """拆一页 → ``(标题, 有序块列表)``。
+def _media_start(page: str, pos: int, start: int, end: int) -> int:
+    """独占一行的媒体才消费列表或引用前缀，同行的比较符、连接号不能删。"""
+    if start >= pos and _LINE_END.match(page, end):
+        begin = max(0, pos - 1)
+        line = max(page.rfind("\n", begin, start), page.rfind("\r", begin, start)) + 1
+        if line >= pos and _MEDIA_PREFIX.fullmatch(page, line, start):
+            return line
+    return start
 
-    ``<table>`` / 图片按出现顺序成独立块，块之间的散文剥 HTML 后并入文本块——
-    原始 ``<div>/<table>`` 标记不再当字面文本漏到 slide 上。
-    """
+
+def _page_blocks(
+    page: str, env: dict[str, object] | None,
+) -> Iterator[_Block | _Heading]:
+    """表格包含其内部元素，标题只消费文字，题图仍按原序出图。"""
+    raw_html = False
+    pos = table_end = 0
+    for start, end, block in _page_elements(page, env):
+        if start < table_end or (start < pos and isinstance(block, Token)):
+            continue
+        if isinstance(block, _TableBlock):
+            table_end = end
+        if isinstance(block, (_ImageBlock, _TableBlock)):
+            start = _media_start(page, pos, start, end)
+        if pos < start:
+            yield _TextBlock(_prose_lines(page[pos:start], raw_html=raw_html))
+        pos = max(pos, end)
+        if isinstance(block, Token):
+            raw_html = block.type == "html_block"
+        else:
+            yield block
+    if pos < len(page):
+        yield _TextBlock(_prose_lines(page[pos:], raw_html=raw_html))
+
+
+def _parse_page(
+    page: str, env: dict[str, object] | None = None,
+) -> tuple[str | None, list[_Block]]:
+    """提升首个标题，合并相邻正文，表格和图片按出现顺序成独立块。"""
     title: str | None = None
     blocks: list[_Block] = []
     text_lines: list[str] = []
-    pos = 0
-    for start, end, block in _page_media(page):
-        if start < pos:
+    for block in _page_blocks(page, env):
+        if isinstance(block, _Heading):
+            if title is None:
+                title = block.text or None
+            else:
+                text_lines.extend(markdown_lines(block.text))
             continue
-        title = _collect_prose(page[pos:start], title, text_lines)
+        if isinstance(block, _TextBlock):
+            text_lines.extend(block.lines)
+            continue
         if text_lines:
             blocks.append(_TextBlock(text_lines))
             text_lines = []
         blocks.append(block)
-        pos = end
-    title = _collect_prose(page[pos:], title, text_lines)
     if text_lines:
         blocks.append(_TextBlock(text_lines))
     return title, blocks
@@ -490,7 +535,8 @@ def _add_positioned_text(
     无填充；bg 近白时不填充。"""
     from pptx.util import Emu, Pt  # noqa: PLC0415
 
-    lines = _prose_lines(content)  # 去标签防御 + 按行拆
+    # 定位框是识别器原文，反引号等标点可能属于源码。
+    lines = _prose_lines(content, raw_html=True)
     if not lines:
         return False
     left, top, width, height = box
@@ -604,13 +650,13 @@ def _new_presentation(width: int, height: int, markdown: str) -> tuple[Any, str]
     prs = Presentation()
     prs.slide_width = Emu(width)
     prs.slide_height = Emu(height)
-    first, _, body = markdown.partition("\n")
-    if first.rstrip("\r") == INCOMPLETE_ENTITY_NOTICE:
+    notice_end = entity_check_notice_end(markdown)
+    if notice_end is not None:
         slide = prs.slides.add_slide(prs.slide_layouts[6])
         _add_text_block(
             slide, [INCOMPLETE_ENTITY_NOTICE], _TITLE_TOP, width - 2 * _MARGIN,
         )
-        markdown = body.lstrip("\r\n")
+        markdown = markdown[notice_end:].lstrip("\r\n")
     return prs, markdown
 
 
@@ -618,10 +664,11 @@ def _build_block_flow(markdown: str, doc_dir: Path) -> Any:
     """按实际分页竖排，保留未完成检查的交付说明。"""
     prs, markdown = _new_presentation(_SLIDE_W, _SLIDE_H, markdown)
     blank = prs.slide_layouts[6]  # 默认模板的 Blank 版式
-    pages = _split_pages(markdown)
+    env: dict[str, object] = {}
+    pages = _split_pages(markdown, env)
     for page in pages:
         slide = prs.slides.add_slide(blank)
-        title, blocks = _parse_page(page)
+        title, blocks = _parse_page(page, env)
         _render_slide(slide, title, blocks, doc_dir)
     if not pages:  # 空文档兜底：至少一张空 slide
         prs.slides.add_slide(blank)
@@ -635,14 +682,15 @@ def _build_positioned(markdown: str, doc_dir: Path, layout: PptLayout) -> Any:
     cw, ch = layout.slide_size_emu
     prs, markdown = _new_presentation(cw, ch, markdown)
     blank = prs.slide_layouts[6]
-    block_pages = _split_pages(markdown)  # 供空页回退
+    env: dict[str, object] = {}
+    block_pages = _split_pages(markdown, env)  # 供空页回退
     for i, page in enumerate(layout.pages):
         slide = prs.slides.add_slide(blank)
         rendered = _render_positioned_page(
             slide, page, layout.slide_size_emu, doc_dir,
         )
         if rendered == 0 and i < len(block_pages):  # 该页无可用区域 → 退竖排
-            title, blocks = _parse_page(block_pages[i])
+            title, blocks = _parse_page(block_pages[i], env)
             _render_slide(slide, title, blocks, doc_dir)
     if not layout.pages:
         prs.slides.add_slide(blank)

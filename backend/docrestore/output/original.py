@@ -19,7 +19,8 @@ ORIGINAL_FILENAME = ".original.json"
 
 
 class OriginalBinding(BaseModel):
-    version: Literal[1]
+    # 第 2 版 PDF 绑定由核对实际 OCR 输入后的转换签发。PPTX 直接解析，沿用第 1 版。
+    version: Literal[1, 2]
     kind: Literal["pdf", "pptx"]
     original: str
     body: str
@@ -38,7 +39,7 @@ def bind_original(
 ) -> None:
     """摘要取自转换输入，不能等到暂存时再从原路径补算。"""
     binding = OriginalBinding(
-        version=1, kind=kind, original=original, pages=pages,
+        version=2 if kind == "pdf" else 1, kind=kind, original=original, pages=pages,
         body=_digest(directory / "document.md"),
         anchored=_digest(directory / ANCHORED_DOCUMENT_FILENAME),
     )

@@ -123,6 +123,19 @@ class TestRemoveGarbage:
 class TestRemoveUINoise:
     """网页代码框 UI 噪音清理测试"""
 
+    @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+    @pytest.mark.parametrize("example", ["~~~\n{}\n~~~", "$$\n{}\n$$", "    {}"])
+    def test_real_button_after_an_example(
+        self, cleaner: OCRCleaner, example: str, newline: str,
+    ) -> None:
+        literal = example.format("Bash 复制代码").replace("\n", newline)
+        source = literal + newline + "Python 复制代码" + newline + "尾段"
+        for clean in (cleaner.clean_text, cleaner.remove_ui_noise):
+            cleaned = clean(source)
+            assert literal in cleaned
+            assert "Python 复制代码" not in cleaned
+            assert "尾段" in cleaned
+
     def test_removes_plain_text_copy_line(
         self, cleaner: OCRCleaner
     ) -> None:
@@ -204,6 +217,22 @@ class TestNormalizeWhitespace:
 
 class TestCollapseDegenerateRuns:
     """退化重复折叠测试（OCR 撞二进制 / 内存 dump 产生的短单元超长重复行）。"""
+
+    @pytest.mark.parametrize("unit", ["kg·m/s²", "检查这条独立记录", "αβ", "abcde"])
+    async def test_exact_run_without_surrounding_noise_is_not_missed(
+        self, cleaner: OCRCleaner, unit: str,
+    ) -> None:
+        repeated = unit * 80
+        page = PageOCR(Path("input.jpg"), (100, 100), repeated)
+        assert (await cleaner.clean(page)).text == repeated
+        assert cleaner.has_suspected_degenerate_run(repeated + "。")
+        assert cleaner.has_suspected_degenerate_run(repeated)
+
+    async def test_long_non_latin_words_are_content(self, cleaner: OCRCleaner) -> None:
+        text = "Ультрафиолетовоеспектрофотометрическоеисследование"
+        page = PageOCR(Path("input.jpg"), (100, 100), text)
+        assert (await cleaner.clean(page)).text == text
+        assert not cleaner.has_suspected_degenerate_run(text)
 
     async def test_near_loop_is_preserved_and_reported(
         self, cleaner: OCRCleaner,

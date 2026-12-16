@@ -178,6 +178,10 @@ class ActionResponse(BaseModel):
 class UpdateMarkdownRequest(BaseModel):
     markdown: str
 
+class UpdateMarkdownResponse(ActionResponse):
+    markdown: str | None = None
+    page_names: list[str] | None = None
+
 class UpdateCodeFileRequest(BaseModel):
     content: str
 
@@ -195,6 +199,7 @@ class TaskResultResponse(BaseModel):
     markdown: str
     doc_title: str = ""                    # 文档标题（取首个标题）
     doc_dir: str = ""                      # 相对 task.output_dir 的子目录名
+    page_names: list[str] | None = None    # 当前 Markdown 内可核对的独立页标
 
 class TaskResultsResponse(BaseModel):
     task_id: str
@@ -202,6 +207,9 @@ class TaskResultsResponse(BaseModel):
 ```
 
 **任务列表（持久化，分页）**：
+
+使用任务库时，列表状态、分册数与总条数取自同一次已提交的读取。
+结果持久化期间可能暂时晚于本会话的任务详情，不能提前显示随后回滚的状态或分册。
 
 ```python
 class TaskListItem(BaseModel):
@@ -364,7 +372,7 @@ class GPUListResponse(BaseModel):
 | `GET` | `/tasks/{id}/source-images/{filename:path}` | 获取任务输入源图片文件 |
 | `POST` | `/tasks/{id}/cancel` | 取消运行中的任务 |
 | `POST` | `/tasks/{id}/retry` | 重试失败的任务（创建新任务，**新 output_dir**，从头跑） |
-| `POST` | `/tasks/{id}/resume` | 继续失败任务（创建新任务，**复用原 output_dir**，OCR 自动跳过已完成图，LLM 精修按 `{output_dir}/.llm_cache/` 命中跳过已精修段） |
+| `POST` | `/tasks/{id}/resume` | 在仍持有完整输出目录时继续失败任务。新任务复用原目录，OCR 校验输入与缓存后跳过命中页。LLM 按段核对缓存，隐私模式使用独立目录 |
 | `DELETE` | `/tasks/{id}` | 删除任务及产物 |
 | `POST` | `/tasks/cleanup` | 批量清理终态任务（仅允许 `completed` / `failed`）|
 | `WS` | `/tasks/{id}/progress` | WebSocket 进度推送（受 `require_auth_ws` 保护） |
@@ -400,6 +408,10 @@ class GPUListResponse(BaseModel):
 时，layout 返回前逐页验证 original/output ref 的路径、SHA-256、OpenCV 解码尺寸与 `input` 坐标系，并
 检查每行 bbox 非退化且落在对应 ref 的解码尺寸内；任一页 unavailable、缺失、损坏或越界即 404，不回退
 旧目录或原图后继续暴露 bbox。仅无权威目录的历史任务保留兼容行为。
+索引与行框共用 `来源页.colN`。隔离页使用 `./scan.png.col0` 等带扩展名标识，
+只在分册内按完整文件名查表。历史 `scan.col0` 需要唯一对应一张图片才允许反查。
+新交付按索引绑定分别检查源码、索引字段与行框摘要，`/code-layout` 仅返回三者一致的文件，
+全部缺失或失配时返回 404。旧交付无绑定时仍可使用历史行框，手改后撤下对应文件的行框。
 
 #### POST /api/v1/tasks — 创建任务
 
@@ -412,6 +424,8 @@ class GPUListResponse(BaseModel):
   此页画布。两者都经过 PP、VL 和成稿核验。`ppt.rectify` 控制 PPT 透视矫正，`code.secondary_column_ocr` 控制代码栏识别增强。
 - 文档照片在质量报告写入本轮核验摘要、任务登记成功结果后开放正文、插图和导出。批量 ZIP 只收录可交付的分册。
   运行中可从 `/tasks/{id}/quality` 查看核验状态。核验已完成且仍有待复核线索时，成稿可读并附线索数量。
+  未认领或已被替代的任务不能读取报告。认领后首份报告发布前返回空列表。
+  终态公布后可立即读取已交付结果，包括部分失败批次的成功分册。
   已登记分册后，质量接口只汇总本任务的分册报告，私有输出仍先核验全树。
   PPTX 直解析的插图、ZIP 与资料库共用本轮抽取清单，旧图片即使仍在磁盘也不参与交付。
 
@@ -506,8 +520,16 @@ class GPUListResponse(BaseModel):
 #### GET /api/v1/tasks/{task_id}/results — 多文档结果列表
 
 返回 `TaskResultsResponse`，`results` 中每项对应一个子文档（单文档任务长度为 1，`doc_title` / `doc_dir` 可能为空）。
+单项和多项响应共用可空的 `page_names`。按原文位置仅返回 Markdown 中独立出现、唯一且
+能核对[分册登记](data-models.md)的文件名。未就绪和失败分册不提供页名。老任务可能没有登记，
+此时客户端沿用顶层注释规则。空数组表示没有可用页标，不能扩大到目录内全部图片。
+页标的独立行与 Markdown 使用相同的行边界（LF、CRLF、CR）。登记、预览和保存时均按此判断，
+行内的 Unicode 行分隔符和段落分隔符保持原文。
 结果列表和下载各在一次请求中核对一次[输出归属](pipeline.md)，逐分册判断可读性。
 读取期间保留分册占用，拦住交叠写入。失去归属的分册不影响其他分册。
+预览以占用期间读到的 UTF-8 成稿为准。成稿缺失或不可读时，单篇预览和保存返回 409，
+列表在原位置标明该册未就绪。保留清理责任的历史记录不能据此取出旧预览或重新写出产物。
+合法的零字节成稿仍能打开和编辑。代码模式的源码交付独立核对文件索引。
 单项读取从核验到取得完整内容都持有共享占用，包括代码索引、源码、诊断、版面和质量报告。
 文件响应持有至发送结束，依赖 [FastAPI 0.118 起的请求清理时序](https://fastapi.tiangolo.com/advanced/advanced-dependencies/)。
 临时写入冲突返回 409，归属查询不可用返回 503，可稍后重试。
@@ -529,11 +551,25 @@ class GPUListResponse(BaseModel):
 
 - `result_index` 是 `task.results` 中的下标（0 起）
 - 请求体 `UpdateMarkdownRequest { markdown: str }`，由 `TaskManager.update_result_markdown()` 回写到 `output_path` 并同步内存态
-- 失败场景返回 400（如下标越界、任务未完成、文件写入失败）
+- 成功时返回 `task_id` 与 `message`。若服务补回脱敏未完成提示，另返回实际保存的预览
+  `markdown`。原样保存时省略正文。已登记页名的任务还返回保存后的 `page_names`，
+  可为空数组。客户端按任务核对回执，再更新预览和底稿。
+- 独占编辑先写预览，最后原子替换成稿并更新内存。成稿替换失败时恢复原预览，重启时也以可核对的成稿为准。
+- 内存和预览保留定位注释，下载正文移除本册登记的独立页标。旧任务只移除能用原成稿
+  核实且仍在草稿中的预览页标，其他同形注释属于正文。没有需要移除的页标时，
+  保留草稿首尾换行。不把原件的同版证明转给人工改写稿。
+- 部分失败批次允许独立编辑已经交付的成功分册，批次仍为失败，失败分册不可编辑。
+  任务不存在返回 404，任务未结束或目标分册的交付核验未通过返回 409。编辑占用期间
+  重新核对目标分册，其他已交付分册仍可独立保存。下标越界、登记页标重复等输入错误返回 400。
 
 #### WS /api/v1/tasks/{task_id}/progress — 实时进度推送
 
 - WebSocket 连接，发送端先推送初始进度，随后增量推送进度事件，任务终止时关闭连接
+- 当前已有进度时首帧只发送一次，尚未终止且没有进度时首帧为等待开始。画布预处理使用 `preprocess` 阶段。
+  任务级终态与进度同时可见。连接正常时，发出 `completed` 或 `failed` 帧再关闭。
+  若发送上一帧时任务结束，仍需交付终态。结果落库期间和重启完成加载后重连均只发送终态。
+  客户端普通消息与进度同时到达时仍发送进度。收到断连事件即退出，异常或取消也会回收
+  队列和连接上的等待任务并退订。
 - 握手时通过 `require_auth_ws` 校验；未认证或任务不存在返回 1008/1011 关闭码
 - payload 与 `TaskProgress` dataclass 字段一致（`stage/current/total/percent/message`）
 - 当前契约以本文件和 `tests/api/test_ws_progress.py` 为准
@@ -541,6 +577,9 @@ class GPUListResponse(BaseModel):
 #### GET /api/v1/tasks/{task_id}/assets/{asset_path:path} — 受限资源访问
 
 - 白名单：`document.md` / `images/**` / `{doc_dir}/document.md` / `{doc_dir}/images/**`
+- 资源、ZIP、导出与资料库按分册的[本轮图片清单](pipeline.md)共同核对附件。
+  版面和处理图同样只读取本轮登记的分册，历史无分册记录的任务沿用原读取方式。
+  已登记的成稿失效后不能用遗留附件或版面继续编辑，手动重截也不能据此重建目录。
 - 安全策略（`_validate_asset_path` + 当前任务 Storage prefix 归属校验）：
   - 拒绝绝对路径、`..`、`.` 等非法片段
   - key 必须在当前任务 prefix 下，解析后的本地路径也必须仍属于该 prefix，防止软链接跨任务/路径穿越
@@ -555,9 +594,14 @@ class GPUListResponse(BaseModel):
 - `GET /tasks/{task_id}/files-index`：返回 `files-index.json` 数组。没有代码模式产物、任务未完成或索引不存在时返回 404。
 - `GET /tasks/{task_id}/files/{file_path:path}`：返回 `text/plain; charset=utf-8` 源文件内容。
 - `PUT /tasks/{task_id}/files/{file_path:path}`：请求体 `{ "content": "..." }`，写回已有源文件，并更新索引中的 `line_count` / `line_no_range`。
+  取得索引和分册写占用后复核代码交付状态。若排队期间该册已变为部分遮盖稿，
+  源码和索引均不得改写。
 - `POST /tasks/{task_id}/code-diagnostics`：请求体 `{ "file_path": "src/a.cc", "content": "..." }`，在临时文件中调用 `diagnose_text()`，返回 `CodeDiagnosticResponse`。该接口不保存草稿内容，前端编辑态 debounce 调用它渲染实时诊断列表。
 
-`files-index.json` 中的 `diagnostic` 是当前行级标注事实源；旧字段 `compile_status`、`compile_failing_lines`、`compile_error` 仅用于兼容旧前端/历史产物。
+`files-index.json` 中的 `diagnostic` 是当前行级标注事实源。诊断按文件内从 1 开始的行序定位，
+旧字段 `compile_status`、`compile_failing_lines`、`compile_error` 仅用于兼容历史产物。
+手改保存不执行诊断，清除该文件的旧诊断、编译状态和旧质量摘要，保留归并时的来源与分歧记录。
+资料库不能把未经同版校验的诊断摘要当作新稿的质量证据。
 
 #### GET /api/v1/tasks/{task_id}/download — 下载结果 zip
 
@@ -565,7 +609,12 @@ class GPUListResponse(BaseModel):
   - 单文档（`doc_dir` 为空）：`document.md` + `images/`
   - 多文档：每个子文档占一层子目录
   - 代码分册附本轮索引及索引内的源码，隐私检查未完成时仅提供受限稿和受保护的报告
-- 至少一个 `document.md` 存在时才允许下载，否则 404
+- 只打包具有可读 `document.md` 的分册，其余分册的附件和导出一并排除。
+  已通过归属与发布核验的分册中没有可读成稿时返回 404。
+- 写入该册的首个条目前核验插图清单，请求 JSON 时也检查对应的页标预览。清单损坏、
+  多份并存或所需页标不可读时，排除依赖该记录的分册并留痕。没有可打包分册时返回 409。
+  单独读取插图、导出 JSON 及手动裁图遇到自己所需的清单损坏时同样返回 409。
+  正文仍可独立预览。旧稿没有这些可选文件时沿用旧版行为。
 
 zip 结构示例（多文档）：
 
@@ -579,6 +628,14 @@ doc-2/images/...
 #### GET /api/v1/tasks/{task_id}/source-images[/{filename:path}] — 源图片访问
 
 - `/source-images`：返回 `SourceImagesResponse { task_id, images: list[str] }`，`images` 为相对 `image_dir` 的 POSIX 路径，按名称排序（`rglob` 扫描在线程池中执行）
+- 列表和单文件读取都排除摘要可核实的历史渲染页。已有结果时，未交付分册、失败或预览
+  不可用的分册也不提供派生页。原件和用户照片保留，复用同一输入创建任务时，混合输入
+  检查仅豁免对应格式的已核验派生图。
+- 新交付的 PDF、PPTX 逐页核对任务登记的预览摘要。同名页被换版后从旧任务列表撤下，
+  逐件请求返回 404。单页响应发送已核验的 PNG 字节，避免响应途中重开已换版的文件。
+  没有逐页记录的历史结果沿用目录清单判定，用户原始文件仍按当前输入目录提供。
+- `POST /tasks/{task_id}/crop-figure` 同样核对来源页。矩形和四角裁图都直接解码核验过的
+  预览字节。裁图前在任务写占用内复核目标分册的交付状态，未通过时不新增图片或修改清单。
 - `/source-images/{filename:path}`：返回单个源文件；拒绝绝对路径与 `..`，允许普通嵌套目录；只解析
   `image_dir`，候选文件保留词法路径并校验仍在根内。根到最终文件之间的每级父目录都必须
   `resolve(strict=True)` 后与原词法路径相同且为目录，因此中间级 symlink、Windows junction /
@@ -587,16 +644,22 @@ doc-2/images/...
   校验通过后返回当时解析出的真实目标，避免响应前替换 stage 叶子软链而改变读取对象。
 
 `/crop/image` 与任务源文件端点共用上述结构校验。当前产品按本机单用户、自部署的受信输入目录模型运行，
-不会为 stage 软链另建服务端注册表或认证 manifest；因此“允许最终级软链”是结构约束，不证明该软链的
-创建者。若未来把端点开放到多租户或不受信网络，必须先改为服务端 stage handle / manifest 定位根目录，
+这两个预览入口允许最终级软链，不能据此证明其创建者。[资料库暂存](../wiki-rag-admission.md)
+另核对服务器选图时登记的链接与目标身份。若未来把预览端点开放到多租户或不受信网络，
+必须先改为服务端 stage handle / manifest 定位根目录，
 不能继续接受任意 `image_dir`。
 
 #### POST /api/v1/tasks/{task_id}/cancel | /retry & DELETE /api/v1/tasks/{task_id}
 
 - `cancel`：取消运行中的任务；非运行态返回 409
+- 重试和续跑在登记前按本次实际输入重新检查图片、PDF、PPTX 互斥。历史配置恢复和
+  OCR 预检使用同一次判断，服务默认值不得同时开启另一种模式。旧模式探测期间若输出
+  暂被占用返回 409，归属查询失败返回 503，均不登记新任务。
 - `resume` 仅复用仍持有完整输出目录的失败任务。未取得或已失去归属时不探测旧模式、不清理导出缓存。
 - `retry`：将失败任务的 `image_dir / config snapshot`（`llm/ocr/pii/code/ppt`）复制为新任务并启动，**不复用原 `output_dir`**（`create_task` 自动生成新的，从头跑；与上表一致，续跑复用 `output_dir` 走 `resume`），响应 `task_id` 为新任务 ID
 - `DELETE`：删除任务记录与产物目录；任务仍在运行时返回 409
+- 新任务登记的输出别名改指后，`DELETE` 仍只回收原工作根，`resume` 拒绝切换目标。
+  旧任务缺少工作根记录且没有分册路径可核对时，若原目录消失或是别名，返回 409，保留原记录。
 
 #### POST /api/v1/tasks/cleanup — 批量清理终态任务
 

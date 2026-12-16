@@ -31,6 +31,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from docrestore.models import MergedDocument, PageOCR, Region
+from docrestore.output.markdown_refs import PageImageLabels
 from docrestore.output.renderer import PageReferences, Renderer
 from docrestore.pipeline.config import OutputConfig
 from docrestore.processing.dedup import rewrite_image_refs_to_ocr_dir
@@ -69,6 +70,7 @@ async def render_ppt_document(
         )
         raise ValueError(msg)
     sections: list[str] = []
+    labels = PageImageLabels()
     all_regions: list[Region] = []
     for i, page in enumerate(pages):
         name = references.register(page)[0] if references else page.image_path.name
@@ -77,7 +79,7 @@ async def render_ppt_document(
             bodies[i] if bodies is not None
             else rewrite_image_refs_to_ocr_dir(page)
         ).strip()
-        sections.append(f"{marker}\n{body}")
+        sections.append(f"{marker}\n{labels.bind(body)}")
         all_regions.extend(page.regions)
 
     document = MergedDocument(

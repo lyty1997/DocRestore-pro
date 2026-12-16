@@ -14,6 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modified this file after 2026-07-03.
+-->
+
 # 前端技术栈
 
 ## 1. 核心技术
@@ -26,6 +35,21 @@ limitations under the License.
 - **Markdown WYSIWYG 编辑**：@tiptap/react 3.22 + StarterKit + extension-image/link/placeholder/table（文档模式手工精修使用，源码位于 `frontend/src/components/MarkdownWysiwygEditor.tsx`）
 - **数据校验**：zod v4
 - **i18n**：自建 Context（`src/i18n/`），支持 zh-CN / zh-TW / en 三语
+
+源图列表、预览和富文本编辑共用[表格闭合规则](../wiki-rag-admission.md)。独立 HTML 表格与下一行
+的页标、图注、公式或代码间缺少空行时，在渲染副本分段，再解析行内标记及图片。原稿坐标不变。
+历史任务只把表格、代码和公式之外的顶层页标注释用于定位。已登记的独立页标可以跨越这些块，
+行边界与 Markdown 一致，按 LF、CRLF 或 CR 判断。正文内的 Unicode 分隔符不另起一页。
+[解析事件](https://github.com/micromark/micromark)可将跨空行的 HTML 分成多段。预览和编辑
+从 HTML 事件核对成对的 `pre`、`code` 和 `table`，将登记的定位节点放在最外层闭合后。
+避免把页名写入[编辑器代码块](https://tiptap.dev/docs/editor/extensions/nodes/code-block)。
+HTML 代码内的美元符号在渲染副本按字面量显示，独占一行的公式示例也保留原来的换行。
+登记以外的示例页标作为文字保留，不能进入源图列表或在编辑其他段落时丢掉。
+行内公式逐行产生换行事件，与 [micromark 公式扩展](https://github.com/micromark/micromark-extension-math)
+保持一致。HTML 表格内公式只在解析成节点后还原一层文本转义，再交给
+[KaTeX](https://github.com/remarkjs/remark-math/tree/main/packages/rehype-katex)。
+还原出的标签不能重新作为 Markdown 或图片解析。
+列表项以表格或代码块起始时，为 Tiptap 补足首段，防止编辑其他位置后丢掉层级和编号。
 
 ## 2. TypeScript 配置
 

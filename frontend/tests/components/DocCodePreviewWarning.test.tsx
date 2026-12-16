@@ -7,8 +7,8 @@ import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 
-import { getFilesIndex } from "../../src/api/client";
-import { FilesIndexSchema } from "../../src/api/schemas";
+import { getFilesIndex, getTaskLayout, listSourceImages } from "../../src/api/client";
+import { FilesIndexSchema, type LayoutPayload } from "../../src/api/schemas";
 import { DocCodePreview } from "../../src/components/DocCodePreview";
 import { LanguageProvider } from "../../src/i18n";
 
@@ -17,15 +17,67 @@ vi.mock("../../src/api/client", async (importOriginal) => {
   return {
     ...original,
     listSourceImages: vi.fn().mockResolvedValue({ images: [] }),
+    getTaskLayout: vi.fn(() => Promise.resolve()),
     getFilesIndex: vi.fn().mockResolvedValue([]),
   };
 });
 
 vi.mock("../../src/components/CodeViewer", () => ({
-  CodeViewer: () => <div>合成代码查看器</div>,
+  CodeViewer: () => <div>合成代码查看器<input aria-label="代码草稿" /></div>,
 }));
 
 afterEach(cleanup);
+
+it("切换同名页分册期间不能沿用上册的处理图和版面", async () => {
+  const user = userEvent.setup();
+  vi.mocked(listSourceImages).mockResolvedValueOnce({
+    task_id: "sample", images: ["one/p.png", "two/p.png"], files: [],
+  });
+  let loaded!: (page: LayoutPayload) => void;
+  vi.mocked(getTaskLayout)
+    .mockResolvedValueOnce({ pages: [], processed: true })
+    .mockImplementationOnce(() => new Promise((resolve) => { loaded = resolve; }));
+  const { container } = render(
+    <LanguageProvider>
+      <DocCodePreview
+        taskId="sample" onResultsChange={vi.fn()}
+        results={["one", "two"].map((doc_dir) => ({
+          task_id: "sample", output_path: "document.md", doc_dir,
+          markdown: "<!-- page: p.png -->\n合成正文", error: "", warnings: [],
+        }))}
+      />
+    </LanguageProvider>,
+  );
+  await user.click(await screen.findByRole("button", { name: "版面全览" }));
+  expect(container.querySelector("img")?.src).toContain("/processed-image");
+  await user.click(screen.getByRole("button", { name: /two/u }));
+  expect(decodeURIComponent(container.querySelector("img")?.src ?? ""))
+    .toContain("/source-images/two/p.png");
+  expect(screen.queryByRole("button", { name: "版面全览" })).toBeNull();
+  loaded({ pages: [], processed: true });
+  await screen.findByRole("button", { name: "版面全览" });
+  expect(container.querySelector("img")?.src).toContain("/processed-image?name=p.png&doc_dir=two");
+});
+
+it("在同一任务对照文档后返回代码视图，未保存的草稿仍在", async () => {
+  const user = userEvent.setup();
+  vi.mocked(getFilesIndex).mockResolvedValueOnce(FilesIndexSchema.parse([{
+    path: "sample.c", filename: "sample.c", source_pages: [],
+  }]));
+  render(
+    <LanguageProvider>
+      <DocCodePreview taskId="sample" onResultsChange={vi.fn()} results={[{
+        task_id: "sample", output_path: "", markdown: "合成正文", error: "", warnings: [],
+      }]} />
+    </LanguageProvider>,
+  );
+  await user.click(await screen.findByRole("button", { name: "代码模式" }));
+  await user.type(screen.getByRole("textbox"), "draft");
+  await user.click(screen.getByRole("button", { name: "文档模式" }));
+  expect(screen.queryByRole("textbox")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "代码模式" }));
+  expect(screen.getByRole<HTMLInputElement>("textbox").value).toBe("draft");
+});
 
 it("提示出现在双栏上方，源图和正文仍在同一分栏中", () => {
   const { container } = render(

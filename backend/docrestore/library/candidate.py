@@ -9,7 +9,7 @@ from typing import Literal, Self
 
 from pydantic import Field, JsonValue, model_validator
 
-from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE
+from docrestore.output.doc_meta_sidecar import has_entity_check_notice
 
 from .contracts import Contract, LibraryError, canonical, digest
 from .objects import Holder, Ref
@@ -56,11 +56,8 @@ def decide(
         signals.append("task")
     if "pii_entity_check_incomplete" in warning_codes:
         signals.append("warning")
-    for text in texts:
-        first = text.lstrip().lstrip("\ufeff").lstrip()
-        if first.startswith(INCOMPLETE_ENTITY_NOTICE):
-            signals.append("notice")
-            break
+    if any(has_entity_check_notice(text) for text in texts):
+        signals.append("notice")
     policy = policy.model_copy(update={
         "local_only": policy.local_only or private_task or origin == "unknown",
     })

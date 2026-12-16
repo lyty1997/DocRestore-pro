@@ -32,7 +32,7 @@ import os
 import re
 import shutil
 from collections import Counter
-from collections.abc import Collection, Iterable, Set
+from collections.abc import Collection, Iterable, Iterator, Set
 from dataclasses import replace
 from heapq import merge
 from pathlib import Path
@@ -41,9 +41,13 @@ from tempfile import NamedTemporaryFile
 import aiofiles
 
 from docrestore.models import MergedDocument, PageOCR, Region
-from docrestore.output.markdown_refs import iter_page_markers, rendered_image_matches
+from docrestore.output.markdown_refs import (
+    iter_page_markers, literal_ranges, page_marker_names, registered_page_names,
+    rendered_image_matches,
+)
 from docrestore.pipeline.config import OutputConfig
 from docrestore.privacy.aliases import display_aliases, source_aliases
+from docrestore.source_formats import preview_key
 
 logger = logging.getLogger(__name__)
 
@@ -55,24 +59,39 @@ logger = logging.getLogger(__name__)
 ANCHORED_DOCUMENT_FILENAME = ".document.anchored.md"
 PUBLISHED_IMAGES_FILENAME = ".published_images"
 PPTX_IMAGES_FILENAME = ".pptx_images"
-PAGE_MARKER_RE = re.compile(r"<!--\s*page:\s*(.+?)\s*-->")
+PUBLIC_IMAGES_FILENAME = ".public_images"
+IMAGE_MANIFESTS = (
+    PUBLISHED_IMAGES_FILENAME, PUBLIC_IMAGES_FILENAME, PPTX_IMAGES_FILENAME,
+)
 
 # 和实际复制使用同一组源引用，保护路径和定界符，保留可编辑的替代文字。
 _CROP_PATH = r"(?P<raw>images/\d+\.(?P<ext>\w+))"
-_MD_IMAGE_RE = re.compile(
-    r"!\[(?P<alt>[^\]]*)\]\((?P<target>(?:(?P<stem>[^/)\r\n]+)_OCR/)?"
-    + _CROP_PATH + r")\)",
+_MD_TARGET = r"(?P<target>(?:(?P<stem>[^/)\r\n<>]+)_OCR/)?" + _CROP_PATH + r")"
+# 原文换行后仍有引用块前缀。这里只定位候选，实际目标由 Markdown 解析器核定。
+_GAP = r"[ \t\f]*+(?:[\r\n][ \t\f>]*+)*+"
+_REFERENCE_IMAGE_RE = re.compile(
+    r"\]:" + _GAP + r"<?" + _MD_TARGET + r">?(?=\s|$)",
 )
 _HTML_IMAGE_RE = re.compile(
-    r"""(?<![\w:-])src\s*=\s*(?P<quote>["'])"""
-    r"(?P<target>(?:(?P<stem>(?:(?!(?P=quote))[^/<>\r\n])+)_OCR/)?"
-    + _CROP_PATH + r")(?P=quote)", re.IGNORECASE,
+    r"(?<![\w:-])src" + _GAP + "=" + _GAP + r"""(?P<quote>["'])?"""
+    + r"(?(quote)" + _GAP + ")"
+    + r"(?P<target>(?:(?P<stem>(?:(?!(?P=quote))[^/<>\r\n])+)_OCR/)?"
+    + _CROP_PATH + r")(?(quote)" + _GAP + r"(?P=quote)|(?=[\s/>]|$))", re.IGNORECASE,
 )
 _OCR_LINK_TARGET = re.compile(
-    r"\]\((?P<stem>[^/)\r\n]+)_OCR/" + _CROP_PATH + r"\)",
+    r"\]\(" + _GAP + r"<?" + _MD_TARGET + r">?(?=\s|\))\)?",
 )
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff",
                    ".webp", ".avif", ".svg"}
+
+
+def _image_matches(markdown: str) -> Iterator[re.Match[str]]:
+    """候选只含图片结构与目标，标题、图注照常参加正文检查。"""
+    matches = merge(
+        _OCR_LINK_TARGET.finditer(markdown), _HTML_IMAGE_RE.finditer(markdown),
+        _REFERENCE_IMAGE_RE.finditer(markdown), key=lambda m: m.start(),
+    )
+    return rendered_image_matches(markdown, matches)
 
 
 class PageReferences:
@@ -85,6 +104,7 @@ class PageReferences:
         self._request_names: dict[str, str] = {}
         self._directory_keys: dict[str, str] = {}
         self._directories: dict[str, tuple[Path, str]] = {}
+        self._crop_sha256: dict[str, dict[str, str]] = {}
         self._request_crops: dict[tuple[str, str], str] = {}
         self._crop_sources: dict[str, dict[str, str]] = {}
         self._images: dict[tuple[str, str], str] = {}
@@ -116,6 +136,8 @@ class PageReferences:
                    else page.asset_directory_key or directory.name)
             self._directory_keys[name] = key
             self._directories[key] = directory, key.removesuffix("_OCR")
+            if page.crop_sha256 is not None:
+                self._crop_sha256[key] = page.crop_sha256
             if self.private and "images/" in page.text.lower():
                 page.cleaned_text = self._bind_page_crops(page.text, key)
         return request, self._directory_keys[name]
@@ -138,9 +160,7 @@ class PageReferences:
         """在正文检查前把相对裁图目标绑定到本页，保留图注和周围的正文。"""
         parts: list[str] = []
         cursor = 0
-        matches = merge(_MD_IMAGE_RE.finditer(body), _HTML_IMAGE_RE.finditer(body),
-                        key=lambda m: m.start())
-        for match in rendered_image_matches(body, matches):
+        for match in _image_matches(body):
             if match["stem"] is not None or match.start() < cursor:
                 continue
             left, right = match.span("raw")
@@ -173,9 +193,11 @@ class PageReferences:
         """在请求材料中定位已登记页锚点和裁图目标。图注与同形正文照常检查。"""
         if not self.private:
             return ()
-        ranges = [m.span() for m in iter_page_markers(text, self.source_names)
+        # 这里也会检查尚未核实的模型输出。重名行全部按正文检查，不豁免任何一个。
+        markers = iter_page_markers(text, self.source_names, unique_only=True)
+        ranges = [m.span() for m in markers
                   if m.start() >= start and m[1] in self.source_names]
-        for pattern in (_OCR_LINK_TARGET, _HTML_IMAGE_RE):
+        for pattern in (_OCR_LINK_TARGET, _HTML_IMAGE_RE, _REFERENCE_IMAGE_RE):
             ranges.extend(m.span() for m in pattern.finditer(text, start)
                           if m["stem"] and m["raw"] in self._crop_sources.get(
                               m["stem"] + "_OCR", {},
@@ -206,7 +228,19 @@ class PageReferences:
         directory, public_stem = entry
         public = f"images/{public_stem}_{Path(self._request_crop(key, raw)).name}"
         source = output / directory / raw
-        if source.is_file():
+        if key in self._crop_sha256:
+            from docrestore.ocr.crops import crop_bytes
+
+            sha = self._crop_sha256[key].get(raw)
+            data = crop_bytes(output / directory, raw, sha) if sha else None
+            if data is None:
+                logger.warning("裁图来源缺失或版本不符，未交付该图片")
+                self._missing_crops[key] += 1
+                public = ""
+            else:
+                (output / public).write_bytes(data)
+                self._published.add(public)
+        elif source.is_file():
             shutil.copy2(source, output / public)
             self._published.add(public)
         else:
@@ -261,10 +295,8 @@ class PageReferences:
             for region in page.layout_regions:
                 if region.image_ref:
                     self.copy_image(key, region.image_ref, output)
-        if self.private:
-            write_image_manifest(output / PUBLISHED_IMAGES_FILENAME, self._published)
-        else:
-            (output / PUBLISHED_IMAGES_FILENAME).unlink(missing_ok=True)
+        name = PUBLISHED_IMAGES_FILENAME if self.private else PUBLIC_IMAGES_FILENAME
+        write_image_manifest(output / name, self._published)
 
 
 def write_image_manifest(manifest: Path, names: Collection[str]) -> None:
@@ -276,67 +308,167 @@ def write_image_manifest(manifest: Path, names: Collection[str]) -> None:
         with temporary:
             temporary.writelines(path + "\n" for path in sorted(names))
         Path(temporary.name).replace(manifest)
+        for name in IMAGE_MANIFESTS:
+            if name != manifest.name:
+                (manifest.parent / name).unlink(missing_ok=True)
     finally:
         Path(temporary.name).unlink(missing_ok=True)
 
 
-def _image_manifest(directory: Path) -> Path:
-    private = directory / PUBLISHED_IMAGES_FILENAME
-    if private.exists() or private.is_symlink():
-        return private
-    return directory / PPTX_IMAGES_FILENAME
+class ImageManifestError(ValueError):
+    """无法判断本轮可发布的插图集合。"""
+
+
+def _image_manifest(directory: Path) -> Path | None:
+    manifests = [
+        path for name in IMAGE_MANIFESTS
+        if (path := directory / name).exists() or path.is_symlink()
+    ]
+    if len(manifests) > 1:
+        raise ImageManifestError("存在多个插图清单")
+    return manifests[0] if manifests else None
 
 
 def published_images(directory: Path, root: Path) -> frozenset[str] | None:
     """读取该交付文档的插图清单。空清单也是完整发布结果。"""
     manifest = _image_manifest(directory)
-    if manifest.is_symlink():
-        raise ValueError("插图清单不可读取")
-    try:
-        resolved = manifest.resolve(strict=True)
-    except FileNotFoundError:
+    if manifest is None:
         return None
+    return _read_image_names(manifest, root)
+
+
+def _read_image_names(manifest: Path, root: Path) -> frozenset[str]:
+    if manifest.is_symlink():
+        raise ImageManifestError("插图清单不可读取")
+    resolved = manifest.resolve(strict=True)
     if not resolved.is_relative_to(root.resolve()) or not resolved.is_file():
-        raise ValueError("插图清单不可读取")
+        raise ImageManifestError("插图清单不可读取")
     names = frozenset(resolved.read_text("utf-8").splitlines())
-    pattern = (r"images/[\w-][\w.-]*\.\w+" if manifest.name == PPTX_IMAGES_FILENAME
-               else r"images/[\w-]+\.\w+")
+    pattern = {
+        PUBLISHED_IMAGES_FILENAME: r"images/[\w-]+\.\w+",
+        PPTX_IMAGES_FILENAME: r"images/[\w-][\w.-]*\.\w+",
+        PUBLIC_IMAGES_FILENAME: r"images/[^/\\\0\r\n]+\.\w+",
+    }[manifest.name]
     if not all(re.fullmatch(pattern, p) for p in names):
-        raise ValueError("插图清单格式无效")
+        raise ImageManifestError("插图清单格式无效")
     return names
 
 
 def publish_manual_image(directory: Path, name: str) -> None:
-    """显式重截成功后登记新图；单次追加可保留同时完成的其他裁图。"""
+    """调用方持有分册写占用，按完整行合并并发布，兼容没有末尾换行的旧清单。"""
     if not re.fullmatch(r"manual_\d+\.jpg", name):
         raise ValueError("无效的手动裁图名")
-    try:
-        fd = os.open(_image_manifest(directory),
-                     os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
-    except FileNotFoundError:
-        return
-    with os.fdopen(fd, "ab") as manifest:
-        manifest.write(f"images/{name}\n".encode())
+    manifest = _image_manifest(directory)
+    if manifest is not None:
+        names = _read_image_names(manifest, directory)
+        write_image_manifest(manifest, names | {f"images/{name}"})
 
 
-def strip_page_markers(markdown: str, page_names: Collection[str] = ()) -> str:
-    """剥除 ``<!-- page: xxx -->`` 页边界标记并归并多余空行。
+def _preview_text(text: str) -> str:
+    """只在普通正文中压缩多余空行，保留缩进、硬换行与字面内容。"""
+    if "\n\n\n" in text:
+        parts = []
+        cursor = 0
+        for start, end in literal_ranges(text, tables=True, html_blocks=True):
+            parts.append(re.sub(r"\n{3,}", "\n\n", text[cursor:start]))
+            parts.append(text[start:end])
+            cursor = end
+        parts.append(re.sub(r"\n{3,}", "\n\n", text[cursor:]))
+        text = "".join(parts)
+    return text.strip("\r\n") + "\n"
 
-    生成"下载版"document.md：用户下载不需要看到内部 HTML 注释锚点。
-    只在被删 marker 周围（3+ 连续换行处）归并空行，不影响正文其它留白。
-    """
+
+def split_page_markers(
+    markdown: str, page_names: Collection[str] = (),
+    *, expected_body: str | None = None,
+) -> tuple[str, list[tuple[int, str]]]:
+    """剥除独立页标并记录成稿上的字符位置。连续空页保留相同的位置。"""
     parts = []
-    cursor = 0
+    starts = []
+    cursor = offset = 0
     for marker in iter_page_markers(markdown, page_names):
         parts.append(markdown[cursor:marker.start()])
+        offset += marker.start() - cursor
+        starts.append((offset, marker[1]))
         cursor = marker.end()
         if markdown.startswith("\r\n", cursor):
             cursor += 2
-        elif markdown.startswith("\n", cursor):
+        elif markdown.startswith(("\r", "\n"), cursor):
             cursor += 1
     parts.append(markdown[cursor:])
-    stripped = "".join(parts)
-    return re.sub(r"\n{3,}", "\n\n", stripped).strip() + "\n"
+    text = "".join(parts)
+    # 旧稿可能保留全部首尾换行。逐字还原时直接使用原位置。
+    if text == expected_body:
+        return text, starts
+    left = len(text) - len(text.lstrip("\r\n"))
+    body = text.strip("\r\n") + "\n"
+    return body, [(min(max(0, pos - left), len(body)), name) for pos, name in starts]
+
+
+def strip_page_markers(markdown: str, page_names: Collection[str] = ()) -> str:
+    """生成去除内部页标的下载版，保留正文内容及代码留白。"""
+    return split_page_markers(markdown, page_names)[0]
+
+
+def aligned_page_starts(
+    body: str, preview: str, registered: Collection[str] | None = None,
+) -> list[tuple[int, str]]:
+    """只接受能还原当前正文的独立页标。成稿中仍可见的同形示例不得当作页标。"""
+    if not preview or preview == body:
+        return []
+    names = (page_marker_names(preview) - page_marker_names(body)
+             if registered is None else set(registered))
+    if not names:
+        return []
+    try:
+        clean, starts = split_page_markers(preview, names, expected_body=body)
+    except ValueError:
+        return []
+    if clean == body:
+        return starts
+    # 旧渲染器会把剥标后相接的空行合并。仅在精确核回成稿后才换算位置。
+    if "\n\n\n" in preview or re.sub(r"\n{3,}", "\n\n", clean) != body:
+        return []
+    gaps = iter(re.finditer(r"\n{3,}", clean))
+    gap = next(gaps, None)
+    removed = 0
+    adjusted = []
+    for pos, name in starts:
+        while gap and gap.end() <= pos:
+            removed += len(gap[0]) - 2
+            gap = next(gaps, None)
+        if gap and gap.start() < pos:
+            pos = min(pos, gap.start() + 2)
+        adjusted.append((pos - removed, name))
+    return adjusted
+
+
+def aligned_preview(
+    body: str, preview: str, page_keys: Collection[str] | None = None,
+) -> str:
+    """预览水合与 JSON、资料库证据使用同一份成稿校验。"""
+    if not preview or preview == body:
+        return body
+    if aligned_page_starts(body, preview, registered_page_names(preview, page_keys)):
+        return preview
+    logger.warning("带页标预览与成稿不一致，按成稿读取")
+    return body
+
+
+def edited_body(
+    markdown: str, page_keys: Collection[str] | None, previous: str, preview: str,
+) -> str:
+    """编辑只剥已知页标。旧任务从保存前仍能还原成稿的预览识别内部标记。"""
+    names = page_marker_names(markdown)
+    if not names:
+        return markdown
+    if page_keys is None:
+        names.intersection_update(
+            name for _, name in aligned_page_starts(previous, preview)
+        )
+    else:
+        names = {name for name in names if preview_key(name) in page_keys}
+    return strip_page_markers(markdown, names) if names else markdown
 
 
 class Renderer:
@@ -382,10 +514,7 @@ class Renderer:
         markdown: str, output_dir: Path, *, page_names: Collection[str] = (),
     ) -> tuple[Path, str]:
         """将已绑定插图的正文写成下载版和带页锚点的预览版。"""
-        # 清理多余空行（保留 markers）
-        markdown_with_markers = re.sub(
-            r"\n{3,}", "\n\n", markdown,
-        ).strip() + "\n"
+        markdown_with_markers = _preview_text(markdown)
 
         # 磁盘版：去掉 page markers（下载用户不需要看到 HTML 注释）
         markdown_for_disk = strip_page_markers(markdown_with_markers, page_names)
@@ -422,11 +551,7 @@ class Renderer:
         parts: list[str] = []
         protected: list[tuple[int, int]] = []
         cursor = shift = 0
-        matches = merge(
-            _MD_IMAGE_RE.finditer(markdown), _HTML_IMAGE_RE.finditer(markdown),
-            key=lambda match: match.start(),
-        )
-        for match in rendered_image_matches(markdown, matches):
+        for match in _image_matches(markdown):
             stem = match["stem"]
             if stem is None or match.start() < cursor:
                 continue
@@ -438,9 +563,6 @@ class Renderer:
             parts.extend((markdown[cursor:start], path))
             known = bool(path) if references is not None else key in known_dirs
             left = match.start() + shift
-            if known and match.re is _MD_IMAGE_RE:
-                protected.append((left, match.start("alt") + shift))
-                left = match.end("alt") + shift
             shift += len(path) - (end - start)
             if known:
                 protected.append((left, match.end() + shift))

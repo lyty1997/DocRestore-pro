@@ -2402,6 +2402,7 @@ body {
 /* 编辑/预览切换 + 保存按钮 */
 .preview-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.75rem;
 }

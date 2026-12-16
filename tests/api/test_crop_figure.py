@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """POST /tasks/{id}/crop-figure（编辑模式手动重截插图）端点测试。
 
 覆盖：正常裁剪落 images/、多文档 doc_dir 子目录、404（任务/源图缺失）、
@@ -31,6 +38,7 @@ import cv2  # noqa: E402
 from httpx import AsyncClient  # noqa: E402
 
 from docrestore.api import routes  # noqa: E402
+from docrestore.models import PipelineResult  # noqa: E402
 from docrestore.pipeline.task_manager import Task, TaskStatus  # noqa: E402
 
 
@@ -54,6 +62,30 @@ def _inject_task(task_id: str, tmp_path: Path) -> tuple[Path, Path]:
 
 class TestCropFigure:
     """POST /tasks/{id}/crop-figure"""
+
+    @pytest.mark.parametrize("target", ["unregistered", "pending", "published"])
+    async def test_crop_updates_only_published_documents(
+        self, api_client: AsyncClient, tmp_path: Path, target: str,
+    ) -> None:
+        _, out_dir = _inject_task("edition", tmp_path)
+        assert routes._task_manager is not None
+        task = routes._task_manager._tasks["edition"]
+        out_dir.mkdir()
+        task.results = [PipelineResult(out_dir / "document.md", "ok")]
+        (out_dir / "document.md").write_text("ok", encoding="utf-8")
+        doc = "old" if target == "unregistered" else ""
+        if target == "pending":
+            (out_dir / ".quality_report.json").write_text(
+                '{"issues":[{"code":"ppvl.audit_pending"}]}', encoding="utf-8",
+            )
+        response = await api_client.post("/api/v1/tasks/edition/crop-figure", json={
+            "source_filename": "page.jpg", "doc_dir": doc,
+            "box": {"x0": 0, "y0": 0, "x1": 50, "y1": 50},
+        })
+        assert response.status_code == (200 if target == "published" else 409)
+        assert (out_dir / doc / "images" / "manual_1.jpg").exists() == (
+            target == "published"
+        )
 
     @pytest.mark.asyncio
     async def test_crops_region_into_images(

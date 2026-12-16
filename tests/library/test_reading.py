@@ -20,9 +20,13 @@ from docrestore.library.spans import Lines, Reading, ReadingBudget
 from docrestore.library.stage_views import load_stage
 from docrestore.library.store import Store
 from docrestore.output.exporters.html_table import build_grid, parse_one_table
+from docrestore.output.markdown_refs import (
+    image_locations, image_spans, rendered_tables,
+)
 
+from .admit_support import admit, read
 from .code_support import code_task
-from .stage_support import assert_unadmitted, prepare
+from .stage_support import assert_unadmitted, pasted, prepare
 from .task_support import fixture_task
 
 
@@ -153,6 +157,11 @@ def test_markdown_escapes_empty_and_crlf() -> None:
     '<table><tr><td rowspan="99999999">空</td></tr></table>',
     '<table><tr><td>1</td><td rowspan="2">2</td></tr>'
     '<tr><td colspan="2">3</td></tr></table>',
+    '<table><tr><td headers="absent">1</td></tr></table>',
+    '<table><tr><th id="a">X</th><th id="a">Y</th><td headers="a">1</td></tr></table>',
+    '<table><tbody><tr><th scope="rowgroup">A</th><td>1</td></tr>'
+    '<tr><td>2</td><td>3</td></tr></tbody></table>',
+    '<table><tr><th scope="colgroup">A</th><th>B</th></tr></table>',
     "|甲|乙|\n|---|---|\n|1|2|3|",
     "|甲|乙|\n|---|---|\n|1|",
 ])
@@ -201,6 +210,151 @@ def test_math_and_footnote() -> None:
             if a.kind != "text"] == [inline, footnote, math, text.splitlines()[-1]]
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_display_formula_spanning_pages_is_one_original_span(newline: str) -> None:
+    formula = newline.join(["$$", "a+b", "", "=c", "$$"])
+    body = "正文" + newline * 2 + formula + newline * 2 + "尾段"
+    data = body.encode()
+    split = data.index(b"=c")
+    item = unit(body)
+    item.evidence["aligned_body"] = digest(data)
+    item.evidence["pages"] = [
+        {"page": "left.png", "start": 0, "end": split},
+        {"page": "right.png", "start": split, "end": len(data)},
+    ]
+    blocks = parse_reading(item, data, "document").blocks
+    assert [b.kind for b in blocks] == ["paragraph", "formula", "paragraph"]
+    anchors = blocks[1].anchors
+    lines = Lines(data)
+    assert [lines.read(a.span) for a in anchors if a.kind == "formula"] == [formula]
+    parts = [lines.read(a.span) for a in anchors if a.kind == "candidate"]
+    assert len(parts) == 2
+    assert "".join(parts) == formula
+
+
+def test_display_formula_with_literal_assets() -> None:
+    formula = (
+        "$$\n\\text{![例](images/p.jpg)}\n\n\\text{<img src='images/q.jpg'>}\n"
+        "\\text{<table><tr><td>示例</td></tr></table>}\n$$"
+    )
+    table = "<table><tr><td>实值</td></tr></table>"
+    body = f"{formula}\n\n![图](images/real.jpg)\n\n{table}"
+    assert [src for _, _, src, _ in image_locations(body)] == ["images/real.jpg"]
+    assert [m[0] for m in rendered_tables(body)] == [table]
+    first = parse(body).blocks[0]
+    assert first.kind == "formula"
+    assert Lines(body.encode()).read(first.span) == formula
+
+
+@pytest.mark.parametrize("example", [
+    "![例](images/p.jpg)", "<img src='images/p.jpg'>",
+    "<table><tr><td>示例</td></tr></table>", "[变量](http://example.invalid)",
+    "`name`",
+])
+@pytest.mark.parametrize("delimiter", ["$", "$$"])
+def test_inline_math_has_priority_over_embedded_syntax(
+    example: str, delimiter: str,
+) -> None:
+    formula = delimiter + "\\text{" + example + "}\n+1" + delimiter
+    body = f"一式 {formula} 同行 ![图](images/real.jpg) 与 $x$"
+    assert [src for _, _, src, _ in image_locations(body)] == ["images/real.jpg"]
+    assert not list(rendered_tables(body))
+    lines = Lines(body.encode())
+    assert [lines.read(a.span) for b in parse(body).blocks for a in b.anchors
+            if a.kind == "formula"] == [formula, "$x$"]
+
+
+@pytest.mark.parametrize("template", [
+    "单价 $20 {image} 和 $30", "单价 $20 {image}$30",
+    "前 $ {image}$，后 $z$", r"前 \${image}$，后 $z$",
+    "前 $x\n\n{image}+y$", "前 $x{image} 未闭合",
+])
+def test_unpaired_currency_does_not_hide_a_picture(template: str) -> None:
+    body = template.format(image="![图](images/real.jpg)")
+    assert [src for _, _, src, _ in image_locations(body)] == ["images/real.jpg"]
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("一式 $a<t\n+c>d$", ["$a<t\n+c>d$"]),
+    ("式 $a\r\n+b$ 和 $z$", ["$a\r\n+b$", "$z$"]),
+    ("式 $a\r+b$ 和 $z$", ["$a\r+b$", "$z$"]),
+    ("式 $a\r![标](images/p.png) [^b]$ 与 [^c]",
+     ["$a\r![标](images/p.png) [^b]$", "[^c]"]),
+    ("两段 $x\r \t\r+y$", []),
+    ("两段 $x\n\n+y$", []),
+    ("~~~md\n$$\na+b\n\n=c\n$$\n~~~\n\n$x$", ["$x$"]),
+    ("$$\n未闭合\n\n# 标题\n\n[^x]: 注", ["[^x]: 注"]),
+    ("示例\n$$\nx\n\n=y\n$$\n说明 $z$", ["$$\nx\n\n=y\n$$", "$z$"]),
+    (r"单价 $a\$b$ 与 $c$", [r"$a\$b$", "$c$"]),
+    (r"两条 \\$x$ 与 \\[^a]，一条 \$y\$ 和 \[^b]", ["$x$", "[^a]"]),
+    ("$$a$$ 与 $$b$$", ["$$a$$", "$$b$$"]),
+    ("$$\na\n$$\n说明\n$$\nb\n$$", ["$$\na\n$$", "$$\nb\n$$"]),
+    (r"\[a\] 以及 \[b\]", [r"\[a\]", r"\[b\]"]),
+    (r"价格 $20,000 和 $30,000。式 $c$", ["$c$"]),
+    (r"[^a]: 说明 $x$ 和 [^b]", [r"[^a]: 说明 $x$ 和 [^b]", "$x$", "[^b]"]),
+    ("残缺 [^ 中间 $x$ 与 [^good]", ["$x$", "[^good]"]),
+    ("[^坏 [^好]: 说明 $x$", ["[^好]", "$x$"]),
+    (r"参看 [^a\]b] 以及 [^c\[d]", [r"[^a\]b]", r"[^c\[d]"]),
+    (r"[^a\]b]: 说明 $x$ 和 [^c]", [r"[^a\]b]: 说明 $x$ 和 [^c]", "$x$", "[^c]"]),
+    ("| 项 | 值 |\n|---|---|\n| $a$ | [^b] |", ["$a$", "[^b]"]),
+    ('正文 <a href="x/$a$" title="[^other]">$b$</a>', ["$b$"]),
+    ("[$x$](https://example.invalid/$bad$) 和 $y$", ["$x$", "$y$"]),
+    ("<https://example.invalid/$bad$> 和 $x$", ["$x$"]),
+    ("<code>$a$ [^other]</code> 与 $b$", ["$b$"]),
+    ("段 [^a] ![标签](images/$x$.jpg) 和 $b$", ["[^a]", "$b$"]),
+    ("[显示][id$x$] 与 $b$\n\n[id$x$]: https://example.invalid", ["$b$"]),
+])
+def test_inline_evidence_matches_exact_delimiters(
+    text: str, expected: list[str],
+) -> None:
+    lines = Lines(text.encode())
+    evidence = [lines.read(a.span) for b in parse(text).blocks for a in b.anchors
+                if a.kind in ("formula", "footnote")]
+    assert evidence == expected
+
+
+@pytest.mark.parametrize("scope", ["ROW", "Row", "row"])
+def test_mixed_case_explicit_row_header(scope: str) -> None:
+    text = (
+        "<table><tr><th>A</th><th>B</th></tr>"
+        f'<tr><td>记录</td><th scope="{scope}">乙</th></tr></table>'
+    )
+    table = parse(text).blocks[0].table
+    assert table is not None
+    assert table.cells[2].row_keys == [table.cells[3].number]
+
+
+def test_html_headers_take_priority_over_position() -> None:
+    text = (
+        '<table><tr><th id="a">甲</th><th id="b">乙</th></tr>'
+        '<tr><th id="r" scope="row">一</th><td headers="r a">2</td></tr>'
+        '<tr><td>三</td><td headers="">无表头</td></tr></table>'
+    )
+    table = parse(text).blocks[0].table
+    assert table is not None
+    assert table.cells[3].headers == [1]
+    assert table.cells[3].row_keys == [3]
+    assert table.cells[-1].headers == table.cells[-1].row_keys == []
+
+
+@pytest.mark.parametrize("prefix", ["", "> ", "- "])
+@pytest.mark.parametrize("middle", ["", "文字与 $x$"])
+def test_same_line_tables_and_text(prefix: str, middle: str) -> None:
+    tables = [f"<table><tr><td>{x}</td></tr></table>" for x in ("甲", "乙")]
+    tail = "补充说明 [^a]"
+    text = prefix + middle.join(tables) + tail
+    lines = Lines(text.encode())
+    blocks = parse(text).blocks
+    assert [lines.read(b.span) for b in blocks if b.table] == tables
+    assert [lines.read(b.span) for b in blocks if not b.table] == (
+        [middle, tail] if middle else [tail]
+    )
+    assert [lines.read(a.span) for b in blocks for a in b.anchors
+            if a.kind in ("formula", "footnote")] == (
+        ["$x$", "[^a]"] if middle else ["[^a]"]
+    )
+
+
 async def test_code_lines(tmp_path: Path, store: Store, owner: Principal) -> None:
     fx = await code_task(tmp_path)
     item = await fx.prepare(store, owner, 1)
@@ -241,6 +395,82 @@ def test_inline_code_excludes_only_its_own_symbols() -> None:
     assert positions == [formula, note]
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize("example", [
+    "# 伪章节", "[^a]: 注释", "段落 $bad$ [^a]", "$$\n公式\n$$",
+    "| 项 | 值 |\n|---|---|\n| $bad$ | [^a] |",
+    "<table><tr><td>示例</td></tr></table>",
+])
+def test_html_code_spanning_blocks_keeps_only_source_evidence(
+    newline: str, example: str,
+) -> None:
+    raw = (
+        f"# 真章节\n\n前 $a$ <code>示例\n\n{example}\n\n"
+        "结尾 $bad$ [^b]</code> 说明 $b$ [^c]\n\n下一段"
+    )
+    text = raw.replace("\n", newline)
+    lines = Lines(text.encode())
+    blocks = parse(text).blocks
+    assert [b.ordinal for b in blocks if b.kind == "heading"] == [0]
+    assert blocks[-1].headings == [0]
+    assert all(b.table is None and b.reason is None for b in blocks)
+    assert [lines.read(a.span) for b in blocks for a in b.anchors
+            if a.kind in ("formula", "footnote")] == ["$a$", "$b$", "[^c]"]
+    actual = "".join(lines.read(b.span) for b in blocks)
+    assert actual.replace(newline, "") == raw.replace("\n", "")
+
+
+@pytest.mark.parametrize("template", [
+    r"前 \{tick} {visible} \{tick} 后",
+    r"前 \{tick} {tick}$hidden$ [^x]{tick} {visible}",
+    r"前 \\{tick}$hidden$ [^x]\{tick} {visible}",
+    r"前 \{tick}{tick}$hidden$ [^x]{tick} {visible}",
+])
+def test_inline_opening_escape_does_not_hide_evidence(template: str) -> None:
+    formula, note = "$x$", "[^a]"
+    text = template.format(tick=chr(96), visible=f"{formula} 与 {note}")
+    lines = Lines(text.encode())
+    assert [lines.read(a.span) for b in parse(text).blocks for a in b.anchors
+            if a.kind != "text"] == [formula, note]
+
+
+@pytest.mark.parametrize("tail", [False, True])
+@pytest.mark.parametrize(("prefix", "more"), [
+    ("", ""), ("> ", "> "), ("- ", "  "), ("> 1. ", ">    "),
+])
+def test_text_after_html_table_is_not_another_table(
+    tail: bool, prefix: str, more: str,
+) -> None:
+    table = "<table><tr><td>甲</td></tr></table>"
+    caption = "说明 $x$"
+    text = f"{prefix}{table}\r\n{more}{caption}"
+    if tail:
+        text += f"\r\n{more}{table}"
+    first, second, *rest = parse(text).blocks
+    assert len(rest) == int(tail)
+    assert all(block.table is not None for block in rest)
+    assert first.table is not None
+    assert second.reason is None
+    assert second.kind == "paragraph"
+    lines = Lines(text.encode())
+    assert lines.read(second.span) == more + caption
+    assert lines.read(first.table.cells[0].value) == "甲"
+    assert [a.kind for a in second.anchors] == ["text", "formula"]
+    assert lines.read(second.anchors[1].span) == "$x$"
+
+
+@pytest.mark.parametrize("prefix", ["> ", "- ", "> 1. ", "1. > "])
+@pytest.mark.parametrize("content", ["注释", "多段 注释"])
+def test_nested_footnote_keeps_source_bytes(prefix: str, content: str) -> None:
+    definition = f"{prefix}[^a]: {content}"
+    text = f"引用 [^a]\r\n\r\n{definition}"
+    lines = Lines(text.encode())
+    blocks = parse(text).blocks
+    assert [b.kind for b in blocks] == ["paragraph", "footnote"]
+    assert [lines.read(a.span) for b in blocks for a in b.anchors
+            if a.kind == "footnote"] == ["[^a]", definition]
+
+
 @pytest.mark.parametrize("image", [
     "![scan](images/scan.png)", '<img src="images/scan.png">', "![scan][photo]",
 ])
@@ -255,6 +485,81 @@ def test_attachment_after_multiline_literal(image: str) -> None:
     anchor, = [a for b in reading.blocks for a in b.anchors if a.kind == "attachment"]
     assert anchor.span.first_line == anchor.span.last_line == 2
     assert Lines(text.encode()).read(anchor.span) == text.splitlines()[1]
+
+
+@pytest.mark.parametrize(("prefix", "tail"), [
+    ("", ""), ("表前 $a$ ", " 表后 $b$"), ("<div>", "</div>"),
+    ("> 说明 ", " 后注 [^a]"), ("<!-- 说明 --> ", " [^b]"),
+    ("前言\r\n次行 ", "\r\n后文"), ("<div>\r\n标题 ", "\r\n</div>"),
+])
+@pytest.mark.parametrize("end", ["</table>", "</TABLE >"])
+def test_wrapped_table_agrees_with_export(prefix: str, tail: str, end: str) -> None:
+    table = "<table><tr><td>甲</td></tr>" + end
+    text = prefix + table + tail
+    assert [m[0] for m in rendered_tables(text)] == [table]
+    lines = Lines(text.encode())
+    blocks = parse(text).blocks
+    grid, = [b for b in blocks if b.table]
+    assert grid.table
+    assert lines.read(grid.span) == table
+    assert lines.read(grid.table.cells[0].value) == "甲"
+    actual = "".join(lines.read(b.span) for b in blocks)
+    assert actual.replace("\r\n", "") == text.replace("\r\n", "")
+    assert [lines.read(a.span) for b in blocks for a in b.anchors
+            if a.kind in ("formula", "footnote")] == [
+        mark for mark in ("$a$", "$b$", "[^a]", "[^b]") if mark in text
+    ]
+
+
+@pytest.mark.parametrize("before", [r"甲\|乙 ", r"", r"`!\|` "])
+@pytest.mark.parametrize("alt", ["图", r"甲\|乙"])
+def test_escaped_cell_keeps_real_image_after_example(before: str, alt: str) -> None:
+    name = "images/a.png"
+    image = f"![{alt}]({name})"
+    text = f"> |甲|乙|\r\n> |---|---|\r\n> |`{image}`|{before}{image}|"
+    src = unit(text)
+    src.assets.append(Asset(name=name, media_type="image/png", ref=Ref(
+        id=new_id(), role="attachment", size=3, sha256=digest(b"png"),
+    )))
+    block, = parse_reading(src, text.encode(), "markdown").blocks
+    assert [a.detail["name"] for a in block.anchors if a.kind == "attachment"] == [name]
+    start = text.rindex(image)
+    assert list(image_spans(text)) == [(start, start + len(image), name)]
+
+
+def test_repeated_table_images_preserve_occurrence_order() -> None:
+    paths = ["images/a.png", "images/b.png", "images/a.png"]
+    row = " | ".join(f"![]({p})" for p in paths)
+    text = f"| 甲 | 乙 | 丙 |\r\n|---|---|---|\r\n| {row} |"
+    src = unit(text)
+    for name in paths[:2]:
+        src.assets.append(Asset(name=name, media_type="image/png", ref=Ref(
+            id=new_id(), role="attachment", size=3, sha256=digest(b"png"),
+        )))
+    block, = parse_reading(src, text.encode(), "markdown").blocks
+    assert [a.detail["name"] for a in block.anchors if a.kind == "attachment"] == paths
+    assert [pos for _, pos, _, _ in image_locations(text)] == [
+        i for i, char in enumerate(text) if char == "!"
+    ]
+
+
+def test_shared_line_attachments_belong_to_their_own_fragment() -> None:
+    first = '<table><tr><td>甲<img src="images/a.png"></td></tr></table>'
+    middle = '图注<img src="images/b.png">'
+    last = '<table><tr><td>乙</td></tr></table>'
+    text = first + middle + last
+    src = unit(text)
+    for name in ("images/a.png", "images/b.png"):
+        src.assets.append(Asset(name=name, media_type="image/png", ref=Ref(
+            id=new_id(), role="attachment", size=3, sha256=digest(b"png"),
+        )))
+    lines = Lines(text.encode())
+    blocks = parse_reading(src, text.encode(), "markdown").blocks
+    assert [lines.read(b.span) for b in blocks] == [first, middle, last]
+    assert [(lines.read(b.span), lines.read(a.span), a.detail["name"])
+            for b in blocks for a in b.anchors if a.kind == "attachment"] == [
+        (first, first, "images/a.png"), (middle, middle, "images/b.png"),
+    ]
 
 
 @pytest.mark.parametrize(("first", "more"), [
@@ -281,3 +586,28 @@ def test_nested_ragged_table_keeps_reason() -> None:
     assert block.table is None
     assert block.reason == "TABLE_UNALIGNED"
     assert Lines(text.encode()).read(block.span) == text
+
+
+@pytest.mark.parametrize("after", [
+    "<em>图注</em> $x$ [^a]", "<span title='$bad$'>图注</span> $x$ [^a]",
+    "<code>示例 $bad$</code> $x$ [^a]", "<!-- 注释 $bad$ -->\n图注 $x$ [^a]",
+    "<pre>示例 $bad$ [^b]</pre> 图注 $x$ [^a]",
+    "<pre><code>\n\n示例 $bad$ [^b]\n\n</code></pre> 图注 $x$ [^a]",
+    "<code>\n示例 $bad$ [^b]\n</code> 图注 $x$ [^a]",
+    "<https://example.invalid/$bad$> 图注 $x$ [^a]",
+    "~~~text\n示例 $bad$ [^b]\n~~~\n正文 $x$ [^a]",
+])
+async def test_formatted_caption_after_html_table(
+    desk: AsyncClient, store: Store, after: str,
+) -> None:
+    body = "<table><tr><td>甲</td></tr></table>\n" + after
+    item = await prepare(desk, pasted(body))
+    result = await read(desk, await admit(desk, store, item))
+    assert result["blocks"][0]["table"] is not None
+    spans = [
+        a["span"] for block in result["blocks"] for a in block["anchors"]
+        if a["kind"] in ("formula", "footnote")
+    ]
+    assert [body.encode()[s["start"]:s["end"]].decode() for s in spans] == [
+        "$x$", "[^a]",
+    ]

@@ -52,13 +52,13 @@ DocRestore Pro modified this file after 2026-07-03.
 
 导出为 **docx / PDF / xlsx / pptx**（下载区勾选）是**可选**能力：缺依赖时该格式 **fail-closed**
 （返回 503，前端三语提示），用户仍可下载 markdown zip。依赖须装在**后端运行所在环境**
-（`docrestore` conda env），因为后端用 `shutil.which("pandoc")` / `import weasyprint` /
+（`docrestore` conda env），因为后端用 `shutil.which("pandoc")` / `python -m weasyprint --version` /
 `shutil.which("node")` / `import openpyxl` / `import pptx` 探测。详见 [export-mode.md](export-mode.md)。
 
 | 导出能力 | 依赖 | 安装 |
 |---|---|---|
 | **docx** | pandoc（二进制 ~150MB） | `conda install -n docrestore -c conda-forge pandoc` 或系统 `apt install pandoc` |
-| **PDF（无公式）** | weasyprint + cairo/pango 系统库 | `pip install weasyprint`；Ubuntu 另需 `apt install libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 libffi-dev` |
+| **PDF（无公式）** | pandoc + weasyprint + cairo/pango 系统库 | pandoc 同 docx，`pip install weasyprint`，Ubuntu 另需 `apt install libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 libffi-dev` |
 | **PDF（含公式）** | 上述 + Node.js + katex 包 | 前端 `npm install` 已带 `frontend/node_modules/katex`；后端经 Node 调用它做公式预渲染（无公式的 PDF 不需 Node） |
 | **xlsx**（D4） | openpyxl（纯 Python，无系统库） | `pip install openpyxl`（已入 `pyproject` 主依赖） |
 | **pptx**（D5） | python-pptx（纯 Python，无系统库；图片缩放复用 Pillow） | `pip install python-pptx`（已入 `pyproject` 主依赖） |

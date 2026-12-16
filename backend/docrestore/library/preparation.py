@@ -34,6 +34,7 @@ class Preparations:
     def __init__(self, store: Store) -> None:
         self.store = store
         self._active: dict[str, asyncio.Task[None]] = {}
+        self._unfinished: dict[str, str] = {}
         self._slots = asyncio.Semaphore(2)
         self._scanner: asyncio.Task[None] | None = None
 
@@ -43,18 +44,32 @@ class Preparations:
         self._scanner = asyncio.create_task(self._scan())
 
     def enqueue(self, operation: str, manager: TaskManager | None) -> None:
-        if operation not in self._active:
+        if operation not in self._active and operation not in self._unfinished:
             self._active[operation] = asyncio.create_task(
                 self._prepare(operation, manager)
             )
 
+    async def _fail(self, operation: str, code: str) -> None:
+        try:
+            await self.store.run(failure, self.store, operation, code)
+        except (LibraryError, sqlite3.Error, OSError) as error:
+            self._unfinished[operation] = code
+            logger.warning("准备失败收尾未完成 %s", type(error).__name__)
+        else:
+            self._unfinished.pop(operation, None)
+
+    async def _scan_once(self) -> None:
+        for operation, code in list(self._unfinished.items()):
+            await self._fail(operation, code)
+        for name, scan in (("来源", clean), ("暂存", sweep)):
+            try:
+                await self.store.run(scan, self.store)
+            except (LibraryError, sqlite3.Error, OSError) as exc:
+                logger.warning("%s回收未完成，错误类型 %s", name, type(exc).__name__)
+
     async def _scan(self) -> None:
         while True:
-            try:
-                await self.store.run(clean, self.store)
-                await self.store.run(sweep, self.store)
-            except (LibraryError, sqlite3.Error, OSError) as exc:
-                logger.warning("暂存扫描未完成，错误类型 %s", type(exc).__name__)
+            await self._scan_once()
             await asyncio.sleep(60)
 
     async def _prepare(self, operation: str, manager: TaskManager | None) -> None:
@@ -79,10 +94,7 @@ class Preparations:
             # 错误对象可能包含原文或路径，只记录稳定原因与异常类型。
             code = exc.code if isinstance(exc, LibraryError) else "PREPARATION_FAILED"
             logger.warning("逐项准备失败 %s %s", code, type(exc).__name__)
-            try:
-                await store.run(failure, store, operation, code)
-            except (LibraryError, sqlite3.Error, OSError) as error:
-                logger.warning("准备失败收尾未完成 %s", type(error).__name__)
+            await self._fail(operation, code)
         finally:
             self._active.pop(operation, None)
 

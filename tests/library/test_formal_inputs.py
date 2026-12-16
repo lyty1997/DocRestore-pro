@@ -17,6 +17,7 @@ from pptx import Presentation
 
 from docrestore.library.schema import connect
 from docrestore.library.store import Store
+from docrestore.output.exporters.json_exporter import build_document_json
 from docrestore.pipeline.render import pptx_to_markdown
 
 from .admit_support import Json, admit, read, stage_url, url
@@ -94,6 +95,38 @@ async def test_direct_material(
     response = await desk.get(url(saved) + "/assets/" + ref["id"] + "?role=original")
     assert response.content == raw
     assert len(fixed["units"][0]["evidence"]["lines"]) == 5
+
+
+@pytest.mark.parametrize("template", [
+    "![图][a]\n\n[a]: {name}", "![图](<{name}>)", '<img src = "{name}">',
+    '<table><tr><td>甲</td></tr></table>图 <img src="{name}">',
+    '<table><tr><td><img src="{name}"></td></tr></table>图注',
+])
+async def test_referenced_image_survives_admission(
+    store: Store, desk: AsyncClient, tmp_path: Path, library_app: FastAPI,
+    template: str,
+) -> None:
+    fx = fixture_task(tmp_path)
+    library_app.state.task_manager = fx.manager
+    images = fx.sample.result.parent / "images"
+    image = images / "display.png"
+    other = images / "literal.png"
+    for path in (image, other):
+        Image.new("RGB", (14, 10)).save(path)
+    name = "images/" + image.name
+    edited = template.format(name=name) + f"\n\n`![图](images/{other.name})`\n"
+    assert await fx.manager.update_result_markdown(fx.task.task_id, 0, edited) is None
+    item = await prepare(desk, fx.request().model_dump())
+    unit, = item["units"]
+    saved = await admit(desk, store, item)
+    page = await read(desk, saved)
+    assert [a["name"] for a in unit["assets"]] == [name]
+    assert [a["detail"]["name"] for b in page["blocks"] for a in b["anchors"]
+            if a["kind"] == "attachment"] == [name]
+    payload = build_document_json(fx.sample.result, images)
+    assets = payload["assets"]
+    assert isinstance(assets, list)
+    assert [a["path"] for a in assets] == [name]
 
 
 @pytest.mark.parametrize("kind", ["document", "ppt", "attachment", "code"])

@@ -20,7 +20,7 @@ from __future__ import annotations
 from docrestore.pipeline.config import CustomWord, PIIConfig
 from docrestore.privacy.aliases import alias_scope, display_aliases
 from docrestore.privacy.guard import PIIGuard
-from docrestore.processing.segmenter import StreamSegmentExtractor
+from docrestore.processing.segmenter import DocumentSegmenter, StreamSegmentExtractor
 
 
 def test_every_cut_through_two_adjacent_aliases_preserves_both() -> None:
@@ -125,6 +125,15 @@ class TestCutPriority:
 
 
 class TestBackwardOverlap:
+    def test_inline_separator_keeps_the_whole_source_line(self) -> None:
+        record = "样本\u2028数值"
+        source = "开头\n" + record
+        extractor = StreamSegmentExtractor(overlap_lines=1)
+        _, offset = extractor.extract_remaining(source, 0)
+        text, _ = extractor.extract_remaining(source + "下一段", offset)
+        assert text == record + "\n下一段"
+        assert DocumentSegmenter().segment(source)[0].end_line == 2
+
     def test_first_segment_no_overlap(self) -> None:
         ex = StreamSegmentExtractor(overlap_lines=3)
         text = ("line\n" * 400)  # 2000 字符

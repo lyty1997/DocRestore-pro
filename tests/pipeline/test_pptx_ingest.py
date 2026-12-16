@@ -23,11 +23,15 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
+from httpx import AsyncClient
 from PIL import Image
 
+from docrestore.api import routes
+from docrestore.api.routes import _has_mixed_input
 from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME
 from docrestore.pipeline.config import (
     LLMConfig, PdfRenderConfig, PIIConfig, PipelineConfig,
@@ -165,6 +169,64 @@ async def test_pptx_slides_unavailable_degrades_with_warning(
     assert any(w.code == "pptx_slides_unavailable" for w in results[0].warnings)
 
 
+async def test_pptx_converter_reads_same_source_as_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs = tmp_path / "in"
+    inputs.mkdir()
+    deck = inputs / "deck.pptx"
+    make_pptx(deck, ["correct slide"])
+    original = deck.read_bytes()
+    observed: list[bytes] = []
+
+    def convert(soffice: str, path: Path, work: Path) -> Path:
+        try:
+            make_pptx(deck, ["other version"])
+            observed.append(path.read_bytes())
+        finally:
+            deck.write_bytes(original)
+        preview = work / "deck.pdf"
+        make_pdf(preview, ["correct" if observed == [original] else "other"])
+        return preview
+
+    monkeypatch.setattr(pptx_slides, "_find_soffice", lambda: "test")
+    monkeypatch.setattr(pptx_slides, "_convert_pptx_to_pdf", convert)
+    result, = await _build_pipeline().process_tree(inputs, tmp_path / "out")
+    assert "correct slide" in result.markdown
+    assert not result.warnings
+    assert len(observed) == 1
+    assert observed[0] == original
+
+
+@pytest.mark.parametrize("mismatch", ["count", "source", "truncated", "none"])
+async def test_preview_must_match_parse(
+    tmp_path: Path, mismatch: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """预览失败、页数变化或临时转换期间换原件都不能把旧图当本次成稿的预览。"""
+    inputs = tmp_path / "in"
+    inputs.mkdir()
+    deck = inputs / "deck.pptx"
+    make_pptx(deck, ["one", "two"])
+
+    def convert(soffice: str, path: Path, work: Path) -> Path:
+        if mismatch == "source":
+            make_pptx(deck, ["replaced", "deck"])
+        preview = work / "deck.pdf"
+        make_pdf(preview, ["one"] if mismatch == "count" else ["one", "two"])
+        return preview
+
+    monkeypatch.setattr(pptx_slides, "_find_soffice", lambda: "test")
+    monkeypatch.setattr(pptx_slides, "_convert_pptx_to_pdf", convert)
+    pipeline = _build_pipeline()
+    if mismatch == "truncated":
+        pipeline.config.pdf.max_pages = 1
+    result, = await pipeline.process_tree(inputs, tmp_path / "out")
+    assert not result.error
+    assert "正文 two" in result.markdown
+    warned = any(w.code == "pptx_slides_unavailable" for w in result.warnings)
+    assert warned == (mismatch != "none")
+
+
 @pytest.mark.asyncio
 async def test_pptx_resume_ignores_self_rendered_slides(tmp_path: Path) -> None:
     """resume：image_dir 已有上一轮自产 *_slide_NNNN.png 时，不误判为混合输入而失败。"""
@@ -187,6 +249,110 @@ async def test_pptx_resume_ignores_self_rendered_slides(tmp_path: Path) -> None:
     assert len(results) == 1
     assert results[0].error == ""
     assert "正文 one" in results[0].markdown
+
+
+def _legacy_slide_input(
+    tmp_path: Path, change: str,
+) -> tuple[Path, Path, Path, PdfRenderConfig]:
+    directory = tmp_path / "in"
+    directory.mkdir()
+    source = directory / "deck.pptx"
+    make_pptx(source, ["one", "two"])
+    target = directory
+    if change == "multi":
+        make_pptx(directory / "more.pptx", ["one", "two"])
+        target = directory / "deck"
+    converted = tmp_path / "converted.pdf"
+    make_pdf(converted, ["one", "two"])
+    cfg = PdfRenderConfig(zero_pad=5 if change == "pad" else 4)
+    render_pdf_to_dir(
+        converted, target, cfg=cfg, name_prefix="deck_", page_word="slide",
+    )
+    marker = target / ".render_done.json"
+    legacy = json.loads(marker.read_bytes())
+    for field in ("pages", "previous_pages", "from_snapshot"):
+        del legacy[field]
+    if change == "naming":
+        legacy["naming"] = "unexpected"
+    marker.write_text(json.dumps(legacy))
+    if change == "slide":
+        make_pdf(converted, ["changed", "two"])
+        make_pptx(source, ["changed", "two"])
+    if change == "photo":
+        Image.new("RGB", (8, 8)).save(target / "deck_slide_0002.png")
+    if change == "partial":
+        (target / "deck_slide_0002.png").unlink()
+    converted.write_bytes(converted.read_bytes() + b"\n% regenerated\n")
+    return directory, target, converted, cfg
+
+
+@pytest.mark.parametrize("private", [False, True])
+async def test_legacy_slide_preflight_respects_privacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api_client: AsyncClient,
+    *, private: bool,
+) -> None:
+    directory, target, converted, _ = _legacy_slide_input(tmp_path, "none")
+    attempts = []
+
+    def convert(soffice: str, source: Path, work: Path) -> Path:
+        attempts.append(source)
+        return converted
+
+    monkeypatch.setattr(pptx_slides, "_find_soffice", lambda: "local")
+    monkeypatch.setattr(pptx_slides, "_convert_pptx_to_pdf", convert)
+    before = {p: p.read_bytes() for p in target.iterdir()}
+    response = await api_client.post("/api/v1/tasks", json={
+        "image_dir": str(directory), "pii": {"enable": private, "ner_backend": "none"},
+    })
+    if private:
+        assert response.status_code == 400
+        assert not attempts
+        assert {p: p.read_bytes() for p in target.iterdir()} == before
+        return
+    assert response.status_code == 200
+    task_id = response.json()["task_id"]
+    pending = routes._get_manager()._running_tasks.get(task_id)
+    if pending:
+        await pending
+    assert attempts
+    reply = await api_client.get(f"/api/v1/tasks/{task_id}/result")
+    assert "正文 one" in reply.json()["markdown"]
+
+
+@pytest.mark.parametrize("entry", ["check", "process"])
+@pytest.mark.parametrize("change", [
+    "none", "multi", "partial", "pad", "slide", "photo", "naming", "unavailable",
+])
+async def test_legacy_pptx_preview_requires_matching_raster(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, entry: str,
+) -> None:
+    """旧版只登记中间 PDF 的摘要，重转字节不同但同页 PNG 一致时才可排除。"""
+    directory, target, converted, cfg = _legacy_slide_input(tmp_path, change)
+    marker = target / ".render_done.json"
+    monkeypatch.setattr(pptx_slides, "_find_soffice",
+                        lambda: None if change == "unavailable" else "local")
+    monkeypatch.setattr(pptx_slides, "_convert_pptx_to_pdf", lambda *_: converted)
+    old_files = {p: p.read_bytes() for p in target.iterdir() if p.is_file()}
+    mixed = change in {"slide", "photo", "naming", "unavailable"}
+    if entry == "check":
+        assert _has_mixed_input(str(directory), cfg) is mixed
+    elif mixed:
+        with pytest.raises(ValueError, match="PPTX 输入不能与图片或 PDF 混合"):
+            await _build_pipeline().process_tree(directory, tmp_path / "out")
+    else:
+        results = await _build_pipeline().process_tree(directory, tmp_path / "out")
+        assert len(results) == (2 if change == "multi" else 1)
+        for result in results:
+            assert "正文 one" in result.markdown
+            assert result.preview_pages
+            assert len(result.preview_pages) == 2
+            assert not result.warnings
+        assert not _has_mixed_input(str(directory))
+        assert not list(target.glob("deck__*_slide_*.png"))
+        del old_files[marker]
+    assert all(p.read_bytes() == contents for p, contents in old_files.items())
+    if entry == "check" or mixed:
+        assert set(old_files) == set(target.iterdir())
 
 
 @pytest.mark.asyncio

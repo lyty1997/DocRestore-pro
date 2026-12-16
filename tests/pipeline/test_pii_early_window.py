@@ -2268,7 +2268,9 @@ async def test_plain_final_refinement_cannot_drop_conflicting_field(
 
 
 @pytest.mark.parametrize("private", [False, True])
-@pytest.mark.parametrize("damage", ["swap", "drop_image", "drop_value"])
+@pytest.mark.parametrize("damage", [
+    "swap", "drop_image", "drop_value", "after_table", "in_formula",
+])
 async def test_model_cannot_reassign_source_records_or_lose_figures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool, damage: str,
 ) -> None:
@@ -2281,7 +2283,11 @@ async def test_model_cannot_reassign_source_records_or_lose_figures(
     records = [f"## Entry\n\n{table}\n\n{value}"
                for table, value in zip(tables, values, strict=True)]
     figure = "![curve](images/7.png)"
-    page = _make_page(out, "frame", "\n\n".join((records[0], figure, records[1])))
+    if damage == "after_table":
+        records[0] = records[0].replace(tables[0], tables[0] + "\n" + figure)
+    else:
+        records.insert(1, figure)
+    page = _make_page(out, "frame", "\n\n".join(records))
     assert page.output_dir is not None
     crop = page.output_dir / "images/7.png"
     with Image.new("RGB", (4, 6), "navy") as picture:
@@ -2292,7 +2298,9 @@ async def test_model_cannot_reassign_source_records_or_lose_figures(
             switched = body.replace(tables[0], "TABLE_SLOT")
             switched = switched.replace(tables[1], tables[0])
             return switched.replace("TABLE_SLOT", tables[1])
-        if damage == "drop_image":
+        if damage == "in_formula":
+            return re.sub(r"!\[curve\]\([^)]+\)", r"$\\text{\g<0>}$", body)
+        if damage in ("drop_image", "after_table"):
             return re.sub(r"!\[curve\]\([^)]+\)", "", body)
         return body.replace("\n\n" + values[1], "")
 
@@ -2433,6 +2441,162 @@ async def test_plain_final_refinement_discards_incomplete_existing_cache(
     assert delivered.count(first) == delivered.count(second) == 1
     assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
     assert not cache_path.exists()
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("kind", ["seg", "final"])
+async def test_cached_refinement_cannot_exchange_page_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool, kind: str,
+) -> None:
+    """模拟旧精修缓存交换两页的页签，保留真实正文并检查下一轮可重新精修。"""
+    out = tmp_path / "out"
+    pii = PIIConfig(enable=private, ner_backend="none")
+
+    def pages() -> list[PageOCR]:
+        return [_make_page(out, "left", "第一页文字。"),
+                _make_page(out, "right", "第二页独立说明。")]
+
+    pipe, llm, sent, engine = _review_pipeline(pages(), monkeypatch)
+    llm.enable_cache = True
+    llm.enable_final_refine = kind == "final"
+    first = await pipe.process_many(tmp_path, out, llm=llm, pii=pii)
+    cache_dir = out / (".llm_cache_private_v2" if private else ".llm_cache")
+    path, = cache_dir.rglob(f"{kind}_*.json")
+    payload = json.loads(path.read_text("utf-8"))
+    left, right = re.findall(r"<!-- page: .+? -->", payload["markdown"])
+    payload["markdown"] = (
+        payload["markdown"].replace(left, "slot").replace(right, left)
+        .replace("slot", right)
+    )
+    path.write_text(json.dumps(payload), "utf-8")
+    engine.ocr = AsyncMock(side_effect=pages())
+    cached = await pipe.process_many(tmp_path, out, llm=llm, pii=pii)
+    assert cached.markdown == first.markdown
+    assert "pii_record_preservation_fallback" in {w.code for w in cached.warnings}
+    assert not path.exists()
+    previous = len(sent)
+    engine.ocr = AsyncMock(side_effect=pages())
+    restored = await pipe.process_many(tmp_path, out, llm=llm, pii=pii)
+    assert len(sent) > previous
+    assert restored.markdown == first.markdown
+    assert path.is_file()
+
+
+@pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.parametrize("private", [False, True])
+async def test_inline_separator_cannot_delete_a_neighbor_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool, refine: bool,
+) -> None:
+    """正文字符不能制造按钮、代码行号或两条相同的重叠记录。"""
+    out = tmp_path / "out"
+    prose = "说明\u2028复制代码"
+    example = "1 a\u20292 b\u20293 c"
+    inline = "原始记录\x85数值 2"
+    distinct = "原始记录\n数值 2"
+    overlap = "附注\n样本\u2028末行"
+    pages = [
+        _make_page(out, "first", f"{prose}\n~~~\n{example}\n~~~\n{inline}"),
+        _make_page(out, "second", f"{distinct}\n{overlap}"),
+        _make_page(out, "third", f"{overlap}\n收尾"),
+    ]
+    pipe, llm, _, _ = _review_pipeline(pages, monkeypatch, refine=refine)
+    result = await pipe.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=private, ner_backend="none"),
+    )
+    body = result.output_path.read_bytes().decode()
+    for record in (prose, example, inline, distinct, overlap, "收尾"):
+        assert body.count(record) == 1
+    assert [p.source_overlap_before for p in pages[1:]] == [0, 2]
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.parametrize("separator", ["\n", "\n\n"])
+async def test_structured_examples_survive_both_cleanup_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, separator: str, *,
+    private: bool, refine: bool,
+) -> None:
+    examples = [
+        "$$\n复制代码\n$$", "例 $x\n复制代码\n+y$ 结尾",
+        "~~~\n复制代码\n~~~", "<table><tr><td>\n复制代码\n</td></tr></table>",
+        "~~~markdown\n```\n1 a\n2 b\n3 c\n```\n~~~",
+    ]
+    source = "\n\n".join(examples) + separator + "Python 复制代码\n\n尾段"
+    out = tmp_path / "out"
+    pipe, llm, sent, _ = _review_pipeline(
+        [_make_page(out, "source", source)], monkeypatch, refine=refine,
+    )
+    await pipe.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=private, ner_backend="none"),
+    )
+    assert all("Python 复制代码" not in text for _, text in sent)
+    payload = routes._build_result_zip_bytes(out, [], export_formats=["json"])
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        md = archive.read("document.md").decode()
+        assert md == json.loads(archive.read("document.json"))["document"]["markdown"]
+        for example in examples:
+            assert example in md
+        assert "Python 复制代码" not in md
+        assert "尾段" in md
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("refine", [False, True])
+async def test_cross_page_cleanup_waits_for_complete_structure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool, refine: bool,
+) -> None:
+    out = tmp_path / "out"
+    literal = "Bash 复制代码\n\n\n\n示例中段"
+    parts = [
+        "开篇\n复制代码\n段尾\n\n$$\n公式起始",
+        literal + "\n公式结束\n$$\n\n~~~\n代码开头",
+        literal + "\n~~~\n\n<table><tr><td>\n单元格开头",
+        literal + "\n</td></tr></table>\n\n正文\nPython 复制代码\n\n\n\n结束",
+    ]
+    pages = [_make_page(out, f"page{n}", raw) for n, raw in enumerate(parts)]
+    pipe, llm, sent, _ = _review_pipeline(pages, monkeypatch, refine=refine)
+    result = await pipe.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=private, ner_backend="none"),
+    )
+    md = result.output_path.read_bytes().decode()
+    assert md.count(literal) == md.count("复制代码") == 3
+    assert "开篇\n段尾" in md
+    assert "正文\n\n结束" in md
+    assert "pii_record_preservation_fallback" not in {w.code for w in result.warnings}
+    assert len(sent) == int(refine)
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("cached", [False, True])
+async def test_ui_removal_must_keep_source_examples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool, cached: bool,
+) -> None:
+    out = tmp_path / "out"
+    source = "前言\n\n~~~\nBash 复制代码\n~~~\n\n末尾"
+
+    def damage(text: str) -> str:
+        return text.replace("Bash 复制代码", "")
+
+    def page() -> PageOCR:
+        return _make_page(out, "p", source)
+
+    pii = PIIConfig(enable=private, ner_backend="none")
+    pipe, llm, _, engine = _review_pipeline(
+        [page()], monkeypatch, transform=str if cached else damage,
+    )
+    llm.enable_cache = True
+    cache_dir = out / (".llm_cache_private_v2" if private else ".llm_cache")
+    if cached:
+        await pipe.process_many(tmp_path, out, llm=llm, pii=pii)
+        path, = cache_dir.rglob("seg_*.json")
+        payload = json.loads(path.read_text("utf-8"))
+        payload["markdown"] = damage(payload["markdown"])
+        path.write_text(json.dumps(payload), "utf-8")
+        engine.ocr = AsyncMock(side_effect=[page()])
+    result = await pipe.process_many(tmp_path, out, llm=llm, pii=pii)
+    assert source in result.output_path.read_text("utf-8")
+    assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
+    assert not list(cache_dir.rglob("seg_*.json"))
 
 
 async def test_plain_no_refine_still_merges_verified_photo_overlap(
@@ -2898,6 +3062,77 @@ async def test_gap_insertion_cannot_damage_cross_page_table(
     assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
 
 
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("frame", ["table", "fence", "math", "example"])
+async def test_final_refine_chunks_follow_registered_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool, frame: str,
+) -> None:
+    """实际发送的切点取自归并页名，示例不会代替真实下一页。"""
+    from docrestore.llm.prompts import FINAL_REFINE_SYSTEM_PROMPT
+
+    out = tmp_path / "out"
+    opening, closing = {
+        "table": ("<table><tr><td>", "</td></tr></table>"),
+        "fence": ("~~~md", "~~~"),
+        "math": ("$$", "$$"),
+        "example": ("示例", "说明"),
+    }[frame]
+    first = f"{opening}\n第一页开头"
+    if frame == "example":
+        first += "\n\n<!-- page: example -->\n\n" + "示例后的一段说明。" * 4
+    pages = [
+        _make_page(out, "left", first),
+        _make_page(out, "right", f"第二区间\n{closing}"),
+    ]
+    pipeline, llm, sent, _ = _review_pipeline(pages, monkeypatch)
+    llm.enable_final_refine = True
+    llm.final_refine_chunks = 2
+    llm.final_refine_min_chars = 1
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=private, ner_backend="none"),
+    )
+    left, right = [part for msg, part in sent if FINAL_REFINE_SYSTEM_PROMPT in msg]
+    name = "page-000002.img" if private else "right.jpg"
+    assert right.startswith(f"<!-- page: {name} -->")
+    assert "第二区间" in right
+    assert "第一页开头" in left
+    if private:
+        assert "right.jpg" not in right
+    if frame == "example":
+        assert "<!-- page: example -->" in left
+        assert "<!-- page: example -->" in result.output_path.read_text("utf-8")
+
+
+@pytest.mark.parametrize("chunks", [1, 2])
+async def test_final_refine_preserves_literal_spacing_and_chunk_boundaries(
+    tmp_path: Path, chunks: int,
+) -> None:
+    source = (
+        "<!-- page: a -->\n~~~\nA\n\n\n\nB\n~~~\n行末  \n\n"
+        "<!-- page: b -->\n\n$$\nx\n\n\n\ny\n$$\n结尾  "
+    )
+    config = LLMConfig(
+        model="stub", enable_final_refine=True, final_refine_chunks=chunks,
+        final_refine_min_chars=1,
+    )
+    pipeline = Pipeline(PipelineConfig(llm=config))
+    refiner = AsyncMock()
+
+    async def refine(text: str, **kwargs: object) -> RefinedResult:
+        return RefinedResult(markdown=text)
+
+    refiner.final_refine = AsyncMock(side_effect=refine)
+    cache = LLMCache(tmp_path / "cache", enabled=True)
+    for _ in range(2):
+        result, truncated = await pipeline._final_refine(
+            refiner, MergedDocument(markdown=source),
+            tmp_path, _report, cache, config,
+        )
+        assert not truncated
+        assert result.markdown == source
+    assert refiner.final_refine.await_count == chunks
+
+
 @pytest.mark.parametrize("drop", [False, True])
 async def test_final_refine_compares_complete_table_across_page_chunks(
     tmp_path: Path, *, drop: bool,
@@ -3322,10 +3557,15 @@ async def test_legacy_partial_draft_survives_edit_and_download(
     assert (out / "document.md").read_text() == legacy
     assert not list(out.glob(".partial-*"))
     for _ in range(2):
+        request_markdown = result.markdown
         saved = await api_client.put(
-            url + "/results/0", json={"markdown": result.markdown},
+            url + "/results/0", json={"markdown": request_markdown},
         )
         assert saved.status_code == 200
+        # 界面确认保存时也要看到实际交付的说明，原样保存无需再传整份正文。
+        receipt = saved.json()
+        assert receipt.get("markdown", request_markdown) == result.markdown
+        assert ("markdown" in receipt) == (result.markdown != request_markdown)
     assert result.markdown.count(notice) == 1
     assert (out / "document.md").read_text() == result.markdown
 
@@ -4290,7 +4530,9 @@ async def test_review_retain_corrected_indentation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     out = tmp_path / "out"
-    source = "# intro\n" + "prefix " * 176 + "\n\n```python\ndef f():\nreturn 42\n```"
+    # 保持原长度，避免周期性填充触发整页长重复保护，跳过本例要核验的精修。
+    prefix = "".join(f"p{i:05d} " for i in range(176))
+    source = f"# intro\n{prefix}\n\n```python\ndef f():\nreturn 42\n```"
     page = _make_page(out, "source", source)
     line = "return 42"
     pipeline, llm, sent, _ = _review_pipeline(

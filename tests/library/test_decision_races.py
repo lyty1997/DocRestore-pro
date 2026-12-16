@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 
 from docrestore.api.library import Workspace, workspace
-from docrestore.library import admission
+from docrestore.library import admission, removals
 from docrestore.library.contracts import LibraryError, Principal, new_id
 from docrestore.library.decisions import record
 from docrestore.library.grants import authorize
@@ -28,6 +28,43 @@ from docrestore.library.store import Store
 from .admit_support import admit, approve, choice, read, stage_url, submit, url
 from .conftest import Clock
 from .stage_support import assert_unadmitted, counts, pasted, prepare
+
+
+async def test_unconfirmed_stop_blocks_stage_access_until_reconciled(
+    store: Store, desk: AsyncClient,
+) -> None:
+    """限制已持久化但主库事务未提交，所有交付和新登记须一起暂停。"""
+    first = await admit(desk, store, await prepare(desk, pasted(new_id())))
+    item = await prepare(desk, pasted(new_id()))
+    target = stage_url(item)
+    ref = item["units"][0]["assets"][0]["ref"]["id"]
+    with patch.object(removals, "apply_limit", side_effect=sqlite3.OperationalError):
+        denied = await desk.delete(
+            "sources/" + first["source_id"],
+            params={"expected_revision_id": first["revision_id"]},
+            headers={"Idempotency-Key": new_id()},
+        )
+    assert denied.status_code == 503
+    before = counts(store)
+    results = {
+        "source": await desk.get(url(first) + "/blocks"),
+        "list": await desk.get("staged-documents?group=pending"),
+        "info": await desk.get("operations/" + item["operation_id"]),
+        "preview": await desk.get(target),
+        "original": await desk.get(target + "/assets/" + ref),
+        "export": await desk.post(target + "/exports"),
+        "discard": await desk.delete(target),
+        "upload": await desk.post(
+            "staged-uploads", files={"file": ("demo.txt", new_id().encode())},
+        ),
+        "paste": await desk.post("staged-documents", json=pasted(new_id())),
+    }
+    assert {k: r.status_code for k, r in results.items()} == dict.fromkeys(results, 503)
+    assert {r.json()["code"] for r in results.values()} == {"LIBRARY_HEAD_UNCERTAIN"}
+    assert counts(store) == before
+    store.reconcile()
+    assert (await desk.get(url(first) + "/blocks")).status_code == 404
+    assert (await desk.get(target)).json() == item
 
 
 async def test_locked_until_expiry(

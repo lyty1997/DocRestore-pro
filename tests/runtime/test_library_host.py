@@ -150,6 +150,10 @@ def test_live_start_restart(
         first = client.get("libraries")
         assert first.status_code == 200
         assert first.headers["cache-control"] == "no-store"
+        # 资料库页面启动时与任务列表同步读取，合成推理也应保留引擎管理器。
+        status = client.get("ocr/status")
+        assert status.status_code == 200
+        assert status.json()["is_ready"] is True
         if production:
             assert client.get("runtime/readiness").status_code == 200
         assert client.get("tasks").status_code == 200

@@ -46,6 +46,8 @@ from markdown_it.rules_block.fence import make_fence_rule
 from markdown_it.rules_block.reference import reference
 from markdown_it.token import Token
 
+from docrestore.output.markdown_refs import configure_html_tables, markdown_lines
+
 _TABLE_PIPE_RE = re.compile(r"\\[^\r\n]|\|")
 _TABLE_ALIGNMENT_RE = re.compile(r"[ \t]*:?-+:?[ \t]*")
 _SOURCE_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
@@ -190,7 +192,7 @@ def _footnote_block(state: StateBlock, start: int, end: int, silent: bool) -> bo
     return True
 
 
-_BLOCKS = MarkdownIt("commonmark").disable("inline")
+_BLOCKS = configure_html_tables(MarkdownIt("commonmark").disable("inline"))
 _BLOCKS.block.ruler.before(
     "fence", "math_flow",
     make_fence_rule(markers=("$",), min_markers=2, disallow_marker_in_info=("$",),
@@ -261,7 +263,7 @@ class MarkdownPageContext:
         """保留上一页上下文和下一页证据，返回本页实际负责发布的区间。"""
         start = len(self._prefix)
         if overlap:
-            kept = "".join(page.splitlines(keepends=True)[:-overlap])
+            kept = "".join(markdown_lines(page, keepends=True)[:-overlap])
             body = kept.removesuffix("\n").removesuffix("\r")
         else:
             body = page

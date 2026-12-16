@@ -97,6 +97,7 @@ class Objects:
         self.store = store
         self.root = store.settings.library_root / "objects"
         self.incoming = self.root.parent / "incoming"
+        self._writing: set[str] = set()
 
     def bind_generation(self) -> None:
         """切换主库时由同一文件选中对象代次，原目录不重新开放。"""
@@ -144,7 +145,9 @@ class Objects:
         """独立预留允许并发传输，串行窗口仅覆盖最终发布和登记。"""
         if self.incoming.is_symlink():
             raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
-        token = self._reserve(expected)
+        with self.store.lock:
+            token = self._reserve(expected)
+            self._writing.add(token)
         temp = self.incoming / token
         try:
             actual = _stream(stream, temp, expected)
@@ -167,6 +170,9 @@ class Objects:
             with self.store.lock:
                 self._abandon(token)
             raise
+        finally:
+            with self.store.lock:
+                self._writing.discard(token)
 
     def _install(self, temp: Path, ref: Ref) -> None:
         target = self.object_path(ref.sha256)
@@ -242,25 +248,36 @@ class Objects:
                     )
             self.collect()
 
+    @staticmethod
+    def _unlink_unpublished(path: Path, lease: sqlite3.Row) -> None:
+        if not path.exists():
+            return
+        if lease["digest"] and (
+            _identity(path) != lease["identity"]
+            or regular(path).st_size != lease["expected"]
+            or digest(read_file(path, MAX_OBJECT)) != lease["digest"]
+        ):
+            logging.getLogger(__name__).warning("待回收文件已换版，保留供对账")
+            return
+        path.unlink()
+
     def _abandon(self, token: str) -> None:
         """只清除本租约留下的文件，已提交同摘要引用始终优先。"""
         if not re.fullmatch("[0-9a-f]{32}", token) or self.incoming.is_symlink():
             raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
         with connect(self.store.path, write=True) as db:
             row = db.execute(
-                "SELECT digest,identity FROM leases WHERE token=?", (token,),
+                "SELECT digest,identity,expected FROM leases WHERE token=?", (token,),
             ).fetchone()
             if not row:
                 return
-            (self.incoming / token).unlink(missing_ok=True)
+            self._unlink_unpublished(self.incoming / token, row)
             sync_dir(self.incoming)
             if row[0] and not db.execute(
                 "SELECT 1 FROM objects WHERE digest=?", (row[0],),
             ).fetchone():
-                target = self.object_path(row[0])
-                if target.exists() and _identity(target) == row[1]:
-                    target.unlink()
-                    sync_dir(self.root)
+                self._unlink_unpublished(self.object_path(row[0]), row)
+                sync_dir(self.root)
             db.execute("DELETE FROM leases WHERE token=?", (token,))
 
     def recover(self) -> None:
@@ -284,6 +301,18 @@ class Objects:
     def collect(self) -> None:
         """先提交认领，失败保留 collecting。再次运行可完成未同步的删除。"""
         with self.store.lock:
+            first: OSError | LibraryError | None = None
+            with connect(self.store.path) as db:
+                expired = db.execute(
+                    "SELECT token FROM leases WHERE expires<=?", (self.store.clock(),),
+                ).fetchall()
+            for (token,) in expired:
+                if token not in self._writing:
+                    try:
+                        self._abandon(token)
+                    except (OSError, LibraryError) as error:
+                        if first is None:
+                            first = error
             with connect(self.store.path, write=True) as db:
                 now = self.store.clock()
                 db.execute("DELETE FROM uploads WHERE expires<=?", (now,))
@@ -298,7 +327,6 @@ class Objects:
                 pending = db.execute(
                     "SELECT digest FROM objects WHERE state='collecting'"
                 ).fetchall()
-            first: OSError | LibraryError | None = None
             for row in pending:
                 try:
                     self._remove(row[0])

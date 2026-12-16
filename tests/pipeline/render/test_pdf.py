@@ -29,7 +29,7 @@
 from __future__ import annotations
 
 import json
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -57,6 +57,39 @@ def test_safe_pdf_stem_collision_is_callers_job() -> None:
     assert safe_pdf_stem("a b.pdf") == safe_pdf_stem("a_b.pdf") == "a_b"
 
 
+@pytest.mark.parametrize("changed", ["photo", "original", "naming"])
+def test_legacy_migration_requires_same_page_and_source(
+    tmp_path: Path, changed: str,
+) -> None:
+    pdf = tmp_path / "doc.pdf"
+    make_pdf(pdf, ["one", "two"])
+
+    def render() -> dict[str, str]:
+        return dict(render_pdf_to_dir(
+            pdf, tmp_path, cfg=PdfRenderConfig(), name_prefix="doc_",
+            preserve_inputs=True,
+        ).previous_pages)
+
+    assert not render()
+    marker = tmp_path / ".render_done.json"
+    record = json.loads(marker.read_bytes())
+    pages = record.pop("pages")
+    del record["previous_pages"], record["from_snapshot"]
+    if changed == "photo":
+        Image.new("RGB", (42, 24)).save(tmp_path / "doc_page_0002.png")
+    elif changed == "original":
+        make_pdf(pdf, ["one", "replacement"])
+    else:
+        record["naming"] = "other"
+    marker.write_text(json.dumps(record))
+    before = {name: (tmp_path / name).read_bytes() for name in pages}
+    first = "doc_page_0001.png"
+    expected = {first: pages[first]} if changed == "photo" else {}
+    assert render() == expected
+    assert render() == expected
+    assert before == {name: (tmp_path / name).read_bytes() for name in pages}
+
+
 def test_render_basic(tmp_path: Path) -> None:
     """3 页 PDF → 3 个零填充命名 PNG，字典序 = 页序，均为有效 RGB 图。"""
     labels = ["PG-ONE", "PG-TWO", "PG-THREE"]
@@ -79,6 +112,72 @@ def test_render_basic(tmp_path: Path) -> None:
             assert min(im.size) > 0
 
 
+def test_render_does_not_replace_photo_created_while_encoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "doc.pdf"
+    make_pdf(source, ["one"])
+    photo = tmp_path / "doc_page_0001.png"
+    original = Image.Image.save
+
+    def add_photo(image: Image.Image, *args: Any, **kwargs: Any) -> None:
+        original(image, *args, **kwargs)
+        original(Image.new("RGB", (11, 21)), photo)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Image.Image, "save", add_photo)
+        with pytest.raises(ValueError, match="占用"):
+            render_pdf_to_dir(
+                source, tmp_path, cfg=PdfRenderConfig(), name_prefix="doc_",
+                preserve_inputs=True,
+            )
+    with Image.open(photo) as check:
+        assert check.size == (11, 21)
+    result = render_pdf_to_dir(
+        source, tmp_path, cfg=PdfRenderConfig(), name_prefix="doc_",
+        preserve_inputs=True,
+    )
+    assert result.pages[0][0] == "doc__2_page_0001.png"
+
+
+def test_distinct_document_renders_serialize_pdfium(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """只拦截打开动作，不让两个真实 PDFium 调用重叠。"""
+    first, second = tmp_path / "one.pdf", tmp_path / "two.pdf"
+    make_pdf(first, ["first"])
+    make_pdf(second, ["second"])
+    started, overlapping, release = Event(), Event(), Event()
+
+    def open_document(path: str) -> None:
+        if Path(path).name == first.name:
+            started.set()
+            release.wait(5)
+        else:
+            overlapping.set()
+        raise ValueError("stopped")
+
+    monkeypatch.setattr(pdfium, "PdfDocument", open_document)
+    with ThreadPoolExecutor(2) as executor:
+        futures = [
+            executor.submit(
+                render_pdf_to_dir, first, tmp_path / "a", cfg=PdfRenderConfig(),
+            ),
+        ]
+        assert started.wait(3)
+        futures.append(executor.submit(
+            render_pdf_to_dir, second, tmp_path / "b", cfg=PdfRenderConfig(),
+        ))
+        try:
+            assert not overlapping.wait(0.3)
+        finally:
+            release.set()
+        for future in futures:
+            with pytest.raises(ValueError, match="stopped"):
+                future.result()
+        assert overlapping.is_set()
+
+
 def test_sentinel_records_digest(tmp_path: Path) -> None:
     """渲染完成落 .render_done.json，记录哈希 + 页数。"""
     pdf = tmp_path / "doc.pdf"
@@ -92,6 +191,69 @@ def test_sentinel_records_digest(tmp_path: Path) -> None:
     assert data["source_pages"] == 2
     assert data["expected_pages"] == 2  # 完整渲染：expected == rendered
     assert len(data["pdf_sha256"]) == 64
+
+
+def test_retry_recognizes_both_versions_after_partial_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from docrestore.pipeline.render.pdf import RenderManifest
+
+    pdf = tmp_path / "doc.pdf"
+    make_pdf(pdf, ["first", "second"])
+    options = PdfRenderConfig()
+    old = render_pdf_to_dir(pdf, tmp_path, cfg=options, preserve_inputs=True)
+    make_pdf(pdf, ["changed one", "changed two"])
+    replace = Path.replace
+    second = tmp_path / old.pages[1][0]
+
+    def fail_second(path: Path, target: Path) -> Path:
+        if target == second:
+            raise OSError("synthetic failure")
+        return replace(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_second)
+        with pytest.raises(OSError, match="synthetic failure"):
+            render_pdf_to_dir(pdf, tmp_path, cfg=options, preserve_inputs=True)
+    interrupted = RenderManifest.model_validate_json(
+        (tmp_path / ".render_done.json").read_bytes(),
+    )
+    assert interrupted.pdf_sha256 != old.pdf_sha256
+    assert interrupted.page_source(*old.pages[1]) == old.pdf_sha256
+    current = render_pdf_to_dir(pdf, tmp_path, cfg=options, preserve_inputs=True)
+    assert not current.previous_pages
+    assert sorted(p.name for p in tmp_path.glob("*.png")) == list(dict(old.pages))
+    assert all(dict(current.pages)[n] != sha for n, sha in old.pages)
+    again = render_pdf_to_dir(pdf, tmp_path, cfg=options, preserve_inputs=True)
+    assert again == current
+
+
+def test_history_without_source_only_suppresses_duplicate_pages(tmp_path: Path) -> None:
+    """以前只记历史页摘要的清单仍可去重，但不能为改名的页继承排除选择。"""
+    from docrestore.pipeline.pipeline import ImageOverrides
+    from docrestore.pipeline.render.pdf import PdfRenderResult
+
+    pdf = tmp_path / "doc.pdf"
+    make_pdf(pdf, ["body"])
+
+    def render(width: int) -> PdfRenderResult:
+        return render_pdf_to_dir(
+            pdf, tmp_path, cfg=PdfRenderConfig(zero_pad=width),
+            name_prefix="doc_", preserve_inputs=True,
+        )
+
+    render(3)
+    render(4)
+    marker = tmp_path / ".render_done.json"
+    saved = json.loads(marker.read_bytes())
+    saved.pop("previous_sources", None)
+    marker.write_text(json.dumps(saved))
+    previous = tmp_path / "doc_page_001.png"
+    selection = ImageOverrides(frozenset({previous}), {})
+    for width in (4, 5):
+        current = render(width)
+        effective = selection.with_renders(tmp_path, {tmp_path: current})
+        assert effective.selected(tmp_path) == [tmp_path / current.pages[0][0]]
 
 
 def test_cancel_during_pdf_page_leaves_no_finished_render_and_can_retry(

@@ -39,6 +39,20 @@ from docrestore.privacy.patterns import (
 )
 
 
+def test_html_table_does_not_hide_the_next_column_or_literal_range() -> None:
+    first = "<table><tr><td>甲</td></tr></table>\n"
+    second = "字段|说明\n---|---\npassword=DEMO|保留"
+    cfg = PIIConfig(enable=True)
+    checked, _ = redact_structured_pii(first + second, cfg)
+    assert "DEMO" not in checked
+    assert checked.endswith("|保留")
+    for marker in ("$$", "~~~"):
+        text = first + marker + "\n" + second + "\n" + marker
+        blocks = markdown_blocks(text)
+        assert not blocks.table_rows
+        assert blocks.literal_ranges == ((len(first), len(text)),)
+
+
 def test_table_rows_match_frontend_gfm_across_container_boundaries() -> None:
     """用项目预览实际安装的解析器对照表头、分隔行和数据行各自的容器。"""
     frontend = Path(__file__).resolve().parents[2] / "frontend"

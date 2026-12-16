@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
 
@@ -227,7 +228,7 @@ class ImagePreprocessor:
             raise RuntimeError(msg)
         return token_id
 
-    def load_image(self, image_path: str | Path) -> Image.Image:
+    def load_image(self, image_path: str | Path | BytesIO) -> Image.Image:
         """加载图片 + EXIF 方向校正"""
         img = Image.open(image_path).convert("RGB")
         result = ImageOps.exif_transpose(img)

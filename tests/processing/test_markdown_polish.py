@@ -6,9 +6,18 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """markdown_polish 测试。"""
 
 from __future__ import annotations
+
+import pytest
 
 from docrestore.processing.markdown_polish import (
     strip_code_block_line_numbers,
@@ -17,6 +26,15 @@ from docrestore.processing.markdown_polish import (
 
 
 class TestStripCodeBlockLineNumbers:
+    @pytest.mark.parametrize("outer", [
+        "$$\n{}\n$$", "<pre>\n{}\n</pre>", "<table><tr><td>\n{}\n</td></tr></table>",
+        "<code>\n\n{}\n\n</code>",
+        "~~~markdown\n{}\n~~~", "````markdown\n{}\n````",
+    ])
+    def test_tutorial_examples_stay_verbatim(self, outer: str) -> None:
+        source = outer.format("```\n1 a\n2 b\n3 c\n```")
+        assert strip_code_block_line_numbers(source) == (source, 0)
+
     def test_typical_visual_line_numbers_stripped(self) -> None:
         md = (
             "## SPL log\n"
@@ -141,6 +159,22 @@ class TestStripCodeBlockLineNumbers:
 
 
 class TestStripResidualUINoise:
+    @pytest.mark.parametrize("example", ["~~~\n{}\n~~~", "$$\n{}\n$$", "<!-- {} -->"])
+    def test_tag_examples_cannot_hide_a_real_button(self, example: str) -> None:
+        left, right = example.format("<code>"), example.format("</code>")
+        text = left + "\n\nPython 复制代码\n\n" + right
+        assert strip_residual_ui_noise(text) == (left + "\n\n\n" + right, 1)
+
+    @pytest.mark.parametrize("outer", [
+        "<code><code>\n示例\n</code>\n{}\n</code>",
+        "$$\n{}\n$$", "例 $x\n{}\n+y$ 结尾", "<pre>\n{}\n</pre>",
+        "~~~\n{}\n~~~", "例 `x\n{}\n尾`", "<table><tr><td>\n{}\n</td></tr></table>",
+    ])
+    def test_only_actual_button_is_removed(self, outer: str) -> None:
+        example = outer.format("复制代码")
+        body = example + "\nPython 复制代码\n尾段"
+        assert strip_residual_ui_noise(body) == (example + "\n尾段", 1)
+
     def test_plain_text_copy_in_body_removed(self) -> None:
         md = (
             "## SPL log\n"

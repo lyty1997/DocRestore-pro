@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Literal
@@ -56,10 +57,10 @@ from docrestore.ocr.base import (
     OCR_RESULT_FILENAME,
     ProgressFn,
     WorkerBackedOCREngine,
-    finish_private_ocr_write,
     private_ocr_writes_active,
 )
 from docrestore.ocr.column_filter import ColumnFilter
+from docrestore.ocr.crops import valid_crops, worker_crops
 from docrestore.ocr.region_color import (
     estimate_white_balance,
     sample_region_color,
@@ -70,6 +71,7 @@ from docrestore.runtime.subprocess_environment import (
     build_production_ocr_subprocess_environment,
 )
 from docrestore.supervisor.base import ProcessSupervisor
+from docrestore.utils.async_lifecycle import finish_before_cancel
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +106,7 @@ class _CoordinateCacheBase(BaseModel):
     input_sha256: str = Field(pattern=_SHA256_PATTERN)
     fingerprint: str
     result_sha256: str = Field(pattern=_SHA256_PATTERN)
+    crop_sha256: dict[str, str] = Field(default_factory=dict)
     coordinates: list[dict[str, object]]
 
 
@@ -156,6 +159,14 @@ class _LoadedGeometry:
     coordinates: list[dict[str, object]]
     geometry_path: Path
     geometry_sha256: str
+    input_sha256: str
+    text: str
+    crop_sha256: dict[str, str]
+
+    def verify_response(self, text: str, source: object) -> None:
+        """初次识别与侧栏二次识别均要求 worker 响应和几何证据对应同一页。"""
+        if self.text != text or (source is not None and source != self.input_sha256):
+            raise RuntimeError("OCR 响应与几何证据的输入或正文不一致")
 
 
 class _GeometryCacheMissError(RuntimeError):
@@ -209,29 +220,37 @@ def _build_layout_regions(
     - image/chart 区域（block 文字为空）：content 留空，按**阅读序**认领 raw_text
       第 k 个 <img src="images/N.jpg"> 写入 image_ref（裁图实际落
       {stem}_OCR/images/，渲染期再解析为绝对路径）。
-    - 任一项 bbox 非法则跳过；coordinates 非 list 返回空。
+    - 已过滤图标不认领图片。bbox 非法仍占用本图的引用，避免后续错位；
+      图片数不符时不猜测缺位。coordinates 非 list 返回空。
     """
     if not isinstance(coordinates, list):
         return []
 
     img_refs = _iter_image_refs(raw_text)
-    img_cursor = 0
+    expected = sum(
+        isinstance(item, dict) and str(item.get("label")) in image_labels
+        and item.get("crop_filtered") is not True
+        for item in coordinates
+    )
+    if expected != len(img_refs):
+        logger.warning("图片区域与实际引用数不符，不按序绑定图片")
+        img_refs = []
+    pending = iter(img_refs)
     regions: list[LayoutRegion] = []
     for item in coordinates:
         if not isinstance(item, dict):
-            continue
-        bbox = _coerce_bbox(item.get("bbox"))
-        if bbox is None:
             continue
         label = str(item.get("label", "text"))
         content = str(item.get("text", ""))
         image_ref = ""
         if label in image_labels:
             # 图片块内容为空，按阅读序认领下一张未认领的图片引用。
-            if img_cursor < len(img_refs):
-                image_ref = img_refs[img_cursor]
-                img_cursor += 1
+            if item.get("crop_filtered") is not True:
+                image_ref = next(pending, "")
             content = ""
+        bbox = _coerce_bbox(item.get("bbox"))
+        if bbox is None:
+            continue
         regions.append(LayoutRegion(
             bbox=bbox,
             label=label,
@@ -757,64 +776,62 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         return resolved
 
     @staticmethod
-    def _result_hash_matches(ocr_dir: Path, expected_sha256: str) -> bool:
-        """正文必须是当前 OCR 目录内的普通文件且摘要匹配。"""
-        return PaddleOCREngine._file_hash_matches(
-            ocr_dir / OCR_RESULT_FILENAME,
-            expected_sha256,
-        )
-
-    @staticmethod
-    def _file_hash_matches(path: Path, expected_sha256: str) -> bool:
-        """文件必须非 symlink、是普通文件且 SHA-256 与 manifest 一致。"""
+    def _verified_text(path: Path, expected_sha256: str) -> str | None:
+        """只解码校验过的同一份字节，保留旧文本读取的换行规则。"""
         try:
-            if path.is_symlink() or not path.is_file():
-                return False
-            return (
-                hashlib.sha256(path.read_bytes()).hexdigest()
-                == expected_sha256
-            )
-        except OSError:
-            return False
+            if not path.is_symlink() and path.is_file():
+                raw = path.read_bytes()
+                if hashlib.sha256(raw).hexdigest() == expected_sha256:
+                    return raw.decode().replace("\r\n", "\n").replace("\r", "\n")
+        except (OSError, UnicodeError):
+            return None
+        return None
+
+    @classmethod
+    def _basic_lines(cls, path: Path, expected: str | None) -> list[TextLine] | None:
+        if expected is None:
+            return None if path.exists() or path.is_symlink() else []
+        raw = cls._verified_text(path, expected)
+        if raw is None:
+            return None
+        try:
+            items = [json.loads(s) for s in raw.splitlines() if s.strip()]
+            lines = cls._parse_text_lines(items)
+            return lines if len(lines) == len(items) else None
+        except (TypeError, ValueError, OverflowError):
+            return None
 
     @classmethod
     def _load_basic_cache_sync(
-        cls,
-        ocr_dir: Path,
-        expected_fingerprint: str,
-        expected_input_path: Path,
-    ) -> tuple[int, int] | None:
-        """校验 basic 输入、正文与行级 sidecar；任一不可信即 cache miss。"""
+        cls, ocr_dir: Path, expected_fingerprint: str, expected_input_path: Path,
+    ) -> PageOCR | None:
+        """行框和正文必须来自同一份已核验的 basic 缓存。"""
         cache_path = ocr_dir / PADDLE_BASIC_CACHE_FILENAME
         if ocr_dir.is_symlink() or cache_path.is_symlink():
             return None
         try:
-            payload = _BasicCachePayload.model_validate_json(
-                cache_path.read_text(encoding="utf-8"),
-            )
-        except (OSError, UnicodeError, ValidationError):
+            payload = _BasicCachePayload.model_validate_json(cache_path.read_bytes())
+        except (OSError, ValidationError):
             return None
         if payload.fingerprint != expected_fingerprint:
             return None
-        if not cls._result_hash_matches(ocr_dir, payload.result_sha256):
+        text = cls._verified_text(ocr_dir / OCR_RESULT_FILENAME, payload.result_sha256)
+        if text is None:
             return None
-        text_lines_path = ocr_dir / "text_lines.jsonl"
-        if payload.text_lines_sha256 is None:
-            if text_lines_path.exists() or text_lines_path.is_symlink():
-                return None
-        elif not cls._file_hash_matches(
-            text_lines_path,
-            payload.text_lines_sha256,
-        ):
+        lines = cls._basic_lines(
+            ocr_dir / "text_lines.jsonl", payload.text_lines_sha256,
+        )
+        if lines is None:
             return None
-        image_size = (int(payload.image_size[0]), int(payload.image_size[1]))
         if cls._resolve_input_geometry(
-            expected_input_path,
-            payload.input_sha256,
-            image_size,
+            expected_input_path, payload.input_sha256, payload.image_size,
         ) is None:
             return None
-        return image_size
+        return PageOCR(
+            image_path=expected_input_path, image_size=payload.image_size,
+            raw_text=text, text_lines=lines, output_dir=ocr_dir,
+            ocr_input_sha256=payload.input_sha256, crop_sha256={},
+        )
 
     @classmethod
     def _load_derived_geometry(
@@ -822,6 +839,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         payload: _DerivedCoordinateCachePayload,
         ocr_dir: Path,
         image_size: tuple[int, int],
+        text: str,
     ) -> _LoadedGeometry | None:
         """校验并加载 OCR 目录内的派生 PNG。"""
         geometry_path = cls._resolve_geometry_image(
@@ -847,6 +865,8 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             coordinates=payload.coordinates,
             geometry_path=geometry_path,
             geometry_sha256=actual_sha256,
+            input_sha256=payload.input_sha256,
+            text=text, crop_sha256=payload.crop_sha256,
         )
 
     @classmethod
@@ -868,7 +888,8 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             return None
         if payload.fingerprint != expected_fingerprint:
             return None
-        if not cls._result_hash_matches(ocr_dir, payload.result_sha256):
+        text = cls._verified_text(ocr_dir / OCR_RESULT_FILENAME, payload.result_sha256)
+        if text is None or not valid_crops(ocr_dir, text, payload.crop_sha256):
             return None
         image_size = (int(payload.image_size[0]), int(payload.image_size[1]))
         input_geometry_path = cls._resolve_input_geometry(
@@ -885,9 +906,11 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 coordinates=payload.coordinates,
                 geometry_path=input_geometry_path,
                 geometry_sha256=payload.input_sha256,
+                input_sha256=payload.input_sha256,
+                text=text, crop_sha256=payload.crop_sha256,
             )
 
-        return cls._load_derived_geometry(payload, ocr_dir, image_size)
+        return cls._load_derived_geometry(payload, ocr_dir, image_size, text)
 
     async def _load_existing_ocr(
         self,
@@ -897,40 +920,36 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         geometry_input_path: Path | None = None,
     ) -> PageOCR:
         """恢复正文及权威 Paddle cache；验证通过前不读取正文。"""
-        cached_geometry: _LoadedGeometry | None = None
-        cached_basic_size: tuple[int, int] | None = None
-        if self._config.paddle_pipeline == "basic":
-            cached_basic_size = await asyncio.to_thread(
+        if not self._uses_geometry_cache():
+            cached_basic = await asyncio.to_thread(
                 self._load_basic_cache_sync,
                 ocr_dir,
                 self._geometry_cache_fingerprint(),
                 geometry_input_path or image_path,
             )
-            if cached_basic_size is None:
+            if cached_basic is None:
                 raise _GeometryCacheMissError("OCR basic 缓存不可信")
-        elif self._uses_geometry_cache():
-            # 必须先验证 manifest、result 普通文件/hash 和输入绑定，再让基类读取
-            # result.mmd；否则 symlink 缓存即使最终 miss，也已经发生越界读取。
-            cached_geometry = await asyncio.to_thread(
-                self._load_coordinate_cache_sync,
-                ocr_dir,
-                self._geometry_cache_fingerprint(),
-                geometry_input_path or image_path,
-            )
-            if cached_geometry is None:
-                raise _GeometryCacheMissError("OCR 几何缓存不可信")
-        page = await super()._load_existing_ocr(image_path, ocr_dir)
-        if cached_basic_size is not None:
-            page.image_size = cached_basic_size
-            return page
+            cached_basic.image_path = image_path
+            return cached_basic
+        cached_geometry = await asyncio.to_thread(
+            self._load_coordinate_cache_sync,
+            ocr_dir,
+            self._geometry_cache_fingerprint(),
+            geometry_input_path or image_path,
+        )
         if cached_geometry is None:
-            return page
+            raise _GeometryCacheMissError("OCR 几何缓存不可信")
+        page = PageOCR(
+            image_path=image_path, image_size=cached_geometry.image_size,
+            raw_text=cached_geometry.text, output_dir=ocr_dir,
+            ocr_input_sha256=cached_geometry.input_sha256,
+            crop_sha256=cached_geometry.crop_sha256,
+        )
         image_labels = (
             _STRUCTURE_IMAGE_REGION_LABELS
             if self._config.paddle_pipeline == "structure"
             else _IMAGE_REGION_LABELS
         )
-        page.image_size = cached_geometry.image_size
         page.coordinate_space = cached_geometry.coordinate_space
         page.geometry_image_path = cached_geometry.geometry_path
         page.geometry_sha256 = cached_geometry.geometry_sha256
@@ -1069,51 +1088,48 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             return None
         return crop_box_norm
 
-    def _cropped_input_matches_base(
-        self,
-        geometry_source_path: Path,
-        cropped_input_path: Path,
-        image_size: tuple[int, int],
-        crop_box_norm: tuple[int, int, int, int],
-    ) -> bool:
-        """确认稳定 cropped 路径的像素仍是当前首遍几何图的裁剪结果。"""
+    def _sidebar_pixels(
+        self, source: Path, geometry_sha256: str | None,
+        image_size: tuple[int, int], box: tuple[int, int, int, int],
+    ) -> NDArray[np.uint8]:
+        """校验与解码使用同一份底图字节，首识和缓存使用相同的像素框。"""
+        import cv2  # noqa: PLC0415
+
+        if source.is_symlink() or not source.is_file():
+            raise RuntimeError("侧栏裁剪底图不可用")
+        data = source.read_bytes()
+        if hashlib.sha256(data).hexdigest() != geometry_sha256:
+            raise RuntimeError("侧栏裁剪底图在识别后发生变化")
+        image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        width, height = image_size
+        if image is None or image.shape[:2] != (height, width):
+            raise RuntimeError("侧栏裁剪底图无法核对")
+        coord_range = self._config.column_filter_thresholds.coord_range
+        x1, x2 = (int(x * width / coord_range) for x in box[::2])
+        y1, y2 = (int(y * height / coord_range) for y in box[1::2])
+        cropped = np.asarray(image[y1:y2, x1:x2], dtype=np.uint8)
+        if not cropped.size:
+            raise ValueError("侧栏裁剪框为空")
+        return cropped
+
+    def _matching_crop_sha256(
+        self, source: Path, crop: Path, image_size: tuple[int, int],
+        box: tuple[int, int, int, int], geometry_sha256: str | None,
+    ) -> str | None:
+        """仅对已证实来自首遍底图和当前裁框的 PNG 返回输入摘要。"""
         import cv2  # noqa: PLC0415
 
         try:
-            if (
-                geometry_source_path.is_symlink()
-                or not geometry_source_path.is_file()
-                or cropped_input_path.is_symlink()
-                or not cropped_input_path.is_file()
-            ):
-                return False
-            source_encoded = np.frombuffer(
-                geometry_source_path.read_bytes(),
-                dtype=np.uint8,
-            )
-            cropped_encoded = np.frombuffer(
-                cropped_input_path.read_bytes(),
-                dtype=np.uint8,
-            )
-            source = cv2.imdecode(source_encoded, cv2.IMREAD_COLOR)
-            existing = cv2.imdecode(cropped_encoded, cv2.IMREAD_COLOR)
+            if crop.is_symlink() or not crop.is_file():
+                return None
+            expected = self._sidebar_pixels(source, geometry_sha256, image_size, box)
+            data = crop.read_bytes()
+            existing = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
         except (OSError, cv2.error):
-            return False
-        if source is None or existing is None:
-            return False
-
-        width, height = image_size
-        coord_range = self._config.column_filter_thresholds.coord_range
-        x1 = int(crop_box_norm[0] * width / coord_range)
-        y1 = int(crop_box_norm[1] * height / coord_range)
-        x2 = int(crop_box_norm[2] * width / coord_range)
-        y2 = int(crop_box_norm[3] * height / coord_range)
-        expected = source[y1:y2, x1:x2]
-        return (
-            expected.size > 0
-            and expected.shape == existing.shape
-            and np.array_equal(expected, existing)
-        )
+            return None
+        if existing is None or not np.array_equal(expected, existing):
+            return None
+        return hashlib.sha256(data).hexdigest()
 
     async def _reuse_base_cache_or_recrop(
         self,
@@ -1136,13 +1152,16 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         restart_interval = self._config.paddle_restart_interval
         if restart_interval > 0 and self._ocr_count >= restart_interval:
             await self._restart_worker()
-        return await self._crop_and_reocr(
+        cropped = await self._crop_and_reocr(
             image_path,
             cached.geometry_image_path,
             output_dir,
             cached.image_size,
             crop_box_norm,
+            base_sha256=cached.geometry_sha256,
         )
+        cropped.ocr_input_sha256 = cached.ocr_input_sha256
+        return cropped
 
     # ── OCR 主流程 ────────────────────────────────────────
 
@@ -1176,24 +1195,25 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                     base_cached,
                     image_path.name,
                 )
-                cropped_input_matches = (
-                    crop_box_norm is not None
-                    and base_cached.geometry_image_path is not None
-                    and await asyncio.to_thread(
-                        self._cropped_input_matches_base,
+                checked = None
+                if crop_box_norm is not None and base_cached.geometry_image_path:
+                    checked = await asyncio.to_thread(
+                        self._matching_crop_sha256,
                         base_cached.geometry_image_path,
                         cropped_input_path,
                         base_cached.image_size,
                         crop_box_norm,
+                        base_cached.geometry_sha256,
                     )
-                )
-                if cropped_input_matches:
+                if checked is not None:
                     cropped_cached = await self._load_reusable_cache(
                         image_path,
                         cropped_ocr_dir,
                         geometry_input_path=cropped_input_path,
                     )
-                    if cropped_cached is not None:
+                    if (cropped_cached is not None
+                            and cropped_cached.ocr_input_sha256 == checked):
+                        cropped_cached.ocr_input_sha256 = base_cached.ocr_input_sha256
                         logger.info(
                             "跳过已有OCR结果(cropped): %s",
                             self._log_value(image_path.name),
@@ -1277,6 +1297,9 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         self._ocr_count += 1
 
         raw_text = str(resp.get("raw_text", ""))
+        source = resp.get("input_sha256")
+        input_sha256 = source if isinstance(source, str) else None
+        crops = worker_crops(resp.get("crop_sha256"))
         if not raw_text.strip():
             # 整页 OCR 空结果（模糊/过暗）不静默：留痕告警。此页缓存虽落空 result.mmd，
             # 但缓存命中处已改为不复用空结果（重新 OCR），不会永久固化空页（#25）。
@@ -1306,6 +1329,9 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                     )
                 coordinates_raw = []
             else:
+                loaded_geometry.verify_response(raw_text, source)
+                input_sha256 = loaded_geometry.input_sha256
+                crops = loaded_geometry.crop_sha256
                 image_size = loaded_geometry.image_size
                 coordinates_raw = loaded_geometry.coordinates
                 coordinate_space = loaded_geometry.coordinate_space
@@ -1330,13 +1356,16 @@ class PaddleOCREngine(WorkerBackedOCREngine):
 
         # 如果检测到侧栏，裁剪重跑
         if has_sidebar and crop_box_norm:
-            return await self._crop_and_reocr(
+            cropped = await self._crop_and_reocr(
                 image_path,
                 geometry_image_path or image_path,
                 output_dir,
                 image_size,
                 crop_box_norm,
+                base_sha256=geometry_sha256 or input_sha256,
             )
+            cropped.ocr_input_sha256 = input_sha256
+            return cropped
 
         # 从 markdown 解析图片引用
         regions = _parse_image_refs(raw_text)
@@ -1371,6 +1400,8 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             output_dir=ocr_dir,
             has_eos=True,
             text_lines=text_lines,
+            ocr_input_sha256=input_sha256,
+            crop_sha256=crops,
             layout_regions=layout_regions,
             coordinate_space=coordinate_space,
             geometry_image_path=geometry_image_path,
@@ -1578,34 +1609,32 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         output_dir: Path,
         image_size: tuple[int, int],
         crop_box_norm: tuple[int, int, int, int],
+        *,
+        base_sha256: str | None,
     ) -> PageOCR:
         """在 bbox 真相图上裁剪并重跑，禁止把 UVDoc 坐标用于原 crop。"""
-        # 归一化坐标 → 像素坐标
-        width, height = image_size
-        coord_range = self._config.column_filter_thresholds.coord_range
-        x1 = int(crop_box_norm[0] * width / coord_range)
-        y1 = int(crop_box_norm[1] * height / coord_range)
-        x2 = int(crop_box_norm[2] * width / coord_range)
-        y2 = int(crop_box_norm[3] * height / coord_range)
-
-        # 输出固定为无损 PNG；input-space 底图可能是 JPEG，因此裁剪也使用
-        # OpenCV 解码，与 worker identity probe / Paddle img_reader 的像素口径一致。
         cropped_path = output_dir / f"{image_path.stem}_cropped.png"
 
-        def _crop_to_file() -> None:
+        def _crop_to_file() -> str:
             import cv2  # noqa: PLC0415
 
-            encoded = np.frombuffer(geometry_source_path.read_bytes(), dtype=np.uint8)
-            image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-            if image is None:
-                raise OSError("bbox 真相图无法解码")
-            cropped = image[y1:y2, x1:x2]
-            if cropped.size == 0:
-                raise ValueError("侧栏裁剪框为空")
-            if not cv2.imwrite(str(cropped_path), cropped):
-                raise OSError("侧栏裁剪图写入失败")
+            pixels = self._sidebar_pixels(
+                geometry_source_path, base_sha256, image_size, crop_box_norm,
+            )
+            ok, encoded = cv2.imencode(".png", pixels)
+            if not ok:
+                raise OSError("侧栏裁剪图编码失败")
+            data = encoded.tobytes()
+            fd, temporary = tempfile.mkstemp(dir=output_dir, prefix=".sidebar-")
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                os.replace(temporary, cropped_path)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+            return hashlib.sha256(data).hexdigest()
 
-        await finish_private_ocr_write(asyncio.to_thread(_crop_to_file))
+        expected_crop = await finish_before_cancel(asyncio.to_thread(_crop_to_file))
 
         logger.info(
             "裁剪图片: %s → %s",
@@ -1629,8 +1658,11 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             raise RuntimeError(msg)
 
         self._ocr_count += 1
+        if resp.get("input_sha256") != expected_crop:
+            raise RuntimeError("侧栏二次识别输入与本轮裁剪不一致")
 
         raw_text = str(resp.get("raw_text", ""))
+        crops = worker_crops(resp.get("crop_sha256"))
         # 使用裁剪后的图片名称构造 OCR 目录
         ocr_dir = output_dir / f"{cropped_path.stem}_OCR"
         cropped_image_size = self._parse_image_size(
@@ -1650,6 +1682,8 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             if loaded_geometry is None:
                 coordinates_raw = []
             else:
+                loaded_geometry.verify_response(raw_text, resp.get("input_sha256"))
+                crops = loaded_geometry.crop_sha256
                 cropped_image_size = loaded_geometry.image_size
                 coordinates_raw = loaded_geometry.coordinates
                 coordinate_space = loaded_geometry.coordinate_space
@@ -1683,6 +1717,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             output_dir=ocr_dir,
             has_eos=True,
             text_lines=self._parse_text_lines(resp.get("text_lines", [])),
+            crop_sha256=crops,
             layout_regions=layout_regions,
             coordinate_space=coordinate_space,
             geometry_image_path=geometry_image_path,
