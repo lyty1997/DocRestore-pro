@@ -20,7 +20,7 @@ DocRestore Pro modified this file after 2026-07-03.
 从仓库根目录执行，显式给出单图或已筛选目录：
 
 ```bash
-python3 .codex/skills/view-gel-image/scripts/compress_for_preview.py path/to/image.tiff
+python3 .agents/skills/view-gel-image/scripts/compress_for_preview.py path/to/image.tiff
 ```
 
 - 依赖 NumPy、Pillow、scikit-image；输出在仓库 `outputs/preview/<stem>.png`，默认长边 1280，

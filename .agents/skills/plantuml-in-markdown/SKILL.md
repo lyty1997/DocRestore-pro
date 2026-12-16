@@ -21,7 +21,7 @@ DocRestore Pro modified this file after 2026-07-03.
 
 ```bash
 plantuml_run_dir=$(mktemp -d /tmp/docrestore-puml.XXXXXX)
-bash .codex/skills/plantuml-in-markdown/scripts/extract_and_compile.sh path/to/doc.md "$plantuml_run_dir"
+bash .agents/skills/plantuml-in-markdown/scripts/extract_and_compile.sh path/to/doc.md "$plantuml_run_dir"
 ```
 
 - 输出目录必须新建：脚本会删除其中 `g*.puml/png/err`；不得在待修复目录重新提取。

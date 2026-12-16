@@ -1,11 +1,18 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """把 16-bit TIFF（.tif/.jpg 壳）转 8-bit 归一化 PNG，长边默认 1280。
 
 该脚本只生成给 Codex/人工查看的预览图，不作为算法输入。
 
 用法：
-    python3 .codex/skills/view-gel-image/scripts/compress_for_preview.py <dir>
-    python3 .codex/skills/view-gel-image/scripts/compress_for_preview.py <file>
-    LONG_EDGE=1536 python3 .codex/skills/view-gel-image/scripts/compress_for_preview.py ...
+    python3 .agents/skills/view-gel-image/scripts/compress_for_preview.py <dir>
+    python3 .agents/skills/view-gel-image/scripts/compress_for_preview.py <file>
+    LONG_EDGE=1536 python3 .agents/skills/view-gel-image/scripts/compress_for_preview.py ...
 """
 
 from __future__ import annotations

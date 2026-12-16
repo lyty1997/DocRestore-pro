@@ -1626,7 +1626,7 @@ Linux/Windows 两个父 Epic，也让 Linux Epic 的终点不唯一。
 
 本次修正把 Linux L1 的开工权限独立为 #104，把 #101 原生归入 Windows Epic #13，并将 #77 的 26 个
 Sub-issues 与 33 条内部直接边全部写入 GitHub 原生关系；完整执行要求已固化在
-[GitHub Issue 工作流](../../codex-rules/rules/github-issues.md)。
+[GitHub Issue 工作流](../../.agents/rules/github-issues.md)。
 
 ## GitHub Ubuntu runner 不再保证 `sdkmanager` 在 PATH（2026-08-27，已修复）
 

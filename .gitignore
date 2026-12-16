@@ -5,87 +5,64 @@
 # 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
 # DocRestore Pro modified this file after 2026-07-03.
 
-# 缓存
-.cache/
-
-# vendor 第三方模型代码
-vendor/
-
-# 模型权重
-models/
-
-# 测试输出目录（仅根目录下的 output/；不影响 backend/docrestore/output/
-# 这个源码模块，否则 renderer.py 等永远 untracked）
-/output/
-test_images/*_OCR
-test_images/linux_sdk
-
-# 下载缓存（vllm whl 等）
-.cache/
-
-# llm环境
+# 本地环境、密钥与个人笔记
 .env
+.env.local
+.env.*.local
+.venv/
+/.claude/*.env
+/.claude/skills/
+项目经验.md
 
-# Python
+# 仓库规则与技能随代码提交，仅忽略本地 Issue 草稿
+/.agents/issue-drafts/
+
+# Python 构建与工具缓存
 __pycache__/
 *.py[cod]
 *.egg-info/
 dist/
 build/
-
-# 工具缓存
+.cache/
 .mypy_cache/
 .ruff_cache/
 .pytest_cache/
 
-# claude 本地密钥（中转站 token，禁止入库）
-.claude/*.env
-# claude 自带默认 skill 包（任意安装可复现，无需入库）
-.claude/skills/
-
-# playwright
+# Node.js 与 Playwright，根目录的临时清单不影响 frontend 和 mobile
 node_modules/
-package-lock.json
-package.json
-!mobile/package-lock.json
-!mobile/package.json
+/package.json
+/package-lock.json
+.playwright-mcp/
 
-# Android-only Expo development build 的可再生本地产物
+# Expo 与 Android 构建产物
 /mobile/.expo/
 /mobile/.gradle/
 /mobile/android/
 
-# 中间产物
-.playwright-mcp/
+# 第三方模型代码、权重与下载残留
+vendor/
+models/
 =0.20
+
+# 本地数据、运行日志与调试产物
 data/
-screenshots/
-test_images/TMedia_source_code
-
-# 运行时日志
 logs/
-
-# 本地调试输出（OCR 截图等）
+screenshots/
 debug_image/
 
-# 并行测试数据集（含 symlink 形式，所以不加尾斜杠以匹配文件和目录）
-test_images/parallel_test
-test_images/ide_code_sample
+# 仅匹配根目录的转换产物，保留 backend/docrestore/output/ 源码
+/output/
+/outputs/preview/
 
-# 裁剪对比测试数据（局部生成，按 CLAUDE.md 测试规则不入库）
-test_images/crop_compare/
-
-# 个人调试笔记，避免误入库
-项目经验.md
-
-# Pipeline 生成的 OCR 预览图，按需重新生成，不入库
-outputs/preview/
-
-# 测试图片
-test_images/PPT
-test_images/Chromium_VDA_code
-
-# CPU-OCR spike (#1) 派生/外部样本：不入库
-test_images/pdf/
-test_images/pdf_pages/
-test_images/spike_sample/
+# 本地样本与 OCR 派生数据。无尾斜杠的条目也匹配符号链接
+/test_images/*_OCR
+/test_images/Chromium_VDA_code
+/test_images/PPT
+/test_images/TMedia_source_code
+/test_images/ide_code_sample
+/test_images/linux_sdk
+/test_images/parallel_test
+/test_images/crop_compare/
+/test_images/pdf/
+/test_images/pdf_pages/
+/test_images/spike_sample/

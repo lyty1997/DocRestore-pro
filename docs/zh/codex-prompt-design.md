@@ -5,6 +5,14 @@ SPDX-License-Identifier: Apache-2.0
 
 # Codex 提示词链路精简
 
+## 仓库目录
+
+根 [AGENTS.md](../../AGENTS.md) 保留启动指令，仓库内的辅助内容统一放在
+[`.agents/`](../../.agents/topics.md)。其中 `topics.md` 按操作导航到 `rules/` 和 `skills/`，
+`hooks/` 说明检查入口。技能放在 [Codex 自动扫描的目录](https://learn.chatgpt.com/docs/build-skills)，
+脚本、链接和检查命令直接使用同一份文件。本地 Issue 草稿按需放在 `.agents/issue-drafts/`，
+由 Git 忽略。下文基线统计保留当时的路径。
+
 ## 范围与依据
 
 以 `gpt-6-astra` 为主力模型，精简仓库内 workflow、rules 与两个自有 skills。基线为
@@ -99,7 +107,7 @@ push；评测 FAIL 不放行最终 gate。结果均能从新规则直接定位�
 
 ## 设计访谈的适用范围与回归场景
 
-[grilling](../../.codex/skills/grilling/SKILL.md) 用于设计定案前的取舍。[主题路由](../../codex-rules/topics.md)
+[grilling](../../.agents/skills/grilling/SKILL.md) 用于设计定案前的取舍。[主题路由](../../.agents/topics.md)
 按意图选择技能，已有授权和长任务流程仍由 [AGENTS.md](../../AGENTS.md) 约束。借鉴
 [Matt Pocock 的分轮访谈](https://github.com/mattpocock/skills/blob/main/skills/productivity/grilling/SKILL.md)
 按依赖组织问题。把可查事实和可逆工程选择交给执行者，避免把每项实现细节都变成用户确认项。

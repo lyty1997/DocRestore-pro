@@ -9,5 +9,5 @@ SPDX-License-Identifier: Apache-2.0
   相对链接按源文件目录计算。
 - 图表使用 Markdown 中的 PlantUML 文本源，图不能替代文字契约；极简目录树除外，不用 ASCII art、
   Mermaid、截图或 SVG / PNG 代替图源。
-- 新增、修改或调试图时使用仓库 [PlantUML skill](../../.codex/skills/plantuml-in-markdown/SKILL.md)，
+- 新增、修改或调试图时使用仓库 [PlantUML skill](../skills/plantuml-in-markdown/SKILL.md)，
   按其流程实际编译并查看结果。普通文字 / 链接修改不触发绘图流程。

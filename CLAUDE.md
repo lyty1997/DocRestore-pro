@@ -10,4 +10,4 @@ DocRestore Pro modified this file after 2026-07-03.
 # Claude Code 兼容入口
 
 读取 [AGENTS.md](AGENTS.md)，按其中流程执行；本文件不维护项目事实或规则副本。
-历史“CLAUDE.md 测试规则”指 [测试数据规则](codex-rules/rules/test-data-rules.md)。
+历史“CLAUDE.md 测试规则”指 [测试数据规则](.agents/rules/test-data-rules.md)。

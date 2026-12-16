@@ -34,7 +34,7 @@ DocRestore Pro modified this file after 2026-07-03.
 
 ## 执行
 
-1. 检查工作区并保留已有改动；按 [topics](codex-rules/topics.md) 读取命中的规则和设计，已在上下文中的
+1. 检查工作区并保留已有改动；按 [topics](.agents/topics.md) 读取命中的规则和设计，已在上下文中的
    内容不重复读。当前设计以 `docs/zh/` 为准；位置不明才查 [文档索引](docs/README.md)。执行前在
    [已知问题](docs/zh/known-issues.md) 按任务关键词检索，只读相关条目，大文件先定位再读局部。
 2. 架构、部署、数据模型、OCR/LLM 链路、API、隐私、状态机或长期资源契约变更，先读
@@ -42,7 +42,7 @@ DocRestore Pro modified this file after 2026-07-03.
    仅未决取舍或缺少授权时确认，已有确认持续有效，常规实现自行推进。
 3. 手工编辑用 `apply_patch`；复杂任务维护计划，恢复时核对计划与 diff。工具失败先定位原因再调整调用，
    补丁冲突先重读目标，不用整文件覆盖绕开冲突。commit / push 仅在用户要求时执行。
-4. 有改动时按 [质量门禁](codex-rules/rules/quality-gates.md) 验证并更新 [进度](docs/zh/progress.md)，
+4. 有改动时按 [质量门禁](.agents/rules/quality-gates.md) 验证并更新 [进度](docs/zh/progress.md)，
    可复用修复经验写入唯一已知问题台账。交付说明结果、验证与遗留，未运行不写成通过。
 
 ## 工程方法与验证
