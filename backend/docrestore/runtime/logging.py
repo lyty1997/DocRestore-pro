@@ -65,7 +65,7 @@ def _traceback_summary(value: object) -> str | None:
 
 def _record_failure_summary(record: logging.LogRecord) -> str | None:
     """从完整 LogRecord 中识别异常、traceback 或 stack_info。"""
-    if record.exc_info is not None:
+    if record.exc_info:
         exception = record.exc_info[1]
         return _stable_log_failure(
             exception

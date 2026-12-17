@@ -7760,7 +7760,10 @@ class Pipeline:
         if reocr is None:
             raise RuntimeError("当前 OCR 引擎不支持重识别")
         async with gpu_lock if gpu_lock is not None else contextlib.nullcontext():
-            text = await reocr(image_path, **options)
+            result: object = await reocr(image_path, **options)
+        if not isinstance(result, str):
+            raise TypeError("重识别结果必须为文本")
+        text = result
 
         # reocr_page 绕过逐页清洗；不能在无来源证据时折叠或将长循环送入模型。
         cache[page_name] = text
