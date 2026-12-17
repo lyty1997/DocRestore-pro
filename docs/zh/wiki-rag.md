@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 > 首版按可独立验收的任务推进。Web 工作台已在本地实现[暂存、录入和正式库恢复](wiki-admission-acceptance.md)，
 > 需[显式启用](wiki-rag-admission.md#81-服务与存储)。下文的全文检索、Wiki 与问答仍属后续设计。
 > Android 开发暂搁。
-> [离线原型](wiki-rag-prototype.html) · [任务与验收总表](wiki-rag-verification.md) · [已确认决策](personal-library-product.md#163-电脑端-wiki-已确认决策)
+> [离线原型](wiki-rag-prototype.html) · [任务与验收总表](wiki-rag-verification.md) · [W1–W34 首版范围](personal-library-product.md#164-电脑端首版冻结清单)
 
 详细设计分为[暂存与录入](wiki-rag-admission.md)、[阅读校对与主题整理](wiki-rag-reading.md)、
 [全文、图与向量检索](wiki-rag-retrieval.md)、[Agent、扩展输入、问答与草稿](wiki-rag-integration.md)。
@@ -57,7 +57,7 @@ rectangle "检索\n全文、可选向量" as Index #E7F2F7
 rectangle "按主题排序与取证\n可选图扩展" as Retrieve #E7F2F7
 rectangle "授权范围内的阅读、检索与问答" as Query #DCF0E9
 rectangle "Web 工作台" as Web
-rectangle "Agent 适配\nMCP / 插件 / 模型网关" as Agent
+rectangle "外部 Agent（可选）\nSkill + CLI" as Agent
 rectangle "模型适配\n本地或获准的云端" as Model
 Result --> Policy
 File --> Policy
@@ -71,7 +71,8 @@ Wiki --> Retrieve : 已发布关系
 Index --> Retrieve : 命中
 Retrieve --> Query : 已核对的原文位置
 Web -up-> Query
-Agent -up-> Query
+Agent -up-> Query : 授权查询
+Agent --> Stage : 提交待审
 Query --> Model : 按需生成
 @enduml
 ```
@@ -82,7 +83,7 @@ Query --> Model : 按需生成
 - **新增职责**　`StagingService` 管快照与处置，`LibraryService` 管长期所有权与版本。
   `WikiService` 管主题修订和链接，`IndexService` 管可重建索引，`RetrievalService` 产生授权证据集，
   `AnswerService` 用该证据集生成带引文的回答。图中箭头表示数据流或调用，模块可在同一进程中运行。
-  Pipeline 无需感知 Wiki，MCP 进程也不直接读数据库。
+  Pipeline 无需感知 Wiki，CLI 仅调用同机服务，复用鉴权后的业务逻辑。
 - **与原计划衔接**　电脑端先实现 [#69 暂存](https://github.com/lyty1997/DocRestore-pro/issues/69)、
   [#73 准入](https://github.com/lyty1997/DocRestore-pro/issues/73) 和
   [#74 导出与丢弃](https://github.com/lyty1997/DocRestore-pro/issues/74) 所需的通用能力，
@@ -317,7 +318,8 @@ Deleting --> Gone : 清理成功
 - **建页**　支持选中块“加入主题”、`[[页面]]` 和“复制块链接”。输入标题只用于查找，保存时解析为 ID。
   同名让用户选择，找不到保留未解析链接，不擅自合并。普通页面链接随改名，事实引文固定版本。
   两种链接均可反查，删除集合、修改标题不破坏块引用。
-- **分类**　录入前可手选已有库。录入成功后，本地规则依据已发布别名、链接和已确认的分类自动建议
+- **分类**　录入前可手选已有库。全局整理开关可由主题库覆盖。手动模式只提示新关联，主动触发才整理。
+  启用自动整理时，录入成功后本地规则依据已发布别名、链接和已确认的分类建议
   目标库或关联，展示命中的文字与原文位置。允许关闭建议。没有依据时保持未分类。读者采纳后才更改
   成员或链接。若会扩大现有 Agent 可读范围，列出受影响的授权并由本人明确确认扩展，否则保持原授权上限。
 - **自动建议**　由后台认领已提交的当前修订。#175 提供无需模型的本地建议和审批，#181 扩展到主题
@@ -331,9 +333,9 @@ Deleting --> Gone : 清理成功
   内容去重另算指纹，包括触发方式、目标主题和基版、有序选区（修订、块、起止或单元格）、整理意图与指令、
   实际依赖版本集、处理策略、提示模板和模型配置。只有完全相同且仍可读的请求可复用草稿。
   同文不同位置、同版选不同段、分别要求“列冲突”和“整理时间线”都生成独立草稿。
-  用户可逐项采纳或驳回；发布时重查版本与权限，过期则重做差异。已有批注和来源正文不被模型覆盖。
+  按主题和影响汇总，展开后可一次确认多个选中项。逐项重查版本与权限，过期则重做差异。保留已有批注和来源正文。
 - **查询**　已发布主题提供别名、目录、关系和候选出处。事实引文直接指向来源块；无法落到来源的
-  归纳仅供阅读。草稿、模型回答和生成的摘要不能被下一轮当作独立佐证。引用同一原文的多个主题只计一次。
+  归纳可按已采纳推论查阅，保留作者和依据缺口。草稿、模型回答和生成的摘要不能当作独立佐证。同源引文只计一次。
 - **巡检**　源版本变化即标记受影响段落“有新版本”，暂停用旧结论回答。列出断链、孤页、缺证据和
   冲突供人处理。删除或撤权立即抑制派生内容。反链、计数、预览和标题也按权限过滤。
 
@@ -421,7 +423,8 @@ Deleting --> Gone : 清理成功
 }
 ```
 
-- 服务端校验每项结论引用存在、授权仍有效、证据未失效、引文能从固定版本回读。真实引文、定位和链接
+- 先分列原始记录、个人观点和已采纳推论，再单列 AI 补充与倾向。后者不可冒充资料库主张或改变回答状态。
+- 服务端校验每项库内主张引用存在、授权仍有效、证据未失效、引文能从固定版本回读。真实引文、定位和链接
   由服务端填充。证据 ID 合法不能证明语义蕴含，须独立评测。生成流可先给进度，校验后才交付结论。
 - 回答区分 `answered / partial / conflicting / insufficient_evidence`。无依据时直接提示
   “不足以从资料库确定”，冲突保留原值和双方出处。数字、编号和单位必须能逐字回查。
@@ -485,7 +488,7 @@ Deleting --> Gone : 清理成功
    问多个对象时先覆盖每个对象，再为不同值和反证保留位置，余量按排序填充。初始展示 6 组。
    同键的同一已核等价值及其所有出处占一组。[条数和组数分别验收](wiki-rag-retrieval.md#22-从排名到可回查的证据)。
    如相反证据放不下，返回 `conflicting` 和可展开的差异清单，不输出单一值。无法覆盖所有对象时
-   标明未覆盖项。搜索分页与 MCP 的条数上限不得抹掉已发现的分歧，首屏标注并提供续查方式。
+   标明未覆盖项。搜索分页与 CLI 的条数上限不得抹掉已发现的分歧，首屏标注并提供续查方式。
    普通散文无法穷尽冲突，不得把“本次未见分歧”说成“全库一致”。
 
 排序参数均为试验起点。对照同一批资料，分别测纯全文、加主题重排、再加关系扩展和加向量的效果。
@@ -553,10 +556,8 @@ Deleting --> Gone : 清理成功
 
 | 需求 | 谁向谁发起调用 | 推荐入口 |
 |---|---|---|
-| 在 DocRestore 内问资料 | 工作台 → 检索与回答服务 → 用户配置的 LLM provider | 使用模型 API，模型无需认识 MCP |
-| 在 Codex 等 Agent 中读资料 | Agent → MCP → 本地资料库 | **默认推荐**。Agent 自带模型负责组织答案，查阅不要求再配置一套生成模型 |
-| 一次安装带上工作流 | 宿主加载插件 → 同一 MCP 服务 | 插件打包连接和检索、核对、引用步骤，授权仍由服务端控制 |
-| 把资料库作为模型服务接给已有客户端 | Agent → 可选 Responses 网关 → 检索与上游模型 | 独立启用和验收，接管模型请求涉及更大的数据范围 |
+| 工作台问答 | 工作台 → 取证 → 已配置的生成模型 | 提取、关联、聚合与有据问答，不自主联网研究 |
+| 外部研究（可选） | 第三方 Agent → Skill 指引下的 CLI → 同机服务 | 只查明确授权的普通资料，可另授权提交待审成果，无需再配生成模型 |
 
 ### 7.1 本地 API 草案
 
@@ -593,11 +594,10 @@ Deleting --> Gone : 清理成功
 重新暂存，`422 UNSUPPORTED_SCHEMA` 指出格式版本，`503 INDEX_NOT_READY` 保留阅读入口。越权与不存在
 统一隐藏对象详情。所有例子均为目标接口和合成参数，当前版本不提供这些命令或端点。
 
-`POST /search`、`POST /questions` 和 MCP 的 `wiki_search` 共用服务端标签解析器，`query` 原样传入。
+`POST /search`、`POST /questions` 和 CLI 的 `search` 共用服务端标签解析器，`query` 原样传入。
 返回 `applied_tags`、可见的实际范围 `effective_scope` 和去标签后的 `query_text`。仅标签时返回
 `browse` 结果。未知、失效和不可见标签对外统一为 `TOPIC_TAG_UNAVAILABLE`，不列出隐藏库。
-插件须保留用户的标签。独立 Agent 若改写问题并删掉标签，服务无法恢复原意，严格限制应绑定到
-Agent 授权范围。模型网关先解析本轮用户文本，把实际范围固定到本轮工具调用，后续调用只能缩小。
+Skill 须保留用户标签。宿主删掉标签后服务无法还原意图，硬限制由授权固定，后续调用只能缩小。
 
 **从搜索到回读。** 检索和标签浏览都返回本轮范围标识 `scope_ref`。服务端把它关联到调用方、
 授权及版本、用途、筛选、标签及绑定版本、生效库和成员版本、有效期。它只传递范围，不授予权限。
@@ -622,78 +622,22 @@ Agent 授权范围。模型网关先解析本轮用户文本，把实际范围�
 - 仅浏览、空范围或零可用证据不启动生成。分别记录[业务状态与实际请求次数](wiki-rag-integration.md#32-由服务端绑定事实)。
   有可用证据时由服务端先检索，再调用获准模型选择证据、事实和运算并组织非数值说明。使用支持结构化输出
   的端点或验证 JSON 响应。模型预算不足时按完整证据裁减，不能截去否定词、单位或表头。
-- 支持 [function calling](https://developers.openai.com/api/docs/guides/function-calling) 的应用
-  也可使用同一只读工具描述，由调用程序执行、关联调用 ID 并回传证据，限制轮次与结果总量。
-  仅配置模型地址不会让远程模型获得本机数据库。
 - 生成模型、向量模型和 Agent 宿主分别审查数据去向。保密资料的允许范围见第 8 节。
 
-### 7.3 MCP 和插件
+### 7.3 CLI 与 Skill
 
-先用本机 stdio 薄进程转接已运行的同机服务。连接建立时由用户在工作台授权目标库、集合、操作、
-消费端与有效期，MCP 只能缩小范围。服务不可用明确报错，不另开数据库。按
-[MCP 工具规范](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
-声明 `tools/list`、`tools/call`、输入与输出 JSON Schema。按[实测版本](wiki-rag-integration.md#11-发证查询与撤销)
-分别处理请求版本元数据或旧版初始化。结构化结果放在
-`structuredContent`，同时给等价的精简 JSON 文本；工具业务失败标 `isError`，合法零命中返回空集合。
-标准输出只承载协议消息。
+第三方接入默认关闭，工作台授权可撤销。只维护 [CLI 与 Skill 契约](wiki-rag-integration.md#1-cli-与-skill)。
+Skill 说明如何检索、取证和提交。CLI 复用 FastAPI 内部服务，禁止使用工作台主人凭据或直连数据库。
+不交付 MCP、专属插件、对外第二套 API 或自研 Agent 执行器。
 
-| 只读工具 | 入参 | 返回与限制 |
-|---|---|---|
-| `wiki_search` | 首次传 `query, scope, focus_topic_id?, graph_depth?, limit?`，续查传 `scope, scope_ref, limit?` 及 `cursor` 或 `evidence_cursor` | `scope_ref`、授权内标题、摘要、版本、块 ID、路径和链接。默认 5 条，上限 20 条。分歧与证据续查独立于命中分页 |
-| `wiki_read` | `scope_ref, page_id, revision_id, block_id?, cursor?` | 固定版本的连续块、标题路径、告警和锚点 ID；默认 8 块，服务端限制总字节 |
-| `wiki_evidence` | `scope_ref, anchor_id` | 可核对的原文、字段及表头、定位依据、版本、状态和可点击地址；默认不传图片、附件和文件名 |
-| `wiki_backlinks` | `scope_ref, page_id, revision_id?, block_id?, cursor?` | 有权限的反链与相关块。查块时必须指定版本。不能据隐藏内容生成摘要或计数 |
-
-每个授权别名绑定一个个人图书馆及允许的主题库或来源。工具输入声明可用的 `scope` 别名，
-适配层解析到服务端的 `library_id` 和授权上限，不能用模型传来的库 ID、主题或图关系扩大范围。
-别名只用于选择，授权凭据由本机服务另行验证。
-来源页的 `page_id` 采用 `source_id`，主题用独立 ID 空间。检索结果提供后续调用所需的 ID。
-例如先 `wiki_search` 查“东滩”，再把同一 `scope_ref` 传给 `wiki_read` 取表头与命中行、
-`wiki_evidence` 核对原句。翻页游标绑定同一范围。缺少有效范围时须先搜索或按标签浏览。
-`anchor_id` 是稳定定位句柄，回答中的 `e1` 只在本次证据集中有效。工作台地址由可信配置拼接，
-不含授权凭据。第三方 Agent 的最终措辞和引文使用需在宿主端另验。
-
-按 [Codex 本地 MCP 配置](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) 的示意如下。
-`field-notes` 是在工作台绑定的授权别名，不能用模型输入创建或扩大授权。
-
-```toml
-[mcp_servers.docrestore_wiki]
-command = "docrestore-wiki-mcp"
-args = ["--grant", "field-notes"]
-enabled_tools = ["wiki_search", "wiki_read", "wiki_evidence", "wiki_backlinks"]
-```
-
-对支持本地插件的宿主，按 [OpenAI 插件打包指南](https://developers.openai.com/plugins/build/plugins)
-在插件根目录放 `plugin.json`、`mcp.json` 与 `skills/read-wiki/SKILL.md`。技能描述查询范围、回读原文、
-逐条引用、缺证据停止。复用同一可执行程序，插件和手动注册二选一。下面是两个清单的最小示意。
-
-```json
-{
-  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-  "name": "docrestore-wiki",
-  "version": "0.1.0",
-  "description": "在授权的个人资料库中搜索、回读和引用资料。"
-}
-```
-
-```json
-{
-  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-  "mcpServers": {
-    "docrestore_wiki": {
-      "type": "stdio", "command": "docrestore-wiki-mcp", "args": ["--grant", "field-notes"]
-    }
-  }
-}
-```
-
-MCP 和插件都默认只读，不暴露确认录入、发布、删除、任意路径、任意目标地址或原始 SQL。
-未来需要 Agent 辅助整理时，单独授予“提交草稿”权限，审核仍在工作台。首版不提供公网 MCP，
-不假定托管 Agent 能访问用户本机。宿主的本地插件安装能力和组织许可需按目标版本验证。
+日常搜索在工作台完成。深度研究仅由用户选定的外部 Agent 规划和续办，支持库内、互联网及混合研究。
+联网由宿主单独获得授权，纯互联网研究无需查询本库。库授权不代表联网、第三方费用或写入许可。
+成果提交只到待审区，保留问题、依据版本、外部出处、未解决项与修订关系。工作台复用已有审核与版本机制，
+不管理第三方会话、爬虫、研究调度或自主报告生成。
 
 ### 7.4 作为 Agent 的模型提供方
 
-若希望在客户端选择一个“资料库模型”，单独提供受控的 `POST /v1/responses` 网关。
+以下仅属后续 #186，不进入首版实现或验收。若希望在客户端选择一个“资料库模型”，单独提供受控的 `POST /v1/responses` 网关。
 [Codex 自定义 provider 配置](https://learn.chatgpt.com/docs/config-file/config-reference) 的
 `wire_api` 使用 `responses`。仅提供 `/v1/chat/completions` 不能覆盖这条链路。
 
@@ -724,14 +668,14 @@ Responses 的上游，保留工具定义、调用 ID、工具结果与多轮状�
 
 - **单用户权限**　沿用 [API 鉴权](backend/api.md) 保护个人工作台。首版将通过工作台认证的操作者
   视为同一位图书馆主人，不区分家庭成员或多人账号。仅工作台允许确认录入、授权、发布和删除。
-  服务端按入口区分工作台会话、只读 Agent 授权、后台任务租约，拒绝客户端自报身份。Agent 单独核验
+  服务端按入口区分工作台会话、Agent 专用 授权、后台任务租约，拒绝客户端自报身份。Agent 单独核验
   范围、操作、消费目的和期限；任务只处理领取的修订。每次查询、取证、打开附件、读取缓存和输出前
   重查。未启用身份校验时不开放资料库内容读取、管理或外接，现有转换工具的使用方式不变。
   审计只记随机关联 ID、决策、阶段、错误码、计数和耗时，不记录问题、文段、路径、密钥或向量。
 - **去向**　原有保密约束、资料、版本、profile 和本次请求取最严格的交集，移库或改名不放宽限制。全文、向量、摘录、主题、
-  历史问答都属于用户内容。`local_only` 禁止云 OCR、生成、embedding、重排、遥测和无法证明全程
-  本地的 Agent。**本地 stdio 只说明连接方式**，Agent 仍可能把工具结果送往远端。普通资料的云模型、
-  外部 Agent 和模型网关分别授权，跨域混合提问不满足策略时拒绝或请用户主动缩小范围。
+  历史问答都属于用户内容。保密或 `local_only` 资料及其派生内容不得交付第三方 Agent，即使宿主就在本机。
+  同样禁止云 OCR、生成、embedding、重排与遥测。普通资料的云模型和外部 Agent 分别授权，
+  跨域混合提问不满足策略时拒绝或请用户主动缩小范围。
 - **传输**　遵守[出云准入](backend/pii-cloud-egress-gate.md)，检查实际外发字段与全部目标。现有
   `provider=local` 和环回地址无法单独证明模型进程及后续路由受控。严格本地链路未验证时只开放
   确实可本机完成的阅读、检索，模型功能返回 `POLICY_BLOCKED`。不上传全包、原图、隐藏版面或
@@ -761,7 +705,7 @@ Responses 的上游，保留工具定义、调用 ID、工具结果与多轮状�
 | P0 | [#175](https://github.com/lyty1997/DocRestore-pro/issues/175) B2 分类和手工 Wiki | A | 从已保存的块创建主题、双链和批注。录入后自动给出本地分类与关联建议，逐项采纳才生效。验证多库成员、标签绑定、同名、改版、删除与反链可见性 |
 | P0 | [#176](https://github.com/lyty1997/DocRestore-pro/issues/176) C 全文与字段索引 | A | 从表格、键值对及人工标注建立字段。验证中英文、编号、未核字段、重启和并发重建。按给定来源集合取候选，维护可反查的同键字段 |
 | P0 | [#177](https://github.com/lyty1997/DocRestore-pro/issues/177) R 限域检索和取证 | B2、C | 合并分类与索引，在所有召回前应用标签、选库、授权和版本。按主题排序，保留反证，分页与后续回读沿用同一范围 |
-| P0 | [#178](https://github.com/lyty1997/DocRestore-pro/issues/178) E Agent 查阅 | B1、R | Codex 通过 stdio 和插件分别检索、取证和打开固定链接，第二种 MCP 客户端复测。跨端核对标签、混合段落和撤权 |
+| P0 | [#178](https://github.com/lyty1997/DocRestore-pro/issues/178) E Agent 查阅与提交 | B1、R | 真实 Codex 调用 CLI，干净环境复验 Skill。验证范围、重放、越权、撤权和提交后零正式写入 |
 | P1 | [#179](https://github.com/lyty1997/DocRestore-pro/issues/179) D 扩展输入 | A | 导出包、JSON、照片、PDF、PPTX 和屏拍 PPT 逐种验收，批次可单项重试。首次处理前限制云端精修，外来状态不继承 |
 | P1 | [#180](https://github.com/lyty1997/DocRestore-pro/issues/180) F1 引用式问答 | B1、R | 本地和获准云端 provider 分测。按事实核验数字、表头、单位和计算，冲突并列，缺证据拒答，逐项回到阅读器 |
 | P1 | [#181](https://github.com/lyty1997/DocRestore-pro/issues/181) F2 主题草稿 | F1 | 选区、问答及获准自动建议生成主题草稿，逐项审批，版本冲突可见。重放幂等，改变选区或意图另建草稿，删除未引用的实际输入也能使派生内容失效 |
@@ -773,7 +717,7 @@ Responses 的上游，保留工具定义、调用 ID、工具结果与多轮状�
 
 **P0 演示**　用明确准许测试宿主读取的合成资料建跨库主题。除 DocRestore 成稿和直入 Markdown 外，
 加一份授权内、标签范围外的同词强干扰项。`##camera` 只浏览，`##camera 快门` 才搜索。
-全库查询能找到干扰项。网页与 Codex 限域查询返回相同的两个版本锚点，无法回读范围外的关联段落。
+全库查询能找到干扰项。网页与 Codex 经 CLI 限域查询返回相同的两个版本锚点，无法回读范围外的关联段落。
 删去一份目标后，旧范围失效，重新查询只剩另一份。全程无需为 DocRestore 配置生成模型、向量服务或手机。
 
 **分工**　A 保存不可变正文、块树、锚点、质量、原件许可和来源删除状态。暂未启用分类时允许未分类录入。
@@ -805,7 +749,7 @@ H、移动端、模型随包发行和全局图报告均在此验收范围外。
   第一名得到第 2 条。解绑拍摄笔记后只余第 3 条。显式选择湿地调查并限定 `##camera` 时结果为空。
 - 在 SQLite 3.45.3 内存表中，长期授权覆盖相机和湿地两库。固定一段相机资料、一段湿地资料和
   同时依赖两库的混合段落。只查长期授权时三段均能回读，叠加本轮相机范围并检查所有输入后只余
-  相机段落，撤销相机授权后为零。此对照只验证集合运算，未运行 MCP 或生产授权服务。
+  相机段落，撤销相机授权后为零。此对照只验证集合运算，未运行 真实 Agent 或生产授权服务。
 - 在当前工作区直接调用 `build_document_json`，两页同文的对照见[引用精度](json-export.md#62-匹配实现)。
   现有导出、几何、语义和 JSON API 的 4 个测试文件共 41 项通过。未运行真实 OCR 或接入真实资料。
 - Python 3.12.13、SQLite 3.53.2 内存库。四条虚构记录依次为“潮位表记录了东滩的退潮时间。”

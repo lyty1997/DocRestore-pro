@@ -27,7 +27,7 @@ DocRestore Pro modified this file after 2026-07-03.
 
 ## 项目概述
 
-**2026-12-13 排期**　暂搁 Android 开发，[电脑端 Wiki 资料库与引用式 RAG](wiki-rag.md)首版设计已定。
+**2026-12-16 首版**　暂搁 Android 开发，[电脑端 Wiki 资料库与引用式 RAG](wiki-rag.md)按 [W1–W34](personal-library-product.md#164-电脑端首版冻结清单)冻结。
 [#171](https://github.com/lyty1997/DocRestore-pro/issues/171) 的[任务与验收总表](wiki-rag-verification.md)
 串起[暂存录入](wiki-rag-admission.md)、[阅读校对与主题](wiki-rag-reading.md)、
 [全文与图向量检索](wiki-rag-retrieval.md)、[Agent、输入、问答与草稿](wiki-rag-integration.md)。

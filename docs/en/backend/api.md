@@ -518,5 +518,5 @@ Before going to production, this should be tightened to structured errors (error
 
 ## 7. Future Iterations
 
-- MCP Server (AI agent integration, e.g. Claude Desktop / RAG agent autonomous invocation)
+- The planned [Wiki CLI and Skill](../../zh/wiki-rag-integration.md#1-cli-与-skill) use the local service with separate grants for queries and submissions pending review.
 - Structured error responses (error codes + user-friendly messages, tightening traceback exposure)

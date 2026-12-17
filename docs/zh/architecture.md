@@ -361,7 +361,7 @@ docrestore/
   两者一致。别名轮换后仍按原工作根履行回收责任。转换任务库记录旧任务失去的
   交付范围，删除新任务不会把目录交还给旧任务。原件随正文提供同版依据，缺失时保留正文。
   实施、审查与实测范围见 [#173 验收记录](wiki-admission-acceptance.md)。
-- **2026-12-13 优先级**　暂搁 Android 开发，[电脑端 Wiki 资料库与引用式 RAG](wiki-rag.md)已定稿，
+- **2026-12-16 首版边界**　暂搁 Android 开发，[电脑端 Wiki 资料库与引用式 RAG](wiki-rag.md)已定稿，
   按 [#171](https://github.com/lyty1997/DocRestore-pro/issues/171) 分期验收。
   单用户实例共享资料和索引，主题库负责分类。工作台复用现有图文联动，在有可比底稿时逐字高亮差异。
   已有结果和直接文档共用暂存、原件对照、显式准入和来源版本。直入文档先确定处理策略再调用 Pipeline。
@@ -369,7 +369,8 @@ docrestore/
   [暂存与录入详细设计](wiki-rag-admission.md)区分短期上传、已发布暂存和长期引用。录入后可自动
   建议分类和关联，用户采纳后才生效。[阅读与主题](wiki-rag-reading.md)提供固定位置和生成依赖，
   [检索](wiki-rag-retrieval.md)统一候选范围与取证，[Agent 和模型适配](wiki-rag-integration.md)
-  按目的核验交付。各模块仍待实现，按[任务与验收总表](wiki-rag-verification.md)逐项复核。
+  按目的核验交付。遵循 [W1–W34](personal-library-product.md#164-电脑端首版冻结清单)，第三方 Agent
+  通过 CLI 和 Skill 查阅普通资料、提交待审成果。深度研究在宿主侧执行。后续能力按[验收总表](wiki-rag-verification.md)复核。
 - **目标产品已调整（2026-08-24，尚未实现）**：现有 Task/Pipeline 将下沉为高保真处理 Core，其上新增
   持久捕获会话、Staging、Library/Source/Revision、搜索索引和引用式问答。每次移动快门保存系统相册
   并在同一局域网内后台同步已配对本地服务；离网时保留加密队列，R0/R1 不做公网发现、NAT 穿透或

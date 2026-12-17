@@ -67,7 +67,8 @@ DocRestore 不运营中继，后续远程接入只使用用户自管基础设施
 
 - 暂搁 Android 开发，[单用户 Wiki、主题标签检索与逐字校对](zh/wiki-rag.md)首版已定稿，
   [#171](https://github.com/lyty1997/DocRestore-pro/issues/171) 跟踪[分期验收](zh/wiki-rag.md#9-交付与验收)，
-  详见[各工作包详细设计与验收总表](zh/wiki-rag-verification.md)，可试用[离线原型](zh/wiki-rag-prototype.html)。
+  详见[首版决策 W1–W34](zh/personal-library-product.md#164-电脑端首版冻结清单)和
+  [各工作包详细设计与验收总表](zh/wiki-rag-verification.md)，可试用[离线原型](zh/wiki-rag-prototype.html)。
   桌面暂存和准入的执行与验证见 [#173 验收记录](zh/wiki-admission-acceptance.md)。
   另见 [#150 来源归并验收](zh/issue-150-acceptance.md)。
 - 当前实现文档以 `docs/zh/` 为主；开发前优先查看 `architecture.md` 和对应模块文档。
