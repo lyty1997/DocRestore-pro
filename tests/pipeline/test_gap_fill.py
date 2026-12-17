@@ -200,6 +200,24 @@ async def test_gap_needs_a_verified_insertion_point(
         assert [issue.code for issue in report.issues] == ["llm.gap_page_mismatch"]
 
 
+@pytest.mark.asyncio
+async def test_reocr_rejects_non_text_before_caching(tmp_path: Path) -> None:
+    """异常返回不得污染缓存，后续有效结果仍可复用。"""
+    pipe = _make_pipeline()
+    engine = _make_mock_ocr_engine()
+    page = tmp_path / "page.jpg"
+    engine.reocr_page = AsyncMock(side_effect=[None, page.stem])
+    pipe._ocr_engine = engine
+    cache: dict[str, str] = {}
+    with pytest.raises(TypeError, match="重识别结果必须为文本"):
+        await pipe._reocr_cached(page.name, {page.name: page}, cache, None)
+    assert not cache
+    for _ in range(2):
+        result = await pipe._reocr_cached(page.name, {page.name: page}, cache, None)
+        assert result == page.stem
+    assert engine.reocr_page.await_count == 2
+
+
 class TestFillGaps:
     """Pipeline._fill_gaps() + _maybe_fill_gaps() 测试"""
 

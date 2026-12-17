@@ -39,7 +39,7 @@ API 层对外暴露 REST API 与 WebSocket：
 API 层只依赖 Pipeline 层（调度/任务管理/结果模型），不直接依赖 OCR/处理/LLM/输出等内部实现细节。
 
 [个人图书馆 API 设计](../wiki-rag.md#71-本地-api-草案)单独定义处理前策略、暂存、准入、
-逐字校对与主题库管理。搜索、问答和 MCP 共享 [`##` 标签范围](../wiki-rag.md#65-用主题标签限定搜索)。
+逐字校对与主题库管理。搜索、问答和 CLI 共享 [`##` 标签范围](../wiki-rag.md#65-用主题标签限定搜索)。
 检索后按本轮 `scope_ref` 读取原文、证据和反链，每次复核有效授权。当前任务和上传 API 不提供
 这些端点，现有设备令牌不直接授予 Agent。
 [暂存和录入契约](../wiki-rag-admission.md#3-暂存期限和处置)从暂存成功发布起算 30 天默认期限，
@@ -812,4 +812,4 @@ ProcessSupervisor，也不得把管理 route include 回业务 router。
 
 ## 7. 后续迭代
 
-- MCP Server（AI agent 集成，如 Claude Desktop / RAG agent 自主调用）
+- [CLI 与 Skill](../wiki-rag-integration.md#1-cli-与-skill)复用同机服务，按操作独立授权查询与提交待审内容。

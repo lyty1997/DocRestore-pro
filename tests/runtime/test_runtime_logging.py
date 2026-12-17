@@ -35,6 +35,18 @@ def _restore_factory() -> Iterator[None]:
     _restore_runtime_log_factory_for_tests()
 
 
+def test_false_exc_info_still_redacts_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    """禁用异常信息时仍执行普通消息脱敏。"""
+    marker = "synthetic-private-value"
+    record = logging.LogRecord(
+        "test", logging.INFO, __file__, 1, "msg=%s", (marker,), None,
+    )
+    monkeypatch.setattr(record, "exc_info", False)
+    RuntimeLogRedactor(roots=[], secrets=[marker]).redact_record(record)
+    assert record.getMessage().startswith("msg=")
+    assert marker not in record.getMessage()
+
+
 def test_redacts_root_tail_filename_token_and_exception(tmp_path: Path) -> None:
     """根之后的客户文件名、query token 与 traceback 路径都不可见。"""
     root = tmp_path / "inputs"
